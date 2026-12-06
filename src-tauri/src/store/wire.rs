@@ -12,6 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::bursts::StoredBurst;
 use super::changes::NewChange;
 use super::vault::VaultError;
 use super::StoreError;
@@ -221,6 +222,67 @@ impl EventsBatchIn {
             }
         }
         Ok(ValidBatch { doc_id: self.doc_id, rows, births: self.births, ends: self.ends })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// l2_bursts
+
+pub fn validate_burst_range(doc_id: &str, from_tx: Option<i64>, to_tx: Option<i64>) -> Res<()> {
+    validate_doc_id(doc_id)?;
+    if from_tx.is_some_and(|v| v < 0) {
+        return Err(bad("from_tx", "must be >= 0"));
+    }
+    if to_tx.is_some_and(|v| v < 0) {
+        return Err(bad("to_tx", "must be >= 0"));
+    }
+    if let (Some(f), Some(t)) = (from_tx, to_tx) {
+        if f > t {
+            return Err(bad("to_tx", "must be >= from_tx"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BurstDto {
+    pub burst_id: i64,
+    pub doc_id: String,
+    pub node_id: String,
+    pub tx_first: i64,
+    pub tx_last: i64,
+    pub t_start_ms: i64,
+    pub t_end_ms: i64,
+    pub close_reason: String,
+    pub chars_ins: i64,
+    pub chars_del: i64,
+    pub del_ins_ratio: Option<f64>,
+    pub rewrite_count: i64,
+    pub stall_ms: i64,
+    pub high_friction: bool,
+    pub config_json: String,
+}
+
+impl From<StoredBurst> for BurstDto {
+    fn from(b: StoredBurst) -> Self {
+        Self {
+            burst_id: b.burst_id,
+            doc_id: b.doc_id,
+            node_id: b.node_id,
+            tx_first: b.tx_first,
+            tx_last: b.tx_last,
+            t_start_ms: b.t_start_ms,
+            t_end_ms: b.t_end_ms,
+            close_reason: b.close_reason,
+            chars_ins: b.chars_ins,
+            chars_del: b.chars_del,
+            del_ins_ratio: b.del_ins_ratio,
+            rewrite_count: b.rewrite_count,
+            stall_ms: b.stall_ms,
+            high_friction: b.high_friction,
+            config_json: b.config_json,
+        }
     }
 }
 

@@ -13,12 +13,13 @@ pub fn run() {
             app.manage(state);
             Ok(())
         })
-        // Guardrail G1: only these four commands are exposed; `export_recovery_phrase` stays out.
+        // Guardrail G1: only vault/identity/burst commands are exposed; `export_recovery_phrase` stays out.
         .invoke_handler(tauri::generate_handler![
             commands::append_change,
             commands::append_events,
             commands::load_doc,
             commands::identity_status,
+            commands::l2_bursts,
         ])
         .run(tauri::generate_context!())
         .expect("error while running stet");

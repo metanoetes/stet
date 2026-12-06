@@ -15,7 +15,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { InvokeArgs, InvokeOptions } from "@tauri-apps/api/core";
 import { decodeDocFrame } from "./frame";
-import type { ChangeMeta, Identity, LoadedDoc, Storage, WriteAck } from "./port";
+import type { BurstDto, ChangeMeta, Identity, LoadedDoc, Storage, WriteAck } from "./port";
 import { StorageError } from "./port";
 import type { ApiErrorCode, EventsBatch } from "./port";
 
@@ -98,6 +98,12 @@ class TauriStorage implements Storage {
     const buffer = await this.call<ArrayBuffer>("load_doc", { docId });
     if (!(buffer instanceof ArrayBuffer)) throw new StorageError("invalid", "load_doc did not answer raw bytes");
     return decodeDocFrame(new Uint8Array(buffer));
+  }
+
+  async l2Bursts(docId: string, fromTx: number | null = null, toTx: number | null = null): Promise<BurstDto[]> {
+    const out = await this.call<BurstDto[]>("l2_bursts", { docId, fromTx, toTx });
+    if (!Array.isArray(out)) throw new StorageError("invalid", "l2_bursts did not answer an array");
+    return out;
   }
 
   ready(): Promise<boolean> {

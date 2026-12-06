@@ -23,6 +23,18 @@ describe("statusLabel", () => {
     expect(statusLabel({ kind: "quarantined" })).toBe("Not saving: a write failed");
     expect(statusLabel({ kind: "undecryptable" })).toBe("Cannot open storage: wrong key");
   });
+
+  it("shows an explicit read-only label during replay that never claims a frontier save and never hides errors", () => {
+    expect(statusLabel({ kind: "memory" }, { txId: 3 })).toBe("Replaying tx #3 (read-only)");
+    expect(statusLabel({ kind: "durable", commitSeq: 9 }, { txId: 12 })).toBe("Replaying tx #12 (read-only)");
+    expect(statusLabel({ kind: "durable", commitSeq: 9 }, { txId: 12 })).not.toMatch(/saved|local/i);
+    // Returning to frontier (`null`) restores the honest frontier label.
+    expect(statusLabel({ kind: "durable", commitSeq: 9 }, null)).toBe("Saved to this device");
+    expect(statusLabel({ kind: "memory" }, null)).toBe("In memory");
+    // Absorbing vault errors are never hidden by scrubbing.
+    expect(statusLabel({ kind: "quarantined" }, { txId: 4 })).toBe("Not saving: a write failed");
+    expect(statusLabel({ kind: "undecryptable" }, { txId: 4 })).toBe("Cannot open storage: wrong key");
+  });
 });
 
 describe("reduceStorage", () => {

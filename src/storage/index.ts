@@ -15,7 +15,19 @@ export function selectStorage(g: typeof globalThis = globalThis): Storage {
   return detectHost(g) === "tauri" ? tauriStorage : memoryStorage;
 }
 
-export type { Storage, WriteAck, DurableAck, ChangeMeta, LoadedDoc, Identity, MemoryAck, ApiErrorCode, EventsBatch } from "./port";
+export type {
+  Storage,
+  WriteAck,
+  DurableAck,
+  ChangeMeta,
+  LoadedDoc,
+  Identity,
+  MemoryAck,
+  ApiErrorCode,
+  EventsBatch,
+  BurstDto,
+  BurstCloseReason,
+} from "./port";
 export { StorageError } from "./port";
 export { createMemoryStorage } from "./memory";
 export { createTauriStorage } from "./tauri";

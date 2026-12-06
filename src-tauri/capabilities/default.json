@@ -1,12 +1,13 @@
 {
   "identifier": "default",
-  "description": "Main window: only the four Phase 1 vault/identity commands. No sql:* permissions, no recovery-phrase export (G1).",
+  "description": "Main window: vault, identity, and Layer 2 burst read commands. No sql:* permissions, no recovery-phrase export (G1).",
   "windows": ["main"],
   "permissions": [
     "core:default",
     "allow-append-change",
     "allow-append-events",
     "allow-load-doc",
-    "allow-identity-status"
+    "allow-identity-status",
+    "allow-l2-bursts"
   ]
 }

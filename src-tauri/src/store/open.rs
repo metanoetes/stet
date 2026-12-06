@@ -28,6 +28,11 @@ impl Key {
         Key(k)
     }
 
+    /// Explicit internal copy for background reader threads (both copies remain `ZeroizeOnDrop`).
+    pub(crate) fn duplicate(&self) -> Self {
+        Key(self.0)
+    }
+
     /// SQLCipher raw-key pragma value, `x'<64 hex>'`: skips the passphrase KDF.
     fn pragma_value(&self) -> Zeroizing<String> {
         const HEX: &[u8; 16] = b"0123456789abcdef";

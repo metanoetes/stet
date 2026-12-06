@@ -10,6 +10,7 @@
 //! stored under its own keychain account.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
@@ -20,19 +21,27 @@ use zeroize::Zeroizing;
 use crate::keychain::{KeyStore, KeyringStore};
 use crate::store::vault::{AckRx, Vault};
 use crate::store::wire::{
-    encode_doc_frame, hex_encode, validate_doc_id, AckOut, ApiError, ChangeMetaIn, EventsBatchIn, IdentityOut,
+    encode_doc_frame, hex_encode, validate_burst_range, validate_doc_id, AckOut, ApiError, BurstDto, ChangeMetaIn,
+    EventsBatchIn, IdentityOut,
 };
 use crate::store::{Key, StoreError};
+use crate::workers::l2::{L2Worker, DEFAULT_TICK_INTERVAL};
 
 /// Keychain reference for the 32-byte SQLCipher database key (distinct from `SEED_KEK_REF = "stet.seed.v1"`).
 pub const DB_KEY_REF: &str = "stet.db.v1";
 
 const META_HEADER: &str = "x-stet-meta";
 
+struct RuntimeVault {
+    // Declared before `vault` so the L2 worker thread stops before `Vault`'s `WriteQueue` drops.
+    _l2: L2Worker,
+    vault: Vault,
+}
+
 /// Managed state held for the life of the desktop process. If the vault failed to open (wrong key, missing
 /// keychain entry for an existing DB, corrupted file), the error is retained here so the window still boots
 /// and `identity_status` reports `undecryptable` or `quarantined` to the status badge instead of crashing.
-pub struct VaultState(Result<Vault, ApiError>);
+pub struct VaultState(Result<RuntimeVault, ApiError>);
 
 impl VaultState {
     pub fn open_at(db_path: &Path) -> Self {
@@ -44,7 +53,7 @@ impl VaultState {
     }
 
     fn vault(&self) -> Result<&Vault, ApiError> {
-        self.0.as_ref().map_err(Clone::clone)
+        self.0.as_ref().map(|rt| &rt.vault).map_err(Clone::clone)
     }
 }
 
@@ -87,7 +96,7 @@ fn load_or_create_db_key(ks: &dyn KeyStore, db_exists: bool) -> Result<Key, ApiE
     }
 }
 
-fn open_runtime_vault(db_path: &Path) -> Result<Vault, ApiError> {
+fn open_runtime_vault(db_path: &Path) -> Result<RuntimeVault, ApiError> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ApiError::new("quarantined", e.to_string()))?;
     }
@@ -95,7 +104,11 @@ fn open_runtime_vault(db_path: &Path) -> Result<Vault, ApiError> {
     let key = load_or_create_db_key(&ks, db_path.exists())?;
     let mut fresh_doc = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut fresh_doc);
-    Vault::open(db_path, key, &ks, now_ms(), fresh_doc).map_err(|e| ApiError::from_vault_open(&e))
+    let vault = Vault::open(db_path, key, &ks, now_ms(), fresh_doc).map_err(|e| ApiError::from_vault_open(&e))?;
+    let l2 = vault
+        .spawn_l2_worker(DEFAULT_TICK_INTERVAL, Arc::new(now_ms))
+        .map_err(|e| ApiError::from_open(&e))?;
+    Ok(RuntimeVault { _l2: l2, vault })
 }
 
 async fn await_ack(rx: AckRx) -> Result<AckOut, ApiError> {
@@ -148,6 +161,17 @@ pub fn identity_status(state: State<'_, VaultState>) -> Result<IdentityOut, ApiE
         agent_pubkey: hex_encode(&id.agent_pubkey),
         default_doc_id: vault.default_doc_id().to_string(),
     })
+}
+
+#[tauri::command]
+pub fn l2_bursts(
+    state: State<'_, VaultState>,
+    doc_id: String,
+    from_tx: Option<i64>,
+    to_tx: Option<i64>,
+) -> Result<Vec<BurstDto>, ApiError> {
+    validate_burst_range(&doc_id, from_tx, to_tx)?;
+    state.vault()?.l2_bursts(&doc_id, from_tx, to_tx).map_err(|e| ApiError::from_open(&e))
 }
 
 // Guardrail G1: wire to Settings/Export ONLY when Settings exists. Deliberately NOT registered in

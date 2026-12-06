@@ -1,9 +1,10 @@
 //! Pure logic: no tauri, no network, no clock. Callers pass in time (`now_ms`).
 //! No rng either, with three named exceptions, all in the identity path: `keys::new_entropy()` (the
 //! seed), the 24-byte nonce inside `seal::seal`, and `seal::Key32::random()` (the KEK).
-//! `identity` is the one service here that also takes a `Connection` and a `KeyStore`; `keys` and
-//! `seal` are pure. Burst chunking lands here in later slices.
+//! `identity` is the one service here that also takes a `Connection` and a `KeyStore`; `keys`,
+//! `seal`, and `burst` are pure.
 
+pub mod burst;
 pub mod identity;
 pub mod keys;
 pub mod seal;

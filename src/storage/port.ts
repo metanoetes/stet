@@ -64,10 +64,37 @@ export interface Identity {
   defaultDocId: string;
 }
 
+/** `l2_bursts.close_reason` (`0001_init.sql`). */
+export type BurstCloseReason = "pause" | "node_jump" | "enter" | "paste" | "big_delete" | "ai_resolution";
+
+/** Persisted Layer 2 burst returned by the Rust `l2_bursts` command (`store::wire::BurstDto`). */
+export interface BurstDto {
+  burstId: number;
+  docId: string;
+  nodeId: string;
+  txFirst: number;
+  txLast: number;
+  tStartMs: number;
+  tEndMs: number;
+  closeReason: BurstCloseReason;
+  charsIns: number;
+  charsDel: number;
+  delInsRatio: number | null;
+  rewriteCount: number;
+  stallMs: number;
+  highFriction: boolean;
+  configJson: string;
+}
+
 export interface Storage {
   appendChanges(change: Uint8Array, meta: ChangeMeta): Promise<WriteAck>;
   appendEvents(batch: EventsBatch): Promise<WriteAck>;
   loadDoc(docId: string): Promise<LoadedDoc>;
+  /**
+   * Persisted Layer 2 bursts for `docId` overlapping `[fromTx, toTx]` (both null/omitted = full range).
+   * Computed solely in Rust (`workers::l2`); the browser memory adapter never re-implements chunking and answers `[]`.
+   */
+  l2Bursts(docId: string, fromTx?: number | null, toTx?: number | null): Promise<BurstDto[]>;
   /**
    * Resolves once the adapter knows whether it can persist: true when writes will be durable (desktop, vault open),
    * false when the vault could not be opened (see `openFailure`). The browser adapter is always "ready", in memory.

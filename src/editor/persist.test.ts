@@ -90,6 +90,7 @@ describe("persistChange", () => {
       },
       appendEvents: async () => ({ kind: "memory" }),
       loadDoc: async () => ({ snapshot: null, changes: [] }),
+      l2Bursts: async () => [],
       ready: async () => true,
       openFailure: () => null,
       identity: async () => null,

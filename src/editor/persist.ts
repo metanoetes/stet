@@ -14,7 +14,7 @@
 // SQLite before the change it describes.
 import * as A from "@automerge/automerge/slim";
 import { patchesToL1Events, preEntriesOf } from "../core/events/derive";
-import type { EventsBatch } from "../core/events/derive";
+import type { EventsBatch, L1Row } from "../core/events/derive";
 import { plainAnchors } from "../core/schema/doc";
 import { StorageError } from "../storage/port";
 import type { ChangeMeta, Storage, WriteAck } from "../storage/port";
@@ -54,6 +54,8 @@ export interface PersistDeps {
   now: () => number;
   /** Every ack and every failure, for the badge. Nothing else is reported. */
   onEvent: (e: StorageEvent) => void;
+  /** Optional observer for the in-memory replay timeline (`EditorPane`), receiving the change bytes and derived L1 rows. */
+  onRecordedStep?: (bytes: Uint8Array, rows: readonly L1Row[]) => void;
 }
 
 /** The editor's pre/post maps for this change: from the CodeMirror transaction when there is one, else from the documents. */
@@ -114,6 +116,7 @@ export function persistChange(c: LocalChange, deps: PersistDeps): void {
     deps.onEvent({ type: "error", code: "invalid", message: messageOf(e) });
     return;
   }
+  deps.onRecordedStep?.(desc.bytes, batch.rows);
   if (batch.rows.length === 0 && batch.births.length === 0 && batch.ends.length === 0) return;
   try {
     watch(deps.storage.appendEvents(batch), deps);

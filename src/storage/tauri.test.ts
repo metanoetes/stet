@@ -126,6 +126,28 @@ describe("TauriStorage", () => {
       if (cmd === "identity_status") {
         return { humanPubkey: HUMAN_A, agentPubkey: AGENT_A, defaultDocId: DOC_ID };
       }
+      if (cmd === "l2_bursts") {
+        expect(args).toEqual({ docId: DOC_ID, fromTx: 1, toTx: 10 });
+        return [
+          {
+            burstId: 1,
+            docId: DOC_ID,
+            nodeId: "n_aaaaaaaaaaaa",
+            txFirst: 1,
+            txLast: 3,
+            tStartMs: 1_000,
+            tEndMs: 1_800,
+            closeReason: "enter",
+            charsIns: 45,
+            charsDel: 25,
+            delInsRatio: 25 / 45,
+            rewriteCount: 0,
+            stallMs: 500,
+            highFriction: true,
+            configJson: "{}",
+          },
+        ];
+      }
       throw new Error(`unexpected cmd ${cmd}`);
     }) as InvokeFn;
 
@@ -156,6 +178,14 @@ describe("TauriStorage", () => {
     const loaded = await s.loadDoc(DOC_ID);
     expect(loaded.snapshot).toBeNull();
     expect(loaded.changes).toEqual([new Uint8Array([9, 8, 7])]);
+
+    const bursts = await s.l2Bursts(DOC_ID, 1, 10);
+    expect(bursts).toHaveLength(1);
+    expect(bursts[0]!.highFriction).toBe(true);
+    expect(bursts[0]!.closeReason).toBe("enter");
+
+    // Memory adapter never re-implements chunking: always answers [].
+    expect(await memoryStorage.l2Bursts(DOC_ID, 1, 10)).toEqual([]);
   });
 
   it("refuses non-positive or malformed commitSeq responses and maps open errors", async () => {

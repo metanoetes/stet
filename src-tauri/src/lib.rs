@@ -1,6 +1,7 @@
 pub mod core;
 pub mod keychain;
 pub mod store;
+pub mod workers;
 
 #[cfg(feature = "desktop")]
 mod commands;

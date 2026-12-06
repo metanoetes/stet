@@ -1,6 +1,7 @@
 //! SQLite persistence. Encrypted at rest (SQLCipher); one writer thread; JS owns the live Automerge doc.
 
 pub mod batch;
+pub mod bursts;
 pub mod changes;
 pub mod events;
 pub mod migrate;
@@ -14,7 +15,7 @@ pub mod wire;
 include!("tests.rs");
 
 pub use open::{open, open_memory, open_reader, Key, PragmaState};
-pub use queue::{DurableAck, WriteJob, WriteQueue};
+pub use queue::{DurableAck, PostCommitHook, WriteHandle, WriteJob, WriteQueue};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {

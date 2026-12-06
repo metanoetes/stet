@@ -7,6 +7,7 @@ fn main() {
                 "append_events",
                 "load_doc",
                 "identity_status",
+                "l2_bursts",
             ])),
         )
         .expect("tauri-build failed");

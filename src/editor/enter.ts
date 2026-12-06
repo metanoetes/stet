@@ -11,6 +11,7 @@ const LIST_LINE = /^\s*([-*+]|\d+[.)])\s/;
 
 export function paragraphEnter(view: EditorView): boolean {
   const { state } = view;
+  if (state.readOnly) return false;
   const blocks = splitParagraphs(state.doc.toString());
   for (const r of state.selection.ranges) {
     if (blocks.some((b) => b.kind === "fence" && r.from >= b.start && r.from <= b.end)) return false;

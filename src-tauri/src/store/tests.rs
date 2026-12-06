@@ -504,3 +504,39 @@ fn batch_deferred_fk_cycle_and_idempotent_redelivery() {
     assert_eq!(end_kind.as_deref(), Some("merged"));
     assert_eq!(merged_into.as_deref(), Some("n_parent234567"));
 }
+
+#[test]
+fn wire_burst_range_validation_and_dto_camel_case() {
+    let valid_doc = doc_id(11);
+    assert!(wire::validate_burst_range(&valid_doc, None, None).is_ok());
+    assert!(wire::validate_burst_range(&valid_doc, Some(0), Some(10)).is_ok());
+    assert!(wire::validate_burst_range("bad-doc-id", None, None).is_err());
+    assert!(wire::validate_burst_range(&valid_doc, Some(-1), None).is_err());
+    assert!(wire::validate_burst_range(&valid_doc, None, Some(-1)).is_err());
+    assert!(wire::validate_burst_range(&valid_doc, Some(10), Some(5)).is_err());
+
+    let dto = wire::BurstDto {
+        burst_id: 7,
+        doc_id: valid_doc,
+        node_id: "n_aaaaaaaaaaaa".to_string(),
+        tx_first: 1,
+        tx_last: 4,
+        t_start_ms: 100,
+        t_end_ms: 400,
+        close_reason: "enter".to_string(),
+        chars_ins: 42,
+        chars_del: 21,
+        del_ins_ratio: Some(0.5),
+        rewrite_count: 1,
+        stall_ms: 150,
+        high_friction: true,
+        config_json: "{}".to_string(),
+    };
+    let json = serde_json::to_value(&dto).unwrap();
+    assert_eq!(json["burstId"], 7);
+    assert_eq!(json["txFirst"], 1);
+    assert_eq!(json["txLast"], 4);
+    assert_eq!(json["closeReason"], "enter");
+    assert_eq!(json["delInsRatio"], 0.5);
+    assert_eq!(json["highFriction"], true);
+}

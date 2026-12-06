@@ -1,25 +1,37 @@
 import { useCallback, useState } from "react";
+import type { Storage } from "../storage";
 import { EditorPane } from "./EditorPane";
 import { INITIAL_STORAGE_STATE, reduceStorage, statusLabel } from "./status";
-import type { StorageEvent, StorageState } from "./status";
+import type { ReplayStatus, StorageEvent, StorageState } from "./status";
+
+export interface AppProps {
+  /** Optional storage override for tests; production omits it. */
+  storage?: Storage;
+}
 
 /**
- * The shell. It owns exactly one piece of state: the storage badge, and the only thing that changes it is a
- * `StorageEvent` (an ack or a failure from a write) run through `reduceStorage`. The editor never sets it.
+ * The shell. Storage durability state moves ONLY via `StorageEvent` through `reduceStorage`.
+ * While scrubbing historical states (`replay !== null`), `statusLabel` shows an explicit read-only replay label
+ * without mutating `storage` or faking a frontier save.
  */
-export function App() {
-  const [storage, setStorage] = useState<StorageState>(INITIAL_STORAGE_STATE);
-  const onStorageEvent = useCallback((e: StorageEvent) => setStorage((s) => reduceStorage(s, e)), []);
+export function App({ storage }: AppProps) {
+  const [storageState, setStorageState] = useState<StorageState>(INITIAL_STORAGE_STATE);
+  const [replay, setReplay] = useState<ReplayStatus | null>(null);
+  const onStorageEvent = useCallback((e: StorageEvent) => setStorageState((s) => reduceStorage(s, e)), []);
 
   return (
     <main>
       <header>
         <h1>Stet</h1>
         <span role="status" data-testid="status-badge">
-          {statusLabel(storage)}
+          {statusLabel(storageState, replay)}
         </span>
       </header>
-      <EditorPane onStorageEvent={onStorageEvent} />
+      <EditorPane
+        onStorageEvent={onStorageEvent}
+        onReplayChange={setReplay}
+        {...(storage ? { storage } : {})}
+      />
     </main>
   );
 }

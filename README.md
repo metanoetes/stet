@@ -10,10 +10,11 @@ that carry the author's intent, and a normal editor throws them away.
 Nothing is uploaded, synced, or shared. There is no account. The identity is generated silently on
 first launch and the database is encrypted at rest.
 
-## Status: Phase 1 of 4 is built and verified
+## Status: Phases 1–2 of 4 are built and verified
 
-Phase 1 is the instrumented editor plus the durable local store. It does **not** yet contain any AI
-features — Layers 2 and 3, the margin UI and the taste profile are Phases 2–4, specified but not built.
+Phase 1 is the instrumented editor plus the durable local store. Phase 2 is Layer 2 — the deterministic
+burst chunker and the replay scrubber. There are still **no AI features**: Layer 3, the margin UI and
+the taste profile are Phases 3–4, specified but not built.
 
 What works today:
 
@@ -26,6 +27,12 @@ What works today:
 - **Lossless Layer 1 events** — every change, plus the paragraph verdicts, appended to an encrypted
   SQLite index through a single-writer queue. An acknowledgement means *committed under
   `synchronous=FULL`*, and the badge will not say "Saved to this device" until it has one.
+- **Deterministic bursts (Layer 2)** — raw edits grouped into bursts by pause, paragraph jump, Enter,
+  paste, big delete or a proposal resolution, with friction metrics (delete:insert ratio, rewrite count,
+  stall). Rebuilding them from `l1_events` alone must reproduce the incremental rows exactly; that is a
+  test, as is the absence of any LLM or network code on the path.
+- **Replay scrubber** — a bottom timeline with keystroke and burst zoom levels, high-friction marks, and
+  read-only replay of any past point in the session. Returning to the frontier appends nothing.
 - **Silent identity** — BIP39 entropy sealed with XChaCha20-Poly1305 under a key held in the OS
   keychain, from which a NIP-06 root keypair (human) and a child keypair (default AI agent) derive.
   No prompt on first launch, no key UI. Recovery-phrase export exists in Rust but is not wired to any
@@ -56,7 +63,7 @@ builds the desktop binary.
     Layer 2   deterministic bursts       edit grouping by pause / jump / structure, zero LLM cost
     Layer 3   semantic lineages          async, cheap model, compresses bursts into "what became what"
 
-Phase 1 builds Layer 1. Layers 2 and 3 are specified and unimplemented.
+Phase 1 builds Layer 1, Phase 2 builds Layer 2. Layer 3 is specified and unimplemented.
 
 The split that matters: **the CRDT holds the document; SQLite holds the private apparatus.** Anything in
 the merge structure replicates to every future collaborator and cannot be un-shared, so history,
@@ -83,6 +90,7 @@ carries only text, paragraph identity, and a minimal "this span came from an AI 
 | `docs/DECISIONS.md` | the binding rulings: 12 architecture calls, 3 guardrails, Phase 3/4 semantics |
 | `docs/PROPOSAL.md` | the approved architecture: directory layout, SQLite DDL, Automerge schema, compatibility findings |
 | `docs/PHASE1-NOTES.md` | what each slice actually did, with real commands and exit codes — including what failed |
+| `docs/PHASE2-NOTES.md` | Layer 2: the chunker's ambiguity rulings, why every burst is reproducible, and what Phase 3 consumes |
 | `docs/taste-profile.md` | Phase 3: structured traits, non-destructive resets, per-document scoping |
 | `docs/margin-and-modes.md` | Phase 4: Modify semantics, staleness, Active-mode cooldowns |
 | `docs/binding-provenance.md` | why the CodeMirror binding is original rather than a vendor, and the file-by-file comparison |
