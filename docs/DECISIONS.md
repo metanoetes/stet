@@ -46,6 +46,25 @@ input loop on rapid typing. `DurableAck` is minted by the queue's commit, not by
   `store::docs_accepts_taste_columns_future_migration` (verified on system SQLite 3.53.1: existing rows
   read `'global'`, the CHECK bites, no table rebuild).
 
+## Phase 4 ruling — margin proposals, Modify, staleness, Active mode (decided 2026-12-06, spec: `docs/margin-and-modes.md`)
+
+- **Split/merge lineage is Phase 1, not Phase 4.** `nodes.parent_id` / `merged_into` / `end_kind` and
+  `Anchor.parent` / `end.into` already exist; S4 must **write** them in the same Automerge change as
+  the edit and prove a lineage walk resolves for both halves of a split. Without it Ghost View silently
+  goes blank on half of every split paragraph, which breaks the product's central claim.
+- **Modify** = the author edits the proposal **in the card**, then applies; the document receives
+  `final_text` as one **human-authored** change with `ai` mark `{proposal, modified: true}`. Both diffs
+  are kept: `before_text → proposed_text` (what the model wanted) and `proposed_text → final_text`
+  (what the author corrected — the highest-weight Layer 3 signal in the system). Never collapse them.
+- **Staleness**: a proposal carries `base_heads`. It is stale if current heads differ **or** the
+  anchored node's text is no longer `before_text`. Stale proposals cannot be accepted or modified —
+  the card offers recompute. **No auto-rebase** (applying an old diff to new text is how the wrong
+  sentence lands in the wrong paragraph), and the check plus the write happen inside one change
+  callback with no `await` between them.
+- **Active mode cooldowns are the feature, not tuning**: per-node 20 min, per-document 6 nudges/hour,
+  one dismissal silences that node for the session, two silence the document. Every nudge names the
+  friction event that fired it. Cooldown state is in memory, never in the CRDT.
+
 ## Standing rules for this repo
 
 - Pure logic is pure: `src/core/**` and `src-tauri/src/core/**` take no DOM, no Tauri, no network, no clock.

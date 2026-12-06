@@ -71,7 +71,7 @@ Unlike standard AI editors that only see a flattened snapshot of the current doc
 * **Canvas:** Clean, distraction-free CodeMirror 6 prose editor with Markdown Live Preview and subtle margin indicators on paragraphs with comments or history.
 * **Margin Sidebar (Google Docs-style):**
 * Supports threaded comments and **AI Inline-Edit Proposal Cards** (showing a clean diff against the anchored `node_id` with `Accept`, `Modify`, and `Dismiss` actions).
-* Accepting a proposal writes it to the Automerge doc attributed to the human's acceptance (preserving provenance of the AI origin). Dismissing it logs an `ai_rejection` event to Layer 2/3.
+* Accepting a proposal writes it to the Automerge doc attributed to the human's acceptance (preserving provenance of the AI origin). Dismissing it logs an `ai_rejection` event to Layer 2/3. **Modify** means the author edits the proposal *in the card* and applies their edited text as one human-authored change; the diff from proposed to final is the highest-weight taste signal and is kept separately from the before→proposed diff. Every proposal carries the heads it was computed against: a proposal whose heads (or whose anchored paragraph's text) have moved is **stale**, and staleness means recompute — never auto-rebase. Active mode's per-node and per-document cooldowns are part of the feature, not tuning. See `docs/margin-and-modes.md`.
 
 
 * **AI Mode Toggle:**
