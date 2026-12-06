@@ -1,0 +1,55 @@
+# Decisions — approved 2026-12-06
+
+Authoritative. Any coding agent working in this repo reads this before `SPEC.md` §7 work resumes.
+`docs/PROPOSAL.md` is the analysis; this file is the ruling.
+
+## The twelve open questions
+
+| # | Decision |
+|---|---|
+| 1 | **Vendor** the CM↔Automerge binding (~80 lines, MIT, attributed). Do not install `@automerge/automerge-codemirror@0.2.0`. |
+| 2 | **Accept** cursor-witness anchors; `end` is written at edit time from the pre-edit paragraph map and is authoritative from then on. |
+| 3 | Paragraph = blank-line-separated block **plus ATX headings as their own node**. |
+| 4 | Keychain-backed silent identity. Recovery phrase **export exists in Phase 1** — see guardrail G1. |
+| 5 | Keep **NIP-06** (`m/44'/1237'/<account>'/0/0`) despite its `unrecommended` flag. Interop wins. |
+| 6 | **SQLCipher at rest in Phase 1**, keyed from the same KEK — see guardrail G2. |
+| 7 | Stamp-only signatures in Phase 1 (`author` field; `sig` columns NULL). |
+| 8 | **Explicit undo events**, not CM `history()`. Undo is a Layer 3 signal. |
+| 9 | Spike that the `ai` mark survives merge. **Do not productize** it in Phase 1. |
+| 10 | One append per Automerge change, acked before the badge reads durable — see guardrail G3. |
+| 11 | Accept the in-process "last cut" register; cross-app pastes mint new nodes. |
+| 12 | Vite 8 adopted. **TypeScript 7 is not adopted blind** — pin the newest TS that passes the spike. |
+
+## Guardrails (binding, from the author)
+
+**G1 — #4:** Recovery-phrase export lives **only** behind a Settings/Export action. First launch stays silent:
+no key UI, no modal, no prompt. Invariant 4 is not negotiable.
+
+**G2 — #6:** The Rust store must accept an **injected key**. Automated tests (`cargo test`, CI, headless)
+use an ephemeral/test key and must never touch the OS keychain — no keychain prompts, no hangs. The
+keychain is a runtime adapter behind a trait, never a test dependency.
+
+**G3 — #10:** WAL mode **plus an async write queue**, so `synchronous=FULL` never blocks the CodeMirror
+input loop on rapid typing. `DurableAck` is minted by the queue's commit, not by the keystroke handler.
+
+## Phase 3 ruling — Author Taste Profile (decided 2026-12-06, spec: `docs/taste-profile.md`)
+
+- The profile is **user-inspectable, editable and non-destructively resettable**. Reset and mute are
+  watermarks and states, never deletes: `l1_events`, `l2_bursts`, `l3_lineage` and every Ghost View
+  evidence pointer survive a reset untouched.
+- Traits carry `active` / `pinned` / `muted` states plus hand-written **Author Rules**. `muted` traits
+  are excluded from the Main Agent's context **and** passed to the Layer 3 worker as negative
+  constraints, so the extractor stops re-deriving what the author refused.
+- Per-document scoping: `global` | `document_only` | `excluded`, held on `docs.taste_scope`.
+- **Phase 1 builds none of this.** No `taste_traits`, no `taste_settings`, no `author_rules`, no taste
+  UI, no extraction. The only Phase 1 obligation is that `docs` stays ALTER-able, proven by
+  `store::docs_accepts_taste_columns_future_migration` (verified on system SQLite 3.53.1: existing rows
+  read `'global'`, the CHECK bites, no table rebuild).
+
+## Standing rules for this repo
+
+- Pure logic is pure: `src/core/**` and `src-tauri/src/core/**` take no DOM, no Tauri, no network, no clock.
+- Durability is never faked. The browser adapter cannot mint a `DurableAck`.
+- The AI never holds an Automerge actor. `assertNoAgentAuthors` enforces it.
+- Append-only tables are enforced by SQLite triggers, not by convention.
+- A claim of "done" means the exit criterion ran, not that the code looks right.
