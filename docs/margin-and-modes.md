@@ -59,8 +59,10 @@ On `Modify`:
 
 - `resolution = 'modified'`; `final_text` is required, must differ from `proposed_text`, and is what
   the single applied change inserts (SQLite already enforces this pair of CHECKs).
-- The applied change is **authored by the human** and carries the `ai` mark with
-  `{ proposal: <id>, modified: true }`. Invariant 1 is untouched: no agent actor ever writes.
+- The applied change is **authored by the human** and carries the `ai` mark (value = the proposal id) plus
+  the `ai_modified` mark (value `"1"`) on the same span. Two scalar marks, not one object: measured on
+  Automerge 3.5.0, a non-scalar mark value is rejected at runtime with `Invalid mark value`. Invariant 1
+  is untouched: no agent actor ever writes.
 - `accepted_change_hash` points at the human's change, so provenance is "the author accepted AI text
   and then rewrote this much of it."
 - Two diffs are worth keeping, and both come from data already stored: `before_text → proposed_text`

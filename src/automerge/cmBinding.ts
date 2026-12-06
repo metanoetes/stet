@@ -1,0 +1,187 @@
+// CodeMirror 6 <-> Automerge binding for StetDoc.body.
+//
+// PROVENANCE (read this): decision #1 / PROPOSAL §4.1 called for vendoring the ~80-line adapter from
+// @automerge/automerge-codemirror@0.2.0 (MIT). This file is NOT a vendor. It was written independently
+// (the 0.2.0 source could not be read during the build) and was then checked against 0.2.0 by reading
+// the unpacked tarball on 2026-12-06. Nothing was copied, so no upstream copyright line is claimed.
+// Full comparison: docs/binding-provenance.md. If anything is ever copied from 0.2.0, add its MIT
+// header here at that moment.
+//
+// What differs from 0.2.0 by design (these are the reasons PROPOSAL gave for vendoring):
+//   - imports the SLIM entry, so there is one automerge instance / one WASM;
+//   - `onChange` runs INSIDE the same change() as the text splice, so anchor ops are atomic with the edit;
+//   - local edits made while remote changes are not yet pulled use changeAt(), so CM positions stay valid;
+//   - remote patches are composed into ONE CM transaction; `put` on `body` triggers a full resync.
+import * as A from "@automerge/automerge/slim";
+import { Annotation, ChangeSet, StateEffect } from "@codemirror/state";
+import type { EditorState, Transaction, TransactionSpec } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import type { StetDoc } from "../core/schema/doc";
+
+const BODY: A.Prop[] = ["body"];
+
+/** The binding owns reads and writes of `ref.doc`; S4's session owns the box. */
+export interface DocRef {
+  doc: A.Doc<StetDoc>;
+}
+
+/** The slice of an EditorView the binding needs. Lets the sync logic run heads-off (no DOM). */
+export interface CmPort {
+  readonly state: EditorState;
+  dispatch(spec: TransactionSpec): void;
+}
+
+export interface SyncOptions {
+  /**
+   * Runs inside the SAME change() as the text splice. `d` is the mutable doc with the edit already applied
+   * (cursors taken from it see post-edit text). `patches` describe the edit in post-edit coordinates;
+   * `tr.startState` is the pre-edit CM state (the pre-edit paragraph map comes from there).
+   * Throwing aborts the change, leaving CM ahead of Automerge: treat it as fatal and resync.
+   */
+  onChange?: (d: StetDoc, patches: A.Patch[], tr: Transaction) => void;
+}
+
+/** Marks a CM transaction that came FROM Automerge, so it is not written back. */
+export const fromAutomerge = Annotation.define<boolean>();
+
+const HI = /[\ud800-\udbff]/;
+const LO = /[\udc00-\udfff]/;
+
+/**
+ * Automerge text snaps an index that falls between the halves of a surrogate pair (measured in S3: splice(…, 2, 1)
+ * on "a𝒳b" deleted "b", and splice(…, 1, 1) deleted the whole 𝒳), so a CM edit that splits a pair would land
+ * on the wrong characters. CM's own commands never split a pair; if one arrives anyway, refuse before touching the doc.
+ */
+function assertPairSafe(tr: Transaction): void {
+  const before = tr.startState.doc;
+  const splits = (pos: number) => pos > 0 && pos < before.length && HI.test(before.sliceString(pos - 1, pos)) && LO.test(before.sliceString(pos, pos + 1));
+  tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+    const text = inserted.toString();
+    if (splits(fromA) || splits(toA) || /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(text)) {
+      throw new Error(`refusing a CodeMirror edit that splits a surrogate pair (range ${fromA}-${toA}); Automerge would apply it to different characters`);
+    }
+  });
+}
+
+const sameHeads = (a: A.Heads, b: A.Heads) => a.length === b.length && [...a].sort().join() === [...b].sort().join();
+
+export class Sync {
+  /** The heads the CM document corresponds to. Local edits are applied at these heads. */
+  synced: A.Heads;
+  private active = true;
+
+  constructor(
+    private readonly ref: DocRef,
+    private readonly port: CmPort,
+    private readonly opts: SyncOptions = {},
+  ) {
+    this.synced = A.getHeads(ref.doc);
+    this.resetFromDoc();
+  }
+
+  /** Replace the whole CM doc with `body` (initial load, or recovery). */
+  resetFromDoc(): void {
+    const body = this.ref.doc.body;
+    const cur = this.port.state.doc.toString();
+    this.synced = A.getHeads(this.ref.doc);
+    if (cur === body) return;
+    this.port.dispatch({
+      changes: { from: 0, to: this.port.state.doc.length, insert: body },
+      annotations: fromAutomerge.of(true),
+    });
+  }
+
+  detach(): void {
+    this.active = false;
+  }
+
+  /** CM text equals Automerge `body`, byte for byte. The fuzz tests assert this after every step. */
+  inSync(): boolean {
+    return this.port.state.doc.toString() === this.ref.doc.body;
+  }
+
+  /** CM -> Automerge. Call for every transaction the editor applies (attach() wires this to updateListener). */
+  onTransaction(tr: Transaction): void {
+    if (!this.active || !tr.docChanged || tr.annotation(fromAutomerge)) return;
+    assertPairSafe(tr);
+
+    const edit = (d: StetDoc) => {
+      const patches: A.Patch[] = [];
+      // Changes arrive in ascending order; applying them sequentially, each at its post-edit index fromB, is exact.
+      tr.changes.iterChanges((fromA, toA, fromB, _toB, inserted) => {
+        const del = toA - fromA;
+        const text = inserted.toString();
+        A.splice(d, BODY, fromB, del, text);
+        if (del > 0) patches.push({ action: "del", path: ["body", fromB], length: del });
+        if (text.length > 0) patches.push({ action: "splice", path: ["body", fromB], value: text });
+      });
+      this.opts.onChange?.(d, patches, tr);
+    };
+
+    const doc = this.ref.doc;
+    if (sameHeads(A.getHeads(doc), this.synced)) {
+      this.ref.doc = A.change(doc, edit);
+      this.synced = A.getHeads(this.ref.doc);
+    } else {
+      // Remote changes are merged but not yet pulled: the CM positions refer to `synced`, not to the heads.
+      const r = A.changeAt(doc, this.synced, edit);
+      this.ref.doc = r.newDoc;
+      if (r.newHeads) this.synced = r.newHeads;
+    }
+  }
+
+  /**
+   * Automerge -> CM. Call after merging remote changes into ref.doc. Not callable from inside an update listener.
+   * Returns true if the editor changed.
+   */
+  pull(): boolean {
+    const doc = this.ref.doc;
+    const heads = A.getHeads(doc);
+    if (sameHeads(heads, this.synced)) return false;
+    const patches = A.diff(doc, this.synced, heads);
+    this.synced = heads;
+
+    if (patches.some((p) => p.action === "put" && p.path.length === 1 && p.path[0] === "body")) {
+      // `body` was replaced as an object (someone assigned a string): positions are meaningless, resync whole.
+      const before = this.port.state.doc.toString();
+      this.resetFromDoc();
+      return before !== this.port.state.doc.toString();
+    }
+
+    let cs = ChangeSet.empty(this.port.state.doc.length);
+    for (const p of patches) {
+      if (p.path[0] !== "body" || p.path.length !== 2) continue; // marks, anchors, other fields: not text
+      const at = p.path[1] as number;
+      if (p.action === "splice") cs = cs.compose(ChangeSet.of({ from: at, insert: p.value }, cs.newLength));
+      else if (p.action === "del") cs = cs.compose(ChangeSet.of({ from: at, to: at + (p.length ?? 1) }, cs.newLength));
+    }
+    if (cs.empty) return false;
+    this.port.dispatch({ changes: cs, annotations: fromAutomerge.of(true) });
+    return true;
+  }
+}
+
+export interface Attachment {
+  sync: Sync;
+  pull(): boolean;
+  detach(): void;
+}
+
+/**
+ * Bind a live EditorView to `ref.doc`. The view's text is replaced by `body` first.
+ * `ref` is a box ({ doc }) because Automerge docs are immutable values and every change yields a new one.
+ */
+export function attach(ref: DocRef, view: EditorView, opts: SyncOptions = {}): Attachment {
+  const port: CmPort = { get state() { return view.state; }, dispatch: (spec) => view.dispatch(spec) };
+  const holder: { sync: Sync | null } = { sync: null };
+  view.dispatch({
+    effects: StateEffect.appendConfig.of(
+      EditorView.updateListener.of((u) => {
+        for (const tr of u.transactions) holder.sync?.onTransaction(tr);
+      }),
+    ),
+  });
+  const sync = new Sync(ref, port, opts);
+  holder.sync = sync;
+  return { sync, pull: () => sync.pull(), detach: () => sync.detach() };
+}

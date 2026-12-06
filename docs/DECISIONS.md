@@ -15,7 +15,7 @@ Authoritative. Any coding agent working in this repo reads this before `SPEC.md`
 | 6 | **SQLCipher at rest in Phase 1**, keyed from the same KEK — see guardrail G2. |
 | 7 | Stamp-only signatures in Phase 1 (`author` field; `sig` columns NULL). |
 | 8 | **Explicit undo events**, not CM `history()`. Undo is a Layer 3 signal. |
-| 9 | Spike that the `ai` mark survives merge. **Do not productize** it in Phase 1. |
+| 9 | Spike that the `ai` mark survives merge. **Do not productize** it in Phase 1. Mark values must be **scalars** (measured: Automerge 3.5.0 rejects objects with "Invalid mark value"), so attribution is two marks — `ai` = proposal id, `ai_modified` = `"1"` — not one object. |
 | 10 | One append per Automerge change, acked before the badge reads durable — see guardrail G3. |
 | 11 | Accept the in-process "last cut" register; cross-app pastes mint new nodes. |
 | 12 | Vite 8 adopted. **TypeScript 7 is not adopted blind** — pin the newest TS that passes the spike. |

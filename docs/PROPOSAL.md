@@ -286,9 +286,10 @@ interface Anchor {
   parent?: IS;                                     // NodeId split-from / moved-from
   end?: { kind: IS; into?: IS };                   // set once by the actor whose change killed it: 'deleted'|'merged'
 }
-// Inline attribution is a MARK on `body`, not a field (Phase 4 writes it):
-//   A.mark(doc, ["body"], { start, end, expand: "none" }, "ai",
-//          { proposal: string, modified: boolean })   // opaque id; no pubkey, no prompt, no text
+// Inline attribution is a MARK on `body`, not a field (Phase 4 writes it). Measured in S3: Automerge 3.5.0
+// REJECTS non-scalar mark values ("Invalid mark value"), so attribution is TWO scalar marks, not one object:
+//   A.mark(doc, ["body"], { start, end, expand: "none" }, "ai", "<proposal_id>")   // opaque id; no pubkey, no prompt, no text
+//   A.mark(doc, ["body"], { start, end, expand: "none" }, "ai_modified", "1")      // present only when the author edited it
 ```
 
 **Type choices.**
