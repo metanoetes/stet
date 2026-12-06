@@ -1,0 +1,14 @@
+{
+  "identifier": "default",
+  "description": "Main window: vault_list, vault_create, vault_open, vault_lock, journal_append, journal_load",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "allow-vault-list",
+    "allow-vault-create",
+    "allow-vault-open",
+    "allow-vault-lock",
+    "allow-journal-append",
+    "allow-journal-load"
+  ]
+}

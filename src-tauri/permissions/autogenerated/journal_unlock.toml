@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-journal-unlock"
+description = "Enables the journal_unlock command without any pre-configured scope."
+commands.allow = ["journal_unlock"]
+
+[[permission]]
+identifier = "deny-journal-unlock"
+description = "Denies the journal_unlock command without any pre-configured scope."
+commands.deny = ["journal_unlock"]
