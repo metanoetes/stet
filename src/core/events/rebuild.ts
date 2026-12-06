@@ -24,8 +24,18 @@ export interface ReplayedChange {
 /** Apply ONE change to `before` (which must already contain its dependencies) and describe it. */
 export function replayChange(before: A.Doc<StetDoc>, change: Uint8Array): ReplayedChange {
   const hash = A.decodeChange(change).hash;
+  const isGenesisBodyInit = before.body === undefined;
   const [after] = A.applyChanges(A.clone(before), [change]);
-  const patches = A.diff(after, A.getHeads(before), A.getHeads(after)).filter((p) => p.path[0] === "body");
+  const patches = A.diff(after, A.getHeads(before), A.getHeads(after)).filter((p) => {
+    if (p.path[0] !== "body") return false;
+    // Automerge represents creating `x.body = ""` in the genesis change as `{ action: "put", path: ["body"], value: "" }`.
+    // Strip only that initial empty-text allocation when `before.body` did not exist yet; any later `put` on `body`
+    // remains in `patches` so `rangesFromPatches` rejects it loudly.
+    if (isGenesisBodyInit && p.action === "put" && p.path.length === 1 && (p as { value?: unknown }).value === "") {
+      return false;
+    }
+    return true;
+  });
   return { before, after, patches, hash };
 }
 
@@ -33,7 +43,7 @@ export function rebuildEvents(r: ReplayedChange, ctx: { actorPubkey: string; tMs
   return patchesToL1Events(r.after, r.patches, {
     actorPubkey: ctx.actorPubkey,
     tMs: ctx.tMs,
-    nodeMap: { text: r.before.body, paras: preEntriesOf(r.before), anchors: plainAnchors(r.before) },
+    nodeMap: { text: r.before.body ?? "", paras: preEntriesOf(r.before), anchors: plainAnchors(r.before) },
     changeHash: r.hash,
   });
 }

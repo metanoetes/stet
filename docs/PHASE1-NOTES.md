@@ -369,3 +369,83 @@ Classification re-splits the post-edit text, so it is O(document) per keystroke.
 - `paraConfig.register` is per editor, in memory (decision #11). It is not persisted and not shared between documents.
 - The gutter, theme and `Enter` binding are in `src/editor/{gutter,theme,enter}.ts`; `App` mounts them via `src/app/EditorPane.tsx`. Replace `newDocId()` / the author-less `initDoc` there with the real load (S5).
 - The fuzz seed is a constant (`20261206`) so CI is deterministic; a cron/nightly that sets `STET_FUZZ_SEED` to a fresh value is cheap (1.1 s) and is how a seed-specific bug would be found.
+
+## S5 — durable Layer 1 persistence, storage port, and honest status badge
+
+Nothing is committed.
+
+### Seven verification checks (run unpiped on the final tree)
+
+| # | Command | Exit | Evidence |
+|---|---|---|---|
+| 1 | `cargo test --manifest-path src-tauri/Cargo.toml` | `0` | 28 unit tests (all 25 S1–S2 tests + 3 new S5 wire/batch tests) + 1 integration test (`tests/relaunch.rs`) + 1 `compile_fail` doctest passed; no `desktop` feature; `cargo tree -e normal,dev -i keyring` still exits `101` (absent) |
+| 2 | `npm test` | `0` | Vitest 5.1.2: **19 files, 188 tests passed, 0 skipped** (all 168 S1–S4 tests preserved + 20 new S5 tests across `derive.test.ts`, `memory.test.ts`, `tauri.test.ts`, `persist.test.ts`, `status.test.ts`) |
+| 3 | `npm run build` | `0` | `tsc --noEmit` (TypeScript 7.0.2, including `@ts-expect-error` barrier assertions) clean, then Vite 8.4.1 built `dist/` (`automerge-*.wasm` 3.64 MB asset + app bundle) |
+| 4 | `cargo check --features desktop` (in `src-tauri/`, plus `--bins`) | `0` | `commands/mod.rs`, `desktop.rs`, `build.rs` ACL manifest (`append_change`, `append_events`, `load_doc`, `identity_status`), and `KeyringStore` compile cleanly with zero warnings |
+| 5 | **Durability, headless:** `cargo test --manifest-path src-tauri/Cargo.toml --test relaunch` | `0` | `relaunch_persists_change_l1_row_and_commit_seq_continuity`: opens a temp SQLCipher `Vault` with an injected 32-byte `Key` + in-memory `KeyStore`, appends 1 change (`commit_seq = 1`) and 1 `EventsBatch` (1 node birth + 1 `l1_events` row, `commit_seq = 2`) **through `WriteQueue`**, awaits both `DurableAck`s, drops the `Vault`, verifies a wrong key fails closed as `undecryptable`, reopens with the same key, asserts `default_doc_id` + identity pubkeys + `load_doc` change bytes + `l1_events`/`nodes` (`born_tx == tx_id`) survived on disk, appends a post-relaunch change and asserts **`commit_seq == 3`** (monotonic across relaunch), and verifies a rolled-back job does not advance `commit_seq` (next valid commit is `4`) |
+| 6 | `npm run tauri build -- --debug` | `1` | **FAILED** at `@tauri-apps/cli` preflight version check before invoking Cargo (verbatim output below) |
+| 7 | **UI relaunch e2e** | n/a | **NOT DONE** (reasons and human reproduction steps below; no `.skip` test was added) |
+
+Verbatim output of check #6 (`npm run tauri build -- --debug`, exit `1`):
+
+```text
+> stet@0.1.0 tauri
+> tauri build --debug
+
+        Info Looking up installed tauri packages to check mismatched versions...
+Found version mismatched Tauri packages. Make sure the NPM package and Rust crate versions are on the same major/minor releases:
+tauri (v2.11.5) : @tauri-apps/api (v2.13.0)
+       Error Found version mismatched Tauri packages. Make sure the NPM package and Rust crate versions are on the same major/minor releases:
+tauri (v2.11.5) : @tauri-apps/api (v2.13.0)
+```
+
+Why check #7 (UI relaunch e2e) is **NOT DONE**:
+
+1. `npm run tauri build -- --debug` (and `tauri dev`) is blocked by the pinned S1 lockfile minor skew between Rust `tauri v2.11.5` (`src-tauri/Cargo.lock`) and npm `@tauri-apps/{api,cli}@2.13.0` (`package.json`), which we did not alter under S5's pinned-dependency rule.
+2. On macOS, Tauri's WebDriver bridge (`tauri-driver`) has no WKWebView backend, and launching the real `desktop` binary invokes `KeyringStore::new()` against the live macOS Keychain (`us.chiasm.stet` / `stet.db.v1` and `stet.seed.v1`), which raises an interactive OS Keychain modal on first access (S2 note; Guardrail G2).
+3. **What a human should run to verify UI relaunch end-to-end:** first align the Tauri minor versions (`cargo update -p tauri -p tauri-build --manifest-path src-tauri/Cargo.toml` to 2.13.x, or pin `@tauri-apps/api` and `@tauri-apps/cli` to `2.11.5`), then run `npm run tauri dev`, approve the one-time macOS Keychain access prompt if shown, confirm the header status badge moves from `"In memory"` to `"Saved to this device"`, type two paragraphs separated by `Enter`, quit (`Cmd-Q`), re-run `npm run tauri dev`, and verify both paragraphs, their gutter anchor dots, and `"Saved to this device"` appear immediately on launch.
+
+### Code review of the partial S5 commit (`4a70713`) — what changed vs what was accepted as-is
+
+**Fixed after review and testing:**
+
+1. **`src/core/events/derive.ts` (`rangesFromPatches`) — multi-range coordinate bug and root `put` check:** the partial tree's fixed-point solver initialized `fromA = x` (in post-earlier-patch coordinates) and checked `r.fromA + r.del <= fromA`. Whenever an earlier range in a multi-range edit shrank the text (`ins.length < del`) and a second edit lay within the old span's coordinate shadow, `fromA = x` was a false fixed point and threw `"cannot place a body edit at X: it falls inside a deletion of the same change"`; it also threw if `A.diff` emitted chunked `del` or `splice` ops at the same gap, and skipped `{ action: "put", path: ["body"] }` because `path.length !== 2` ran before `action === "put"`. Replaced with a canonical piece-table replay over sequential `del`/`splice` patches and moved the `put` guard ahead of `path.length !== 2`.
+2. **`src/core/events/derive.ts` (`patchesToL1Events`) — silent row drop on separator-spanning deletes & leading-newline inserts, plus parent-first ordering:** `node_id` lookup previously tested only the single point `r.fromA` / `r.fromB`. Deleting a paragraph together with one newline on each side (S4's `[11,18)` case) left both `fromA` and `fromB` in separator whitespace and **silently dropped the L1 delete row**; deleting `[10,17)` attributed `b`'s deletion to `a` (`fromA == a.end`); inserting `"\n\nhello"` into an empty doc or `"\nbeta"` after `"alpha\n"` dropped the insert row because `fromB < block.start`. Fixed to check strict pre-edit interior overlap (`[fromA, toA)`), then pre-edit boundary, then strict post-edit overlap (`[fromB, toB)`), then post-edit boundary, and sorted `births` parents-first (ties broken by `node_id`) and `ends` by `node_id`.
+3. **`src/core/schema/doc.ts`, `src/core/events/{derive,rebuild}.ts`, `src/editor/persist.ts` — genesis crash on uninitialised `A.init()` `before` doc:** before `initDoc` runs, `A.init()` has `body === undefined` and `anchors === undefined`. `EditorPane` passes `genesis = { before: base, after: d, patches: [], tr: null }` to `persistChange`, which called `paraEntriesOf(c.before)` -> `resolveAnchors(undefined, ...)` and threw `TypeError`, **quarantining the status badge on first launch**; `rebuildAll` crashed identically on change 0 and also hit Automerge's genesis `{ action: "put", path: ["body"], value: "" }` allocation patch. Guarded `plainAnchors`, `readWitnesses`, `paraEntriesOf`, `deriveEvents`, and `rebuildEvents` for uninitialized `before` docs, and stripped only the empty-string `body` allocation `put` when `before.body === undefined` (any later `put` on `body` still throws).
+4. **`src/app/EditorPane.tsx` — snapshot-only reload:** changed `if (loaded.changes.length > 0)` to `if (loaded.snapshot !== null || loaded.changes.length > 0)` so a compacted document with a snapshot and zero trailing changes keeps `base` instead of overwriting it with an empty `initDoc`.
+5. **Missing Rust command wiring, capabilities, and golden frame fixture completed:** `4a70713` stopped before touching `src-tauri/src/{commands/mod.rs,desktop.rs}`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, or `contract/fixtures/doc_frame_v1.hex` (which both `wire.rs` and `frame.ts` already referenced). Wired the four commands (`append_change` over `InvokeBody::Raw` + `x-stet-meta`, `append_events`, `load_doc` returning raw `Response`, `identity_status`), built `KeyringStore` and `DB_KEY_REF = "stet.db.v1"` solely inside `commands/mod.rs` (with the seed-inside-encrypted-DB chicken-and-egg documented and missing-key-for-existing-DB failing closed as `undecryptable` without overwriting the keychain), kept `export_recovery_phrase` out of `invoke_handler` (G1), updated `build.rs` and `capabilities/default.json` to allow only those four commands, added `validate_doc_id` and `ApiError::from_vault_open` to `store/wire.rs`, and created `contract/fixtures/doc_frame_v1.hex`.
+
+**Accepted as-is (verified by reading and covered by new tests):**
+
+- `src-tauri/migrations/0002_commit_seq.sql` and `src-tauri/src/store/{migrate,open,queue,batch,vault}.rs`: `store_meta` bumps `commit_seq` inside the same `synchronous=FULL` transaction (`UPDATE ... RETURNING v`), `open_reader` opens `query_only` WAL readers, `PRAGMA defer_foreign_keys = ON` resolves the `l1_events.node_id <-> nodes.born_tx` cycle atomically, and `append_if_new` / `node_exists` provide idempotent re-delivery without `INSERT OR IGNORE` swallowing `CHECK` errors.
+- `src/storage/{port,tauri,memory,frame,index}.ts`: private `const DURABLE: unique symbol` in `tauri.ts`, single-tail FIFO IPC promise chain (no timers), `{ kind: "memory" }` browser adapter, `window.__TAURI_INTERNALS__` host detection, and `doc_frame_v1` binary framing.
+- `src/app/{App.tsx,status.ts}`, `src/automerge/cmBinding.ts`, `src/editor/{anchors,createEditor,session,testkit}.ts`: synchronous `onLocalChange` hook after `ref.doc` settles, `appendChanges`-before-`appendEvents` call order in `persistChange`, and absorbing `quarantined` / `undecryptable` badge states.
+- **Note on `rebuild_equals_incremental` (documented in `derive.ts` and tested in `derive.test.ts`):** CRDT change bytes carry `born: 'paste' | 'move'` for pasted/moved blocks, so block pastes, splits, merges, inserts, deletes, and replaces rebuild identically from `am_changes` bytes alone. The sole editor-only signal not present in CRDT bytes is a CodeMirror `userEvent` (`input.paste` / `delete.cut`) on an *inline* edit within an existing paragraph, which derives `paste` / `cut` incrementally and `insert` / `delete` on byte-only rebuild.
+
+### Grep proofs (`DurableAck` barrier & no timers on the write/ack path)
+
+`rg -n "DurableAck" src/` — the **only** runtime construction site is `mintAck` in `src/storage/tauri.ts:62-66` (`{ kind: "durable", commitSeq: out.commitSeq, __brand: DURABLE }`); the two object literals in `src/storage/memory.test.ts:31,34` are deliberate `@ts-expect-error` proofs that forging fails `tsc --noEmit`:
+
+```text
+src/storage/port.ts:12:import type { DurableAck } from "./tauri";
+src/storage/port.ts:14:export type { DurableAck, EventsBatch };
+src/storage/port.ts:21:export type WriteAck = DurableAck | MemoryAck;
+src/storage/index.ts:18:export type { Storage, WriteAck, DurableAck, ChangeMeta, LoadedDoc, Identity, MemoryAck, ApiErrorCode, EventsBatch } from "./port";
+src/storage/memory.test.ts:6:import type { ChangeMeta, DurableAck, EventsBatch } from "./port";
+src/storage/memory.test.ts:30:    // @ts-expect-error deliberate: DurableAck requires the private brand from storage/tauri.ts
+src/storage/memory.test.ts:31:    const unbranded: DurableAck = { kind: "durable", commitSeq: 1 };
+src/storage/memory.test.ts:34:    const wrongBrand: DurableAck = { kind: "durable", commitSeq: 1, __brand: localSym };
+src/storage/tauri.ts:23:const DURABLE: unique symbol = Symbol("DurableAck");
+src/storage/tauri.ts:26:export type DurableAck = { readonly kind: "durable"; readonly commitSeq: number; readonly __brand: typeof DURABLE };
+src/storage/tauri.ts:62:function mintAck(out: AckOut): DurableAck {
+```
+
+`rg -n "setTimeout|requestIdleCallback" src/` — zero matches anywhere in `src/storage`, `src/editor/persist.ts`, `src/core`, or `src/app/status.ts` (the sole hit in `src/` remains S4's WASM boot wait in `src/app/app.test.ts:25`):
+
+```text
+src/app/app.test.ts:25:    for (let i = 0; i < 50 && !host.querySelector(".cm-editor"); i++) await new Promise((r) => setTimeout(r, 20));
+```
+
+### Phase 1 status
+
+Phase 1's core data path, cryptographic identity, paragraph lineage, and durable storage engine are implemented and verified headlessly end-to-end: SQLCipher-at-rest (`synchronous=FULL`, WAL, single-writer `WriteQueue`, append-only triggers, durable `commit_seq` across relaunches), silent NIP-06 human/agent key derivation with sealed BIP-39 entropy and zero keychain reachability from automated tests (`cargo test`: 28 unit + 1 relaunch integration + 1 `compile_fail` doctest passing), Automerge 3.5.0 + CodeMirror 6 prose editing with same-change split/merge/delete/cut-move paragraph lineage, pure deterministic Layer 1 event derivation (`rebuild_equals_incremental` proven over real Automerge change bytes and `0001_init.sql`), raw-byte Tauri IPC commands, and a type-branded `DurableAck` status badge that cannot read `"Saved to this device"` in browser/memory mode or before fsync (`npm test`: 19 files / 188 tests passing; `npm run build` and `cargo check --features desktop` clean). Three items remain open for a human before cutting a release build: (1) aligning the pinned S1 Tauri minor version skew (`tauri v2.11.5` in `src-tauri/Cargo.lock` vs `@tauri-apps/{api,cli}@2.13.0` in `package.json`) so `npm run tauri build -- --debug` gets past CLI preflight, (2) running the interactive desktop launch + quit + relaunch smoke check on macOS (`KeyringStore` against the real OS Keychain + WKWebView), and (3) S3's optional two-minute upstream diff/attribution check on `src/automerge/cmBinding.ts`.

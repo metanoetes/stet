@@ -113,68 +113,134 @@ export const HEX64 = /^[0-9a-f]{64}$/;
 const textOf = (v: unknown): string => (v instanceof Uint8Array ? new TextDecoder().decode(v) : String(v));
 
 /**
- * The body patches back into CodeMirror ranges, in ascending pre-edit order.
+ * Reconstruct canonical CodeMirror-style ranges from sequential `body` patches, in ascending pre-edit order.
  *
- * Two producers, two shapes, one meaning. The editor binding emits, per range, `del` at index i then `splice` at the
- * same i, ranges ascending. Automerge's own `diff` (the rebuild path) emits in OP order with each index relative to
- * the text after the previous patch: one replace comes out as `splice` at i followed by `del` at i + inserted.length,
- * and a later op may carry a smaller index than an earlier one. Both are a sequential replay of the pre-edit text, so
- * a patch's pre-edit index is solved as a fixed point: subtract the length deltas of every range that lies before it
- * (in pre-edit coordinates), which depends only on ranges already placed. A replace's two patches land on the same
- * pre-edit index and become one range. Anything that cannot be placed unambiguously (an edit inside text the same
- * change inserted) throws rather than producing a wrong row.
+ * Both producers (`cmBinding` and Automerge's `A.diff` on the rebuild path) emit sequential `del` / `splice` patches
+ * whose indices refer to the running text after all earlier patches in the list, though they may differ in order
+ * (`del`-before-`splice` vs `splice`-before-`del`, reverse op order, or multi-op chunking). Replaying the patches
+ * against a piece table of untouched pre-edit spans (`orig`) and modified spans (`edit`), then coalescing adjacent
+ * `edit` pieces, yields the unique canonical decomposition into maximal touched ranges regardless of patch order.
  */
 export function rangesFromPatches(patches: readonly A.Patch[]): Range[] {
-  type Partial = { fromA: number; del: number; ins: string };
-  const placed: Partial[] = [];
+  type OrigPiece = { kind: "orig"; fromA: number; toA: number };
+  type EditPiece = { kind: "edit"; fromA: number; toA: number; ins: string };
+  type Piece = OrigPiece | EditPiece;
+
+  let pieces: Piece[] = [{ kind: "orig", fromA: 0, toA: Number.POSITIVE_INFINITY }];
+
+  const lenB = (p: Piece): number => (p.kind === "orig" ? p.toA - p.fromA : p.ins.length);
+
+  const normalize = () => {
+    const next: Piece[] = [];
+    for (const p of pieces) {
+      if (p.kind === "edit" && p.fromA === p.toA && p.ins.length === 0) continue;
+      if (p.kind === "orig" && p.fromA === p.toA) continue;
+      const prev = next[next.length - 1];
+      if (prev && prev.kind === "edit" && p.kind === "edit") {
+        prev.toA = p.toA;
+        prev.ins += p.ins;
+      } else if (prev && prev.kind === "orig" && p.kind === "orig" && prev.toA === p.fromA) {
+        prev.toA = p.toA;
+      } else {
+        next.push(p);
+      }
+    }
+    pieces = next;
+  };
+
+  /** Ensure `posB` does not fall strictly inside an `orig` piece, so piece boundaries align with `posB`. */
+  const splitOrigAt = (posB: number) => {
+    let curB = 0;
+    for (let i = 0; i < pieces.length; i++) {
+      const p = pieces[i]!;
+      const l = lenB(p);
+      if (p.kind === "orig" && posB > curB && posB < curB + l) {
+        const splitA = p.fromA + (posB - curB);
+        pieces.splice(i, 1, { kind: "orig", fromA: p.fromA, toA: splitA }, { kind: "orig", fromA: splitA, toA: p.toA });
+        return;
+      }
+      if (curB >= posB) return;
+      curB += l;
+    }
+  };
+
   for (const p of patches) {
-    if (p.path[0] !== "body" || p.path.length !== 2) continue; // anchors, marks, other fields: not text
+    if (p.path[0] !== "body") continue; // anchors, marks, other fields: not text
+    if (p.action === "put") {
+      throw new Error(`cannot derive Layer 1 rows from a 'put' on body (path ${JSON.stringify(p.path)}); body must only be spliced`);
+    }
+    if (p.path.length !== 2) continue;
     const x = p.path[1] as number;
     const detail = p as { length?: number; value?: unknown };
-    let del = 0;
-    let ins = "";
-    if (p.action === "del") del = detail.length ?? 1;
-    else if (p.action === "splice") ins = textOf(detail.value);
-    else if (p.action === "put") {
-      throw new Error(`cannot derive Layer 1 rows from a 'put' on body (path ${JSON.stringify(p.path)}); body must only be spliced`);
-    } else continue;
-
-    let fromA = x;
-    for (let iter = 0; iter <= placed.length + 1; iter++) {
-      let shift = 0;
-      for (const r of placed) if (r.fromA + r.del <= fromA) shift += r.ins.length - r.del;
-      const next = x - shift;
-      if (next === fromA) break;
-      fromA = next;
-      if (iter === placed.length + 1) throw new Error(`cannot place a body edit at ${x}: it falls inside text the same change inserted`);
-    }
-    if (placed.some((r) => r.fromA < fromA && fromA < r.fromA + r.del)) {
-      throw new Error(`cannot place a body edit at ${x}: it falls inside a deletion of the same change`);
-    }
-    const same = placed.find((r) => r.fromA === fromA);
-    if (same) {
-      if ((del > 0 && same.del > 0) || (ins.length > 0 && same.ins.length > 0)) {
-        throw new Error(`two body edits of the same kind at pre-edit index ${fromA} in one change`);
+    if (p.action === "splice") {
+      const ins = textOf(detail.value);
+      if (ins.length === 0) continue;
+      // Prefer merging into a touching `edit` piece first so `del`+`splice` at the same point stay one range.
+      let curB = 0;
+      let merged = false;
+      for (const q of pieces) {
+        const l = lenB(q);
+        if (q.kind === "edit" && x >= curB && x <= curB + l) {
+          const off = x - curB;
+          q.ins = q.ins.slice(0, off) + ins + q.ins.slice(off);
+          merged = true;
+          break;
+        }
+        curB += l;
       }
-      same.del += del;
-      same.ins += ins;
-    } else {
-      placed.push({ fromA, del, ins });
+      if (!merged) {
+        splitOrigAt(x);
+        curB = 0;
+        for (let i = 0; i < pieces.length; i++) {
+          const q = pieces[i]!;
+          if (curB === x) {
+            pieces.splice(i, 0, { kind: "edit", fromA: q.fromA, toA: q.fromA, ins });
+            break;
+          }
+          curB += lenB(q);
+        }
+      }
+      normalize();
+    } else if (p.action === "del") {
+      const del = detail.length ?? 1;
+      if (del <= 0) continue;
+      const endB = x + del;
+      splitOrigAt(x);
+      splitOrigAt(endB);
+      let curB = 0;
+      pieces = pieces.map((q): Piece => {
+        const l = lenB(q);
+        const b0 = curB;
+        const b1 = curB + l;
+        curB = b1;
+        if (b1 <= x || b0 >= endB) return q;
+        if (q.kind === "orig") {
+          return { kind: "edit", fromA: q.fromA, toA: q.toA, ins: "" };
+        }
+        const cutStart = Math.max(0, x - b0);
+        const cutEnd = Math.min(q.ins.length, endB - b0);
+        return { kind: "edit", fromA: q.fromA, toA: q.toA, ins: q.ins.slice(0, cutStart) + q.ins.slice(cutEnd) };
+      });
+      normalize();
     }
   }
-  placed.sort((a, b) => a.fromA - b.fromA);
 
   const out: Range[] = [];
-  let delta = 0;
-  for (const r of placed) {
-    out.push({ fromA: r.fromA, toA: r.fromA + r.del, fromB: r.fromA + delta, toB: r.fromA + delta + r.ins.length, deleted: "", inserted: r.ins });
-    delta += r.ins.length - r.del;
+  let curB = 0;
+  for (const p of pieces) {
+    if (p.kind === "orig") {
+      if (Number.isFinite(p.toA)) curB += p.toA - p.fromA;
+      continue;
+    }
+    out.push({ fromA: p.fromA, toA: p.toA, fromB: curB, toB: curB + p.ins.length, deleted: "", inserted: p.ins });
+    curB += p.ins.length;
   }
   return out;
 }
 
-/** The live paragraph map of `doc`: one entry per block that has a witness. */
+/** The live paragraph map of `doc`: one entry per block that has a witness. Safe on an uninitialised `A.init()` doc. */
 export function paraEntriesOf(doc: A.Doc<StetDoc>): ParaEntry[] {
+  if (typeof doc.body !== "string") return [];
   const out: ParaEntry[] = [];
   for (const b of resolveAnchors(doc.body, readWitnesses(doc)).blocks) {
     if (b.id !== null) out.push({ id: b.id, start: b.start, end: b.end, witness: b.witness });
@@ -212,24 +278,37 @@ export function patchesToL1Events(doc: A.Doc<StetDoc>, patches: readonly A.Patch
   const t = classifyTransition({ text: ctx.nodeMap.text, paras: ctx.nodeMap.paras }, { text: post.text }, edits);
 
   // Node changes: an anchor that appeared, or gained an `end`, between the pre-edit anchors and the document's.
+  // Sort by `node_id` and emit births parents-first so the batch is deterministic and FK-safe even without deferred FKs.
   const anchors = plainAnchors(doc);
-  const births: NodeBirth[] = [];
+  const rawBirths: NodeBirth[] = [];
   const ends: NodeEnd[] = [];
-  for (const [id, a] of Object.entries(anchors)) {
+  for (const id of Object.keys(anchors).sort()) {
+    const a = anchors[id]!;
     const before = ctx.nodeMap.anchors[id];
-    if (!before) births.push({ node_id: id as NodeId, born_kind: a.born as Born, parent_id: a.parent ?? null, born_row: null });
+    if (!before) rawBirths.push({ node_id: id as NodeId, born_kind: a.born as Born, parent_id: a.parent ?? null, born_row: null });
     else if (a.end && !before.end) ends.push({ node_id: id as NodeId, end_kind: a.end.kind, merged_into: a.end.into ?? null, end_row: null });
   }
+  const births: NodeBirth[] = [];
+  const remaining = [...rawBirths];
+  while (remaining.length > 0) {
+    const waitingIds = new Set(remaining.map((b) => b.node_id));
+    const idx = remaining.findIndex((b) => b.parent_id === null || !waitingIds.has(b.parent_id));
+    births.push(remaining.splice(idx >= 0 ? idx : 0, 1)[0]!);
+  }
 
-  // Rows: one per range, attributed to the pre-edit paragraph the range starts in; a range that starts outside every
-  // paragraph (the first keystroke of a document, or one that opens a block) goes to the post-edit block it landed in.
+  // Rows: one per range. Attribute deletions/replacements to the first pre-edit paragraph whose interior characters
+  // were touched (`[fromA, toA)`), else a pre-edit boundary (`fromA`), else a post-edit block overlapped by the
+  // inserted span (`[fromB, toB)`), else a post-edit boundary (`fromB`, e.g. a deleted separator that merged blocks).
   // A range that touches no node either way (whitespace typed into the void) makes no row: there is no node_id for it.
   const structural = structuralOp(t.verdicts, births, ctx.userEvent);
   const pending: { row: L1Row; range: Range }[] = [];
   ranges.forEach((r, i) => {
-    const pre = ctx.nodeMap.paras.find((p) => p.start <= r.fromA && r.fromA <= p.end); // inclusive end: typing at a paragraph's end is in it
-    const landed = pre ? null : post.paras.find((p) => p.start <= r.fromB && r.fromB <= p.end);
-    const node_id = pre?.id ?? landed?.id;
+    const preStrict = r.toA > r.fromA ? ctx.nodeMap.paras.find((p) => p.start < r.toA && r.fromA < p.end) : undefined;
+    const preBoundary = preStrict ?? ctx.nodeMap.paras.find((p) => p.start <= r.fromA && r.fromA <= p.end);
+    const postStrict =
+      preBoundary ? undefined : r.toB > r.fromB ? post.paras.find((p) => p.start < r.toB && r.fromB < p.end) : undefined;
+    const postBoundary = preBoundary || postStrict ? undefined : post.paras.find((p) => p.start <= r.fromB && r.fromB <= p.end);
+    const node_id = (preBoundary ?? postStrict ?? postBoundary)?.id;
     if (!node_id) return;
     const chars_ins = r.inserted.length;
     const chars_del = r.deleted.length;

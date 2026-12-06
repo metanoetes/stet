@@ -313,3 +313,194 @@ fn append_change_is_idempotent_on_hash() {
     tx.commit().unwrap();
     assert_eq!(count(&conn, "am_changes"), 1);
 }
+
+#[test]
+fn wire_doc_frame_matches_golden_vector() {
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../contract/fixtures/doc_frame_v1.hex");
+    let expected_hex = std::fs::read_to_string(&fixture_path).unwrap();
+    let frame = wire::encode_doc_frame(Some(b"SNAP"), &[b"c1".to_vec(), b"c23".to_vec()]);
+    assert_eq!(wire::hex_encode(&frame), expected_hex.trim());
+}
+
+#[test]
+fn wire_rejects_phase4_ops_uppercase_hex_and_unknown_fields() {
+    let valid_doc = doc_id(9);
+    let hash = "aa".repeat(32);
+    let pubkey = "bb".repeat(32);
+
+    for forbidden in ["accept", "modify", "dismiss", "focus"] {
+        let b = wire::EventsBatchIn {
+            doc_id: valid_doc.clone(),
+            rows: vec![wire::L1RowIn {
+                kind: "change".to_string(),
+                change_hash: hash.clone(),
+                ord: 0,
+                t_ms: 1,
+                actor_pubkey: pubkey.clone(),
+                node_id: "n_aaaaaaaaaaaa".to_string(),
+                op_type: forbidden.to_string(),
+                chars_ins: 0,
+                chars_del: 0,
+                inserted: String::new(),
+                deleted: String::new(),
+            }],
+            births: vec![],
+            ends: vec![],
+        };
+        let err = b.validate().err().expect("Phase 4/non-change op_type must be rejected");
+        assert_eq!(err.field, "op_type");
+    }
+
+    // Uppercase hex rejected at the wire boundary.
+    assert!(wire::hex_decode("author", &"AA".repeat(32)).is_err());
+
+    // Unknown field rejected by serde(deny_unknown_fields).
+    let extra = serde_json::json!({
+        "doc_id": valid_doc,
+        "rows": [],
+        "births": [],
+        "ends": [],
+        "unexpected": 1
+    });
+    assert!(serde_json::from_value::<wire::EventsBatchIn>(extra).is_err());
+}
+
+#[test]
+fn batch_deferred_fk_cycle_and_idempotent_redelivery() {
+    let key = Key::random();
+    let mut conn = open_memory(&key).unwrap();
+    let d = doc_id(10);
+    let h1 = [0x31u8; 32];
+    let h2 = [0x32u8; 32];
+    let pubkey = [0x55u8; 32];
+
+    // Step 1: append change 1, then batch 1 (birth n_parent + split child n_child2345678 in one batch).
+    {
+        let tx = conn.transaction().unwrap();
+        changes::ensure_doc(&tx, &d, 10).unwrap();
+        changes::append(
+            &tx,
+            &NewChange {
+                doc_id: d.clone(),
+                hash: h1,
+                actor: vec![1; 16],
+                seq: 1,
+                author: Some(pubkey),
+                am_time_s: 10,
+                deps: vec![],
+                bytes: vec![1, 2, 3],
+                ingested_ms: 10,
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    let make_batch_1 = || {
+        wire::EventsBatchIn {
+            doc_id: d.clone(),
+            rows: vec![wire::L1RowIn {
+                kind: "change".to_string(),
+                change_hash: wire::hex_encode(&h1),
+                ord: 0,
+                t_ms: 10,
+                actor_pubkey: wire::hex_encode(&pubkey),
+                node_id: "n_parent234567".to_string(),
+                op_type: "split".to_string(),
+                chars_ins: 12,
+                chars_del: 0,
+                inserted: "alpha\n\nbeta".to_string(),
+                deleted: String::new(),
+            }],
+            // Child placed BEFORE parent to prove deferred FKs inside `append_batch` handle out-of-order births too.
+            births: vec![
+                wire::NodeBirthIn {
+                    node_id: "n_child2345678".to_string(),
+                    born_kind: "split".to_string(),
+                    parent_id: Some("n_parent234567".to_string()),
+                    born_row: Some(0),
+                },
+                wire::NodeBirthIn {
+                    node_id: "n_parent234567".to_string(),
+                    born_kind: "init".to_string(),
+                    parent_id: None,
+                    born_row: Some(0),
+                },
+            ],
+            ends: vec![],
+        }
+        .validate()
+        .unwrap()
+    };
+
+    {
+        let tx = conn.transaction().unwrap();
+        batch::append_batch(&tx, &make_batch_1()).unwrap();
+        tx.commit().unwrap();
+    }
+    // Re-delivering the exact same batch is a clean no-op.
+    {
+        let tx = conn.transaction().unwrap();
+        batch::append_batch(&tx, &make_batch_1()).unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(count(&conn, "l1_events"), 1);
+    assert_eq!(count(&conn, "nodes"), 2);
+
+    // Step 2: merge child back into parent in change 2.
+    {
+        let tx = conn.transaction().unwrap();
+        changes::append(
+            &tx,
+            &NewChange {
+                doc_id: d.clone(),
+                hash: h2,
+                actor: vec![1; 16],
+                seq: 2,
+                author: Some(pubkey),
+                am_time_s: 11,
+                deps: vec![h1],
+                bytes: vec![4, 5],
+                ingested_ms: 11,
+            },
+        )
+        .unwrap();
+        let b2 = wire::EventsBatchIn {
+            doc_id: d.clone(),
+            rows: vec![wire::L1RowIn {
+                kind: "change".to_string(),
+                change_hash: wire::hex_encode(&h2),
+                ord: 0,
+                t_ms: 11,
+                actor_pubkey: wire::hex_encode(&pubkey),
+                node_id: "n_parent234567".to_string(),
+                op_type: "merge".to_string(),
+                chars_ins: 0,
+                chars_del: 2,
+                inserted: String::new(),
+                deleted: "\n\n".to_string(),
+            }],
+            births: vec![],
+            ends: vec![wire::NodeEndIn {
+                node_id: "n_child2345678".to_string(),
+                end_kind: "merged".to_string(),
+                merged_into: Some("n_parent234567".to_string()),
+                end_row: Some(0),
+            }],
+        }
+        .validate()
+        .unwrap();
+        batch::append_batch(&tx, &b2).unwrap();
+        tx.commit().unwrap();
+    }
+
+    let (end_kind, merged_into): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT end_kind, merged_into FROM nodes WHERE node_id = 'n_child2345678'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(end_kind.as_deref(), Some("merged"));
+    assert_eq!(merged_into.as_deref(), Some("n_parent234567"));
+}

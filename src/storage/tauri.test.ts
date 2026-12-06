@@ -1,0 +1,173 @@
+// @vitest-environment node
+// Desktop storage adapter (`tauri.ts`), binary frame codec (`frame.ts`), and host selection (`index.ts`).
+import { beforeAll, describe, expect, it } from "vitest";
+import { INITIAL_STORAGE_STATE, reduceStorage, statusLabel } from "../app/status";
+import { DOC_ID, HUMAN_A } from "../automerge/testkit";
+import { decodeDocFrame, encodeDocFrame } from "./frame";
+import { detectHost, selectStorage } from "./index";
+import { memoryStorage } from "./memory";
+import { StorageError } from "./port";
+import type { ChangeMeta, EventsBatch } from "./port";
+import { createTauriStorage, tauriStorage } from "./tauri";
+import type { InvokeFn } from "./tauri";
+
+const AGENT_A = "b".repeat(64);
+let goldenHex = "";
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+beforeAll(async () => {
+  const fs = await import(/* @vite-ignore */ "node:fs");
+  goldenHex = fs.readFileSync("contract/fixtures/doc_frame_v1.hex", "utf8").trim();
+});
+
+const SAMPLE_META: ChangeMeta = {
+  doc_id: DOC_ID,
+  hash: "c".repeat(64),
+  actor: "22".repeat(16),
+  seq: 1,
+  author: HUMAN_A,
+  am_time_s: 1_700_000_000,
+  deps: [],
+  ingested_ms: 5_000,
+};
+
+const SAMPLE_BATCH: EventsBatch = {
+  doc_id: DOC_ID,
+  rows: [
+    {
+      kind: "change",
+      change_hash: "c".repeat(64),
+      ord: 0,
+      t_ms: 5_000,
+      actor_pubkey: HUMAN_A,
+      node_id: "n_aaaaaaaaaaaa",
+      op_type: "insert",
+      chars_ins: 5,
+      chars_del: 0,
+      inserted: "hello",
+      deleted: "",
+    },
+  ],
+  births: [{ node_id: "n_aaaaaaaaaaaa", born_kind: "init", parent_id: null, born_row: 0 }],
+  ends: [],
+};
+
+describe("doc_frame_v1 binary framing", () => {
+  it("matches the shared Rust/TS golden vector byte-for-byte", () => {
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+
+    const frame = encodeDocFrame(enc.encode("SNAP"), [enc.encode("c1"), enc.encode("c23")]);
+    expect(bytesToHex(frame)).toBe(goldenHex);
+
+    const decoded = decodeDocFrame(hexToBytes(goldenHex));
+    expect(dec.decode(decoded.snapshot!)).toBe("SNAP");
+    expect(decoded.changes.map((c) => dec.decode(c))).toEqual(["c1", "c23"]);
+  });
+
+  it("round-trips empty and snapshot-less documents and rejects malformed frames", () => {
+    const empty = encodeDocFrame(null, []);
+    expect(decodeDocFrame(empty)).toEqual({ snapshot: null, changes: [] });
+
+    expect(() => decodeDocFrame(new Uint8Array([]))).toThrow(/truncated/);
+    expect(() => decodeDocFrame(new Uint8Array([2, 0, 0, 0, 0, 0]))).toThrow(/version/);
+    expect(() => decodeDocFrame(new Uint8Array([1, 9, 0, 0, 0, 0]))).toThrow(/has_snapshot/);
+    expect(() => decodeDocFrame(new Uint8Array([1, 0, 0, 0, 0, 0, 0xff]))).toThrow(/trailing/);
+  });
+});
+
+describe("detectHost and selectStorage", () => {
+  it("selects memoryStorage unless __TAURI_INTERNALS__ is an object", () => {
+    expect(detectHost({} as typeof globalThis)).toBe("browser");
+    expect(selectStorage({} as typeof globalThis)).toBe(memoryStorage);
+
+    const fakeTauri = { __TAURI_INTERNALS__: {} } as unknown as typeof globalThis;
+    expect(detectHost(fakeTauri)).toBe("tauri");
+    expect(selectStorage(fakeTauri)).toBe(tauriStorage);
+  });
+});
+
+describe("TauriStorage", () => {
+  it("sends raw Uint8Array bodies, serialises IPC calls in FIFO order, and mints DurableAck only from positive commitSeq", async () => {
+    const calls: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+
+    const fakeInvoke: InvokeFn = (async (cmd, args, options) => {
+      calls.push(`start:${cmd}`);
+      if (cmd === "append_change") {
+        expect(args).toBeInstanceOf(Uint8Array);
+        expect(Array.isArray(args)).toBe(false);
+        const hdrs = options?.headers as Record<string, string>;
+        expect(JSON.parse(hdrs["x-stet-meta"]!)).toEqual(SAMPLE_META);
+        await firstGate;
+        calls.push(`end:${cmd}`);
+        return { commitSeq: 7 };
+      }
+      if (cmd === "append_events") {
+        calls.push(`end:${cmd}`);
+        return { commitSeq: 8 };
+      }
+      if (cmd === "load_doc") {
+        const bytes = encodeDocFrame(null, [new Uint8Array([9, 8, 7])]);
+        return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      }
+      if (cmd === "identity_status") {
+        return { humanPubkey: HUMAN_A, agentPubkey: AGENT_A, defaultDocId: DOC_ID };
+      }
+      throw new Error(`unexpected cmd ${cmd}`);
+    }) as InvokeFn;
+
+    const s = createTauriStorage(fakeInvoke);
+    const p1 = s.appendChanges(new Uint8Array([10, 20]), SAMPLE_META);
+    const p2 = s.appendEvents(SAMPLE_BATCH);
+
+    // `append_events` must NOT have started while `append_change` is still in flight.
+    await Promise.resolve();
+    expect(calls).toEqual(["start:append_change"]);
+
+    releaseFirst();
+    const [ack1, ack2] = await Promise.all([p1, p2]);
+    expect(calls).toEqual(["start:append_change", "end:append_change", "start:append_events", "end:append_events"]);
+    expect(ack1.kind).toBe("durable");
+    expect(ack2.kind).toBe("durable");
+    if (ack1.kind === "durable" && ack2.kind === "durable") {
+      expect(ack1.commitSeq).toBe(7);
+      expect(ack2.commitSeq).toBe(8);
+    }
+
+    const state = reduceStorage(reduceStorage(INITIAL_STORAGE_STATE, { type: "ack", ack: ack1 }), { type: "ack", ack: ack2 });
+    expect(state).toEqual({ kind: "durable", commitSeq: 8 });
+    expect(statusLabel(state)).toBe("Saved to this device");
+
+    expect(await s.ready()).toBe(true);
+    expect(await s.identity()).toEqual({ humanPubkey: HUMAN_A, agentPubkey: AGENT_A, defaultDocId: DOC_ID });
+    const loaded = await s.loadDoc(DOC_ID);
+    expect(loaded.snapshot).toBeNull();
+    expect(loaded.changes).toEqual([new Uint8Array([9, 8, 7])]);
+  });
+
+  it("refuses non-positive or malformed commitSeq responses and maps open errors", async () => {
+    const badAck = createTauriStorage((async () => ({ commitSeq: 0 })) as InvokeFn);
+    await expect(badAck.appendEvents(SAMPLE_BATCH)).rejects.toBeInstanceOf(StorageError);
+    await expect(badAck.appendChanges(new Uint8Array([]), SAMPLE_META)).rejects.toThrow(/empty change/);
+
+    const locked = createTauriStorage((async () => {
+      throw { code: "undecryptable", message: "bad key" };
+    }) as InvokeFn);
+    expect(await locked.ready()).toBe(false);
+    expect(locked.openFailure()).toBe("undecryptable");
+    expect(await locked.identity()).toBeNull();
+  });
+});

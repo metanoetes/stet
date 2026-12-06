@@ -1,6 +1,12 @@
 {
   "identifier": "default",
-  "description": "Main window: only the app's own commands. No sql:* permissions (PROPOSAL §4.3).",
+  "description": "Main window: only the four Phase 1 vault/identity commands. No sql:* permissions, no recovery-phrase export (G1).",
   "windows": ["main"],
-  "permissions": ["core:default", "allow-schema-version"]
+  "permissions": [
+    "core:default",
+    "allow-append-change",
+    "allow-append-events",
+    "allow-load-doc",
+    "allow-identity-status"
+  ]
 }

@@ -94,12 +94,23 @@ if [ "$FROM" -le 2 ]; then
   timeout "$TMO" agy -p "$PROMPT" \
       --model gemini-4-carbon-medium \
       --mode accept-edits \
+      --dangerously-skip-permissions \
       --output-format json > "$out" 2>"$LOG.carbon.err"
   rc=$?
   status=$(python3 -c 'import json,sys
 try: d=json.load(open(sys.argv[1])); print((d.get("status") or "").lower())
 except Exception: print("")' "$out" 2>/dev/null)
-  say "-- carbon rc=$rc status=${status:-none}"
+  # A headless CLI that cannot prompt produces an EMPTY response with status SUCCESS. That is a
+  # permission failure, not a finished run (measured: 1 turn, 482 tokens, empty response).
+  said=$(python3 -c 'import json,sys
+try:
+    d=json.load(open(sys.argv[1])); print(len((d.get("response") or "").strip()))
+except Exception: print(0)' "$out" 2>/dev/null)
+  say "-- carbon rc=$rc status=${status:-none} response_chars=${said:-0}"
+  if [ "${said:-0}" -lt 20 ] 2>/dev/null; then
+    say "-- carbon produced no output; see $LOG.carbon.err (headless permission denial?)"
+    say "== FAIL (empty response, not exhaustion)"; exit 1
+  fi
   if [ "$rc" -eq 0 ] && [ "$status" = "success" ] && verify; then
     say "== DONE on stage 2 (carbon)"; exit 0
   fi

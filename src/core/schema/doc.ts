@@ -67,9 +67,10 @@ export function mintNodeId(): NodeId {
   return `n_${randomBase32(12)}`;
 }
 
-/** `doc.anchors` as plain records (ImmutableStrings unwrapped), the input of `nodeRows`. */
+/** `doc.anchors` as plain records (ImmutableStrings unwrapped), the input of `nodeRows`. Safe on an uninitialised `A.init()` doc. */
 export function plainAnchors(doc: A.Doc<StetDoc>): Record<string, AnchorRecord> {
   const out: Record<string, AnchorRecord> = {};
+  if (!doc.anchors) return out;
   for (const [id, a] of Object.entries(doc.anchors)) {
     const rec: AnchorRecord = { born: a.born.toString() };
     if (a.parent) rec.parent = a.parent.toString() as NodeId;
@@ -84,6 +85,7 @@ export function plainAnchors(doc: A.Doc<StetDoc>): Record<string, AnchorRecord> 
 
 /** Live anchors (no `end`) with their cursors resolved to indexes, and whether each cursor's own character still exists. */
 export function readWitnesses(doc: A.Doc<StetDoc>): Witness[] {
+  if (typeof doc.body !== "string" || !doc.anchors) return [];
   const len = doc.body.length;
   const out: Witness[] = [];
   for (const [id, a] of Object.entries(doc.anchors)) {

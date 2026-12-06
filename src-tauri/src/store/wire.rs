@@ -13,7 +13,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::changes::NewChange;
+use super::vault::VaultError;
 use super::StoreError;
+use crate::core::identity::IdentityError;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid {field}: {why}")]
@@ -55,7 +57,7 @@ fn hex32(field: &'static str, s: &str) -> Res<[u8; 32]> {
     hex_decode(field, s)?.try_into().map_err(|_| bad(field, "expected 32 bytes (64 hex characters)"))
 }
 
-fn doc_id(s: &str) -> Res<()> {
+pub fn validate_doc_id(s: &str) -> Res<()> {
     if s.len() == 32 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
         Ok(())
     } else {
@@ -85,7 +87,7 @@ pub struct ChangeMetaIn {
 
 impl ChangeMetaIn {
     pub fn into_new_change(self, bytes: Vec<u8>) -> Res<NewChange> {
-        doc_id(&self.doc_id)?;
+        validate_doc_id(&self.doc_id)?;
         if bytes.is_empty() {
             return Err(bad("body", "an empty change"));
         }
@@ -180,7 +182,7 @@ pub struct ValidBatch {
 
 impl EventsBatchIn {
     pub fn validate(self) -> Res<ValidBatch> {
-        doc_id(&self.doc_id)?;
+        validate_doc_id(&self.doc_id)?;
         let mut rows = Vec::with_capacity(self.rows.len());
         for r in self.rows {
             if r.kind != "change" {
@@ -260,11 +262,21 @@ impl ApiError {
         ApiError { code, message: message.into() }
     }
 
-    /// A failure while OPENING the vault: anything but a wrong key means the file is not safe to write to.
+    /// A failure while OPENING the vault: anything but a wrong/missing key means the file is not safe to write to.
     pub fn from_open(e: &StoreError) -> Self {
         match e {
             StoreError::BadKey => ApiError::new("undecryptable", e.to_string()),
             _ => ApiError::new("quarantined", e.to_string()),
+        }
+    }
+
+    pub fn from_vault_open(e: &VaultError) -> Self {
+        match e {
+            VaultError::Store(s) => Self::from_open(s),
+            VaultError::Identity(
+                IdentityError::KekMissing(_) | IdentityError::KekMalformed | IdentityError::Seal(_),
+            ) => ApiError::new("undecryptable", e.to_string()),
+            VaultError::Identity(_) => ApiError::new("quarantined", e.to_string()),
         }
     }
 

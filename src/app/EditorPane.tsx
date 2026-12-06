@@ -55,8 +55,8 @@ export function EditorPane({ onStorageEvent }: { onStorageEvent: (e: StorageEven
         const loaded = await storage.loadDoc(identity.defaultDocId);
         if (cancelled) return;
         const base = loaded.snapshot ? A.load<StetDoc>(loaded.snapshot, opts) : A.init<StetDoc>(opts);
-        if (loaded.changes.length > 0) {
-          d = A.applyChanges(base, loaded.changes)[0];
+        if (loaded.snapshot !== null || loaded.changes.length > 0) {
+          d = loaded.changes.length > 0 ? A.applyChanges(base, loaded.changes)[0] : base;
         } else {
           const before = base;
           d = initDoc(identity.defaultDocId, opts);

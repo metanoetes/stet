@@ -68,7 +68,7 @@ export function deriveEvents(c: LocalChange, deps: Pick<PersistDeps, "actorPubke
     actorPubkey: deps.actorPubkey,
     tMs: deps.now(),
     nodeMap: {
-      text: tr ? tr.startState.doc.toString() : c.before.body,
+      text: tr ? tr.startState.doc.toString() : (c.before.body ?? ""),
       paras: tr ? (tr.startState.field(paraField, false)?.paras ?? preEntriesOf(c.before)) : preEntriesOf(c.before),
       anchors: plainAnchors(c.before),
     },
