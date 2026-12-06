@@ -1,0 +1,249 @@
+{
+  "testKey": "sk-tes...-FAKE-0123456789",
+  "cases": [
+    {
+      "name": "ollama-default-loopback-chat",
+      "config": { "configId": "background", "kind": "ollama", "baseUrl": null, "modelId": "llama3.2:latest", "enabled": true },
+      "apiKey": null,
+      "prompt": {
+        "messages": [
+          { "role": "system", "content": "You compress writing sessions into JSON. Answer with JSON only." },
+          { "role": "user", "content": "Burst #12 on n_para8a2f: 45 chars typed, 25 deleted, rewritten 3 times." }
+        ]
+      },
+      "options": { "temperature": 0.0, "maxTokens": 256 },
+      "expectRequest": {
+        "method": "POST",
+        "url": "http://127.0.0.1:11434/api/chat",
+        "headers": { "content-type": "application/json" },
+        "body": {
+          "model": "llama3.2:latest",
+          "messages": [
+            { "role": "system", "content": "You compress writing sessions into JSON. Answer with JSON only." },
+            { "role": "user", "content": "Burst #12 on n_para8a2f: 45 chars typed, 25 deleted, rewritten 3 times." }
+          ],
+          "stream": false,
+          "options": { "temperature": 0.0, "num_predict": 256 }
+        }
+      }
+    },
+    {
+      "name": "ollama-without-options-has-no-options-object",
+      "config": { "configId": "background", "kind": "ollama", "baseUrl": "http://localhost:11434", "modelId": "qwen2.5-coder:7b", "enabled": false },
+      "apiKey": "ignored-for-ollama",
+      "prompt": { "messages": [ { "role": "user", "content": "Say OK." } ] },
+      "options": { "temperature": null, "maxTokens": null },
+      "expectRequest": {
+        "method": "POST",
+        "url": "http://localhost:11434/api/chat",
+        "headers": { "content-type": "application/json" },
+        "body": {
+          "model": "qwen2.5-coder:7b",
+          "messages": [ { "role": "user", "content": "Say OK." } ],
+          "stream": false
+        }
+      }
+    },
+    {
+      "name": "openai-compatible-bearer-with-default-none-needs-base",
+      "config": { "configId": "agent", "kind": "openai-compatible", "baseUrl": "https://api.openai.com", "modelId": "gpt-4o-mini", "enabled": true },
+      "apiKey": "<test_key>",
+      "prompt": {
+        "messages": [
+          { "role": "system", "content": "You are a writing agent." },
+          { "role": "user", "content": "Rewrite the second sentence sharper." },
+          { "role": "assistant", "content": "Which one is the second sentence?" },
+          { "role": "user", "content": "\"She was very happy.\" Make it tighter." }
+        ]
+      },
+      "options": { "temperature": 0.2, "maxTokens": null },
+      "expectRequest": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "headers": { "content-type": "application/json", "authorization": "Bearer <test_key>" },
+        "body": {
+          "model": "gpt-4o-mini",
+          "messages": [
+            { "role": "system", "content": "You are a writing agent." },
+            { "role": "user", "content": "Rewrite the second sentence sharper." },
+            { "role": "assistant", "content": "Which one is the second sentence?" },
+            { "role": "user", "content": "\"She was very happy.\" Make it tighter." }
+          ],
+          "stream": false,
+          "temperature": 0.2
+        }
+      }
+    },
+    {
+      "name": "openai-compatible-trailing-slash-base-is-normalised",
+      "config": { "configId": "background", "kind": "openai-compatible", "baseUrl": "https://openrouter.ai/api/", "modelId": "anthropic/claude-3-5-haiku", "enabled": true },
+      "apiKey": "<test_key>",
+      "prompt": { "messages": [ { "role": "user", "content": "Say OK." } ] },
+      "options": { "temperature": null, "maxTokens": 16 },
+      "expectRequest": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "headers": { "content-type": "application/json", "authorization": "Bearer <test_key>" },
+        "body": { "model": "anthropic/claude-3-5-haiku", "messages": [ { "role": "user", "content": "Say OK." } ], "stream": false, "max_tokens": 16 }
+      }
+    },
+    {
+      "name": "anthropic-default-base-system-field-version-header",
+      "config": { "configId": "agent", "kind": "anthropic", "baseUrl": null, "modelId": "claude-3-5-haiku-latest", "enabled": true },
+      "apiKey": "<test_key>",
+      "prompt": {
+        "messages": [
+          { "role": "system", "content": "Classify the burst." },
+          { "role": "system", "content": "Answer with one word." },
+          { "role": "user", "content": "45 typed, 25 deleted, 3 rewrites." },
+          { "role": "assistant", "content": "refinement" },
+          { "role": "user", "content": "And the intent?" }
+        ]
+      },
+      "options": { "temperature": null, "maxTokens": null },
+      "expectRequest": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "headers": { "content-type": "application/json", "x-api-key": "<test_key>", "anthropic-version": "2023-06-01" },
+        "body": {
+          "model": "claude-3-5-haiku-latest",
+          "max_tokens": 1024,
+          "messages": [
+            { "role": "user", "content": "45 typed, 25 deleted, 3 rewrites." },
+            { "role": "assistant", "content": "refinement" },
+            { "role": "user", "content": "And the intent?" }
+          ],
+          "system": "Classify the burst.\n\nAnswer with one word."
+        }
+      }
+    },
+    {
+      "name": "anthropic-explicit-max-tokens-and-temperature",
+      "config": { "configId": "background", "kind": "anthropic", "baseUrl": "https://api.anthropic.com/", "modelId": "claude-3-5-haiku-latest", "enabled": true },
+      "apiKey": "<test_key>",
+      "prompt": { "messages": [ { "role": "user", "content": "Say OK." } ] },
+      "options": { "temperature": 0.0, "maxTokens": 8 },
+      "expectRequest": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "headers": { "content-type": "application/json", "x-api-key": "<test_key>", "anthropic-version": "2023-06-01" },
+        "body": { "model": "claude-3-5-haiku-latest", "max_tokens": 8, "messages": [ { "role": "user", "content": "Say OK." } ], "temperature": 0.0 }
+      }
+    },
+    {
+      "name": "gemini-key-in-header-model-in-path",
+      "config": { "configId": "agent", "kind": "gemini", "baseUrl": null, "modelId": "models/gemini-2.0-flash", "enabled": true },
+      "apiKey": "<test_key>",
+      "prompt": { "messages": [ { "role": "system", "content": "Answer briefly." }, { "role": "user", "content": "What became of paragraph 8?" }, { "role": "assistant", "content": "It was tightened." }, { "role": "user", "content": "Why?" } ] },
+      "options": { "temperature": 0.5, "maxTokens": 64 },
+      "expectRequest": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
+        "headers": { "content-type": "application/json", "x-goog-api-key": "<test_key>" },
+        "body": {
+          "contents": [
+            { "role": "user", "parts": [ { "text": "What became of paragraph 8?" } ] },
+            { "role": "model", "parts": [ { "text": "It was tightened." } ] },
+            { "role": "user", "parts": [ { "text": "Why?" } ] }
+          ],
+          "systemInstruction": { "parts": [ { "text": "Answer briefly." } ] },
+          "generationConfig": { "temperature": 0.5, "maxOutputTokens": 64 }
+        }
+      }
+    }
+  ],
+  "replies": [
+    {
+      "name": "ollama-chat-ok",
+      "kind": "ollama",
+      "fixture": "ollama_chat_reply.json",
+      "status": 200,
+      "expect": { "text": "Refinement: tightened the verb.", "model": "llama3.2:latest", "finishReason": "stop" }
+    },
+    {
+      "name": "ollama-200-with-error-object",
+      "kind": "ollama",
+      "fixture": "ollama_error_in_200.json",
+      "status": 200,
+      "expectErrorContains": "model 'llama3.2:latest' not found"
+    },
+    {
+      "name": "ollama-404",
+      "kind": "ollama",
+      "fixture": "ollama_error_404.json",
+      "status": 404,
+      "expectErrorContains": "model 'nope' not found"
+    },
+    {
+      "name": "openai-chat-ok",
+      "kind": "openai-compatible",
+      "fixture": "openai_chat_reply.json",
+      "status": 200,
+      "expect": { "text": "Refinement: tightened the verb, cut the adverb.", "model": "gpt-4o-mini-2024-07-18", "finishReason": "stop" }
+    },
+    {
+      "name": "openai-401",
+      "kind": "openai-compatible",
+      "fixture": "openai_error_401.json",
+      "status": 401,
+      "expectErrorContains": "Incorrect API key provided"
+    },
+    {
+      "name": "anthropic-messages-ok",
+      "kind": "anthropic",
+      "fixture": "anthropic_messages_reply.json",
+      "status": 200,
+      "expect": { "text": "Refinement: the explicit emotion went; the verb sharpened.", "model": "claude-3-5-haiku-latest", "finishReason": "end_turn" }
+    },
+    {
+      "name": "anthropic-401",
+      "kind": "anthropic",
+      "fixture": "anthropic_error_401.json",
+      "status": 401,
+      "expectErrorContains": "invalid x-api-key"
+    },
+    {
+      "name": "gemini-generate-ok",
+      "kind": "gemini",
+      "fixture": "gemini_generate_reply.json",
+      "status": 200,
+      "expect": { "text": "Refinement: the explicit emotion was cut in favour of a sharper verb.", "model": "gemini-2.0-flash", "finishReason": "STOP" }
+    },
+    {
+      "name": "gemini-thought-parts-are-not-the-answer",
+      "kind": "gemini",
+      "fixture": "gemini_thought_reply.json",
+      "status": 200,
+      "expect": { "text": "Visible answer.", "model": null, "finishReason": "STOP" }
+    },
+    {
+      "name": "gemini-403",
+      "kind": "gemini",
+      "fixture": "gemini_error_403.json",
+      "status": 403,
+      "expectErrorContains": "API key not valid"
+    },
+    {
+      "name": "gemini-blocked-prompt",
+      "kind": "gemini",
+      "fixture": "gemini_blocked_reply.json",
+      "status": 200,
+      "expectErrorContains": "the prompt was blocked (SAFETY)"
+    },
+    {
+      "name": "anthropic-529-overloaded-is-retryable",
+      "kind": "anthropic",
+      "fixture": "anthropic_error_529.json",
+      "status": 529,
+      "expectErrorContains": "Overloaded"
+    }
+  ],
+  "catalog": {
+    "request": {
+      "baseUrl": "http://localhost:11434",
+      "expect": { "method": "GET", "url": "http://localhost:11434/api/tags", "headers": { "accept": "application/json" }, "body": null }
+    },
+    "replyFixture": "ollama_tags_reply.json",
+    "expectNames": ["gemma3:1b", "llama3.2:latest", "qwen2.5-coder:7b"]
+  }
+}

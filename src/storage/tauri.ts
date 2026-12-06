@@ -15,7 +15,22 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { InvokeArgs, InvokeOptions } from "@tauri-apps/api/core";
 import { decodeDocFrame } from "./frame";
-import type { BurstDto, ChangeMeta, Identity, LoadedDoc, Storage, WriteAck } from "./port";
+import type {
+  BurstDto,
+  CatalogEntry,
+  ChangeMeta,
+  Identity,
+  KeyStatus,
+  LoadedDoc,
+  ModelConfigDto,
+  ModelConfigId,
+  ModelConfigIn,
+  OpenFailureCode,
+  SettingsUnavailableReason,
+  Storage,
+  TestConnectionResult,
+  WriteAck,
+} from "./port";
 import { StorageError } from "./port";
 import type { ApiErrorCode, EventsBatch } from "./port";
 
@@ -46,11 +61,13 @@ const META_HEADER = "x-stet-meta";
 
 export type InvokeFn = <T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions) => Promise<T>;
 
+const API_ERROR_CODES: readonly ApiErrorCode[] = ["undecryptable", "quarantined", "write_failed", "invalid", "model"];
+
 function toStorageError(e: unknown): StorageError {
   if (e instanceof StorageError) return e;
   if (typeof e === "object" && e !== null && "code" in e && "message" in e) {
     const { code, message } = e as ErrorOut;
-    if (code === "undecryptable" || code === "quarantined" || code === "write_failed" || code === "invalid") {
+    if ((API_ERROR_CODES as readonly string[]).includes(code)) {
       return new StorageError(code, String(message));
     }
   }
@@ -70,7 +87,7 @@ class TauriStorage implements Storage {
   /** The serialization chain. Never rejects; each link waits for the previous one. */
   private tail: Promise<unknown> = Promise.resolve();
   private readyOnce: Promise<boolean> | null = null;
-  private _openFailure: ApiErrorCode | null = null;
+  private _openFailure: OpenFailureCode | null = null;
   private _identity: Identity | null = null;
 
   constructor(private readonly invokeImpl: InvokeFn) {}
@@ -80,7 +97,11 @@ class TauriStorage implements Storage {
       throw toStorageError(e);
     });
     const next = this.tail.then(run, run);
-    this.tail = next.catch(() => undefined);
+    // The chain retains nothing a call returned (an ack, a catalog, a recovery phrase): settled, value dropped.
+    this.tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
     return next;
   }
 
@@ -114,20 +135,79 @@ class TauriStorage implements Storage {
       },
       (e: unknown) => {
         const err = toStorageError(e);
-        this._openFailure = err.code === "write_failed" || err.code === "invalid" ? "quarantined" : err.code;
+        // `model` can never be an open failure; anything unexpected is treated as a vault that cannot be trusted.
+        this._openFailure =
+          err.code === "undecryptable" || err.code === "quarantined" ? err.code : "quarantined";
         return false;
       },
     );
     return this.readyOnce;
   }
 
-  openFailure(): ApiErrorCode | null {
+  openFailure(): OpenFailureCode | null {
     return this._openFailure;
   }
 
   async identity(): Promise<Identity | null> {
     await this.ready();
     return this._identity;
+  }
+
+  // ---- Settings (Phase 3) ------------------------------------------------------------------------------------------
+  // Argument names are the Rust parameters in camelCase (`configId`, `baseUrl`, `cfg`, `req`). The key is passed
+  // once inside `req` and never kept: the component clears its input right after the call, this object is garbage
+  // after the invoke settles, and the chain above drops settled values.
+
+  async settingsUnavailableReason(): Promise<SettingsUnavailableReason | null> {
+    return (await this.ready()) ? null : "vault_unavailable";
+  }
+
+  async modelConfigs(): Promise<ModelConfigDto[]> {
+    const out = await this.call<ModelConfigDto[]>("model_configs");
+    if (!Array.isArray(out)) throw new StorageError("invalid", "model_configs did not answer an array");
+    return out;
+  }
+
+  setModelConfig(cfg: ModelConfigIn): Promise<WriteAck> {
+    return this.call<AckOut>("model_set_config", { cfg: { ...cfg } as Record<string, unknown> }).then(mintAck);
+  }
+
+  async setModelKey(configId: ModelConfigId, key: string): Promise<void> {
+    if (key.length === 0) throw new StorageError("invalid", "an empty API key");
+    await this.call<null>("model_set_key", { req: { config_id: configId, key } });
+  }
+
+  async modelKeyStatus(configId: ModelConfigId): Promise<KeyStatus> {
+    const out = await this.call<KeyStatus>("model_key_status", { configId });
+    if (typeof out !== "object" || out === null || typeof out.present !== "boolean") {
+      throw new StorageError("invalid", "model_key_status did not answer { present }");
+    }
+    // Only the bool is kept: a response that somehow carried more is not passed on.
+    return { present: out.present };
+  }
+
+  async clearModelKey(configId: ModelConfigId): Promise<void> {
+    await this.call<null>("model_clear_key", { configId });
+  }
+
+  async modelCatalog(baseUrl: string | null): Promise<CatalogEntry[]> {
+    const out = await this.call<CatalogEntry[]>("model_catalog", { baseUrl });
+    if (!Array.isArray(out)) throw new StorageError("invalid", "model_catalog did not answer an array");
+    return out;
+  }
+
+  async testModelConnection(configId: ModelConfigId): Promise<TestConnectionResult> {
+    const out = await this.call<TestConnectionResult>("model_test_connection", { configId });
+    if (typeof out !== "object" || out === null || typeof out.ok !== "boolean" || typeof out.message !== "string") {
+      throw new StorageError("invalid", "model_test_connection did not answer { ok, message }");
+    }
+    return { ok: out.ok, message: out.message, replyPreview: typeof out.replyPreview === "string" ? out.replyPreview : null };
+  }
+
+  async exportRecoveryPhrase(): Promise<string> {
+    const out = await this.call<string>("export_recovery_phrase");
+    if (typeof out !== "string" || out.length === 0) throw new StorageError("invalid", "export_recovery_phrase did not answer a phrase");
+    return out;
   }
 }
 

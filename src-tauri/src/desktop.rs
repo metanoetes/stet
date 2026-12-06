@@ -13,13 +13,22 @@ pub fn run() {
             app.manage(state);
             Ok(())
         })
-        // Guardrail G1: only vault/identity/burst commands are exposed; `export_recovery_phrase` stays out.
+        // Vault/identity/burst commands, plus the Settings surface (Phase 3): model access and the recovery-phrase
+        // export (guardrail G1: Settings-only, behind a confirm in the UI; this is its only registered path).
         .invoke_handler(tauri::generate_handler![
             commands::append_change,
             commands::append_events,
             commands::load_doc,
             commands::identity_status,
             commands::l2_bursts,
+            commands::model_configs,
+            commands::model_set_config,
+            commands::model_set_key,
+            commands::model_key_status,
+            commands::model_clear_key,
+            commands::model_catalog,
+            commands::model_test_connection,
+            commands::export_recovery_phrase,
         ])
         .run(tauri::generate_context!())
         .expect("error while running stet");

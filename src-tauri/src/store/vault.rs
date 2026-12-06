@@ -16,12 +16,14 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension};
 use tokio::sync::oneshot;
+use zeroize::Zeroizing;
 
-use super::wire::{BurstDto, ChangeMetaIn, EventsBatchIn, ValidBatch, WireError};
+use super::model_configs::{self, ModelConfigRecord};
+use super::wire::{BurstDto, ChangeMetaIn, EventsBatchIn, ModelConfigIn, ValidBatch, WireError};
 use super::{batch, bursts, changes, open, open_reader, DurableAck, Key, PostCommitHook, StoreError, WriteQueue};
 use crate::core::burst::{structural_reason, BurstConfig, EventKind, L1Event, OpType};
 use crate::core::doc_id_from_bytes;
-use crate::core::identity::{ensure_identity, Identity, IdentityError};
+use crate::core::identity::{ensure_identity, export_mnemonic, Identity, IdentityError};
 use crate::keychain::KeyStore;
 use crate::workers::l2::{self, ClockFn, L2Worker};
 
@@ -167,6 +169,27 @@ impl Vault {
         let conn = open_reader(&self.path, &self.key)?;
         let rows = bursts::query_bursts(&conn, doc_id, from_tx, to_tx)?;
         Ok(rows.into_iter().map(BurstDto::from).collect())
+    }
+
+    /// Both model slots (`background`, then `agent`), read through a `query_only` connection. Phase 3: no key is
+    /// read here; the command layer asks the keychain for `key_present`.
+    pub fn model_configs(&self) -> Result<Vec<ModelConfigRecord>, StoreError> {
+        let conn = open_reader(&self.path, &self.key)?;
+        model_configs::load_all(&conn)
+    }
+
+    /// Queue an upsert of one model slot after validating it at the boundary. The receiver resolves only after
+    /// COMMIT, like every other write.
+    pub fn set_model_config(&self, cfg: ModelConfigIn) -> Result<AckRx, WireError> {
+        let rec = cfg.into_record()?;
+        Ok(self.queue.enqueue(Box::new(move |tx| model_configs::upsert(tx, &rec))))
+    }
+
+    /// The BIP-39 recovery phrase of this vault's identity (guardrail G1: Settings-only, behind a confirm).
+    /// Reads through a `query_only` connection, never logs, and hands the `Zeroizing<String>` straight back.
+    pub fn export_mnemonic(&self, ks: &dyn KeyStore) -> Result<Zeroizing<String>, VaultError> {
+        let conn = open_reader(&self.path, &self.key)?;
+        Ok(export_mnemonic(&conn, ks)?)
     }
 }
 

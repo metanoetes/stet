@@ -14,15 +14,18 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
+use serde::{Serialize, Serializer};
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::State;
 use zeroize::Zeroizing;
 
-use crate::keychain::{KeyStore, KeyringStore};
+use crate::core::models::{ConfigId, CatalogEntry, ModelConfig};
+use crate::keychain::{self, KeyStore, KeyringStore};
+use crate::net::{self, HttpTransport, DEFAULT_TIMEOUT};
 use crate::store::vault::{AckRx, Vault};
 use crate::store::wire::{
-    encode_doc_frame, hex_encode, validate_burst_range, validate_doc_id, AckOut, ApiError, BurstDto, ChangeMetaIn,
-    EventsBatchIn, IdentityOut,
+    encode_doc_frame, hex_encode, validate_burst_range, validate_config_id, validate_doc_id, AckOut, ApiError, BurstDto,
+    ChangeMetaIn, EventsBatchIn, IdentityOut, KeyStatusOut, ModelConfigDto, ModelConfigIn, ModelKeyIn, TestConnectionOut,
 };
 use crate::store::{Key, StoreError};
 use crate::workers::l2::{L2Worker, DEFAULT_TICK_INTERVAL};
@@ -36,6 +39,11 @@ struct RuntimeVault {
     // Declared before `vault` so the L2 worker thread stops before `Vault`'s `WriteQueue` drops.
     _l2: L2Worker,
     vault: Vault,
+    /// The real keychain, kept for the Settings commands (model keys, recovery export). `commands/` is the only
+    /// module that constructs it (guardrail G2).
+    ks: Arc<KeyringStore>,
+    /// The one HTTP transport, shared by every model call.
+    http: Arc<HttpTransport>,
 }
 
 /// Managed state held for the life of the desktop process. If the vault failed to open (wrong key, missing
@@ -54,6 +62,10 @@ impl VaultState {
 
     fn vault(&self) -> Result<&Vault, ApiError> {
         self.0.as_ref().map(|rt| &rt.vault).map_err(Clone::clone)
+    }
+
+    fn runtime(&self) -> Result<&RuntimeVault, ApiError> {
+        self.0.as_ref().map_err(Clone::clone)
     }
 }
 
@@ -100,15 +112,15 @@ fn open_runtime_vault(db_path: &Path) -> Result<RuntimeVault, ApiError> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ApiError::new("quarantined", e.to_string()))?;
     }
-    let ks = KeyringStore::new();
-    let key = load_or_create_db_key(&ks, db_path.exists())?;
+    let ks = Arc::new(KeyringStore::new());
+    let key = load_or_create_db_key(ks.as_ref(), db_path.exists())?;
     let mut fresh_doc = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut fresh_doc);
-    let vault = Vault::open(db_path, key, &ks, now_ms(), fresh_doc).map_err(|e| ApiError::from_vault_open(&e))?;
+    let vault = Vault::open(db_path, key, ks.as_ref(), now_ms(), fresh_doc).map_err(|e| ApiError::from_vault_open(&e))?;
     let l2 = vault
         .spawn_l2_worker(DEFAULT_TICK_INTERVAL, Arc::new(now_ms))
         .map_err(|e| ApiError::from_open(&e))?;
-    Ok(RuntimeVault { _l2: l2, vault })
+    Ok(RuntimeVault { _l2: l2, vault, ks, http: Arc::new(HttpTransport::new()) })
 }
 
 async fn await_ack(rx: AckRx) -> Result<AckOut, ApiError> {
@@ -174,10 +186,112 @@ pub fn l2_bursts(
     state.vault()?.l2_bursts(&doc_id, from_tx, to_tx).map_err(|e| ApiError::from_open(&e))
 }
 
-// Guardrail G1: wire to Settings/Export ONLY when Settings exists. Deliberately NOT registered in
-// `desktop.rs`'s `invoke_handler`, so the webview cannot reach the recovery phrase in Phase 1.
-#[allow(dead_code)]
+// ---------------------------------------------------------------------------------------------------------------------
+// Settings: model access (Phase 3 slice A)
+//
+// Every command here answers shapes that cannot hold a key (`ModelConfigDto` carries `keyPresent: bool`,
+// `KeyStatusOut` is a bool, `TestConnectionOut` is the transport's redacted words). The key enters exactly one
+// command (`model_set_key`) inside a `ModelKeyIn` whose `Debug` redacts and whose `Drop` wipes it, and goes
+// straight to the keychain. Network calls run on the blocking pool so the async command never blocks a runtime
+// worker; they use the one shared `HttpTransport` and the hard default timeout.
+
 #[tauri::command]
-pub fn export_recovery_phrase() -> Result<String, String> {
-    Err("recovery-phrase export is Settings-only and not wired in Phase 1 (G1)".to_string())
+pub fn model_configs(state: State<'_, VaultState>) -> Result<Vec<ModelConfigDto>, ApiError> {
+    let rt = state.runtime()?;
+    let recs = rt.vault.model_configs().map_err(|e| ApiError::from_open(&e))?;
+    recs.into_iter()
+        .map(|rec| {
+            // Whether a key exists is ASKED of the keychain now, never read from a stored flag.
+            let present = keychain::model_key_present(rt.ks.as_ref(), rec.config.config_id.as_str())
+                .map_err(|e| ApiError::from_model_key(&e))?;
+            Ok(ModelConfigDto::from((rec, present)))
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn model_set_config(state: State<'_, VaultState>, cfg: ModelConfigIn) -> Result<AckOut, ApiError> {
+    let rx = state.vault()?.set_model_config(cfg)?;
+    await_ack(rx).await
+}
+
+#[tauri::command]
+pub fn model_set_key(state: State<'_, VaultState>, req: ModelKeyIn) -> Result<(), ApiError> {
+    let rt = state.runtime()?;
+    // `req` (holding the key) is dropped, and wiped, when this function returns.
+    keychain::set_model_key(rt.ks.as_ref(), &req.config_id, &req.key).map_err(|e| ApiError::from_model_key(&e))
+}
+
+#[tauri::command]
+pub fn model_key_status(state: State<'_, VaultState>, config_id: String) -> Result<KeyStatusOut, ApiError> {
+    validate_config_id(&config_id)?;
+    let rt = state.runtime()?;
+    let present = keychain::model_key_present(rt.ks.as_ref(), &config_id).map_err(|e| ApiError::from_model_key(&e))?;
+    Ok(KeyStatusOut { present })
+}
+
+#[tauri::command]
+pub fn model_clear_key(state: State<'_, VaultState>, config_id: String) -> Result<(), ApiError> {
+    validate_config_id(&config_id)?;
+    let rt = state.runtime()?;
+    keychain::clear_model_key(rt.ks.as_ref(), &config_id).map_err(|e| ApiError::from_model_key(&e))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn model_catalog(state: State<'_, VaultState>, base_url: Option<String>) -> Result<Vec<CatalogEntry>, ApiError> {
+    let http = state.runtime()?.http.clone();
+    run_blocking(move || net::catalog(base_url.as_deref(), http.as_ref(), DEFAULT_TIMEOUT))
+        .await
+        .and_then(|r| r.map_err(|e| ApiError::from_model(&e)))
+}
+
+#[tauri::command]
+pub async fn model_test_connection(state: State<'_, VaultState>, config_id: String) -> Result<TestConnectionOut, ApiError> {
+    validate_config_id(&config_id)?;
+    let rt = state.runtime()?;
+    let id = ConfigId::from_sql(&config_id).ok_or_else(|| ApiError::new("invalid", "config_id: expected 'background' or 'agent'"))?;
+    let cfg: ModelConfig = rt
+        .vault
+        .model_configs()
+        .map_err(|e| ApiError::from_open(&e))?
+        .into_iter()
+        .find(|r| r.config.config_id == id)
+        .ok_or_else(|| ApiError::new("invalid", format!("no model config row for {config_id}")))?
+        .config;
+    // The key is loaded here, on the caller's thread, inside a `Zeroizing`, and moved into the blocking task,
+    // which drops it when the round trip is over. It is never returned.
+    let key = keychain::load_model_key(rt.ks.as_ref(), &config_id).map_err(|e| ApiError::from_model_key(&e))?;
+    let http = rt.http.clone();
+    let probe = run_blocking(move || net::test_connection(&cfg, key.as_deref().map(|k| k.as_str()), http.as_ref(), DEFAULT_TIMEOUT)).await?;
+    Ok(probe)
+}
+
+async fn run_blocking<R, F>(f: F) -> Result<R, ApiError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| ApiError::new("model", format!("the model call could not be scheduled: {e}")))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Settings: recovery phrase export (guardrail G1)
+
+/// The phrase, serialized straight through to IPC and zeroized on drop. There is deliberately no `Debug`.
+pub struct RecoveryPhraseOut(Zeroizing<String>);
+
+impl Serialize for RecoveryPhraseOut {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+/// The ONLY way the mnemonic leaves the process. Reachable from the Settings "Recovery" section behind a
+/// confirm (G1); the webview must drop the value the moment that surface is dismissed. Never logged here.
+#[tauri::command]
+pub fn export_recovery_phrase(state: State<'_, VaultState>) -> Result<RecoveryPhraseOut, ApiError> {
+    let rt = state.runtime()?;
+    let phrase = rt.vault.export_mnemonic(rt.ks.as_ref()).map_err(|e| ApiError::from_vault_open(&e))?;
+    Ok(RecoveryPhraseOut(phrase))
 }

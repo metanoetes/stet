@@ -27,7 +27,18 @@ export type {
   EventsBatch,
   BurstDto,
   BurstCloseReason,
+  OpenFailureCode,
+  SettingsUnavailableReason,
+  ProviderKind,
+  ModelConfigId,
+  ModelConfig,
+  ModelConfigDto,
+  ModelConfigIn,
+  KeyStatus,
+  CatalogEntry,
+  TestConnectionResult,
 } from "./port";
 export { StorageError } from "./port";
-export { createMemoryStorage } from "./memory";
+export { createMemoryStorage, DESKTOP_ONLY, settingsMethodsOf } from "./memory";
+export type { SettingsMethods } from "./memory";
 export { createTauriStorage } from "./tauri";

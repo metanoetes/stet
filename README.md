@@ -10,11 +10,11 @@ that carry the author's intent, and a normal editor throws them away.
 Nothing is uploaded, synced, or shared. There is no account. The identity is generated silently on
 first launch and the database is encrypted at rest.
 
-## Status: Phases 1–2 of 4 are built and verified
+## Status: Phases 1–2 complete, Phase 3 in progress (slice A of C)
 
 Phase 1 is the instrumented editor plus the durable local store. Phase 2 is Layer 2 — the deterministic
-burst chunker and the replay scrubber. There are still **no AI features**: Layer 3, the margin UI and
-the taste profile are Phases 3–4, specified but not built.
+burst chunker and the replay scrubber. Phase 3 adds the AI layers in three slices: **A (model access +
+Settings) is done**, B (lineage extraction + taste profile) and C (Ghost View + L3 timeline) are next.
 
 What works today:
 
@@ -33,10 +33,14 @@ What works today:
   test, as is the absence of any LLM or network code on the path.
 - **Replay scrubber** — a bottom timeline with keystroke and burst zoom levels, high-friction marks, and
   read-only replay of any past point in the session. Returning to the frontier appends nothing.
+- **Settings with model access** — AI is **off until you turn it on**. Local-first: Ollama on loopback
+  with the installed-model list probed from `/api/tags`; OpenAI-compatible, Anthropic and Gemini available
+  in the same panel with your own key. Keys go to the OS keychain, no command ever returns one to the
+  renderer, and the default `cargo test` build links no HTTP client at all. Recovery-phrase export lives
+  here, behind a confirm — never on first launch.
 - **Silent identity** — BIP39 entropy sealed with XChaCha20-Poly1305 under a key held in the OS
   keychain, from which a NIP-06 root keypair (human) and a child keypair (default AI agent) derive.
-  No prompt on first launch, no key UI. Recovery-phrase export exists in Rust but is not wired to any
-  surface yet (Settings, later).
+  No prompt on first launch, no key UI. The recovery phrase is exportable from Settings only.
 - **SQLCipher at rest** — the database will not open without its key and fails closed rather than
   falling back to plaintext.
 - **Honest status** — `In memory`, `Saved to this device`, `Journal quarantined`, `Journal

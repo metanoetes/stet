@@ -9,6 +9,7 @@ use super::Result;
 const SCRIPTS: &[&str] = &[
     include_str!("../../migrations/0001_init.sql"),
     include_str!("../../migrations/0002_commit_seq.sql"),
+    include_str!("../../migrations/0003_model_configs.sql"),
 ];
 
 static MIGRATIONS: LazyLock<Migrations<'static>> =

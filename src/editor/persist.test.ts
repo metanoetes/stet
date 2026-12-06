@@ -9,6 +9,7 @@ import { initDoc } from "../core/schema/doc";
 import type { StetDoc } from "../core/schema/doc";
 import { StorageError } from "../storage/port";
 import type { ChangeMeta, EventsBatch, Storage, WriteAck } from "../storage/port";
+import { memoryStorage, settingsMethodsOf } from "../storage/memory";
 import { createTauriStorage } from "../storage/tauri";
 import type { InvokeFn } from "../storage/tauri";
 import { persistChange } from "./persist";
@@ -84,6 +85,7 @@ describe("persistChange", () => {
   it("moves the badge to quarantined on a write failure and still sends bytes if derivation fails", async () => {
     let appendedBytes = 0;
     const failingStorage: Storage = {
+      ...settingsMethodsOf(memoryStorage),
       appendChanges: async () => {
         appendedBytes += 1;
         throw new StorageError("write_failed", "disk full");

@@ -1,0 +1,6 @@
+{
+  "error": {
+    "message": "Rejected. Your key sk-tes...-FAKE-0123456789 was seen at https://proxy.example/v1/messages?key=sk-tes...-FAKE-0123456789",
+    "type": "invalid_request_error"
+  }
+}

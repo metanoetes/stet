@@ -199,5 +199,100 @@ describe("TauriStorage", () => {
     expect(await locked.ready()).toBe(false);
     expect(locked.openFailure()).toBe("undecryptable");
     expect(await locked.identity()).toBeNull();
+    // Settings is honest about the same vault: nothing privileged can run.
+    expect(await locked.settingsUnavailableReason()).toBe("vault_unavailable");
+    await expect(locked.exportRecoveryPhrase()).rejects.toMatchObject({ code: "undecryptable" });
+  });
+});
+
+describe("TauriStorage Settings (Phase 3)", () => {
+  const SLOT = (id: string, over: Record<string, unknown> = {}) => ({
+    configId: id,
+    kind: "ollama",
+    baseUrl: null,
+    modelId: "",
+    enabled: false,
+    updatedMs: 3,
+    keyPresent: false,
+    ...over,
+  });
+
+  it("invokes each Settings command with Rust's argument names and only ever returns shapes that cannot hold a key", async () => {
+    const calls: Array<{ cmd: string; args: unknown }> = [];
+    const fakeInvoke: InvokeFn = (async (cmd, args) => {
+      calls.push({ cmd, args });
+      switch (cmd) {
+        case "identity_status":
+          return { humanPubkey: HUMAN_A, agentPubkey: AGENT_A, defaultDocId: DOC_ID };
+        case "model_configs":
+          return [SLOT("background", { modelId: "llama3.2:latest", keyPresent: true }), SLOT("agent", { kind: "anthropic" })];
+        case "model_set_config":
+          return { commitSeq: 9 };
+        case "model_set_key":
+          return null;
+        case "model_key_status":
+          // Adversarial: a response carrying more than the contract allows must not be passed on.
+          return { present: true, key: "LEAK" };
+        case "model_clear_key":
+          return null;
+        case "model_catalog":
+          return [{ name: "llama3.2:latest", sizeBytes: 2_011_739_019, family: "llama", parameterSize: "3.2B" }];
+        case "model_test_connection":
+          return { ok: false, message: "anthropic answered HTTP 401: invalid x-api-key", replyPreview: null };
+        case "export_recovery_phrase":
+          return "alpha bravo";
+        default:
+          throw new Error(`unexpected ${cmd}`);
+      }
+    }) as InvokeFn;
+    const s = createTauriStorage(fakeInvoke);
+
+    expect(await s.settingsUnavailableReason()).toBeNull();
+    const configs = await s.modelConfigs();
+    expect(configs.map((c) => c.configId)).toEqual(["background", "agent"]);
+    expect(configs[0]!.keyPresent).toBe(true);
+    expect(JSON.stringify(configs)).not.toContain("LEAK");
+
+    const ack = await s.setModelConfig({ config_id: "background", kind: "ollama", base_url: "http://localhost:11434", model_id: "llama3.2:latest", enabled: true, updated_ms: 1 });
+    expect(ack.kind).toBe("durable");
+    if (ack.kind === "durable") expect(ack.commitSeq).toBe(9);
+
+    await s.setModelKey("agent", "sk-test-key");
+    expect(await s.modelKeyStatus("agent")).toEqual({ present: true });
+    await s.clearModelKey("agent");
+    expect(await s.modelCatalog(null)).toEqual([{ name: "llama3.2:latest", sizeBytes: 2_011_739_019, family: "llama", parameterSize: "3.2B" }]);
+    expect(await s.testModelConnection("agent")).toEqual({ ok: false, message: "anthropic answered HTTP 401: invalid x-api-key", replyPreview: null });
+    expect(await s.exportRecoveryPhrase()).toBe("alpha bravo");
+
+    // Rust's parameter names, in camelCase: `cfg`, `req`, `configId`, `baseUrl`.
+    expect(calls.find((c) => c.cmd === "model_set_config")!.args).toEqual({
+      cfg: { config_id: "background", kind: "ollama", base_url: "http://localhost:11434", model_id: "llama3.2:latest", enabled: true, updated_ms: 1 },
+    });
+    expect(calls.find((c) => c.cmd === "model_set_key")!.args).toEqual({ req: { config_id: "agent", key: "sk-test-key" } });
+    expect(calls.find((c) => c.cmd === "model_key_status")!.args).toEqual({ configId: "agent" });
+    expect(calls.find((c) => c.cmd === "model_clear_key")!.args).toEqual({ configId: "agent" });
+    expect(calls.find((c) => c.cmd === "model_catalog")!.args).toEqual({ baseUrl: null });
+    expect(calls.find((c) => c.cmd === "model_test_connection")!.args).toEqual({ configId: "agent" });
+    expect(calls.find((c) => c.cmd === "export_recovery_phrase")!.args).toBeUndefined();
+  });
+
+  it("refuses an empty key before any invoke, and maps the `model` code without touching the storage state", async () => {
+    let invoked = 0;
+    const s = createTauriStorage((async () => {
+      invoked += 1;
+      throw { code: "model", message: "anthropic answered HTTP 401: invalid x-api-key" };
+    }) as InvokeFn);
+    await expect(s.setModelKey("agent", "")).rejects.toThrow(/empty API key/);
+    expect(invoked).toBe(0);
+    const failure = await s.testModelConnection("agent").catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(StorageError);
+    expect((failure as StorageError).code).toBe("model");
+    expect((failure as StorageError).message).toContain("anthropic answered HTTP 401: invalid x-api-key");
+    // A Settings failure is not a storage state: the open-failure slot stays empty.
+    expect(s.openFailure()).toBeNull();
+    // Malformed answers are contract violations, never acks or statuses.
+    await expect(createTauriStorage((async () => ({ commitSeq: 0 })) as InvokeFn).setModelConfig({ config_id: "agent", kind: "ollama", base_url: null, model_id: "m", enabled: false, updated_ms: 1 })).rejects.toBeInstanceOf(StorageError);
+    await expect(createTauriStorage((async () => ({ key: "x" })) as InvokeFn).modelKeyStatus("agent")).rejects.toThrow(/present/);
+    await expect(createTauriStorage((async () => "") as InvokeFn).exportRecoveryPhrase()).rejects.toThrow(/phrase/);
   });
 });

@@ -82,7 +82,8 @@ fn migration_applies_and_is_idempotent() {
 
     for t in [
         "docs", "am_changes", "am_change_deps", "am_snapshots", "nodes", "l1_events", "l2_bursts", "l3_lineage",
-        "l3_jobs", "threads", "thread_messages", "proposals", "taste_profile", "keys", "key_seed",
+        "l3_jobs", "threads", "thread_messages", "proposals", "taste_profile", "keys", "key_seed", "store_meta",
+        "model_configs",
     ] {
         let n: i64 = conn
             .query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1", [t], |r| r.get(0))
@@ -539,4 +540,181 @@ fn wire_burst_range_validation_and_dto_camel_case() {
     assert_eq!(json["closeReason"], "enter");
     assert_eq!(json["delInsRatio"], 0.5);
     assert_eq!(json["highFriction"], true);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// model configs (Phase 3 slice A)
+
+use crate::core::models::{ConfigId, ModelConfig, ProviderKind};
+use crate::keychain::EphemeralStore;
+use self::model_configs::ModelConfigRecord;
+use self::vault::Vault;
+
+fn config_in(config_id: &str, kind: &str, base_url: Option<&str>, model_id: &str, enabled: bool, updated_ms: i64) -> wire::ModelConfigIn {
+    wire::ModelConfigIn {
+        config_id: config_id.to_string(),
+        kind: kind.to_string(),
+        base_url: base_url.map(str::to_string),
+        model_id: model_id.to_string(),
+        enabled,
+        updated_ms,
+    }
+}
+
+#[test]
+fn model_configs_seed_both_slots_disabled_and_the_checks_bite() {
+    let key = Key::random();
+    let conn = open_memory(&key).unwrap();
+    let all = model_configs::load_all(&conn).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].config.config_id, ConfigId::Background, "background first");
+    assert_eq!(all[1].config.config_id, ConfigId::Agent);
+    for rec in &all {
+        assert!(!rec.config.enabled, "AI is off on first launch for both slots (binding ruling)");
+        assert_eq!(rec.config.kind, ProviderKind::Ollama);
+        assert_eq!(rec.config.base_url, None, "NULL = the loopback default");
+        assert_eq!(rec.config.model_id, "", "no model id is ever invented");
+        assert_eq!(rec.updated_ms, 0);
+    }
+    assert_eq!(model_configs::load(&conn, ConfigId::Agent).unwrap(), Some(all[1].clone()));
+
+    // Exactly two slots: a third cannot exist, and `kind = 'bogus'` fails the CHECK.
+    let err = conn
+        .execute("INSERT INTO model_configs (config_id, kind, updated_ms) VALUES ('other', 'ollama', 0)", [])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("CHECK"), "{err}");
+    let err = conn.execute("UPDATE model_configs SET kind = 'bogus' WHERE config_id = 'background'", []).unwrap_err().to_string();
+    assert!(err.contains("CHECK"), "{err}");
+    let err = conn.execute("UPDATE model_configs SET enabled = 2 WHERE config_id = 'background'", []).unwrap_err().to_string();
+    assert!(err.contains("CHECK"), "{err}");
+    let err = conn.execute("UPDATE model_configs SET updated_ms = NULL WHERE config_id = 'background'", []).unwrap_err().to_string();
+    assert!(err.contains("NOT NULL"), "{err}");
+    let all: i64 = conn.query_row("SELECT count(*) FROM model_configs", [], |r| r.get(0)).unwrap();
+    assert_eq!(all, 2, "rejected statements wrote nothing");
+
+    // No key column, ever: the table has exactly the six columns of the brief.
+    let cols: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('model_configs') ORDER BY cid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(cols, ["config_id", "kind", "base_url", "model_id", "enabled", "updated_ms"]);
+}
+
+#[test]
+fn model_config_upsert_roundtrips_through_the_vault_and_survives_relaunch() {
+    let dir = tempfile::tempdir().unwrap();
+    let ks = EphemeralStore::new();
+    let raw_key = [0x77u8; 32];
+    let vault = Vault::open(&db_path(&dir), Key::from_bytes(raw_key), &ks, 1, [0x01; 16]).unwrap();
+    assert!(vault.model_configs().unwrap().iter().all(|r| !r.config.enabled));
+
+    let ack = vault
+        .set_model_config(config_in("background", "ollama", Some("http://localhost:11434/"), "llama3.2:latest", true, 1_234))
+        .unwrap()
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(ack.commit_seq(), 1, "a config write is a durable write like any other");
+    let after = vault.model_configs().unwrap();
+    assert_eq!(
+        after[0],
+        ModelConfigRecord {
+            config: ModelConfig {
+                config_id: ConfigId::Background,
+                kind: ProviderKind::Ollama,
+                base_url: Some("http://localhost:11434".into()), // trailing slash normalised
+                model_id: "llama3.2:latest".into(),
+                enabled: true,
+            },
+            updated_ms: 1_234,
+        }
+    );
+    assert!(!after[1].config.enabled, "the other slot is untouched");
+
+    vault
+        .set_model_config(config_in("agent", "anthropic", None, "claude-3-5-haiku-latest", false, 1_235))
+        .unwrap()
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    drop(vault);
+
+    let reopened = Vault::open(&db_path(&dir), Key::from_bytes(raw_key), &ks, 2, [0x02; 16]).unwrap();
+    let persisted = reopened.model_configs().unwrap();
+    assert_eq!(persisted.len(), 2);
+    assert_eq!(persisted[0].config.model_id, "llama3.2:latest");
+    assert!(persisted[0].config.enabled);
+    assert_eq!(persisted[1].config.kind, ProviderKind::Anthropic);
+    assert_eq!(persisted[1].config.base_url, None);
+    assert_eq!(persisted[1].updated_ms, 1_235);
+    // The keychain was asked for nothing: no key exists, and the rows do not pretend one does.
+    assert_eq!(ks.len(), 1, "only the seed KEK");
+    assert!(!crate::keychain::model_key_present(&ks, "background").unwrap());
+
+    // Rejections at the boundary never reach the queue.
+    let rejected = [
+        config_in("other", "ollama", None, "m", false, 1),
+        config_in("background", "bogus", None, "m", false, 1),
+        config_in("background", "ollama", None, "", true, 1),
+        config_in("background", "ollama", Some("https://u:p@host"), "m", false, 1),
+        config_in("background", "gemini", None, "bad:id", false, 1),
+        config_in("agent", "openai-compatible", None, "m", false, -1),
+        config_in("agent", "openai-compatible", Some("api.openai.com"), "m", false, 1),
+    ];
+    for r in rejected {
+        let err = reopened.set_model_config(r).err().expect("must be rejected before the queue");
+        assert!(!err.to_string().is_empty());
+    }
+    assert_eq!(reopened.model_configs().unwrap(), persisted, "nothing was written by rejected calls");
+
+    // A blank base url means "the provider default" and is stored as NULL; a model id is trimmed.
+    reopened
+        .set_model_config(config_in("background", "anthropic", Some("   "), "  claude-3-5-haiku-latest  ", true, 2_000))
+        .unwrap()
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let bg = &reopened.model_configs().unwrap()[0].config;
+    assert_eq!(bg.base_url, None);
+    assert_eq!(bg.model_id, "claude-3-5-haiku-latest");
+}
+
+#[test]
+fn model_config_dtos_are_camel_case_and_the_key_dto_hides_its_key() {
+    let rec = ModelConfigRecord {
+        config: ModelConfig { config_id: ConfigId::Agent, kind: ProviderKind::Gemini, base_url: None, model_id: "gemini-2.0-flash".into(), enabled: false },
+        updated_ms: 9,
+    };
+    let v = serde_json::to_value(wire::ModelConfigDto::from((rec, true))).unwrap();
+    assert_eq!(v["configId"], "agent");
+    assert_eq!(v["kind"], "gemini");
+    assert_eq!(v["baseUrl"], serde_json::Value::Null);
+    assert_eq!(v["modelId"], "gemini-2.0-flash");
+    assert_eq!(v["enabled"], false);
+    assert_eq!(v["updatedMs"], 9);
+    assert_eq!(v["keyPresent"], true);
+    assert_eq!(v.as_object().unwrap().len(), 7, "no field for a key");
+    assert!(serde_json::from_str::<wire::ModelConfigDto>(&v.to_string().replace("}", r#","apiKey":"x"}"#)).is_err());
+
+    let key_in: wire::ModelKeyIn = serde_json::from_str(r#"{"config_id":"agent","key":"sk-secret-0123456789"}"#).unwrap();
+    let dbg = format!("{key_in:?}");
+    assert!(dbg.contains("<redacted>") && !dbg.contains("sk-secret-0123456789"), "{dbg}");
+    assert!(serde_json::from_str::<wire::ModelKeyIn>(r#"{"config_id":"agent","key":"k","extra":1}"#).is_err());
+    assert!(serde_json::from_str::<wire::ModelKeyIn>(r#"{"config_id":"agent"}"#).is_err());
+
+    assert_eq!(serde_json::to_string(&wire::KeyStatusOut { present: false }).unwrap(), r#"{"present":false}"#);
+    let t = wire::TestConnectionOut { ok: true, message: "ok".into(), reply_preview: None };
+    assert_eq!(serde_json::to_value(&t).unwrap()["replyPreview"], serde_json::Value::Null);
+
+    assert!(wire::validate_config_id("background").is_ok() && wire::validate_config_id("agent").is_ok());
+    assert!(wire::validate_config_id("Agent").is_err() && wire::validate_config_id("").is_err());
+    // ApiError's `model` code is distinct from the storage codes, so Settings errors never move the badge.
+    let e = wire::ApiError::from_model(&crate::core::models::ModelError::MissingKey { kind: ProviderKind::Anthropic });
+    assert_eq!(e.code, "model");
+    assert!(e.message.starts_with("anthropic needs an API key"));
+    assert_eq!(wire::ApiError::from_model_key(&crate::keychain::ModelKeyError::InvalidKey).code, "model");
 }

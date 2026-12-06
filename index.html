@@ -10,9 +10,114 @@
       main { display: flex; flex-direction: column; height: 100%; }
       main > header { display: flex; align-items: baseline; gap: 1rem; padding: 0.6rem 1.25rem; font: 0.8rem system-ui, sans-serif; color: #8a8378; }
       main > header h1 { margin: 0; font-size: 0.9rem; font-weight: 600; letter-spacing: 0.04em; color: #4a463f; }
-      .workspace-shell { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+      main > header .gear {
+        margin-left: auto;
+        border: 1px solid #d8cfb8;
+        background: #faf7f0;
+        color: #4a463f;
+        border-radius: 4px;
+        padding: 0.2rem 0.6rem;
+        font: inherit;
+        cursor: pointer;
+      }
+      main > header .gear[aria-pressed="true"] { background: #4a463f; color: #faf7f0; }
+      .app-body { flex: 1; min-height: 0; display: flex; flex-direction: row; }
+      .workspace-shell { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
       .editor-pane { flex: 1; min-height: 0; }
       .editor-pane[data-replaying="true"] { background: #f4efe4; }
+
+      /* Settings panel (Phase 3): beside the workspace, never a first-launch modal. */
+      .settings-panel {
+        width: 27rem;
+        max-width: 42vw;
+        overflow-y: auto;
+        border-left: 1px solid #e5decb;
+        background: #f8f4ea;
+        font: 0.78rem system-ui, sans-serif;
+        color: #3d3933;
+        display: flex;
+        flex-direction: column;
+        gap: 0.9rem;
+        padding: 0.75rem 1rem 1.25rem;
+        box-sizing: border-box;
+      }
+      .settings-header { display: flex; align-items: baseline; justify-content: space-between; }
+      .settings-header h2 { margin: 0; font-size: 1rem; font-weight: 600; color: #26231f; }
+      .settings-section { display: flex; flex-direction: column; gap: 0.6rem; }
+      .settings-section h3 { margin: 0; font-size: 0.85rem; font-weight: 600; color: #4a463f; }
+      .settings-lede { margin: 0; color: #6b6459; line-height: 1.4; }
+      .settings-reason {
+        margin: 0;
+        padding: 0.5rem 0.65rem;
+        border-left: 3px solid #b5492a;
+        background: #fcf1ed;
+        color: #7a2912;
+        border-radius: 3px;
+      }
+      .model-slot {
+        margin: 0;
+        padding: 0.7rem 0.8rem 0.8rem;
+        border: 1px solid #e0d8c5;
+        border-radius: 6px;
+        background: #faf7f0;
+        display: flex;
+        flex-direction: column;
+        gap: 0.55rem;
+      }
+      .model-slot legend { padding: 0 0.3rem; font-weight: 600; color: #26231f; }
+      .model-slot:disabled { opacity: 0.72; }
+      .slot-hint { margin: 0; color: #8a8378; font-style: italic; }
+      .field { display: flex; flex-direction: column; gap: 0.25rem; }
+      .field > span { color: #5c554b; }
+      .field small { color: #8a8378; }
+      .field input[type="text"], .field input[type="password"], .field select, .catalog select {
+        border: 1px solid #d8cfb8;
+        background: #fff;
+        color: #26231f;
+        border-radius: 4px;
+        padding: 0.3rem 0.45rem;
+        font: inherit;
+      }
+      .field.toggle { flex-direction: row; align-items: center; gap: 0.5rem; }
+      .field.toggle input { accent-color: #4a463f; width: 1.1rem; height: 1.1rem; }
+      .field.actions, .catalog { flex-direction: row; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+      .settings-panel button {
+        border: 1px solid #cfc5ad;
+        background: #faf7f0;
+        color: #3d3933;
+        border-radius: 4px;
+        padding: 0.25rem 0.6rem;
+        font: inherit;
+        cursor: pointer;
+      }
+      .settings-panel button:disabled { opacity: 0.45; cursor: default; }
+      .key-row { align-items: flex-start; }
+      .key-row[data-present="true"] > span, .field.key-row[data-present="true"] { color: #2f6b3a; }
+      .notice, .test-result { margin: 0; padding: 0.35rem 0.5rem; border-radius: 3px; }
+      .notice.is-ok, .test-result.is-ok { background: #eaf3ea; color: #2f6b3a; }
+      .notice.is-error, .test-result.is-error { background: #fcf1ed; color: #7a2912; }
+      .recovery-confirm {
+        border: 1px solid #d9a98f;
+        background: #fdf4ee;
+        padding: 0.6rem 0.7rem;
+        border-radius: 6px;
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+      }
+      .recovery-confirm p { margin: 0; color: #7a2912; line-height: 1.4; }
+      .recovery-reveal output {
+        display: block;
+        padding: 0.6rem 0.7rem;
+        border: 1px dashed #cfc5ad;
+        border-radius: 6px;
+        background: #fff;
+        font: 0.9rem ui-monospace, SFMono-Regular, Menlo, monospace;
+        line-height: 1.5;
+        word-spacing: 0.35rem;
+        user-select: text;
+      }
+      .recovery-reveal .field { margin-top: 0.5rem; }
 
       .scrubber {
         border-top: 1px solid #e5decb;

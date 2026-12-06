@@ -11,12 +11,16 @@
 //!   length-prefixed frame below (`contract/fixtures/doc_frame_v1.hex` is the golden vector for both languages).
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use super::bursts::StoredBurst;
 use super::changes::NewChange;
+use super::model_configs::ModelConfigRecord;
 use super::vault::VaultError;
 use super::StoreError;
 use crate::core::identity::IdentityError;
+use crate::core::models::{validate_base_url, ConfigId, ModelConfig, ModelError, ProviderKind};
+use crate::keychain::ModelKeyError;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid {field}: {why}")]
@@ -287,6 +291,117 @@ impl From<StoredBurst> for BurstDto {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// model configs and keys (Phase 3 slice A)
+
+/// The two slots, nothing else.
+pub fn validate_config_id(s: &str) -> Res<()> {
+    if ConfigId::from_sql(s).is_some() {
+        Ok(())
+    } else {
+        Err(bad("config_id", "expected 'background' or 'agent'"))
+    }
+}
+
+/// `model_set_config`'s argument: snake_case like the row, strict. No key field, ever.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelConfigIn {
+    pub config_id: String,
+    pub kind: String,
+    pub base_url: Option<String>,
+    pub model_id: String,
+    pub enabled: bool,
+    pub updated_ms: i64,
+}
+
+impl ModelConfigIn {
+    /// Validate and normalise into what the store keeps. A blank `base_url` means "the provider default"
+    /// (stored as NULL); `model_id` is trimmed; everything else is `ModelConfig::validate`.
+    pub fn into_record(self) -> Res<ModelConfigRecord> {
+        let config_id = ConfigId::from_sql(&self.config_id).ok_or_else(|| bad("config_id", "expected 'background' or 'agent'"))?;
+        let kind = ProviderKind::from_sql(&self.kind)
+            .ok_or_else(|| bad("kind", format!("{:?} is not one of ollama, openai-compatible, anthropic, gemini", self.kind)))?;
+        if self.updated_ms < 0 {
+            return Err(bad("updated_ms", "must be >= 0"));
+        }
+        // Stored in the normalised form the builder joins against (trimmed, no trailing slash); blank = default.
+        let base_url = match self.base_url {
+            Some(b) if b.trim().is_empty() => None,
+            Some(b) => Some(validate_base_url(&b).map_err(|e| bad("base_url", e.to_string()))?),
+            None => None,
+        };
+        let config = ModelConfig { config_id, kind, base_url, model_id: self.model_id.trim().to_string(), enabled: self.enabled };
+        config.validate().map_err(|e| bad("config", e.to_string()))?;
+        Ok(ModelConfigRecord { config, updated_ms: self.updated_ms })
+    }
+}
+
+/// What `model_configs` returns: the row plus `keyPresent`, which is ASKED OF THE KEYCHAIN at call time and never
+/// stored. No field can hold a key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelConfigDto {
+    pub config_id: String,
+    pub kind: String,
+    pub base_url: Option<String>,
+    pub model_id: String,
+    pub enabled: bool,
+    pub updated_ms: i64,
+    pub key_present: bool,
+}
+
+impl From<(ModelConfigRecord, bool)> for ModelConfigDto {
+    fn from((rec, key_present): (ModelConfigRecord, bool)) -> Self {
+        ModelConfigDto {
+            config_id: rec.config.config_id.as_str().to_string(),
+            kind: rec.config.kind.as_str().to_string(),
+            base_url: rec.config.base_url,
+            model_id: rec.config.model_id,
+            enabled: rec.config.enabled,
+            updated_ms: rec.updated_ms,
+            key_present,
+        }
+    }
+}
+
+/// `model_set_key`'s argument. `Debug` prints the key as `<redacted>` and `Drop` wipes it.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelKeyIn {
+    pub config_id: String,
+    pub key: String,
+}
+
+impl std::fmt::Debug for ModelKeyIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelKeyIn").field("config_id", &self.config_id).field("key", &"<redacted>").finish()
+    }
+}
+
+impl Drop for ModelKeyIn {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+/// `model_key_status`'s answer. A bool, and there is deliberately no other field it could carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KeyStatusOut {
+    pub present: bool,
+}
+
+/// `model_test_connection`'s answer: whether a round trip to the configured endpoint succeeded, the provider's
+/// or transport's (redacted) words when it did not, and at most a short preview of the reply when it did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestConnectionOut {
+    pub ok: bool,
+    pub message: String,
+    pub reply_preview: Option<String>,
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // responses
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -313,6 +428,7 @@ pub struct IdentityOut {
 /// | `quarantined` | `quarantined` | the store could not be opened safely; nothing will be written |
 /// | `write_failed` | `quarantined` | a write rolled back; later writes must not skip it |
 /// | `invalid` | `quarantined` | the webview sent something the contract rejects (a bug, not a user error) |
+/// | `model` | *(unchanged)* | a Settings/model-access failure (keychain write, transport, provider answer). Not a storage state: the badge never moves. The message never carries a key |
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApiError {
     pub code: &'static str,
@@ -322,6 +438,15 @@ pub struct ApiError {
 impl ApiError {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         ApiError { code, message: message.into() }
+    }
+
+    /// A model-access failure: Settings shows the message; the storage badge is not involved.
+    pub fn from_model(e: &ModelError) -> Self {
+        ApiError::new("model", e.to_string())
+    }
+
+    pub fn from_model_key(e: &ModelKeyError) -> Self {
+        ApiError::new("model", e.to_string())
     }
 
     /// A failure while OPENING the vault: anything but a wrong/missing key means the file is not safe to write to.

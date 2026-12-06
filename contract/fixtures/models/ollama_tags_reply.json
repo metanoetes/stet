@@ -1,0 +1,46 @@
+{
+  "models": [
+    {
+      "name": "llama3.2:latest",
+      "model": "a8034fe4cbc00c3c67bb6d785630f0834817c14b8c5b76b4b7cdcc21c900a89f",
+      "size": 2011739019,
+      "digest": "a8034fe4cbc00c3c67bb6d785630f0834817c14b8c5b76b4b7cdcc21c900a89f",
+      "details": {
+        "parent_model": "",
+        "format": "gguf",
+        "family": "llama",
+        "families": ["llama"],
+        "parameter_size": "3.2B",
+        "quantization_level": "Q4_K_M"
+      }
+    },
+    {
+      "name": "qwen2.5-coder:7b",
+      "model": "f486d8259c8f5c0ed7d9c1a1dcd3c5f5a5e5c5c5c5c5c5c5c5c5c5c5c5c5c5c5",
+      "size": 4684403760,
+      "digest": "f486d8259c8f5c0ed7d9c1a1dcd3c5f5a5e5c5c5c5c5c5c5c5c5c5c5c5c5c5c5",
+      "details": {
+        "parent_model": "",
+        "format": "gguf",
+        "family": "qwen2",
+        "families": ["qwen2"],
+        "parameter_size": "7.6B",
+        "quantization_level": "Q4_K_M"
+      }
+    },
+    {
+      "name": "gemma3:1b",
+      "model": "c1f3a4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091",
+      "size": 814911504,
+      "digest": "c1f3a4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091",
+      "details": {
+        "parent_model": "",
+        "format": "gguf",
+        "family": "gemma3",
+        "families": ["gemma3"],
+        "parameter_size": "1.3B",
+        "quantization_level": "Q4_K_M"
+      }
+    }
+  ]
+}

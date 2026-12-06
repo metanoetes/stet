@@ -22,6 +22,9 @@ impl KeyStore for MemKs {
         self.0.lock().unwrap().insert(r.to_string(), kek.to_vec());
         Ok(())
     }
+    fn delete_kek(&self, r: &str) -> Result<bool, KeychainError> {
+        Ok(self.0.lock().unwrap().remove(r).is_some())
+    }
 }
 
 fn append_step(
@@ -413,17 +416,37 @@ fn l2_has_zero_network_or_llm_dependency_surface() {
     let cargo_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap();
     let cargo_lock = std::fs::read_to_string(manifest_dir.join("Cargo.lock")).unwrap();
 
-    // 1. Crate-level proof: no HTTP client or LLM SDK exists in Cargo.toml or in `stet`'s Cargo.lock package entry.
-    //    (Cargo.lock lists target-specific transitive entries of optional `tauri` for other OSes, so we inspect
-    //    `stet`'s own resolved package stanza in Cargo.lock plus the entire Cargo.toml.)
+    // 1. Dependency surface, scoped to what Layer 2 can reach.
+    //
+    //    Phase 3 added ONE optional HTTP client for the Settings/model transport (`net/http.rs`), so the Phase 2
+    //    crate-wide claim "no HTTP crate anywhere in Cargo.toml" is no longer the right one. What must still hold,
+    //    and is asserted here, is strictly stronger for Layer 2 and for the test build:
+    //    (a) the client is OPTIONAL and reachable only through `desktop` (via `net`): `default = []`, `net` names
+    //        nothing but the client, no other feature names it, `desktop` pulls in `net`. So the default
+    //        `cargo test` build still compiles no HTTP client — the same mechanism that keeps `keyring` out of test
+    //        binaries (guardrail G2).
+    //    (b) every OTHER HTTP client and every LLM SDK stays out of the manifest and out of `stet`'s Cargo.lock
+    //        stanza: one client, exactly one. (Cargo.lock lists target-specific transitive entries of optional
+    //        `tauri` for other OSes, so we inspect `stet`'s own resolved package stanza plus the entire Cargo.toml.)
+    //    (c) tokio stays `default-features = false` with `sync` only (no `net`, no `rt`, no `process`).
+    //    (d) No file outside `net/http.rs` may name the client or the standard library's socket module, and nothing
+    //        outside `commands/` and `net/` may name `crate::net` at all — so no Layer 2 module (or anything it
+    //        imports) can reach the transport even indirectly. Checked in step 3 below over every `.rs` file in `src/`.
     let stet_stanza = cargo_lock
         .split("[[package]]")
         .find(|block| block.contains("name = \"stet\""))
         .expect("stet package stanza in Cargo.lock");
 
+    let http_client = concat!("ur", "eq");
+    let client_line = cargo_toml
+        .lines()
+        .find(|l| l.trim_start().starts_with(&format!("{http_client} = ")))
+        .unwrap_or_else(|| panic!("Cargo.toml must declare the one HTTP client ({http_client})"));
+    assert!(client_line.contains("optional = true"), "the client must be optional: {client_line}");
+    assert!(client_line.contains("default-features = false"), "the client must not bring default features: {client_line}");
+
     let forbidden_crates = [
         concat!("req", "west"),
-        concat!("ur", "eq"),
         concat!("hy", "per"),
         concat!("isah", "c"),
         concat!("atto", "httpc"),
@@ -436,6 +459,23 @@ fn l2_has_zero_network_or_llm_dependency_surface() {
         assert!(!cargo_toml.contains(c), "Cargo.toml must not depend on {c}");
         assert!(!stet_stanza.contains(c), "stet package in Cargo.lock must not depend on {c}");
     }
+    // The one client appears in the stanza only as the optional dependency declared above (its transitive
+    // entries live in their own stanzas, not `stet`'s).
+    assert_eq!(stet_stanza.matches(http_client).count(), 1, "{stet_stanza}");
+
+    let features = cargo_toml.split("[features]").nth(1).expect("[features] section in Cargo.toml");
+    let feature_line = |name: &str| {
+        features
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("{name} = ")))
+            .unwrap_or_else(|| panic!("feature {name} must exist in Cargo.toml"))
+    };
+    assert_eq!(feature_line("default").trim(), "default = []", "nothing is on by default");
+    assert!(feature_line("net").contains(&format!("\"dep:{http_client}\"")), "the net feature is the client");
+    assert!(feature_line("desktop").contains("\"net\""), "desktop pulls in net");
+    assert!(feature_line("keychain").contains("keyring") && !feature_line("keychain").contains("net"), "keychain alone brings no network");
+    let names_client: Vec<&str> = features.lines().filter(|l| l.contains(&format!("dep:{http_client}"))).collect();
+    assert_eq!(names_client, [feature_line("net")], "only the net feature may name the HTTP client");
 
     // `tokio` in Cargo.toml must remain `default-features = false` with `sync` only (no `net`, no `rt`, no `process`).
     let tokio_line = cargo_toml
@@ -494,5 +534,78 @@ fn l2_has_zero_network_or_llm_dependency_surface() {
     let hidden_clock = [concat!("System", "Time"), concat!("Instant::", "now")];
     for tok in hidden_clock {
         assert!(!burst_src.contains(tok), "core/burst.rs must be pure and clock-free (found {tok})");
+    }
+
+    // 3. The network surface is reachable from exactly one file, and Layer 2 cannot reach it even indirectly.
+    //    Mirrors the G2 scan in `keychain_tests.rs`:
+    //    - only `net/http.rs` may name the HTTP client, the standard library's socket module, or a TCP/UDP socket type;
+    //    - only `commands/` (the desktop runtime) and `net/` itself may name `crate::net`;
+    //    - `lib.rs` declares the module and nothing else in `src/` declares or re-exports it.
+    let mut all_files = Vec::new();
+    rs_files_under(&manifest_dir.join("src"), &mut all_files);
+    assert!(all_files.len() > 10, "scan found too few files: {all_files:?}");
+    let network_tokens = [
+        concat!("std::", "net"),
+        concat!("Tcp", "Stream"),
+        concat!("Udp", "Socket"),
+        http_client,
+        concat!("req", "west"),
+    ];
+    let mut saw_http_rs = false;
+    for f in &all_files {
+        let rel = f.strip_prefix(manifest_dir.join("src")).unwrap().to_string_lossy().replace('\\', "/");
+        let text = std::fs::read_to_string(f).unwrap();
+        let is_transport = rel == "net/http.rs";
+        saw_http_rs |= is_transport;
+        for tok in network_tokens {
+            if is_transport {
+                continue;
+            }
+            assert!(!text.contains(tok), "{rel}: network token {tok} outside net/http.rs");
+        }
+        let may_name_net = rel.starts_with("commands/") || rel.starts_with("net/");
+        if !may_name_net {
+            // Doc comments may *mention* `net::complete`; code may not reach it. Only code lines are checked.
+            // Needles are assembled with `concat!` so this scanner does not trip over its own source.
+            let code = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+            let needles = [
+                concat!("crate::", "net"),
+                concat!("net::", "complete"),
+                concat!("net::", "catalog"),
+                concat!("net::", "test_connection"),
+            ];
+            for needle in needles {
+                assert!(!code.contains(needle), "{rel}: reaches the network module ({needle}); only commands/ may");
+            }
+            // Including through a grouped import (`use crate::{core, net};`).
+            for line in code.lines().filter(|l| l.trim_start().starts_with("use crate")) {
+                let segments: Vec<&str> = line.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|s| !s.is_empty()).collect();
+                assert!(!segments.contains(&"net"), "{rel}: {line}");
+            }
+        }
+        if rel != "lib.rs" {
+            assert!(!text.contains(concat!("mod ", "net;")), "{rel}: only lib.rs declares the net module");
+        }
+    }
+    assert!(saw_http_rs, "net/http.rs must exist");
+    // And the Layer 2 files specifically name neither the module nor its types (belt and braces over step 2).
+    for (label, path) in &l2_files {
+        let src = std::fs::read_to_string(path).unwrap();
+        let needles = [concat!("crate::", "net"), "Transport", "HttpRequest", "HttpResponse"];
+        for needle in needles {
+            assert!(!src.contains(needle), "{label}: names {needle}");
+        }
+    }
+}
+
+/// Every `.rs` file under `dir`, recursively.
+fn rs_files_under(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_dir() {
+            rs_files_under(&p, out);
+        } else if p.extension().is_some_and(|e| e == "rs") {
+            out.push(p);
+        }
     }
 }

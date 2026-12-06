@@ -5,6 +5,7 @@ pub mod bursts;
 pub mod changes;
 pub mod events;
 pub mod migrate;
+pub mod model_configs;
 pub mod open;
 pub mod queue;
 pub mod vault;

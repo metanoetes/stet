@@ -81,7 +81,12 @@ export function deriveEvents(c: LocalChange, deps: Pick<PersistDeps, "actorPubke
 
 const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 type ErrorCode = Extract<StorageEvent, { type: "error" }>["code"];
-const codeOf = (e: unknown): ErrorCode => (e instanceof StorageError ? e.code : "invalid");
+const codeOf = (e: unknown): ErrorCode => {
+  if (!(e instanceof StorageError)) return "invalid";
+  // `model` is a Settings-only failure code (Phase 3) and cannot arise on the write path. If it ever did, the
+  // contract is broken, and "invalid" is the badge's word for that (it quarantines, never "Saved").
+  return e.code === "model" ? "invalid" : e.code;
+};
 
 function watch(p: Promise<WriteAck>, deps: PersistDeps): void {
   void p.then(

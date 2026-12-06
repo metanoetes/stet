@@ -20,6 +20,12 @@ chacha20poly1305 = { version = "=0.11.0", features = ["zeroize"] }
 # Optional (feature `keychain`, pulled in by `desktop`): the default build that `cargo test` uses does not
 # contain the crate at all, so no test binary can link a live keychain call (guardrail G2).
 keyring = { version = "=4.2.0", optional = true }
+# The only HTTP client (Phase 3). Referenced solely from `net/http.rs`. Optional (feature `net`, pulled in by
+# `desktop`): the default build that `cargo test` uses does not contain the crate at all, so no test binary can
+# open a socket through it. Minimal features: rustls with its default provider, and nothing else (no gzip, no
+# cookies, no proxy). Chosen over the larger async clients because it is synchronous (no async runtime on this
+# crate's worker threads) and far smaller.
+ureq = { version = "=3.6.0", optional = true, default-features = false, features = ["rustls"] }
 # SQLCipher with a vendored OpenSSL: no system libcrypto, so `cargo test` is self-contained.
 rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher-vendored-openssl"] }
 rusqlite_migration = "2.9.0"
@@ -46,4 +52,6 @@ required-features = ["desktop"]
 [features]
 default = []
 keychain = ["dep:keyring"]
-desktop = ["dep:tauri", "dep:tauri-build", "keychain"]
+# The provider transport (`net/http.rs`). Off in `cargo test`, on in `desktop`.
+net = ["dep:ureq"]
+desktop = ["dep:tauri", "dep:tauri-build", "keychain", "net"]

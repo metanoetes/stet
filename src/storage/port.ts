@@ -21,7 +21,74 @@ export interface MemoryAck {
 export type WriteAck = DurableAck | MemoryAck;
 
 /** The codes the Rust boundary answers with (`store::wire::ApiError`). `code` is the only thing the UI branches on. */
-export type ApiErrorCode = "undecryptable" | "quarantined" | "write_failed" | "invalid";
+export type ApiErrorCode = "undecryptable" | "quarantined" | "write_failed" | "invalid" | "model";
+
+/**
+ * The codes a vault *open* can fail with. `model` (a Settings/model-access failure) is excluded by type: it can
+ * never be an open failure, so it can never reach the badge through `openFailure()`.
+ */
+export type OpenFailureCode = Exclude<ApiErrorCode, "model">;
+
+/**
+ * Why a privileged Settings action cannot run. Honest by construction: the browser dev build has no keychain and no
+ * store (`desktop_only`); a desktop vault that failed to open has no keychain handle either (`vault_unavailable`).
+ * Settings shows the reason next to every disabled control instead of hiding the controls.
+ */
+export type SettingsUnavailableReason = "desktop_only" | "vault_unavailable";
+
+/** `model_configs.kind` (`0003_model_configs.sql`; Rust `ProviderKind`). */
+export type ProviderKind = "ollama" | "openai-compatible" | "anthropic" | "gemini";
+
+/** The two slots. Different jobs; they never share a default. */
+export type ModelConfigId = "background" | "agent";
+
+/** One slot's settings as the UI edits them. Nothing secret is representable here. */
+export interface ModelConfig {
+  configId: ModelConfigId;
+  kind: ProviderKind;
+  /** `null` = the provider's documented default endpoint. */
+  baseUrl: string | null;
+  /** Never invented: picked from the Ollama catalog or typed by the author. Empty only while disabled. */
+  modelId: string;
+  /** Off until the author turns it on. */
+  enabled: boolean;
+}
+
+/** What `model_configs` returns (Rust `ModelConfigDto`): the row plus `keyPresent`, asked of the keychain. */
+export interface ModelConfigDto extends ModelConfig {
+  updatedMs: number;
+  keyPresent: boolean;
+}
+
+/** `model_set_config`'s argument (Rust `ModelConfigIn`): snake_case like the row, strict. No key field, ever. */
+export interface ModelConfigIn {
+  config_id: ModelConfigId;
+  kind: ProviderKind;
+  base_url: string | null;
+  model_id: string;
+  enabled: boolean;
+  updated_ms: number;
+}
+
+/** `model_key_status`'s answer (Rust `KeyStatusOut`). A bool; there is no other field it could carry. */
+export interface KeyStatus {
+  present: boolean;
+}
+
+/** One installed Ollama model from `model_catalog` (Rust `CatalogEntry`). */
+export interface CatalogEntry {
+  name: string;
+  sizeBytes: number | null;
+  family: string | null;
+  parameterSize: string | null;
+}
+
+/** `model_test_connection`'s answer (Rust `TestConnectionOut`). `message` never carries a key. */
+export interface TestConnectionResult {
+  ok: boolean;
+  message: string;
+  replyPreview: string | null;
+}
 
 /** A failed storage call. Never thrown by the memory adapter. */
 export class StorageError extends Error {
@@ -100,8 +167,34 @@ export interface Storage {
    * false when the vault could not be opened (see `openFailure`). The browser adapter is always "ready", in memory.
    */
   ready(): Promise<boolean>;
-  /** Why `ready()` resolved false, or null. */
-  openFailure(): ApiErrorCode | null;
+  /** Why `ready()` resolved false, or null. Never `model`: that code cannot be an open failure. */
+  openFailure(): OpenFailureCode | null;
   /** The vault's identity (desktop) or null (browser: no keys exist here, by design; the doc stays author-less). */
   identity(): Promise<Identity | null>;
+
+  // ---- Settings (Phase 3) ------------------------------------------------------------------------------------------
+  // Privileged actions: they need the OS keychain, the store, or the network, none of which exist in the browser.
+  // Every adapter answers `settingsUnavailableReason()` honestly; the panel disables each control and shows the
+  // reason. Nothing here ever returns a key: `keyPresent` is a bool, `setModelKey` is write-only, and the only
+  // secret that ever crosses back is the recovery phrase from `exportRecoveryPhrase` (guardrail G1: Settings-only,
+  // behind a confirm, dropped the moment the reveal is dismissed).
+
+  /** `null` when privileged Settings actions can run; otherwise why not. */
+  settingsUnavailableReason(): Promise<SettingsUnavailableReason | null>;
+  /** Both slots, `background` then `agent`. Browser: `[]` (the panel still shows the two slots, disabled). */
+  modelConfigs(): Promise<ModelConfigDto[]>;
+  /** Validate and durably save one slot. Browser: rejects. */
+  setModelConfig(cfg: ModelConfigIn): Promise<WriteAck>;
+  /** Write an API key to the OS keychain. Write-only: resolves with nothing. Browser: rejects. */
+  setModelKey(configId: ModelConfigId, key: string): Promise<void>;
+  /** Whether a key exists for the slot. A bool. */
+  modelKeyStatus(configId: ModelConfigId): Promise<KeyStatus>;
+  /** Remove the slot's key from the keychain. */
+  clearModelKey(configId: ModelConfigId): Promise<void>;
+  /** Ollama's installed models (`GET {base}/api/tags`), so the author picks one instead of typing an id. */
+  modelCatalog(baseUrl: string | null): Promise<CatalogEntry[]>;
+  /** One real round trip with the configured endpoint; `ok: false` carries the redacted reason. */
+  testModelConnection(configId: ModelConfigId): Promise<TestConnectionResult>;
+  /** The BIP-39 recovery phrase. The ONLY secret that crosses back; the caller drops it on dismiss. */
+  exportRecoveryPhrase(): Promise<string>;
 }

@@ -1,6 +1,6 @@
 {
   "identifier": "default",
-  "description": "Main window: vault, identity, and Layer 2 burst read commands. No sql:* permissions, no recovery-phrase export (G1).",
+  "description": "Main window: vault, identity, Layer 2 burst reads, and the Settings surface (model access + recovery-phrase export, Phase 3). Recovery export is reachable only from Settings behind a confirm (G1). No sql:* permissions.",
   "windows": ["main"],
   "permissions": [
     "core:default",
@@ -8,6 +8,14 @@
     "allow-append-events",
     "allow-load-doc",
     "allow-identity-status",
-    "allow-l2-bursts"
+    "allow-l2-bursts",
+    "allow-model-configs",
+    "allow-model-set-config",
+    "allow-model-set-key",
+    "allow-model-key-status",
+    "allow-model-clear-key",
+    "allow-model-catalog",
+    "allow-model-test-connection",
+    "allow-export-recovery-phrase"
   ]
 }

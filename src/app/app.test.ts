@@ -29,3 +29,45 @@ it("renders the editor in its container and keeps the status badge at 'In memory
   expect(host.querySelector("[data-testid=status-badge]")!.textContent).toBe("In memory");
   await act(async () => root.unmount());
 });
+
+it("keeps Settings closed on mount (first launch stays silent, G1) and opens it from the gear without touching the badge", async () => {
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  await act(async () => {
+    root.render(createElement(App));
+  });
+  // Not a first-launch modal: no panel, no confirm, nothing asks for attention.
+  expect(host.querySelector("[data-testid=settings-panel]")).toBeNull();
+  expect(host.querySelector("[data-testid=recovery-export]")).toBeNull();
+  const gear = host.querySelector<HTMLButtonElement>("[data-testid=open-settings]");
+  expect(gear).not.toBeNull();
+  expect(gear!.getAttribute("aria-pressed")).toBe("false");
+
+  await act(async () => {
+    gear!.click();
+  });
+  expect(gear!.getAttribute("aria-pressed")).toBe("true");
+  const panel = host.querySelector<HTMLElement>("[data-testid=settings-panel]");
+  expect(panel).not.toBeNull();
+  // In the browser the panel is honest: it renders, with every privileged action disabled and the reason named
+  // (the reason arrives after the port answers, so give it a moment).
+  await act(async () => {
+    for (let i = 0; i < 20 && !host.querySelector("[data-testid=settings-unavailable-reason]"); i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  });
+  const reason = host.querySelector<HTMLElement>("[data-testid=settings-unavailable-reason]");
+  expect(reason!.dataset.reason).toBe("desktop_only");
+  expect(host.querySelector<HTMLFieldSetElement>("[data-testid=model-slot-background]")!.matches(":disabled")).toBe(true);
+  expect(host.querySelector("[data-testid=settings-model-access]")!.textContent).toContain("Off by default");
+  // The editor is still there, and the badge has not moved: Settings adds no "saved" vocabulary of its own.
+  expect(host.querySelector("[data-testid=status-badge]")!.textContent).toBe("In memory");
+
+  await act(async () => {
+    host.querySelector<HTMLButtonElement>("[data-testid=settings-close]")!.click();
+  });
+  expect(host.querySelector("[data-testid=settings-panel]")).toBeNull();
+  expect(gear!.getAttribute("aria-pressed")).toBe("false");
+  await act(async () => root.unmount());
+});

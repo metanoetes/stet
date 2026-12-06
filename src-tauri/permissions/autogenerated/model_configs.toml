@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-model-configs"
+description = "Enables the model_configs command without any pre-configured scope."
+commands.allow = ["model_configs"]
+
+[[permission]]
+identifier = "deny-model-configs"
+description = "Denies the model_configs command without any pre-configured scope."
+commands.deny = ["model_configs"]

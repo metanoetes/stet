@@ -1,0 +1,14 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "parts": [ { "text": "Refinement: the explicit emotion was cut in favour of a sharper verb." } ],
+        "role": "model"
+      },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "usageMetadata": { "promptTokenCount": 48, "candidatesTokenCount": 14, "totalTokenCount": 62 },
+  "modelVersion": "gemini-2.0-flash"
+}

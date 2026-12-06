@@ -2,8 +2,9 @@
 import { describe, expect, it } from "vitest";
 import { INITIAL_STORAGE_STATE, reduceStorage, statusLabel } from "../app/status";
 import { DOC_ID, HUMAN_A } from "../automerge/testkit";
-import { createMemoryStorage } from "./memory";
+import { createMemoryStorage, DESKTOP_ONLY } from "./memory";
 import type { ChangeMeta, DurableAck, EventsBatch } from "./port";
+import { StorageError } from "./port";
 
 const SAMPLE_META: ChangeMeta = {
   doc_id: DOC_ID,
@@ -56,5 +57,28 @@ describe("DurableAck type barrier & memory adapter", () => {
     state = reduceStorage(state, { type: "ack", ack: ack2 });
     expect(state).toEqual({ kind: "memory" });
     expect(statusLabel(state)).toBe("In memory");
+  });
+
+  it("refuses every privileged Settings action with the honest desktop-only reason and never resolves a key or a phrase", async () => {
+    const mem = createMemoryStorage();
+    expect(await mem.settingsUnavailableReason()).toBe("desktop_only");
+    expect(await mem.modelConfigs()).toEqual([]);
+    const KEY = "sk-tes...-FAKE-0123456789";
+    await expect(mem.setModelConfig({ config_id: "agent", kind: "anthropic", base_url: null, model_id: "m", enabled: true, updated_ms: 1 })).rejects.toBe(DESKTOP_ONLY);
+    await expect(mem.setModelKey("agent", KEY)).rejects.toBe(DESKTOP_ONLY);
+    await expect(mem.modelKeyStatus("agent")).rejects.toBe(DESKTOP_ONLY);
+    await expect(mem.clearModelKey("agent")).rejects.toBe(DESKTOP_ONLY);
+    await expect(mem.modelCatalog(null)).rejects.toBe(DESKTOP_ONLY);
+    await expect(mem.testModelConnection("agent")).rejects.toBe(DESKTOP_ONLY);
+    await expect(mem.exportRecoveryPhrase()).rejects.toBe(DESKTOP_ONLY);
+    expect(DESKTOP_ONLY).toBeInstanceOf(StorageError);
+    expect(DESKTOP_ONLY.code).toBe("invalid");
+    expect(DESKTOP_ONLY.message).toMatch(/desktop only/);
+    expect(DESKTOP_ONLY.message).not.toContain(KEY);
+    // Nothing was written, and the badge vocabulary is untouched.
+    expect(mem.writes).toBe(0);
+    expect(statusLabel(INITIAL_STORAGE_STATE)).toBe("In memory");
+    // The memory adapter never keeps anything a Settings call could have returned: there was nothing to return.
+    expect(Object.keys(mem).filter((k) => /key|phrase|catalog/i.test(k))).toEqual([]);
   });
 });

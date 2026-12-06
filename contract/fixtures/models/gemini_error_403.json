@@ -1,0 +1,14 @@
+{
+  "error": {
+    "code": 403,
+    "message": "API key not valid. Please pass a valid API key.",
+    "status": "PERMISSION_DENIED",
+    "details": [
+      {
+        "reason": "API_KEY_INVALID",
+        "domain": "googleapis.com",
+        "metadata": { "service": "generativelanguage.googleapis.com" }
+      }
+    ]
+  }
+}

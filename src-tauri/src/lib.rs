@@ -1,5 +1,6 @@
 pub mod core;
 pub mod keychain;
+pub mod net;
 pub mod store;
 pub mod workers;
 

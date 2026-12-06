@@ -34,6 +34,10 @@ impl KeyStore for MemoryKeyStore {
         self.0.lock().unwrap().insert(reference.to_string(), kek.to_vec());
         Ok(())
     }
+
+    fn delete_kek(&self, reference: &str) -> Result<bool, KeychainError> {
+        Ok(self.0.lock().unwrap().remove(reference).is_some())
+    }
 }
 
 #[test]
