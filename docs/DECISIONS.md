@@ -20,6 +20,15 @@ Authoritative. Any coding agent working in this repo reads this before `SPEC.md`
 | 11 | Accept the in-process "last cut" register; cross-app pastes mint new nodes. |
 | 12 | Vite 8 adopted. **TypeScript 7 is not adopted blind** — pin the newest TS that passes the spike. |
 
+**Closed fork (2026-12-06): stay on `bip32`'s `secp256k1-ffi` backend; do not switch to `k256`.** The
+argument for `k256` was wipe-on-drop of the intermediate `m/44'/1237'/…` scalars, which `secp256k1-ffi`
+leaves in freed memory. On inspection it buys nothing at this threat model: the 32-byte seed and the
+account secret are live in the same process for the whole derivation, so anyone who can read a freed
+heap can read the live secret too. Zeroizing the intermediates would be hygiene theatre, paid for with
+churn in the one module where a mistake is expensive. The final secret is already `Zeroizing`, the
+`Account` `Debug` is redacted, and `Account::secret` is the only exit. If signing ever moves to a
+long-lived process or a memory-hardening story appears (mlock, separate key daemon), revisit then.
+
 ## Guardrails (binding, from the author)
 
 **G1 — #4:** Recovery-phrase export lives **only** behind a Settings/Export action. First launch stays silent:
