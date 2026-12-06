@@ -24,7 +24,7 @@ pub struct DurableAck {
 }
 
 impl DurableAck {
-    /// 1-based, strictly increasing in commit order.
+    /// 1-based, strictly increasing in commit order, and persisted: it keeps counting across relaunches.
     pub fn commit_seq(&self) -> u64 {
         self.commit_seq
     }
@@ -85,22 +85,23 @@ impl Drop for WriteQueue {
 }
 
 fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<(WriteJob, AckTx)>) -> Connection {
-    let mut commit_seq: u64 = 0;
     // Ends when every Sender is dropped; queued jobs are drained first.
     while let Ok((job, ack)) = rx.recv() {
-        let outcome = run_one(&mut conn, job).map(|()| {
-            commit_seq += 1;
-            DurableAck { commit_seq }
-        });
+        let outcome = run_one(&mut conn, job).map(|commit_seq| DurableAck { commit_seq });
         // The receiver may have been dropped; the write is durable regardless.
         let _ = ack.send(outcome);
     }
     conn
 }
 
-fn run_one(conn: &mut Connection, job: WriteJob) -> Result<()> {
+/// Run one job in one transaction and return its commit sequence number.
+///
+/// The counter lives in `store_meta` and is bumped in the SAME transaction as the job (migration 0002), so it
+/// survives relaunch and a rollback un-bumps it. The value is only handed out after `COMMIT` returned.
+fn run_one(conn: &mut Connection, job: WriteJob) -> Result<u64> {
     let tx = conn.transaction()?;
     job(&tx)?;
+    let seq: i64 = tx.query_row("UPDATE store_meta SET v = v + 1 WHERE k = 'commit_seq' RETURNING v", [], |r| r.get(0))?;
     tx.commit()?; // fsync under synchronous=FULL happens before this returns
-    Ok(())
+    Ok(seq as u64)
 }

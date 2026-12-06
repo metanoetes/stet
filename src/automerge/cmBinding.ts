@@ -39,6 +39,12 @@ export interface SyncOptions {
    * Throwing aborts the change, leaving CM ahead of Automerge: treat it as fatal and resync.
    */
   onChange?: (d: StetDoc, patches: A.Patch[], tr: Transaction) => void;
+  /**
+   * S5: runs AFTER the change landed (`ref.doc` replaced, `synced` advanced), still inside the same `onTransaction`
+   * call, with no await or timer in between. `before` is the doc the change was made on; `patches` are the same
+   * body patches `onChange` saw. This is where persistence observes a local change; the editor never waits on it.
+   */
+  onLocalChange?: (before: A.Doc<StetDoc>, tr: Transaction, patches: A.Patch[]) => void;
 }
 
 /** Marks a CM transaction that came FROM Automerge, so it is not written back. */
@@ -105,8 +111,9 @@ export class Sync {
     if (!this.active || !tr.docChanged || tr.annotation(fromAutomerge)) return;
     assertPairSafe(tr);
 
+    const before = this.ref.doc;
+    const patches: A.Patch[] = [];
     const edit = (d: StetDoc) => {
-      const patches: A.Patch[] = [];
       // Changes arrive in ascending order; applying them sequentially, each at its post-edit index fromB, is exact.
       tr.changes.iterChanges((fromA, toA, fromB, _toB, inserted) => {
         const del = toA - fromA;
@@ -118,16 +125,17 @@ export class Sync {
       this.opts.onChange?.(d, patches, tr);
     };
 
-    const doc = this.ref.doc;
-    if (sameHeads(A.getHeads(doc), this.synced)) {
-      this.ref.doc = A.change(doc, edit);
+    if (sameHeads(A.getHeads(before), this.synced)) {
+      this.ref.doc = A.change(before, edit);
       this.synced = A.getHeads(this.ref.doc);
     } else {
       // Remote changes are merged but not yet pulled: the CM positions refer to `synced`, not to the heads.
-      const r = A.changeAt(doc, this.synced, edit);
+      const r = A.changeAt(before, this.synced, edit);
       this.ref.doc = r.newDoc;
       if (r.newHeads) this.synced = r.newHeads;
     }
+    // Last, and only after the change is in `ref.doc`: the persistence hook reads the settled document.
+    this.opts.onLocalChange?.(before, tr, patches);
   }
 
   /**

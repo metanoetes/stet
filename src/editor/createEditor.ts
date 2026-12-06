@@ -10,7 +10,7 @@ import { nodeGutter } from "./gutter";
 import { paraExtensions } from "./paraField";
 import type { ParaConfig } from "./paraField";
 import { createSession } from "./session";
-import type { Session } from "./session";
+import type { LocalChange, Session } from "./session";
 import { prose } from "./theme";
 
 export interface EditorOptions {
@@ -21,6 +21,8 @@ export interface EditorOptions {
   binding?: typeof attach;
   /** Id minting and the clock. Defaults: CSPRNG ids, Date.now. Tests inject seeded ones. */
   config?: Partial<ParaConfig>;
+  /** S5: observes every local change (edits and reconcile changes) in the turn it was made. */
+  onLocalChange?: (c: LocalChange) => void;
 }
 
 export interface EditorHandle {
@@ -29,7 +31,7 @@ export interface EditorHandle {
   dispose(): void;
 }
 
-export function createEditor({ parent, doc, binding = attach, config }: EditorOptions): EditorHandle {
+export function createEditor({ parent, doc, binding = attach, config, onLocalChange }: EditorOptions): EditorHandle {
   const state = EditorState.create({
     doc: "",
     extensions: [
@@ -47,7 +49,7 @@ export function createEditor({ parent, doc, binding = attach, config }: EditorOp
   });
   const view = new EditorView({ state, parent });
   const port: CmPort = { get state() { return view.state; }, dispatch: (spec) => view.dispatch(spec) };
-  const session = createSession({ ref: doc, port, bind: (opts) => binding(doc, view, opts) });
+  const session = createSession({ ref: doc, port, bind: (opts) => binding(doc, view, opts), ...(onLocalChange ? { onLocalChange } : {}) });
 
   return {
     view,

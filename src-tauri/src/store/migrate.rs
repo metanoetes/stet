@@ -6,7 +6,10 @@ use rusqlite_migration::{Migrations, M};
 use super::Result;
 
 /// Append-only list; index + 1 is the `user_version` after that migration applies.
-const SCRIPTS: &[&str] = &[include_str!("../../migrations/0001_init.sql")];
+const SCRIPTS: &[&str] = &[
+    include_str!("../../migrations/0001_init.sql"),
+    include_str!("../../migrations/0002_commit_seq.sql"),
+];
 
 static MIGRATIONS: LazyLock<Migrations<'static>> =
     LazyLock::new(|| Migrations::new(SCRIPTS.iter().map(|s| M::up(s)).collect()));

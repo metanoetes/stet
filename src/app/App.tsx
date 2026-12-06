@@ -1,9 +1,16 @@
+import { useCallback, useState } from "react";
 import { EditorPane } from "./EditorPane";
-import { statusLabel, type StorageState } from "./status";
+import { INITIAL_STORAGE_STATE, reduceStorage, statusLabel } from "./status";
+import type { StorageEvent, StorageState } from "./status";
 
-const storage: StorageState = { kind: "memory" };
-
+/**
+ * The shell. It owns exactly one piece of state: the storage badge, and the only thing that changes it is a
+ * `StorageEvent` (an ack or a failure from a write) run through `reduceStorage`. The editor never sets it.
+ */
 export function App() {
+  const [storage, setStorage] = useState<StorageState>(INITIAL_STORAGE_STATE);
+  const onStorageEvent = useCallback((e: StorageEvent) => setStorage((s) => reduceStorage(s, e)), []);
+
   return (
     <main>
       <header>
@@ -12,7 +19,7 @@ export function App() {
           {statusLabel(storage)}
         </span>
       </header>
-      <EditorPane />
+      <EditorPane onStorageEvent={onStorageEvent} />
     </main>
   );
 }

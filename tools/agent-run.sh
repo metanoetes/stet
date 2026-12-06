@@ -97,7 +97,7 @@ if [ "$FROM" -le 2 ]; then
       --output-format json > "$out" 2>"$LOG.carbon.err"
   rc=$?
   status=$(python3 -c 'import json,sys
-try: d=json.load(open(sys.argv[1])); print(d.get("status") or "")
+try: d=json.load(open(sys.argv[1])); print((d.get("status") or "").lower())
 except Exception: print("")' "$out" 2>/dev/null)
   say "-- carbon rc=$rc status=${status:-none}"
   if [ "$rc" -eq 0 ] && [ "$status" = "success" ] && verify; then

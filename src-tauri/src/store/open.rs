@@ -58,7 +58,19 @@ pub fn open_memory(key: &Key) -> Result<Connection> {
     init(Connection::open_in_memory()?, key, false)
 }
 
-fn init(mut conn: Connection, key: &Key, file_backed: bool) -> Result<Connection> {
+/// A second connection for reads (`load_doc`), keyed like the writer's. It never migrates, never changes the
+/// journal mode, and `query_only` makes any write attempt an error, so the writer thread stays the only writer.
+/// WAL readers see exactly the committed rows (`queue_acks_after_commit` demonstrates it).
+pub fn open_reader(path: &Path, key: &Key) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    unlock(&conn, key)?;
+    conn.pragma_update(None, "query_only", true)?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(conn)
+}
+
+/// `PRAGMA key`, the fail-closed SQLCipher check, and the first real read (a wrong key surfaces here).
+fn unlock(conn: &Connection, key: &Key) -> Result<()> {
     // SQLCipher needs the key before the first statement that touches the file.
     let pragma = Zeroizing::new(format!("PRAGMA key = \"{}\";", key.pragma_value().as_str()));
     conn.execute_batch(pragma.as_str())?;
@@ -79,6 +91,11 @@ fn init(mut conn: Connection, key: &Key, file_backed: bool) -> Result<Connection
             Some(ErrorCode::NotADatabase) => StoreError::BadKey,
             _ => StoreError::Sqlite(e),
         })?;
+    Ok(())
+}
+
+fn init(mut conn: Connection, key: &Key, file_backed: bool) -> Result<Connection> {
+    unlock(&conn, key)?;
 
     if file_backed {
         let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;

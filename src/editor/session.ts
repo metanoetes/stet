@@ -21,11 +21,26 @@ export interface Bound {
   detach(): void;
 }
 
+/**
+ * One local Automerge change, as the persistence layer needs it (S5). Produced in the same turn as the change,
+ * after it is in `ref.doc`: `before` is the doc it was made on, `after` the settled document, `patches` the body
+ * edits in post-edit coordinates (empty for an anchor-only change), `tr` the CodeMirror transaction when an edit
+ * caused it and null when `reconcile()` did.
+ */
+export interface LocalChange {
+  before: A.Doc<StetDoc>;
+  after: A.Doc<StetDoc>;
+  patches: readonly A.Patch[];
+  tr: Transaction | null;
+}
+
 export interface SessionDeps {
   ref: DocRef;
   port: CmPort;
   /** `attach(ref, view, opts)` for a real view; `new Sync(ref, port, opts)` heads-off. */
   bind: (opts: SyncOptions) => Bound;
+  /** S5: observes every local change (edits AND reconcile changes). Called synchronously; must not throw into the editor. */
+  onLocalChange?: (c: LocalChange) => void;
 }
 
 export interface Session {
@@ -55,7 +70,10 @@ export function createSession(deps: SessionDeps): Session {
     if (plan.ops.some((o) => o.op === "born" && o.born === "move")) cfg.register.clear();
   };
 
-  const bound = deps.bind({ onChange });
+  const bound = deps.bind({
+    onChange,
+    onLocalChange: (before, tr, patches) => deps.onLocalChange?.({ before, after: ref.doc, patches, tr }),
+  });
 
   const reconcile = () => {
     bound.pull(); // CM text == body from here on
@@ -78,7 +96,11 @@ export function createSession(deps: SessionDeps): Session {
       ...res.refresh.map((id): AnchorOp => ({ op: "witness", id, at: res.blocks[ids.indexOf(id)]!.witness })),
     ];
     if (ops.length > 0) {
-      ref.doc = A.change(ref.doc, (d) => void anomalies.push(...writeOps(d, ops)));
+      // An anchor-only local change. It is persisted like any other (S4 note: a document that predates anchors
+      // hits this exactly once, on load), so the hook sees it with no CodeMirror transaction and no body patches.
+      const before = ref.doc;
+      ref.doc = A.change(before, (d) => void anomalies.push(...writeOps(d, ops)));
+      deps.onLocalChange?.({ before, after: ref.doc, patches: [], tr: null });
       bound.pull(); // moves `synced` past our own anchor-only change; no text to apply
     }
 

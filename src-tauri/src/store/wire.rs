@@ -1,0 +1,318 @@
+//! The IPC contract between the webview and the store, with no Tauri in it.
+//!
+//! Everything the four commands accept or return is defined and validated HERE, so `cargo test` (no webview)
+//! covers the contract; `commands/` only moves bytes between the IPC layer and these types.
+//!
+//! - Request DTOs are snake_case (they mirror the SQL columns); responses are camelCase (`{ commitSeq }`).
+//! - Every request DTO is `deny_unknown_fields`: a drifting TypeScript type fails loudly instead of being ignored.
+//! - Hex is lowercase only. Automerge normalises authors to lowercase (S3), so an upper-case value here is a bug
+//!   upstream and is rejected rather than silently folded.
+//! - Binary payloads never go through JSON: change bytes arrive as a raw IPC body, and `load_doc` answers with the
+//!   length-prefixed frame below (`contract/fixtures/doc_frame_v1.hex` is the golden vector for both languages).
+
+use serde::{Deserialize, Serialize};
+
+use super::changes::NewChange;
+use super::StoreError;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid {field}: {why}")]
+pub struct WireError {
+    pub field: &'static str,
+    pub why: String,
+}
+
+fn bad(field: &'static str, why: impl Into<String>) -> WireError {
+    WireError { field, why: why.into() }
+}
+
+type Res<T> = std::result::Result<T, WireError>;
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0xf) as usize] as char);
+    }
+    s
+}
+
+/// Lowercase hex only; even length; non-empty.
+pub fn hex_decode(field: &'static str, s: &str) -> Res<Vec<u8>> {
+    if s.is_empty() || s.len() % 2 != 0 {
+        return Err(bad(field, "expected non-empty, even-length lowercase hex"));
+    }
+    let nib = |c: u8| match c {
+        b'0'..=b'9' => Ok(c - b'0'),
+        b'a'..=b'f' => Ok(c - b'a' + 10),
+        _ => Err(bad(field, "expected lowercase hex")),
+    };
+    s.as_bytes().chunks(2).map(|p| Ok(nib(p[0])? << 4 | nib(p[1])?)).collect()
+}
+
+fn hex32(field: &'static str, s: &str) -> Res<[u8; 32]> {
+    hex_decode(field, s)?.try_into().map_err(|_| bad(field, "expected 32 bytes (64 hex characters)"))
+}
+
+fn doc_id(s: &str) -> Res<()> {
+    if s.len() == 32 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(())
+    } else {
+        Err(bad("doc_id", "expected 32 lowercase hex characters"))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// append_change
+
+/// The `x-stet-meta` header of `append_change`; the change bytes are the raw body.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeMetaIn {
+    pub doc_id: String,
+    /// Automerge change hash, 64 lowercase hex. Rust never parses the CRDT, so it cannot recompute this.
+    pub hash: String,
+    /// Automerge actor id, lowercase hex (random per session).
+    pub actor: String,
+    pub seq: i64,
+    /// x-only pubkey, 64 lowercase hex, or null for a change nobody signed (never the case for a Phase 1 human edit).
+    pub author: Option<String>,
+    pub am_time_s: i64,
+    pub deps: Vec<String>,
+    pub ingested_ms: i64,
+}
+
+impl ChangeMetaIn {
+    pub fn into_new_change(self, bytes: Vec<u8>) -> Res<NewChange> {
+        doc_id(&self.doc_id)?;
+        if bytes.is_empty() {
+            return Err(bad("body", "an empty change"));
+        }
+        if self.seq < 1 {
+            return Err(bad("seq", "must be >= 1"));
+        }
+        Ok(NewChange {
+            hash: hex32("hash", &self.hash)?,
+            actor: hex_decode("actor", &self.actor)?,
+            author: self.author.as_deref().map(|a| hex32("author", a)).transpose()?,
+            deps: self.deps.iter().map(|d| hex32("deps", d)).collect::<Res<_>>()?,
+            doc_id: self.doc_id,
+            seq: self.seq,
+            am_time_s: self.am_time_s,
+            bytes,
+            ingested_ms: self.ingested_ms,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// append_events
+
+/// op_types the Phase 1 deriver may produce. `focus` is a non-change kind and `accept`/`modify`/`dismiss` belong to
+/// Phase 4: the schema allows them, this boundary does not (yet).
+pub const PHASE1_OP_TYPES: [&str; 7] = ["insert", "delete", "replace", "paste", "cut", "split", "merge"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct L1RowIn {
+    pub kind: String,
+    pub change_hash: String,
+    pub ord: i64,
+    pub t_ms: i64,
+    pub actor_pubkey: String,
+    pub node_id: String,
+    pub op_type: String,
+    pub chars_ins: i64,
+    pub chars_del: i64,
+    pub inserted: String,
+    pub deleted: String,
+}
+
+/// A node first seen in this change. `born_row` indexes `rows`; null means the change had no text edit (a
+/// reconcile/repair change), and the node is stamped with the latest tx_id instead.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeBirthIn {
+    pub node_id: String,
+    pub born_kind: String,
+    pub parent_id: Option<String>,
+    pub born_row: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeEndIn {
+    pub node_id: String,
+    pub end_kind: String,
+    pub merged_into: Option<String>,
+    pub end_row: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventsBatchIn {
+    pub doc_id: String,
+    pub rows: Vec<L1RowIn>,
+    pub births: Vec<NodeBirthIn>,
+    pub ends: Vec<NodeEndIn>,
+}
+
+pub struct ValidRow {
+    pub change_hash: [u8; 32],
+    pub ord: i64,
+    pub t_ms: i64,
+    pub actor_pubkey: [u8; 32],
+    pub node_id: String,
+    pub op_type: String,
+    pub chars_ins: i64,
+    pub chars_del: i64,
+    pub inserted: String,
+    pub deleted: String,
+}
+
+pub struct ValidBatch {
+    pub doc_id: String,
+    pub rows: Vec<ValidRow>,
+    pub births: Vec<NodeBirthIn>,
+    pub ends: Vec<NodeEndIn>,
+}
+
+impl EventsBatchIn {
+    pub fn validate(self) -> Res<ValidBatch> {
+        doc_id(&self.doc_id)?;
+        let mut rows = Vec::with_capacity(self.rows.len());
+        for r in self.rows {
+            if r.kind != "change" {
+                return Err(bad("kind", format!("{:?}: only 'change' rows are accepted in Phase 1", r.kind)));
+            }
+            if !PHASE1_OP_TYPES.contains(&r.op_type.as_str()) {
+                return Err(bad("op_type", format!("{:?} is not producible in Phase 1", r.op_type)));
+            }
+            if r.ord < 0 || r.chars_ins < 0 || r.chars_del < 0 {
+                return Err(bad("row", "ord, chars_ins and chars_del must be >= 0"));
+            }
+            rows.push(ValidRow {
+                change_hash: hex32("change_hash", &r.change_hash)?,
+                actor_pubkey: hex32("actor_pubkey", &r.actor_pubkey)?,
+                ord: r.ord,
+                t_ms: r.t_ms,
+                node_id: r.node_id,
+                op_type: r.op_type,
+                chars_ins: r.chars_ins,
+                chars_del: r.chars_del,
+                inserted: r.inserted,
+                deleted: r.deleted,
+            });
+        }
+        let n = rows.len();
+        if self.births.iter().any(|b| b.born_row.is_some_and(|i| i >= n)) {
+            return Err(bad("born_row", "index past the end of rows"));
+        }
+        if self.ends.iter().any(|e| e.end_row.is_some_and(|i| i >= n)) {
+            return Err(bad("end_row", "index past the end of rows"));
+        }
+        for e in &self.ends {
+            match (e.end_kind.as_str(), &e.merged_into) {
+                ("merged", Some(_)) | ("deleted", None) => {}
+                _ => return Err(bad("end_kind", "'merged' needs merged_into and 'deleted' must not have one")),
+            }
+        }
+        Ok(ValidBatch { doc_id: self.doc_id, rows, births: self.births, ends: self.ends })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// responses
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AckOut {
+    pub commit_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityOut {
+    pub human_pubkey: String,
+    pub agent_pubkey: String,
+    /// The document to open at launch: the most recently created one, or a fresh id that is not stored until its
+    /// first change is appended.
+    pub default_doc_id: String,
+}
+
+/// What the webview sees when a command fails. `code` is the only thing the UI branches on.
+///
+/// | code | StorageState | meaning |
+/// |---|---|---|
+/// | `undecryptable` | `undecryptable` | the key does not open the database (or the keychain item is gone) |
+/// | `quarantined` | `quarantined` | the store could not be opened safely; nothing will be written |
+/// | `write_failed` | `quarantined` | a write rolled back; later writes must not skip it |
+/// | `invalid` | `quarantined` | the webview sent something the contract rejects (a bug, not a user error) |
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApiError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        ApiError { code, message: message.into() }
+    }
+
+    /// A failure while OPENING the vault: anything but a wrong key means the file is not safe to write to.
+    pub fn from_open(e: &StoreError) -> Self {
+        match e {
+            StoreError::BadKey => ApiError::new("undecryptable", e.to_string()),
+            _ => ApiError::new("quarantined", e.to_string()),
+        }
+    }
+
+    /// A failure on a write that was accepted at the boundary.
+    pub fn from_write(e: &StoreError) -> Self {
+        match e {
+            StoreError::BadKey => ApiError::new("undecryptable", e.to_string()),
+            _ => ApiError::new("write_failed", e.to_string()),
+        }
+    }
+}
+
+impl From<WireError> for ApiError {
+    fn from(e: WireError) -> Self {
+        ApiError::new("invalid", e.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the load_doc frame
+//
+//   u8  version = 1
+//   u8  has_snapshot (0|1)
+//   [has_snapshot] u32le len, len bytes
+//   u32le n
+//   n x ( u32le len, len bytes )          -- changes, in ingest order
+//
+// Length-prefixed because the answer is several byte strings and a JSON number array per change is exactly what the
+// raw-IPC design exists to avoid.
+
+pub const FRAME_VERSION: u8 = 1;
+
+pub fn encode_doc_frame(snapshot: Option<&[u8]>, changes: &[Vec<u8>]) -> Vec<u8> {
+    let size = 2 + snapshot.map_or(0, |s| 4 + s.len()) + 4 + changes.iter().map(|c| 4 + c.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(size);
+    out.push(FRAME_VERSION);
+    match snapshot {
+        Some(s) => {
+            out.push(1);
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s);
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(&(changes.len() as u32).to_le_bytes());
+    for c in changes {
+        out.extend_from_slice(&(c.len() as u32).to_le_bytes());
+        out.extend_from_slice(c);
+    }
+    out
+}

@@ -1,16 +1,19 @@
 //! SQLite persistence. Encrypted at rest (SQLCipher); one writer thread; JS owns the live Automerge doc.
 
+pub mod batch;
 pub mod changes;
 pub mod events;
 pub mod migrate;
 pub mod open;
 pub mod queue;
+pub mod vault;
+pub mod wire;
 
 // Included, not `mod tests`, so the tests are addressable as `store::<name>`.
 #[cfg(test)]
 include!("tests.rs");
 
-pub use open::{open, open_memory, Key, PragmaState};
+pub use open::{open, open_memory, open_reader, Key, PragmaState};
 pub use queue::{DurableAck, WriteJob, WriteQueue};
 
 #[derive(Debug, thiserror::Error)]
@@ -29,6 +32,9 @@ pub enum StoreError {
     KeyLength,
     #[error("write queue is closed")]
     QueueClosed,
+    /// A write referred to a row that does not exist (e.g. ending a node that was never born).
+    #[error("integrity: {0}")]
+    Integrity(String),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;

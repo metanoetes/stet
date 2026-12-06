@@ -7,8 +7,11 @@ import type { CmPort, DocRef } from "../automerge/cmBinding";
 import type { NodeId } from "../core/schema/doc";
 import { paraExtensions } from "./paraField";
 import type { ParaConfig } from "./paraField";
+import { describeChange, deriveEvents } from "./persist";
+import type { ChangeDescription } from "./persist";
 import { createSession } from "./session";
-import type { Session } from "./session";
+import type { EventsBatch } from "../core/events";
+import type { LocalChange, Session, SessionDeps } from "./session";
 
 const B32 = "abcdefghijklmnopqrstuvwxyz234567";
 
@@ -49,7 +52,7 @@ export interface Peer {
   ref: DocRef;
 }
 
-export function headlessPeer(ref: DocRef, cfg: Partial<ParaConfig>): Peer {
+export function headlessPeer(ref: DocRef, cfg: Partial<ParaConfig>, onLocalChange?: SessionDeps["onLocalChange"]): Peer {
   const port = new HeadlessPort(cfg);
   const session = createSession({
     ref,
@@ -59,6 +62,28 @@ export function headlessPeer(ref: DocRef, cfg: Partial<ParaConfig>): Peer {
       port.sync = sync;
       return { sync, pull: () => sync.pull(), detach: () => sync.detach() };
     },
+    ...(onLocalChange ? { onLocalChange } : {}),
   });
   return { port, session, ref };
+}
+
+/** What the persistence layer produces for one local change (S5 tests). */
+export interface Recorded {
+  c: LocalChange;
+  desc: ChangeDescription;
+  batch: EventsBatch;
+}
+
+/**
+ * A peer whose every local change is recorded the way `persistChange` would handle it: the change's bytes and
+ * metadata, and the derived Layer 1 batch. The clock is a counter (1000, 1001, ...) so `t_ms` is deterministic.
+ */
+export function recordedPeer(ref: DocRef, cfg: Partial<ParaConfig>, actorPubkey: string) {
+  const log: Recorded[] = [];
+  let clock = 1000;
+  const peer = headlessPeer(ref, cfg, (c) => {
+    const t = ++clock;
+    log.push({ c, desc: describeChange(c, t), batch: deriveEvents(c, { actorPubkey, now: () => t }) });
+  });
+  return { peer, log, clock: () => clock };
 }
