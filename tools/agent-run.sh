@@ -36,6 +36,7 @@ say "== agent-run $STAMP  prompt=$PROMPT_FILE  from=stage$FROM  cwd=$PWD"
 say "-- disk before --"; git status --short 2>/dev/null | sed 's/^/   /' | tee -a "$LOG.log"
 
 PROMPT="$(cat "$PROMPT_FILE")"
+BEFORE=$(git status --porcelain 2>/dev/null)
 
 verify() {
   [ -z "$VERIFY" ] && return 0
@@ -53,8 +54,15 @@ if [ "$FROM" -le 1 ]; then
   timeout "$TMO" claude -p "$PROMPT" \
       --model sonnet --effort high \
       --permission-mode acceptEdits \
+      --add-dir "$HOME/.cargo" \
+      --allowedTools "Read,Write,Edit,Glob,Grep,Bash(cargo:*),Bash(npm:*),Bash(npx:*),Bash(rustc:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(ls:*),Bash(cat:*),Bash(sed:*),Bash(grep:*),Bash(rg:*),Bash(wc:*),Bash(find:*),Bash(mkdir:*)" \
       --output-format json > "$out" 2>"$LOG.claude.err"
   rc=$?
+  after=$(git status --porcelain 2>/dev/null)
+  if [ "$after" = "$BEFORE" ] && [ "$rc" -eq 0 ]; then
+    say "-- claude exited 0 but the tree is unchanged: this is a declined-permission or no-op run, NOT success"
+    say "== FAIL (no-op, not exhaustion)"; exit 3
+  fi
   subtype=$(python3 -c 'import json,sys
 try: d=json.load(open(sys.argv[1])); print(d.get("subtype") or "")
 except Exception: print("")' "$out" 2>/dev/null)
