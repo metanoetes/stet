@@ -1,5 +1,12 @@
-//! Pure logic: no tauri, no fs, no network, no clock, no rng.
-//! Callers pass in entropy and time. Keys, sealing and burst chunking land here in later slices.
+//! Pure logic: no tauri, no network, no clock. Callers pass in time (`now_ms`).
+//! No rng either, with three named exceptions, all in the identity path: `keys::new_entropy()` (the
+//! seed), the 24-byte nonce inside `seal::seal`, and `seal::Key32::random()` (the KEK).
+//! `identity` is the one service here that also takes a `Connection` and a `KeyStore`; `keys` and
+//! `seal` are pure. Burst chunking lands here in later slices.
+
+pub mod identity;
+pub mod keys;
+pub mod seal;
 
 /// `docs.doc_id`: 16 random bytes as 32 lowercase hex chars. The caller supplies the bytes.
 pub fn doc_id_from_bytes(bytes: [u8; 16]) -> String {

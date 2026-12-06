@@ -1,4 +1,5 @@
 pub mod core;
+pub mod keychain;
 pub mod store;
 
 #[cfg(feature = "desktop")]

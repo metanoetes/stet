@@ -96,7 +96,7 @@ fn docs_accepts_taste_columns_future_migration() {
     // Phase 1's only obligation to Phase 3 (docs/taste-profile.md §7): `docs` must stay ALTER-able,
     // so the taste migration is two ADD COLUMNs and never a table rebuild.
     let key = Key::random();
-    let mut conn = open_memory(&key).unwrap();
+    let conn = open_memory(&key).unwrap();
     conn.execute(
         "INSERT INTO docs (doc_id, title, created_ms) VALUES (?1, ?2, ?3)",
         rusqlite::params![doc_id(1), "essay one", 1],

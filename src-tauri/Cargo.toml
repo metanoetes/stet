@@ -10,12 +10,16 @@ thiserror = "2"
 rand = "0.8"
 zeroize = { version = "1", features = ["derive"] }
 # Identity (S2). Exact pins: key derivation must not drift under a `cargo update`.
-bip39 = "=3.0.0"
-bip32 = { version = "=0.6.0", default-features = false, features = ["alloc", "secp256k1"] }
+bip39 = { version = "=3.0.0", features = ["zeroize"] }
+# NB: in bip32 0.6.0 the feature named `secp256k1` is the pure-Rust *k256* backend. The C libsecp256k1
+# backend (the `secp256k1` crate's key types, which do BIP-340) is the feature `secp256k1-ffi`.
+bip32 = { version = "=0.6.0", default-features = false, features = ["alloc", "secp256k1-ffi"] }
 secp256k1 = "=0.33.1"
-chacha20poly1305 = "=0.11.0"
+chacha20poly1305 = { version = "=0.11.0", features = ["zeroize"] }
 # The only OS-keychain dependency. Referenced solely from `keychain.rs` (`KeyringStore`).
-keyring = "=4.2.0"
+# Optional (feature `keychain`, pulled in by `desktop`): the default build that `cargo test` uses does not
+# contain the crate at all, so no test binary can link a live keychain call (guardrail G2).
+keyring = { version = "=4.2.0", optional = true }
 # SQLCipher with a vendored OpenSSL: no system libcrypto, so `cargo test` is self-contained.
 rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher-vendored-openssl"] }
 rusqlite_migration = "2.9.0"
@@ -41,4 +45,5 @@ required-features = ["desktop"]
 
 [features]
 default = []
-desktop = ["dep:tauri", "dep:tauri-build"]
+keychain = ["dep:keyring"]
+desktop = ["dep:tauri", "dep:tauri-build", "keychain"]
