@@ -1,8 +1,8 @@
-pub mod journal;
-pub mod vaults;
+pub mod core;
+pub mod store;
 
-pub use journal::{Journal, LoadResult, Selection, TraceEvent};
-
+#[cfg(feature = "desktop")]
+mod commands;
 #[cfg(feature = "desktop")]
 mod desktop;
 

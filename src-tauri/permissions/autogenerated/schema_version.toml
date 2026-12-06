@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-schema-version"
+description = "Enables the schema_version command without any pre-configured scope."
+commands.allow = ["schema_version"]
+
+[[permission]]
+identifier = "deny-schema-version"
+description = "Denies the schema_version command without any pre-configured scope."
+commands.deny = ["schema_version"]
