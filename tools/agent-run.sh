@@ -51,34 +51,51 @@ verify() {
 if [ "$FROM" -le 1 ]; then
   say "== stage 1: claude sonnet-5-5 (effort high, acceptEdits)"
   out="$LOG.claude.json"
-  timeout "$TMO" claude -p "$PROMPT" \
-      --model sonnet --effort high \
-      --permission-mode acceptEdits \
-      --add-dir "$HOME/.cargo" \
-      --allowedTools "Read,Write,Edit,Glob,Grep,Bash(cargo:*),Bash(npm:*),Bash(npx:*),Bash(rustc:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(ls:*),Bash(cat:*),Bash(sed:*),Bash(grep:*),Bash(rg:*),Bash(wc:*),Bash(find:*),Bash(mkdir:*)" \
-      --output-format json > "$out" 2>"$LOG.claude.err"
-  rc=$?
-  after=$(git status --porcelain 2>/dev/null)
-  if [ "$after" = "$BEFORE" ] && [ "$rc" -eq 0 ]; then
-    say "-- claude exited 0 but the tree is unchanged: this is a declined-permission or no-op run, NOT success"
-    say "== FAIL (no-op, not exhaustion)"; exit 3
-  fi
-  subtype=$(python3 -c 'import json,sys
+  attempt=0
+  while :; do
+    attempt=$((attempt+1))
+    timeout "$TMO" claude -p "$PROMPT" \
+        --model sonnet --effort high \
+        --permission-mode acceptEdits \
+        --add-dir "$HOME/.cargo" \
+        --allowedTools "Read,Write,Edit,Glob,Grep,Bash(cargo:*),Bash(npm:*),Bash(npx:*),Bash(rustc:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(ls:*),Bash(cat:*),Bash(sed:*),Bash(grep:*),Bash(rg:*),Bash(wc:*),Bash(find:*),Bash(mkdir:*)" \
+        --output-format json > "$out" 2>"$LOG.claude.err"
+    rc=$?
+    after=$(git status --porcelain 2>/dev/null)
+    if [ "$after" = "$BEFORE" ] && [ "$rc" -eq 0 ]; then
+      say "-- claude exited 0 but the tree is unchanged: this is a declined-permission or no-op run, NOT success"
+      say "== FAIL (no-op, not exhaustion)"; exit 3
+    fi
+    subtype=$(python3 -c 'import json,sys
 try: d=json.load(open(sys.argv[1])); print(d.get("subtype") or "")
 except Exception: print("")' "$out" 2>/dev/null)
-  limited=$(python3 -c 'import json,sys,re
+    limited=$(python3 -c 'import json,sys,re
 try:
     d=json.load(open(sys.argv[1]))
 except Exception:
     sys.exit(1)
 r=(d.get("result") or "")
 if d.get("api_error_status")==429 or re.search(r"session limit|usage limit|resets ", r): print("yes")' "$out" 2>/dev/null)
-  say "-- claude rc=$rc subtype=${subtype:-none} limited=${limited:-no}"
-  if [ "$rc" -eq 0 ] && [ -z "$limited" ] && verify; then
-    say "== DONE on stage 1 (claude)"; exit 0
-  fi
-  if [ -z "$limited" ] && [ "$rc" -ne 0 ] && [ "$subtype" != "success" ]; then
-    say "-- stage 1 failed for a non-limit reason; leaving disk as-is for inspection"
+    transient=$(python3 -c 'import json,sys,re
+try:
+    d=json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+r=(d.get("result") or "") + " " + str(d.get("api_error_status") or "")
+if re.search(r"ECONNRESET|ETIMEDOUT|socket hang up|overloaded|Connection dropped|502|503|529|fetch failed", r, re.I): print("yes")' "$out" 2>/dev/null)
+    say "-- claude rc=$rc attempt=$attempt subtype=${subtype:-none} limited=${limited:-no} transient=${transient:-no}"
+    if [ "$rc" -eq 0 ] && [ -z "$limited" ] && verify; then
+      say "== DONE on stage 1 (claude)"; exit 0
+    fi
+    # A transient transport error is not exhaustion: retry the same lane before burning the ladder.
+    if [ -n "$transient" ] && [ "$attempt" -lt 3 ]; then
+      say "-- transient transport failure; retrying claude in 20s (attempt $attempt/3)"
+      sleep 20; continue
+    fi
+    break
+  done
+  if [ -z "$limited" ]; then
+    say "-- stage 1 failed for a non-limit reason after $attempt attempt(s); leaving disk as-is"
     say "== STOP (claude error, not exhaustion)"; exit 1
   fi
   say "== stage 1 exhausted -> escalating to carbon"
