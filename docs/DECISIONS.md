@@ -74,6 +74,25 @@ input loop on rapid typing. `DurableAck` is minted by the queue's commit, not by
   one dismissal silences that node for the session, two silence the document. Every nudge names the
   friction event that fired it. Cooldown state is in memory, never in the CRDT.
 
+## Phase 3 ruling — model access and the taste profile (decided 2026-12-06)
+
+- **AI is off until the author turns it on.** No provider is configured on first launch; nothing is
+  fetched, no background model is contacted, and the app is a plain writing instrument until Settings
+  says otherwise. This is the only default that keeps "private AI by default" literally true.
+- **Local-first recommendation: Ollama on loopback** (`http://127.0.0.1:11434`). The panel probes
+  `/api/tags` and lists installed models rather than inventing a model id. Cloud providers
+  (OpenAI-compatible, Anthropic, Gemini) live in the **same** panel as BYOK, so a cloud key is always an
+  explicit act with a visible endpoint.
+- **API keys live in the OS keychain, never in SQLite and never in the webview.** Commands may set a key
+  and report whether one exists; no command ever returns a key to the renderer.
+- **Two separate configs**: the Background/Lineage model (small, cheap, runs often) and the Main Writing
+  Agent (frontier, runs when summoned). They are different jobs and must not share a default.
+- Settings is also where **recovery-phrase export** finally lands (guardrail G1): first launch stays
+  silent, export is an explicit action behind a confirmation.
+- Taste profile: `docs/taste-profile.md` is authoritative for Phase 3 — structured traits with
+  `active`/`pinned`/`muted`, manual Author Rules, watermark resets that never touch L1–L3, and
+  per-document scope `global` | `document_only` | `excluded`.
+
 ## Standing rules for this repo
 
 - Pure logic is pure: `src/core/**` and `src-tauri/src/core/**` take no DOM, no Tauri, no network, no clock.
