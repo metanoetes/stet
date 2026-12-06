@@ -1,8 +1,11 @@
+// @vitest-environment jsdom
 // Spike test 7: the CM6 <-> Automerge binding. Heads-off: the sync logic runs against EditorState through a CmPort
 // that feeds every transaction to Sync.onTransaction, exactly what attach()'s updateListener does.
+// (jsdom only so that 7e can construct a real EditorView; nothing else in this file touches the DOM.)
 import * as A from "@automerge/automerge/slim";
 import { EditorState } from "@codemirror/state";
 import type { TransactionSpec } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import { beforeAll, describe, expect, it } from "vitest";
 import { initDoc, mintNodeId } from "../core/schema/doc";
 import type { StetDoc } from "../core/schema/doc";
@@ -248,10 +251,18 @@ describe("7f. surrogate pairs", () => {
 });
 
 describe("7e. attach() with a real EditorView", () => {
-  // A real EditorView needs a DOM. The repo has no jsdom/happy-dom and no browser runner, and adding one is
-  // outside S3. attach() is: appendConfig(updateListener -> Sync.onTransaction) + new Sync(...). Both halves are
-  // covered above (Sync directly); only the one-line listener wiring is unexercised here. NOT counted as a pass.
-  it.skip("attach(ref, view) wires updateListener and returns pull/detach", () => {
-    expect(attach).toBeTypeOf("function");
+  // S3 left this as it.skip (no DOM in the repo). S4 added jsdom (this file's docblock) and runs it: the updateListener
+  // wiring is now exercised by a real EditorView, here and, with pull/detach and the full shell, in src/editor/editor.test.ts.
+  it("attach(ref, view) wires updateListener and returns pull/detach", () => {
+    const ref: DocRef = { doc: docWith("one two") };
+    const view = new EditorView({ parent: document.createElement("div") });
+    const att = attach(ref, view);
+    expect(view.state.doc.toString()).toBe("one two"); // the initial load came through the real view
+    view.dispatch({ changes: { from: 7, insert: " three" } }); // ...and a keystroke through the real updateListener
+    expect(ref.doc.body).toBe("one two three");
+    ref.doc = A.merge(ref.doc, A.clone(A.change(fork(ref.doc, HUMAN_B), (d) => A.splice(d, ["body"], 0, 0, ">> "))));
+    expect(att.pull()).toBe(true);
+    expect(view.state.doc.toString()).toBe(">> one two three");
+    view.destroy();
   });
 });

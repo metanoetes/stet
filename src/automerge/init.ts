@@ -12,7 +12,9 @@ let inflight: Promise<void> | null = null;
 
 function isNode(): boolean {
   const p = (globalThis as { process?: { versions?: { node?: string } } }).process;
-  return typeof p?.versions?.node === "string" && typeof (globalThis as { window?: unknown }).window === "undefined";
+  // Not gated on `window`: Vitest's jsdom environment has both `window` and Node's `process`, and needs the file path.
+  // A real webview (Tauri/WKWebView) has no `process.versions.node`.
+  return typeof p?.versions?.node === "string";
 }
 
 async function load(): Promise<{ source: string; blob: Uint8Array | string }> {

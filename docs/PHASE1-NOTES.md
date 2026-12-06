@@ -236,3 +236,136 @@ Created: `src/automerge/{init,cmBinding,testkit}.ts`, `src/automerge/node-fs.d.t
 - **`ensureReady()` before any Automerge call**, from the vault-open sequence. Nothing else may call `initializeWasm`.
 - **A real-view test is still owed.** Either add a DOM environment for one test file, or cover `attach` in the Tauri e2e (`tests/e2e/relaunch`). Until then the updateListener line is unexercised.
 - **Anchor reconciliation is not written.** `resolveAnchors` / `reconcileAnchors` (PROPOSAL §3) are S4. The fuzz here is only text sync, not paragraph identity.
+
+## S4 — anchor identity and the editor shell
+
+`src-tauri/` was not touched. Nothing is committed.
+
+### Exit-criteria commands (final tree, no pipe, so the tool's success is the exit code)
+
+| Command | Exit | Evidence |
+|---|---|---|
+| `npm test` | 0 | Vitest 5.1.2: **15 files, 168 tests passed, 0 skipped** (S3 ended at 54 passed + 1 skipped). The 2 S1 `statusLabel` tests and all S3 tests are among them. **An earlier version of this row said 14 files / 155 tests; on the orchestrator's machine one of those files, `src/editor/lineage.test.ts`, failed to load ("Cannot bundle Node.js built-in `node:sqlite`") so its tests never ran there. See "Test split" below. On mine it had loaded.** |
+| `npm run build` | 0 | re-run after the split; `tsc --noEmit` clean, Vite built `dist/` |
+| `npm exec tsc -- --noEmit` | 0 | no output; TypeScript 7.0.2 pin unchanged |
+| `npm run build` | 0 | `tsc --noEmit` clean on TypeScript **7.0.2** (unchanged pin), then Vite 8.4.1 built `dist/` (wasm still a separate 3.6 MB asset) |
+| Grep `setTimeout\|requestIdleCallback` over `src/editor` and `src/core` | no matches | the anchor write path has no timer, no idle callback, no `await`. (The only hit in all of `src/` is a 20 ms poll loop in the test `src/app/app.test.ts`, waiting for WASM boot.) |
+| `npm ls @codemirror/state @codemirror/view @automerge/automerge` | one version each | state 6.7.6, view 6.44.2, automerge 3.5.0; everything else `deduped` |
+| fuzz in the run | not `.skip` | `FUZZ seed=20261206 …` printed on every run (below) |
+
+Packages added (exact pins): `@codemirror/lang-markdown` 6.5.3, `@codemirror/language` 6.13.1, `@codemirror/commands` 6.11.2, `@lezer/highlight` 1.2.5 (the last three were only transitive before; the editor imports them directly), and dev `jsdom` 31.0.1.
+
+### Verdicts the five `classify` cases actually produced
+
+Pre-text `"alpha beta\n\ngamma\n\ndelta"` (paragraphs a, b, c). Asserted in `classify.test.ts`, not eyeballed.
+
+| Edit | Per-paragraph verdicts | Notes |
+|---|---|---|
+| type `X` inside `a` | `kept:a  kept:b  kept:c` | nothing born, nothing ended, no witness refresh |
+| Enter (`"\n\n"`) after `alpha` | `split:a  kept:b  kept:c` | one fresh block, `parent = a`; `a` keeps the head |
+| **Backspace at the start of `b`** (delete the `\n` before it) | `kept:a  merged:b>a  kept:c` | **never `deleted`**; also true for deleting either of the two separator newlines |
+| **select all of `b`, Delete** | `kept:a  deleted:b  kept:c` | **never `merged`**; same for every way of taking the separators with it (`[12,19)`, `[10,17)`, `[11,18)`), for the first and last paragraph, and for select-all |
+| paste over a selected `b` | `kept:a  kept:b(rewrite)  kept:c` | `b` keeps its id, witness refreshed (its old witness character died) |
+| type over a selected `c` | `…  kept:c(rewrite)` | same rule |
+
+The delete/merge pair is also the first thing the mutation checks below break. Two cases that look like they should be `deleted` and are not: deleting `b` **and both separators** (`[10,19)`) gives `deleted:b, merged:c>a`, because `a` and `c` really did end up in one block; and a selection from mid-`a` to mid-`b` gives `merged:b>a` (the surviving half of `b` joined `a`).
+
+### Lineage walk (the Ghost View contract), through the real editor and the real `nodes` table
+
+**Test split (why there are two lineage files).** Vite 8's *client* environment cannot resolve Node built-ins, and the editor test needs jsdom (a client environment). So the contract is hosted in two files that import neither each other nor, in the jsdom one, anything from `node:*`:
+
+| File | Env | Drives | Proves | Cannot prove |
+|---|---|---|---|---|
+| `src/editor/lineage.test.ts` (5 tests) | jsdom | a real `EditorView` + real Automerge doc, rows asserted **in memory** (`nodeRows`, `origin`, `carriers`, via `NodeLedger`) | one Automerge change per Enter (`+1`, and that change alone replayed onto the pre-split doc yields text **and** `parent`); Backspace → `merged`, select-delete → `deleted`; the walk for both halves; cut/paste → `move` | that SQLite accepts the rows |
+| `src/core/nodes/lineage-db.test.ts` (13 tests) | node | the **pure** planner (`PureEditor`: the same `planTransition` the editor runs, ops applied to a plain anchor map) into the real `0001_init.sql` on in-memory `node:sqlite` | FKs and both CHECKs accept the split → merge → delete → cut/paste rows; 6 malformed rows are rejected (merged without target, target without merged, kind without tx, tx without kind, dangling `parent_id`/`merged_into`, bad `born_kind`/id shape); the same three contract properties on rows read **back from SQLite**; a control that strips `parent_id` | exactly-one-Automerge-change (there is no Automerge here: "same change" is, in this file, "same `planTransition` call"); that a *keypress* produces these ops |
+
+All three contract properties (parent written with the split; delete is `deleted`, never `merged`; walk non-empty for both halves) are asserted in **both** files. The one property that is now proven only in jsdom is the one-change-per-edit count; the one proven only in node is the SQLite constraint acceptance. No test was deleted or weakened: the 5 editor tests keep every behavioural assertion, and the SQLite assertions moved to the new file (and grew from 0 negative tests to 6). `rg "node:" src` now hits only `init.ts` (dynamic `@vite-ignore`, which every jsdom test already loaded before), `init.test.ts` (node env) and `lineage-db.test.ts` (node env).
+
+Shared helpers moved out of the jsdom file into `src/core/nodes/testutil.ts` (`NodeLedger`, `PureEditor`; plain TypeScript, no Node, no DOM). `NodeLedger` also emits parents before children, which closes the dependency-order hazard in "What S5 must know" below for the deriver sketch (S5 still has to do it for real). `node-sqlite.d.ts` moved with the test to `src/core/nodes/`.
+
+I could not reproduce the failure: on my machine the jsdom file loaded and passed (static `import { readFileSync } from "node:fs"` plus a dynamic `node:sqlite`). The change is therefore verified by design (no `node:*` import is left in any jsdom test) and by the three commands re-run on the split tree, not by seeing the original error disappear.
+
+The earlier SQLite-in-jsdom text, for the record: `lineage.test.ts` used to apply the real `src-tauri/migrations/0001_init.sql` to an in-memory SQLite (`node:sqlite`) and play the deriver's role: INSERT the node at birth, UPDATE `end_*` when the anchor ends. The schema's FKs and both CHECKs (`end_kind IS NULL = end_tx IS NULL`, `merged ⇔ merged_into`) accepted every row. That part now runs in `lineage-db.test.ts`.
+
+Doc `"alpha beta\n\nomega"`; P = `alpha beta`, O = `omega`. `origin` walks `parent_id` (where the text came FROM); `carriers` walks `merged_into` and split/move children to LIVE nodes (where it went TO).
+
+| Step | text | origin(P) | origin(T) | carriers(P) | carriers(T) |
+|---|---|---|---|---|---|
+| Enter after `alpha` | `alpha⏎⏎ beta⏎⏎omega` | `[P]` | **`[T, P]`** | **`[P, T]`** | `[T]` |
+| Backspace at the tail | `alpha⏎ beta⏎⏎omega` (T `merged_into` P) | `[P]` | `[T, P]` | `[P]` | **`[P]`** |
+| delete `omega` | `alpha⏎ beta⏎⏎` (O `deleted`) | `[P]` | `[T, P]` | `[P]` | `[P]`; `carriers(O) = []` (honest: that text is gone) |
+
+Non-empty for both halves at every step. The control test strips `parent_id` from the same rows: `origin(T)` collapses to `[T]` and `carriers(P)` to `[P]`, i.e. the tail has no way back to the pre-split history. That is the blank-Ghost-View failure the contract test exists to catch. A fourth test shows cut-and-paste: cut `beta` → `end_kind='deleted'`; paste it at the end within TTL → a new node `born_kind='move', parent_id=<cut node>`; `carriers(<cut node>) = [<moved node>]`.
+
+`split_writes_parent_in_the_same_change`: Enter produced exactly **one** new Automerge change (`+1`, not `+2`). Applying that one change alone to the pre-split document yields the new text AND `anchors[tail] = { born:'split', parent:<source>, at:<cursor on the tail's first character> }`, so the two cannot be separated by sync or by a crash.
+
+### Fuzz
+
+`src/editor/fuzz.test.ts`, real sessions over real Automerge docs, deterministic. Seed **20261206** (override: `STET_FUZZ_SEED`, printed every run; a failure prints `seed`, peer count, step, op and the text).
+
+- **1000 operations over 1, 2 and 3 peers** (250 / 350 / 400): 282 insert, 150 delete, 138 split, 86 paste, 74 cut, 60 paste-the-last-cut, 66 replace, 102 sync, 42 merge-without-pull (so the next local edit goes through `changeAt`). **Wall time 1.1 s**, well under the 20 s budget, so no reduction to 300 ops was needed.
+- After every op, for every peer not holding unpulled remote changes (802 checks; 162 skipped because the peer had merged but not pulled): CM text == `doc.body`; StateField `[id,start,end]` == `resolveAnchors(doc)`; no anomalies. After a **local** edit it also requires the document to be already settled: nothing to merge, repair, orphan or re-point. That last part is the real claim: the edit-time plan leaves no work for a reconcile.
+- End of run: peers sync to a fixpoint; texts equal, **paragraph ids equal on every peer**, `assertNoAgentAuthors` holds.
+- Sweep: 12 more seeds × 250 ops (3000 ops, 2.7 s). I also ran 60 seeds × 250 (15 000 ops, 15 s) once while developing: no invariant failure; it only hit Vitest's 5 s per-test default, so the committed sweep is 12.
+- `src/core/nodes/fuzz.test.ts` is the cheap one, plain Vitest, no Automerge, no CM: it simulates a CRDT's character identity **including tombstones** (insert lands before the tombstones that follow, as measured) and checks `plan.paras` against `resolveAnchors` over the anchors alone, 12 seeds × 400 edits (kept 5967, deleted 921, merged 215, split 433, rewrite 262, witness-refresh 775, born init/split/paste/move 526/456/117/5; the test fails if any kind is never seen).
+- **Mutations I ran to check the fuzz bites** (each reverted, `git diff` clean afterwards): dropping the witness refresh → 3 unit tests and the core-fuzz seeds fail; turning every `deleted` into `merged` → 10+ unit tests, the core-fuzz coverage test, and `lineage::merge_writes_merged_into` fail; never writing `merged` ends → the editor fuzz fails at step 10 with "unsettled merge after a local edit"; removing the `updateListener` call in `attach` → the unskipped S3 test fails, plus 10+ editor/lineage tests (I read the first ten failures, not a total).
+
+### Per-keystroke cost
+
+Classification re-splits the post-edit text, so it is O(document) per keystroke. Measured (`perf.test.ts`, 1000 paragraphs, 84 888 chars): type a character 2.3 ms, Enter 2.9 ms, delete across a boundary 0.6 ms. Fine for a chapter. A 10× longer document will want an incremental splitter, not before.
+
+### What S3's verdicts changed (and where I followed them instead of the brief)
+
+1. **`attach(ref, view)` takes a box, and `createEditor({ parent, doc, binding })` follows suit**: `doc` is a `DocRef`, `binding` defaults to the vendored `attach` and exists so a test can wrap it.
+2. **Anchors are ImmutableStrings**, never marks, so verdict 1 (scalar marks only) does not touch them. `Anchor.end` is a map of two ImmutableStrings (`kind`, `into`), which Automerge accepts as a map value.
+3. **Verdict 2 (delete-across-the-witness loses identity) is the design**: classification runs inside `onChange` from the pre-edit map, and `end` is written then. Reconcile (load / remote merge) can only see state, so it writes `merged` for a multi-witness block and `deleted` for a live anchor whose witness is in no block. Those two state-derived verdicts are weaker than the edit-time ones (see limits).
+4. **`resolveAnchors` takes resolved witnesses, not a doc**: `resolveAnchors(text, [{id, pos, alive}])`, not PROPOSAL §3's `(text, resolvedIndices, anchors)`. Resolving a cursor needs the WASM, and the brief wants `core/**` fuzzable in plain Vitest. `alive` is new (below).
+5. **Surrogate pairs (finding 2)**: all positions are UTF-16 units; the fuzzes snap to pair-safe indexes exactly as S3's did and include `𝒳`. The binding's refusal is unchanged.
+6. **`body` is never assigned**; nothing in `src/editor` or `src/core/nodes` writes it except through `A.splice` in the binding.
+7. **The S3 skip is gone**: `cmBinding.test.ts` 7e now runs a real `EditorView` (docblock `// @vitest-environment jsdom` on that file only; the pure tests stay on the node environment).
+8. **Edits to S3 files** (none touch the binding's logic; `cmBinding.ts` is byte-identical to S3): `src/automerge/init.ts` `isNode()` no longer requires `window` to be undefined, because Vitest's jsdom has both `window` and Node's `process` and the old test sent jsdom down the `?url` path, which fails; a real webview has no `process.versions.node`, so the browser path is unaffected. `node-fs.d.ts`: `readFileSync` now also accepts a `string` path. `cmBinding.test.ts`: the docblock and the unskipped test.
+
+### Judgement calls (the brief did not decide these; each is easy to reverse)
+
+- **Enter inserts a paragraph break (`"\n\n"`).** A node is a blank-line block, so a bare `"\n"` would only be a soft line break inside the same node and "Enter splits a paragraph" would be false. `src/editor/enter.ts` does this except inside a closed fenced block and on a list line (both fall through to the default). Shift-Enter is the soft break. Enter at the very end of a paragraph makes no node until text is typed (an empty tail has no block).
+- **A paragraph rewritten in one edit keeps its id** (`kept`, `rewrite: true`): if one edit deletes all of P's ink and inserts ink at the same place (type over a selection, paste over it), P was replaced, not removed. A selection deleted with nothing (or only whitespace) inserted is `deleted`. If you would rather a rewrite be `deleted` + a new `paste` node, it is one branch in `classifyTransition`, and `lineage` would then lose the link from the new text to the old.
+- **Only CLOSED fences are blocks.** An unclosed ``` line is ordinary text (CommonMark would swallow the rest of the document). Otherwise typing the three backticks would write an authoritative `end=merged` for every later paragraph. Closing the fence later still merges the paragraphs inside it (correctly: they are one block now), and reopening it splits them with new tail ids whose `parent` is the survivor, so the walk still resolves.
+- **Witness = the block's first non-whitespace character.** It is carried through edits by the ChangeSet and only rewritten (`anchor.at`, same change) when its character dies. A paragraph's home block is the block holding its witness, which makes the edit-time verdict agree with `resolveAnchors` even after the witness has drifted off the first character (tested).
+- **`alive` witnesses.** A cursor string is the op id of its character, so `getCursor(doc, pos) === at` tells a live witness from a tombstone that resolved onto a neighbour. In a multi-witness block a dead one never outranks a live one, ties break by position then id (deterministic across peers). Probe, measured on 3.5.0: `getCursor(…,0)` = `5@actor`, `"before"` = `-5@actor`; after replacing `abc` with `ZZZ`, the old cursor resolved to 3 (after `ZZZ`), and `getCursor(…,3)` was `8@actor`, a different string.
+- **Cut register**: records a cut only if all its ink lies in one paragraph; a multi-paragraph cut records nothing. Matching is on the normalised text of a fresh block, so a cut line pastes back as a `move`; a hit is consumed. TTL 30 s inclusive.
+- **Reconcile (load, remote pull) is its own change**, authored by the local human. It writes `repair` anchors for blocks with no witness, `merged` ends for multi-witness blocks, `deleted` ends for orphans, and re-points dead witnesses. Two peers can both write the same `end` (same value, harmless) or both mint a `repair` for the same block (the next merge collapses them to one winner; the fuzz's fixpoint asserts it converges).
+- **`App`** mounts `EditorPane` with an in-memory doc that has **no `author`** yet (S5 supplies the human pubkey). `statusLabel` is untouched and a test asserts the badge still reads "In memory". I did not fake an author.
+- No `history()`: decision #8 (explicit undo events). `Mod-z` currently does nothing.
+
+### Limits, stated rather than hidden
+
+- **Concurrent delete-versus-split across peers is not recoverable from state.** If peer B deletes a paragraph while peer A splits it, A's tail witness can be tombstoned. Reconcile then sees an orphan (marks it `deleted`) or a dead witness landing in a neighbour (it loses to the neighbour's live one and is marked `merged`). Either label can be wrong. The fuzz asserts convergence and invariants for 3 concurrent peers, not that these labels are semantically right.
+- `end` is "set once" only locally. Two peers killing the same anchor differently is an LWW conflict on `anchors[id].end`.
+- A tail minted while a remote change is pending is positioned against `synced` heads (via `changeAt`), which the fuzz exercises (42 `merge-no-pull` ops). Not exercised: a remote merge that lands **between** keydown and `updateListener` (JS is single-threaded, so it should be impossible).
+- Not run: a real webview, IME composition, real clipboard events (jsdom: I dispatch `userEvent: "input.paste" / "delete.cut"`, which is what CM sets), the gutter's visual rendering (jsdom has no layout; the test reads the marker set and the DOM class). **No screenshot, no launch.**
+- `nodeRows` returns rows sorted by id, which is **not** parent-first order (see S5).
+
+### What S5 must know
+
+**Deriving L1 rows from the ChangeSet the binding already sees.** `cmBinding` calls `onChange(d, patches, tr)` inside the change; `createSession` already installs one. S5 needs a *second* consumer that runs after the change lands (the change hash is only known afterwards). Add `onLocalChange?: (e) => void` to `SessionDeps`, invoked at the end of the same `onTransaction` turn (wrap the `bind` result, or call it from `onChange` with a deferred read of `A.getHeads(ref.doc)`; do not `await`/timer before the **append** is enqueued). Per local transaction you have, all synchronously:
+
+- `tr.changes.iterChanges((fromA, toA, fromB, toB, inserted) => …)`: one L1 row per range: `inserted = inserted.toString()`, `deleted = tr.startState.doc.sliceString(fromA, toA)`, `chars_ins/del` from the lengths, `ord` = range index (`UNIQUE(change_hash, ord)`).
+- `node_id` for the row: the pre-edit paragraph containing `fromA`, from `tr.startState.field(paraField).paras` (or `plan.transition.verdicts` for the affected ones). For a range that creates a block, the new id is in `plan.ops` (`op:'born'`).
+- `op_type`: verdict `split` → `'split'`; `merged` → `'merge'`; `tr.isUserEvent('input.paste')` → `'paste'`; `delete.cut` → `'cut'`; an edit with both a delete and an insert → `'replace'`; else `'insert'`/`'delete'`. The verdicts are `plan.transition.verdicts`, already computed.
+- `change_hash`: `A.getHeads(ref.doc)[0]` after the change (one local change per transaction, so there is one head from this peer, or use `A.getLastLocalChange` + `A.decodeChange`). `t_ms`: the session's `now()`.
+- `nodes` rows come from the anchor ops in `plan.ops` (`born` → `INSERT`, `end` → `UPDATE`) or, for remote changes, from diffing `nodeRows(plainAnchors(doc))` against what you already wrote. `plainAnchors` + `nodeRows` are written and tested against the real schema.
+
+**Schema hazards I hit while writing the SQLite test:**
+
+1. `nodes.born_tx` is `NOT NULL` and is an `l1_events.tx_id`, but `l1_events.node_id` has an FK to `nodes(node_id)`: each side needs the other first. Do both inserts in one transaction with `PRAGMA defer_foreign_keys = ON` (insert the L1 row, then the node with `born_tx = last_insert_rowid`), or insert the node with the predicted next AUTOINCREMENT id. My test sidesteps it with a step counter.
+2. `parent_id` and `merged_into` are FKs: insert in **dependency order** or defer. `nodeRows` sorts by id, which is not parent-first. A batch of remote anchors can contain a child before its parent. (`NodeLedger.step` in `testutil.ts` orders inserts parents-first and `lineage-db.test.ts` shows a child-before-parent INSERT is rejected; copy the idea, not the test helper.)
+3. Validate and lower-case `author` before `am_changes.author` (S3's note stands); `session.ts` never touches author.
+
+**Other:**
+
+- The session is the only writer of `ref.doc`. Remote merge = `ref.doc = A.merge(ref.doc, A.clone(remote)); session.pull()`. Always `session.pull()`, not `sync.pull()`: the first leaves the paragraph map settled, the second leaves it holding only positional entries.
+- After load, `createSession` runs `reconcile()` which may write one change (repair anchors) before the first keystroke. S5's append path must persist it like any other change, and a document loaded from SQLite will hit it exactly once if it predates anchors.
+- Ids are minted in the StateField update (injectable `mint`; production uses the CSPRNG `mintNodeId`). A speculative `state.update()` that is never applied wastes an id and nothing else.
+- `paraConfig.register` is per editor, in memory (decision #11). It is not persisted and not shared between documents.
+- The gutter, theme and `Enter` binding are in `src/editor/{gutter,theme,enter}.ts`; `App` mounts them via `src/app/EditorPane.tsx`. Replace `newDocId()` / the author-less `initDoc` there with the real load (S5).
+- The fuzz seed is a constant (`20261206`) so CI is deterministic; a cron/nightly that sets `STET_FUZZ_SEED` to a fresh value is cheap (1.1 s) and is how a seed-specific bug would be found.

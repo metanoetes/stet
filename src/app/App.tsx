@@ -1,3 +1,4 @@
+import { EditorPane } from "./EditorPane";
 import { statusLabel, type StorageState } from "./status";
 
 const storage: StorageState = { kind: "memory" };
@@ -11,7 +12,7 @@ export function App() {
           {statusLabel(storage)}
         </span>
       </header>
-      {/* S4: CodeMirror editor mounts here. */}
+      <EditorPane />
     </main>
   );
 }
