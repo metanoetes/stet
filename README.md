@@ -1,224 +1,97 @@
 # Stet
 
-A local-first prose writing harness: a dark writing room, a CodeMirror 6
-Markdown editor, and an append-only trace of editor-boundary actions.
-The draft is lossy; the trace is not.
+A local-first writing instrument. The draft is lossy; the trace is not.
 
-The authoritative product spec lives in the sibling repo:
-`../zine/PRODUCT.md`. This README covers Slice 1 through Slice 6.
+You type prose into a Markdown editor. Every edit is recorded — including what you **deleted**,
+what you cut, and what you rewrote — as a paragraph-anchored event log that never leaves the device.
+The point is the negative space of writing: the sentences that were tried and abandoned are the ones
+that carry the author's intent, and a normal editor throws them away.
 
-## What exists now (Slice 1)
+Nothing is uploaded, synced, or shared. There is no account. The identity is generated silently on
+first launch and the database is encrypted at rest.
 
-- CodeMirror 6 Markdown editor, no CodeMirror history. Undo goes through
-  the trace (reversal events), never through a hidden edit stack.
-- Every editor-boundary action — insert, delete, replace, paste, select,
-  composition — is appended to a trace as a JSON event with a monotonic
-  `seq`, a clock `t`, an `origin`, and full before/after spans.
-- A trace panel lists events; a scrubber replays the document at any
-  point in the trace (read-only while viewing the past).
+## Status: Phase 1 of 4 is built and verified
 
-## What exists now (Slice 2a: the journal)
+Phase 1 is the instrumented editor plus the durable local store. It does **not** yet contain any AI
+features — Layers 2 and 3, the margin UI and the taste profile are Phases 2–4, specified but not built.
 
-- A Rust append-only journal (`src-tauri/src/journal.rs`): events are
-  written one per line, `flush` + `fsync` on every append. Durable or it
-  fails.
-- On open, the journal is loaded and validated line by line. Blank lines
-  are skipped; malformed lines, unknown `origin`/`kind`, or a `seq` that
-  does not strictly increase quarantines the log at the last valid event.
-- A quarantined log opens read-only on the valid prefix with status
-  "Journal quarantined - read only"; Return to now does not re-enable
-  writing into a poisoned log (we neither append past the garbage nor
-  truncate it).
-- A clean log restores the session: the document is replayed from the
-  trace, seq allocation continues past the restored prefix, and the
-  editor is editable at the frontier.
-- The reversal field serializes as `reversalOf` (camelCase wire format).
+What works today:
 
-## What exists now (Slice 2a.1: the Tauri host)
+- **Prose editor** — CodeMirror 6, Markdown, a prose theme, gutter dots on anchored paragraphs.
+  Enter makes a paragraph break; Shift-Enter is a soft break.
+- **Paragraph identity with lineage** — every paragraph has a persistent `node_id`. Split one with
+  Enter and the tail records `parent_id` in the *same* Automerge change as the edit; backspace-join
+  records `merged_into`; a whole-paragraph delete records `deleted` and is never confused with a merge.
+  A cut and paste inside the session is a `move` with a parent.
+- **Lossless Layer 1 events** — every change, plus the paragraph verdicts, appended to an encrypted
+  SQLite index through a single-writer queue. An acknowledgement means *committed under
+  `synchronous=FULL`*, and the badge will not say "Saved to this device" until it has one.
+- **Silent identity** — BIP39 entropy sealed with XChaCha20-Poly1305 under a key held in the OS
+  keychain, from which a NIP-06 root keypair (human) and a child keypair (default AI agent) derive.
+  No prompt on first launch, no key UI. Recovery-phrase export exists in Rust but is not wired to any
+  surface yet (Settings, later).
+- **SQLCipher at rest** — the database will not open without its key and fails closed rather than
+  falling back to plaintext.
+- **Honest status** — `In memory`, `Saved to this device`, `Journal quarantined`, `Journal
+  undecryptable`. There is deliberately no state between the first two, and the browser dev server can
+  never reach the second.
 
-- A minimal Tauri 2 desktop host behind the optional Cargo feature
-  `desktop`. The default build (`cargo test`) compiles without tauri —
-  no webkit, wry, or gtk.
-- Tauri commands: `journal_append(ev) -> {ackedSeq}`,
-  `journal_load()`, `journal_init(password)`, and
-  `journal_unlock(password)`.
-- The UI's `detectHost()` checks for `window.__TAURI_INTERNALS__`;
-  in a plain browser it returns `false`, so Vite sessions never claim
-  durability.
+The one path Phase 1 has not exercised: the real macOS Keychain and a rendered WebView window. Every
+durability claim is proven with an injected key and an in-memory keystore instead.
 
-## What exists now (Slice 2b: journal encryption)
-
-- One local vault per journal. A random 32-byte data key is wrapped by
-  a password using Argon2id (m=8192 KiB, t=2, p=1, 16-byte salt; params
-  stored in the header) with XChaCha20-Poly1305. Neither the password
-  nor the data key is ever written to disk in plaintext.
-- On-disk format: the first line is `STET1 ` plus a compact JSON header
-  (KDF params, salt, wrapped key). Each following line is standard
-  base64 of (24-byte nonce ‖ ciphertext) — an authenticated
-  XChaCha20-Poly1305 envelope of the same JSON event as the plaintext
-  JSONL format.
-- Every append is still `flush` + `fsync`; the append is acknowledged
-  only after the envelope is durable.
-- Dual-mode load: a file that does not start with `STET1 ` is read as
-  the old plaintext JSONL, exactly as before. A vault file loads as
-  `locked: true` until `unlock(password)` succeeds; a wrong password or
-  corrupt header returns `undecryptable: true` and never deletes or
-  truncates the file.
-- First run on the desktop host shows a tiny password field ("Create");
-  a locked vault shows "Unlock". Vite never shows either, because
-  `detectHost()` is false there.
-- No Keychain/escrow and no password recovery in this slice: a lost
-  password means the journal is unreadable.
-
-## What exists now (Slice 3: Ghosts)
-
-- A Ghost is a display-time projection over writer deletions, not a
-  separate capture and not a second log. There is no Ghost event kind
-  and no `ghost` field on events; the projection is computed from the
-  immutable trace by the pure `projectGhosts` function.
-- Any event whose `deleted` text is at least the threshold — default
-  12 characters — is a ghost candidate: deletes, replaces, paste-overs,
-  composition replaces, and reversals that remove text (undo of an
-  insert) all qualify.
-- If a deletion is later reversed (a `reversal` event whose
-  `reversalOf` points at it), the span is alive again and the Ghost is
-  omitted from the projection.
-- The threshold lives in an in-memory number input in the Ghosts panel;
-  it is never persisted, never written to the journal, and changing it
-  re-projects the whole corpus on the current events.
-
-## What exists now (Slice 4: inspectable context)
-
-- A pure compiler, `src/compile.ts`
-  (`compileContext(events, {maxChars})`), builds the task-specific
-  context a model would be allowed to see — from the pre-processed
-  trace, never from the live draft alone. The trace is the source of
-  truth; the draft is lossy.
-- The compiled text is two sections: `## Manuscript` (the current
-  `reduceTrace` reconstruction) and `## Process` (a bounded,
-  origin-aware digest: Ghosts from `projectGhosts`, recent human
-  inserts, pastes). It is never a raw JSONL dump.
-- Paste stays paste: a paste is one labeled unit; no fake per-character
-  typing history is invented. Selects and empty composition events do
-  not appear in the digest at all.
-- The digest is bounded by `DEFAULT_MAX_CHARS = 4000` characters
-  (overridable per call). Overflow prefers recent items and drops
-  composition before paste, ghosts, or human inserts; whatever does
-  not fit is omitted with an honest `omitted N` count — truncation is
-  never silent.
-- The side panel shows a read-only Context preview the writer inspects
-  before anything would be sent, with a Refresh button; it recompiles
-  from the trace whenever the trace changes. Compiling appends no
-  events and dispatches nothing into the editor.
-
-## What exists now (Slice 5: BYOK proposals)
-
-- Model text is a **proposal**, never a draft. Send compiles the
-  context from the trace via `compileContext(events)` — never the live
-  draft — and the reply is shown in a read-only proposal panel in the
-  side panel, not in the editor.
-- **Stet** applies the proposal as exactly one `origin: model`,
-  `kind: replace` event covering the whole prior manuscript
-  (`deleted` = prior `reduceTrace`, `inserted` = proposal text).
-  Stetting is an explicit decision to let that text stand as the
-  manuscript. Status stays **In memory** until the journal acks the
-  append; there is no "Saved".
-- **Discard** is not an event: it hides the proposal and appends
-  nothing.
-- A proposal carries the `baseSeq` it was compiled against. If the
-  writer typed after it was made, stetting refuses (a visible "stale"
-  error) and appends nothing; the writer can Discard. `stetProposal`
-  in `src/proposal.ts` is pure and never mutates the events array.
-- Send is enabled only when the writer has typed a non-empty key AND a
-  non-empty endpoint into in-memory fields. The key input is
-  password-style with `autocomplete="off"`; it is never persisted,
-  never written to the trace, the journal, localStorage, a status
-  message, or the console. Endpoint and model id are in-memory only
-  too, with no defaults.
-- `src/byok.ts` is a tiny OpenAI-compatible `fetch` to a
-  chat/completions endpoint the writer types in full; no default host
-  or vendor URL is ever invented. Failures are visible errors — no
-  fake success.
-- Tests inject a fake `complete(context)` into `createStet`; no test
-  performs any network call.
-
-## What exists now (Slice 6: My voice)
-
-- `src/voice.ts` exports the pure `myVoice(events)`: the manuscript
-  reconstructed by applying the trace with every `origin === "model"`
-  event skipped. Human, system, import, external, undo, and redo
-  events still apply. If the writer typed "hello" and then stetted a
-  model replace to "world", My voice reads "hello". It never mutates
-  the input.
-- A compact in-memory **Writer prompt** textarea sits in the BYOK
-  block (`autocomplete="off"`). When Send actually fires the request
-  (after the frontier/quarantine guards), the writer-typed prompt is
-  pushed onto an in-memory list; the model reply never is. Empty or
-  whitespace-only prompts are not pushed. The prompt is recorded for
-  My voice only — it is never sent, persisted, or journaled.
-- The side panel has a read-only **My voice** section: a `pre`
-  showing `myVoice(events)` (not a second editor, not contenteditable)
-  and an ordered list of the prompts the writer actually typed.
-  Prompts live only in memory for the session; the journal keeps the
-  events, not the prompts.
-- The Stet button now refuses when not at the frontier, quarantined,
-  or read-only — the same guard Send already had — with a visible
-  error in the shared `byokError` element. It does not replaceDoc,
-  does not push an event, and does not hide the proposal. There is no
-  model replace while scrubbing the past.
-
-## Hosts: how the app runs
-
-- **Vite dev server** (`npm run dev`) — the app runs entirely in the
-  browser and everything is in memory: refresh loses the trace, no
-  "Local" status, no journal on disk, no password field.
-- **`cargo test`** (`npm run journal-test`) — the journal itself
-  (append, load, quarantine, encrypt/unlock roundtrip, wrong password,
-  malformed envelope) is exercised through the Rust library's own tests
-  against temp files. It runs without the `desktop` feature; tauri is
-  never compiled.
-- **Tauri window** (`npm run tauri dev`) — a desktop window where the
-  journal commands write to and read from a real encrypted journal file
-  on local disk; only here does status read "Local".
-  The journal file is the app data directory's `journal.jsonl`
-  (platform app-data dir, e.g. `~/Library/Application Support/us.chiasm.stet`
-  on macOS, `%APPDATA%\us.chiasm.stet` on Windows,
-  `~/.local/share/us.chiasm.stet` on Linux). If the app data directory
-  cannot be resolved, it falls back to `temp_dir/stet-dev.jsonl`.
-
-## Status model
-
-- **In memory** — events exist only in the running editor. This is the
-  only state in a browser/Vite session, and it is the state right after
-  a stet until the journal acks.
-- **Local** — shown only when the journal has acknowledged a durable
-  append covering the newest event.
-- **Journal quarantined - read only** — corrupt tail; the valid prefix
-  is restored read-only.
-- **Journal undecryptable - read only** — wrong password or corrupt
-  header; the file is kept and an empty read-only draft opens.
-- There is deliberately no **Saved** status. Nothing is uploaded,
-  synced, or shared anywhere.
-
-## Non-goals (still)
-
-- No social, sharing, or cloud features.
-- No Compare/Share.
-- No Keychain/escrow and no password-recovery path in this slice.
-- BYOK fields are in-memory only this slice: the key, endpoint, and
-  model id are never persisted.
-
-## Run
+## Run it
 
     npm install
-    npm run dev          # Vite dev server (in-memory only)
-    npm test             # vitest (trace, replay, editor, ghosts, compile, proposal, voice)
-    npm run journal-test # cargo test (journal append/load/quarantine/encryption, no tauri)
-    npm run tauri dev    # Tauri window (encrypted journal on local disk)
+    npm test                 # 188 tests, 19 files (pure logic, editor, lineage, storage)
+    npm run journal-test     # 28 unit + 1 integration test, no webview compiled
+    npm run dev              # browser only: in-memory, badge reads "In memory"
+    npm run tauri dev        # desktop window, encrypted database on disk
 
-Requires Rust for `journal-test` and the Tauri window.
+`npm run build` type-checks (TypeScript 7) and builds the front end; `npm run tauri build -- --debug`
+builds the desktop binary.
 
-Default ghost threshold: 12 deleted characters (`DEFAULT_MIN_CHARS`), in-memory only.
+## Architecture: three layers
 
-Default digest bound: 4000 characters (`DEFAULT_MAX_CHARS`), overflow
-omitted with an honest count.
+    Layer 1   immutable event log        Automerge change DAG + append-only SQLite index
+    Layer 2   deterministic bursts       edit grouping by pause / jump / structure, zero LLM cost
+    Layer 3   semantic lineages          async, cheap model, compresses bursts into "what became what"
+
+Phase 1 builds Layer 1. Layers 2 and 3 are specified and unimplemented.
+
+The split that matters: **the CRDT holds the document; SQLite holds the private apparatus.** Anything in
+the merge structure replicates to every future collaborator and cannot be un-shared, so history,
+lineages, margin threads and the author's profile stay local, behind typed commands. The document itself
+carries only text, paragraph identity, and a minimal "this span came from an AI suggestion" mark.
+
+## Invariants the code enforces
+
+- **No agent ever writes the document.** The AI holds no Automerge actor; `assertNoAgentAuthors` fails
+  closed on a change it cannot attribute.
+- **Append-only is a trigger, not a convention** — `UPDATE`/`DELETE` on the event and change tables abort
+  in SQLite.
+- **Durability cannot be faked** — `DurableAck` is branded so it is constructible in exactly one module;
+  the browser adapter physically cannot produce one (two `@ts-expect-error` tests prove forging fails).
+- **Lineage is written at edit time**, because delete-versus-merge cannot be recovered afterwards: a
+  deleted paragraph's cursor resolves onto its neighbour and *looks* like a merge.
+- **The profile never deletes history** — resets and mutes are watermarks and states (Phase 3 spec).
+
+## Documents
+
+| file | what it is |
+|---|---|
+| `SPEC.md` | the product spec, authoritative |
+| `docs/DECISIONS.md` | the binding rulings: 12 architecture calls, 3 guardrails, Phase 3/4 semantics |
+| `docs/PROPOSAL.md` | the approved architecture: directory layout, SQLite DDL, Automerge schema, compatibility findings |
+| `docs/PHASE1-NOTES.md` | what each slice actually did, with real commands and exit codes — including what failed |
+| `docs/taste-profile.md` | Phase 3: structured traits, non-destructive resets, per-document scoping |
+| `docs/margin-and-modes.md` | Phase 4: Modify semantics, staleness, Active-mode cooldowns |
+| `docs/binding-provenance.md` | why the CodeMirror binding is original rather than a vendor, and the file-by-file comparison |
+
+## Development conventions
+
+- Pure logic is pure: `src/core/**` and `src-tauri/src/core/**` take no DOM, no Tauri, no network, and no
+  clock — `now` is a parameter. That is the part that gets fuzzed.
+- `cargo test` compiles no webview (`tauri` is behind a `desktop` feature), and no test reaches the OS
+  keychain.
+- Tests that can be faked are refused: the schema tests assert *rejections*, the fuzzes are seeded and
+  printed, and the mutation that would make each one pass vacuously was checked by hand.

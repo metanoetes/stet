@@ -374,6 +374,28 @@ Classification re-splits the post-edit text, so it is O(document) per keystroke.
 
 Nothing is committed.
 
+### Correction after the slice closed (orchestrator, 2026-12-06)
+
+Check #6 now **passes**. The skew it diagnosed was real, and it was one command away: I aligned the Rust
+crate to the npm side with `cargo update -p tauri --precise 2.13.0` (which also pulled `wry` 0.55.1 →
+0.58.2, `tauri-macros` 2.8.0). `cargo check --features desktop` still passes, and then:
+
+```
+$ npm run tauri build -- --debug
+   Built application at: /Users/peterwei/wokshop/stet/src-tauri/target/debug/stet
+TAURI_BUILD_EXIT=0
+```
+
+That is a real end-to-end product build: `beforeBuildCommand` ran `tsc --noEmit && vite build`
+(emitting `automerge-*.wasm` as its own 3.64 MB asset plus an 799 kB app bundle), then Cargo built the
+desktop binary. **Everything else in this section stands — including check #7, which remains NOT DONE.**
+
+Check #7 is the only unproven path left in Phase 1, and it is narrow: the Rust durability proof uses an
+injected key plus an in-memory keystore, so the *unexercised* code is `KeyringStore` against the live
+macOS Keychain and the WebView actually rendering. Nothing in the build above touches either.
+
+---
+
 ### Seven verification checks (run unpiped on the final tree)
 
 | # | Command | Exit | Evidence |
