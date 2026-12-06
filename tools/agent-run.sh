@@ -107,21 +107,21 @@ try:
     d=json.load(open(sys.argv[1])); print(len((d.get("response") or "").strip()))
 except Exception: print(0)' "$out" 2>/dev/null)
   say "-- carbon rc=$rc status=${status:-none} response_chars=${said:-0}"
-  if [ "${said:-0}" -lt 20 ] 2>/dev/null; then
-    say "-- carbon produced no output; see $LOG.carbon.err (headless permission denial?)"
-    say "== FAIL (empty response, not exhaustion)"; exit 1
-  fi
-  if [ "$rc" -eq 0 ] && [ "$status" = "success" ] && verify; then
-    say "== DONE on stage 2 (carbon)"; exit 0
-  fi
+  # Quota/limit FIRST: an exhausted plan also produces an empty response, and it must escalate
+  # rather than be reported as a plain failure.
   if grep -qiE 'quota|RESOURCE_EXHAUSTED|limit reached|429|exhaust' "$out" "$LOG.carbon.err" 2>/dev/null; then
     say "== stage 2 exhausted -> escalating to glm"
+    git status --short 2>/dev/null | sed 's/^/   surviving: /' | tee -a "$LOG.log"
     FROM=3
+  elif [ "${said:-0}" -lt 20 ] 2>/dev/null; then
+    say "-- carbon produced no output; see $LOG.carbon.err (headless permission denial?)"
+    say "== FAIL (empty response, not exhaustion)"; exit 1
+  elif [ "$rc" -eq 0 ] && [ "$status" = "success" ] && verify; then
+    say "== DONE on stage 2 (carbon)"; exit 0
   else
     say "-- carbon failed for a non-quota reason (rc=$rc); inspect $out"
     say "== STOP (carbon error, not exhaustion)"; exit 1
   fi
-  git status --short 2>/dev/null | sed 's/^/   surviving: /' | tee -a "$LOG.log"
 fi
 
 # ---------- stage 3: glm ----------
