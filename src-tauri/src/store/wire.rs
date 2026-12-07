@@ -114,12 +114,24 @@ pub struct ChangeMetaIn {
 pub struct ProjectedTextIn {
     pub node_id: String,
     pub text: String,
+    /// Who typed which characters, from the document's `ai` / `ai_modified` marks (`0009`). Absent = not counted.
+    #[serde(default)]
+    pub attribution: Option<AttributionIn>,
+}
+
+/// The mark counts for one paragraph. Characters, not percentages: a reader can add them up and check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct AttributionIn {
+    pub human_chars: i64,
+    pub ai_chars: i64,
+    pub modified_chars: i64,
 }
 
 impl ChangeMetaIn {
     /// The change, plus the projection it carries. Everything that can be refused is refused here, before the writer is
     /// asked to commit anything.
-    pub fn into_parts(self, bytes: Vec<u8>) -> Res<(NewChange, Vec<String>, Vec<(String, String)>)> {
+    pub fn into_parts(self, bytes: Vec<u8>) -> Res<(NewChange, Vec<String>, Vec<super::text::Projection>)> {
         let change = self.clone().into_new_change(bytes)?;
         let mut heads = Vec::with_capacity(self.heads.len());
         for h in &self.heads {
@@ -134,6 +146,16 @@ impl ChangeMetaIn {
         let mut texts = Vec::with_capacity(self.texts.len());
         for t in &self.texts {
             validate_node_id(&t.node_id)?;
+            if let Some(a) = &t.attribution {
+                if a.human_chars < 0 || a.ai_chars < 0 || a.modified_chars < 0 {
+                    return Err(bad("attribution", "character counts are not negative"));
+                }
+                // The three counts describe the text beside them. More attributed characters than the paragraph has is a
+                // disagreement the store cannot resolve, so it is refused rather than averaged.
+                if a.human_chars + a.ai_chars + a.modified_chars > t.text.chars().count() as i64 {
+                    return Err(bad("attribution", "the counts exceed the paragraph's own length"));
+                }
+            }
             if !seen.insert(t.node_id.as_str()) {
                 return Err(bad("texts", "a paragraph appears twice"));
             }
@@ -142,7 +164,15 @@ impl ChangeMetaIn {
                 return Err(bad("texts", format!("a paragraph is over {} characters", super::text::MAX_PARAGRAPH_CHARS)));
             }
             total += chars;
-            texts.push((t.node_id.clone(), t.text.clone()));
+            texts.push(super::text::Projection {
+                node_id: t.node_id.clone(),
+                text: t.text.clone(),
+                attribution: t.attribution.map(|a| super::text::Attribution {
+                    human_chars: a.human_chars,
+                    ai_chars: a.ai_chars,
+                    modified_chars: a.modified_chars,
+                }),
+            });
         }
         if total > super::text::MAX_PROJECTED_CHARS {
             return Err(bad("texts", format!("the projection is over {} characters (the meta header's bound)", super::text::MAX_PROJECTED_CHARS)));

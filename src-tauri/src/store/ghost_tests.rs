@@ -421,8 +421,8 @@ fn slice_c_needs_no_migration_of_its_own_and_its_reads_run_on_the_latest_schema(
     // column or index that does not exist, one of the tests above would have failed to prepare its statement.
     let mut conn = Connection::open_in_memory().unwrap();
     migrate::to_latest(&mut conn).unwrap();
-    assert_eq!(migrate::latest_version(), 8, "slice C added no migration; 0008 is the node_text projection");
-    assert_eq!(migrate::user_version(&conn).unwrap(), 8);
+    assert_eq!(migrate::latest_version(), 9, "slice C added no migration; 0009 adds the projection's attribution");
+    assert_eq!(migrate::user_version(&conn).unwrap(), 9);
     assert!(lineage_index(&conn, D1).unwrap().is_empty());
     assert!(paragraph_map(&conn, D1).unwrap().is_empty());
     assert!(lineage_for_node(&conn, D1, &nid('a')).unwrap().nodes.is_empty());

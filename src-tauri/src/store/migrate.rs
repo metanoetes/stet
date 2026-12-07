@@ -15,6 +15,7 @@ const SCRIPTS: &[&str] = &[
     include_str!("../../migrations/0006_thread_dag.sql"),
     include_str!("../../migrations/0007_vault_only.sql"),
     include_str!("../../migrations/0008_node_text.sql"),
+    include_str!("../../migrations/0009_node_attribution.sql"),
 ];
 
 static MIGRATIONS: LazyLock<Migrations<'static>> =

@@ -206,6 +206,12 @@ export interface ChangeMeta {
 export interface ProjectedText {
   nodeId: string;
   text: string;
+  /**
+   * Who typed which characters, counted from the document's `ai` / `ai_modified` marks (`0009`). Characters, not
+   * percentages: a reader can add them up and check. Snake_case because this rides the `x-stet-meta` JSON, which mirrors
+   * the SQL columns.
+   */
+  attribution: { human_chars: number; ai_chars: number; modified_chars: number };
 }
 
 /** What `loadDoc` returns: the latest snapshot (none until compaction exists) and the changes after it, in ingest order. */

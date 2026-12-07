@@ -37,7 +37,11 @@ fn change(conn: &Connection, doc: &str, byte: u8, deps: &[u8]) {
     }
 }
 
-fn project(conn: &mut Connection, heads: &[u8], texts: &[(String, String)]) {
+fn p(node_id: &str, text: &str) -> Projection {
+    Projection { node_id: node_id.into(), text: text.into(), attribution: None }
+}
+
+fn project(conn: &mut Connection, heads: &[u8], texts: &[Projection]) {
     let heads: Vec<String> = heads.iter().map(|b| crate::store::wire::hex_encode(&[*b; 32])).collect();
     let tx = conn.transaction().unwrap();
     upsert_projection(&tx, D1, &heads, texts, 100).unwrap();
@@ -48,7 +52,7 @@ fn project(conn: &mut Connection, heads: &[u8], texts: &[(String, String)]) {
 fn a_projected_paragraph_is_readable_with_the_heads_it_was_written_at() {
     let mut conn = db();
     change(&conn, D1, 1, &[]);
-    project(&mut conn, &[1], &[(N1.to_string(), "the quick brown fox".into())]);
+    project(&mut conn, &[1], &[p(N1, "the quick brown fox")]);
 
     let row = text_of(&conn, D1, N1).unwrap().expect("projected");
     assert_eq!(row.text, "the quick brown fox");
@@ -62,8 +66,8 @@ fn a_projected_paragraph_is_readable_with_the_heads_it_was_written_at() {
 fn a_second_projection_replaces_the_first() {
     let mut conn = db();
     change(&conn, D1, 1, &[]);
-    project(&mut conn, &[1], &[(N1.to_string(), "first".into())]);
-    project(&mut conn, &[1], &[(N1.to_string(), "second".into())]);
+    project(&mut conn, &[1], &[p(N1, "first")]);
+    project(&mut conn, &[1], &[p(N1, "second")]);
     assert_eq!(text_of(&conn, D1, N1).unwrap().unwrap().text, "second");
 }
 
@@ -72,7 +76,7 @@ fn a_paragraph_of_another_document_is_refused() {
     let mut conn = db();
     change(&conn, D1, 1, &[]);
     let tx = conn.transaction().unwrap();
-    let err = upsert_projection(&tx, D1, &[], &[("n_zzzzzzzzzzzz".to_string(), "x".into())], 1).unwrap_err();
+    let err = upsert_projection(&tx, D1, &[], &[p("n_zzzzzzzzzzzz", "x")], 1).unwrap_err();
     assert!(matches!(err, StoreError::Proposal(ProposalError::Invalid(_))), "{err:?}");
     // The row that WAS legal is not half-written either: the transaction is the caller's, and this one rolled back.
     drop(tx);
@@ -104,7 +108,7 @@ fn the_projection_is_current_only_at_the_frontier_it_was_written_at() {
     let mut conn = db();
     assert!(!is_current(&conn, D1).unwrap(), "nothing projected yet");
     change(&conn, D1, 1, &[]);
-    project(&mut conn, &[1], &[(N1.to_string(), "one".into())]);
+    project(&mut conn, &[1], &[p(N1, "one")]);
     assert!(is_current(&conn, D1).unwrap());
 
     // The document moves without touching text (an anchor-only change): the rows are still the last text, but the
@@ -125,7 +129,7 @@ fn texts_come_back_in_document_order() {
     let mut conn = db();
     conn.execute("UPDATE nodes SET born_tx = 2 WHERE node_id = ?1", [N2]).unwrap();
     change(&conn, D1, 1, &[]);
-    project(&mut conn, &[1], &[(N2.to_string(), "second".into()), (N1.to_string(), "first".into())]);
+    project(&mut conn, &[1], &[p(N2, "second"), p(N1, "first")]);
     let rows = texts_of(&conn, D1).unwrap();
     assert_eq!(rows.iter().map(|r| r.node_id.as_str()).collect::<Vec<_>>(), vec![N1, N2]);
 }
@@ -145,19 +149,19 @@ fn the_wire_refuses_a_projection_that_cannot_be_stored() {
         heads,
         texts,
     };
-    let ok = meta(vec![ProjectedTextIn { node_id: N1.into(), text: "x".into() }], vec!["c".repeat(64)]);
+    let ok = meta(vec![ProjectedTextIn { node_id: N1.into(), text: "x".into(), attribution: None }], vec!["c".repeat(64)]);
     assert!(ok.into_parts(vec![1]).is_ok());
     let dup = meta(
         vec![
-            ProjectedTextIn { node_id: N1.into(), text: "x".into() },
-            ProjectedTextIn { node_id: N1.into(), text: "y".into() },
+            ProjectedTextIn { node_id: N1.into(), text: "x".into(), attribution: None },
+            ProjectedTextIn { node_id: N1.into(), text: "y".into(), attribution: None },
         ],
         vec![],
     );
     assert!(dup.into_parts(vec![1]).is_err(), "a paragraph appears once");
     let bad_head = meta(vec![], vec!["not a hash".into()]);
     assert!(bad_head.into_parts(vec![1]).is_err());
-    let huge = meta(vec![ProjectedTextIn { node_id: N1.into(), text: "x".repeat(MAX_PARAGRAPH_CHARS + 1) }], vec![]);
+    let huge = meta(vec![ProjectedTextIn { node_id: N1.into(), text: "x".repeat(MAX_PARAGRAPH_CHARS + 1), attribution: None }], vec![]);
     assert!(huge.into_parts(vec![1]).is_err());
     // An OLD webview (no heads, no texts) still appends a change: the fields default.
     let legacy: ChangeMetaIn = serde_json::from_str(
@@ -168,11 +172,49 @@ fn the_wire_refuses_a_projection_that_cannot_be_stored() {
 }
 
 #[test]
-fn the_migration_is_at_eight_and_the_tables_are_strict() {
+fn attribution_is_stored_beside_the_text_and_absent_means_not_counted() {
+    use crate::store::wire::AttributionIn;
+    let mut conn = db();
+    change(&conn, D1, 1, &[]);
+    project(
+        &mut conn,
+        &[1],
+        &[
+            Projection { node_id: N1.into(), text: "the quick brown fox".into(), attribution: Some(Attribution { human_chars: 15, ai_chars: 4, modified_chars: 0 }) },
+            p(N2, "no counts"),
+        ],
+    );
+    let counted = text_of(&conn, D1, N1).unwrap().unwrap().attribution.expect("counted");
+    assert_eq!((counted.human_chars, counted.ai_chars, counted.modified_chars), (15, 4, 0));
+    assert!(text_of(&conn, D1, N2).unwrap().unwrap().attribution.is_none(), "absent is not zero");
+
+    // A webview that claims more characters than the paragraph has is refused, not averaged.
+    use crate::store::wire::{ChangeMetaIn, ProjectedTextIn};
+    let lying = ChangeMetaIn {
+        doc_id: D1.into(),
+        hash: "a".repeat(64),
+        actor: "b".repeat(16),
+        seq: 1,
+        author: None,
+        am_time_s: 1,
+        deps: vec![],
+        ingested_ms: 1,
+        heads: vec![],
+        texts: vec![ProjectedTextIn {
+            node_id: N1.into(),
+            text: "short".into(),
+            attribution: Some(AttributionIn { human_chars: 4, ai_chars: 4, modified_chars: 4 }),
+        }],
+    };
+    assert!(lying.into_parts(vec![1]).is_err());
+}
+
+#[test]
+fn the_migration_is_at_nine_and_the_tables_are_strict() {
     let mut conn = Connection::open_in_memory().unwrap();
     migrate::to_latest(&mut conn).unwrap();
-    assert_eq!(migrate::latest_version(), 8);
-    assert_eq!(migrate::user_version(&conn).unwrap(), 8);
+    assert_eq!(migrate::latest_version(), 9);
+    assert_eq!(migrate::user_version(&conn).unwrap(), 9);
     let strict: i64 = conn
         .query_row("SELECT strict FROM pragma_table_list WHERE name = 'node_text'", [], |r| r.get(0))
         .unwrap();

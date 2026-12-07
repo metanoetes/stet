@@ -15,6 +15,7 @@
 import * as A from "@automerge/automerge/slim";
 import { paraEntriesOf, patchesToL1Events, preEntriesOf } from "../core/events/derive";
 import type { EventsBatch, L1Row } from "../core/events/derive";
+import { provenanceSpans } from "../core/attribution/marks";
 import { plainAnchors } from "../core/schema/doc";
 import { StorageError } from "../storage/port";
 import type { ChangeMeta, ProjectedText, Storage, WriteAck } from "../storage/port";
@@ -43,10 +44,27 @@ export function projectedTexts(c: LocalChange): ProjectedText[] {
   const afterText = tr && plan ? tr.newDoc.toString() : c.after.body;
   const afterParas = tr && plan ? plan.paras : paraEntriesOf(c.after);
   const before = new Map(beforeParas.map((p) => [p.id, beforeText.slice(p.start, p.end)]));
+  // The marks are in `after` coordinates, the same space as the paragraph offsets below.
+  const spans = provenanceSpans(c.after);
   const out: ProjectedText[] = [];
   for (const p of afterParas) {
     const text = afterText.slice(p.start, p.end);
-    if (before.get(p.id) !== text) out.push({ nodeId: p.id, text });
+    if (before.get(p.id) === text) continue;
+    let ai = 0;
+    let modified = 0;
+    for (const s of spans) {
+      const from = Math.max(s.start, p.start);
+      const to = Math.min(s.end, p.end);
+      if (to > from) {
+        if (s.modified) modified += to - from;
+        else ai += to - from;
+      }
+    }
+    out.push({
+      nodeId: p.id,
+      text,
+      attribution: { human_chars: p.end - p.start - ai - modified, ai_chars: ai, modified_chars: modified },
+    });
   }
   return out;
 }

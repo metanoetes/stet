@@ -1,0 +1,11 @@
+-- 0009_node_attribution: who wrote each projected paragraph, counted.
+--
+-- `get_document_with_attribution` is half a tool without this: the text alone cannot say which of its characters the
+-- author typed and which came from an accepted proposal. The marks live in the document (`ai`, `ai_modified`), where Rust
+-- cannot read them, so the webview counts them in the same projection it already sends — same transaction, same heads.
+--
+-- One JSON object per paragraph, shaped `{ "human_chars": 412, "ai_chars": 96, "modified_chars": 0 }`. JSON rather than
+-- columns because the mark vocabulary will grow (`ai_modified` today, a "rejected" span if Layer 3 ever needs one) and a
+-- column per mark would make every addition a migration. The default is `{}`: a row projected by the previous build is
+-- readable and says "not counted", which is the truth, instead of claiming everything was human.
+ALTER TABLE node_text ADD COLUMN attribution_json TEXT NOT NULL DEFAULT '{}';

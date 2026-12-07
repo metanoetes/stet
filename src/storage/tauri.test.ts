@@ -444,13 +444,15 @@ describe("TauriStorage — the text projection crosses IPC in the change's heade
     const meta: ChangeMeta = {
       ...SAMPLE_META,
       heads: ["a".repeat(64)],
-      texts: [{ nodeId: "n_aaaaaaaaaaaa", text: "the quick brown fox" }],
+      texts: [{ nodeId: "n_aaaaaaaaaaaa", text: "the quick brown fox", attribution: { human_chars: 19, ai_chars: 0, modified_chars: 0 } }],
     };
     await s.appendChanges(new Uint8Array([1, 2]), meta);
 
     expect(body).toBeInstanceOf(Uint8Array);
     expect(seen!.heads).toEqual(["a".repeat(64)]);
-    expect(seen!.texts).toEqual([{ nodeId: "n_aaaaaaaaaaaa", text: "the quick brown fox" }]);
+    expect(seen!.texts).toEqual([
+      { nodeId: "n_aaaaaaaaaaaa", text: "the quick brown fox", attribution: { human_chars: 19, ai_chars: 0, modified_chars: 0 } },
+    ]);
     // The bytes stay the raw body: the text never inflates it, so the change remains the primary record.
     expect((body as Uint8Array).length).toBe(2);
   });

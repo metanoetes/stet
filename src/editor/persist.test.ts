@@ -146,6 +146,8 @@ describe("persistChange", () => {
     const meta = metas[0]!;
     expect(meta.texts.map((t) => t.text)).toEqual(["Hello durable world"]);
     expect(meta.texts[0]!.nodeId).toMatch(/^n_[0-9a-z]{12}$/);
+    // Typed by hand, so all of it is human: the counts add up to the paragraph's own length.
+    expect(meta.texts[0]!.attribution).toEqual({ human_chars: 19, ai_chars: 0, modified_chars: 0 });
     // The heads are the frontier AFTER the change: the stamp a reader compares against (`store::text::is_current`).
     expect(meta.heads).toEqual([...A.getHeads(ref.doc)]);
     expect(meta.hash).toBe(A.decodeChange(A.getLastLocalChange(ref.doc)!).hash);

@@ -26,6 +26,15 @@ pub const MAX_PARAGRAPH_CHARS: usize = 100_000;
 /// would need a projection channel of its own rather than a bigger header.
 pub const MAX_PROJECTED_CHARS: usize = 200_000;
 
+/// Who typed which characters of a paragraph, counted from the document's marks (`0009`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct Attribution {
+    pub human_chars: i64,
+    pub ai_chars: i64,
+    pub modified_chars: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextRow {
     pub node_id: String,
@@ -33,26 +42,42 @@ pub struct TextRow {
     pub text: String,
     pub heads_json: String,
     pub updated_ms: i64,
+    /// `None` for a row projected before `0009`, or one the webview sent without counts. The tool reports that honestly
+    /// rather than claiming every character was human.
+    pub attribution: Option<Attribution>,
+}
+
+/// One paragraph on its way in: the text and, when the webview counted them, the mark totals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Projection {
+    pub node_id: String,
+    pub text: String,
+    pub attribution: Option<Attribution>,
 }
 
 /// Project `texts` at `heads`, in the caller's transaction. `heads` is the frontier the webview saw *after* the change.
 ///
 /// Refuses a paragraph that is not a row of this document: the projection is a view of `nodes`, and a text for a node the
 /// store has never seen would be a claim with nothing behind it.
-pub fn upsert_projection(tx: &Transaction<'_>, doc_id: &str, heads: &[String], texts: &[(String, String)], now_ms: i64) -> Result<()> {
+pub fn upsert_projection(tx: &Transaction<'_>, doc_id: &str, heads: &[String], texts: &[Projection], now_ms: i64) -> Result<()> {
     ensure_doc(tx, doc_id, now_ms)?;
     let heads_json = serde_json::to_string(heads).expect("heads serialise");
-    for (node_id, text) in texts {
+    for p in texts {
         let node_doc: Option<String> =
-            tx.query_row("SELECT doc_id FROM nodes WHERE node_id = ?1", [node_id], |r| r.get(0)).optional()?;
+            tx.query_row("SELECT doc_id FROM nodes WHERE node_id = ?1", [&p.node_id], |r| r.get(0)).optional()?;
         if node_doc.as_deref() != Some(doc_id) {
             return Err(ProposalError::Invalid("a projected paragraph is not a node of this document").into());
         }
+        let attribution_json = match &p.attribution {
+            Some(a) => serde_json::to_string(a).expect("attribution serialises"),
+            None => "{}".to_owned(),
+        };
         tx.execute(
-            "INSERT INTO node_text (node_id, doc_id, text, heads_json, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO node_text (node_id, doc_id, text, heads_json, updated_ms, attribution_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(node_id) DO UPDATE SET text = excluded.text, heads_json = excluded.heads_json,
-                                                updated_ms = excluded.updated_ms, doc_id = excluded.doc_id",
-            params![node_id, doc_id, text, heads_json, now_ms],
+                                                updated_ms = excluded.updated_ms, doc_id = excluded.doc_id,
+                                                attribution_json = excluded.attribution_json",
+            params![p.node_id, doc_id, p.text, heads_json, now_ms, attribution_json],
         )?;
     }
     tx.execute(
@@ -68,23 +93,36 @@ pub fn upsert_projection(tx: &Transaction<'_>, doc_id: &str, heads: &[String], t
 pub fn text_of(conn: &Connection, doc_id: &str, node_id: &str) -> Result<Option<TextRow>> {
     Ok(conn
         .query_row(
-            "SELECT node_id, doc_id, text, heads_json, updated_ms FROM node_text WHERE doc_id = ?1 AND node_id = ?2",
+            "SELECT node_id, doc_id, text, heads_json, updated_ms, attribution_json FROM node_text
+              WHERE doc_id = ?1 AND node_id = ?2",
             params![doc_id, node_id],
-            |r| Ok(TextRow { node_id: r.get(0)?, doc_id: r.get(1)?, text: r.get(2)?, heads_json: r.get(3)?, updated_ms: r.get(4)? }),
+            row_to_text,
         )
         .optional()?)
+}
+
+/// `{}` (an old row, or one sent without counts) parses as "not counted" rather than as zeroes.
+fn row_to_text(r: &rusqlite::Row<'_>) -> rusqlite::Result<TextRow> {
+    let raw: String = r.get(5)?;
+    let attribution = serde_json::from_str::<Attribution>(&raw).ok().filter(|a| *a != Attribution::default());
+    Ok(TextRow {
+        node_id: r.get(0)?,
+        doc_id: r.get(1)?,
+        text: r.get(2)?,
+        heads_json: r.get(3)?,
+        updated_ms: r.get(4)?,
+        attribution,
+    })
 }
 
 /// Every projected paragraph of `doc_id`, in `nodes.born_tx` order (document order, as the store knows it).
 pub fn texts_of(conn: &Connection, doc_id: &str) -> Result<Vec<TextRow>> {
     let mut stmt = conn.prepare(
-        "SELECT t.node_id, t.doc_id, t.text, t.heads_json, t.updated_ms
+        "SELECT t.node_id, t.doc_id, t.text, t.heads_json, t.updated_ms, t.attribution_json
            FROM node_text t JOIN nodes n ON n.node_id = t.node_id
           WHERE t.doc_id = ?1 ORDER BY n.born_tx ASC, t.node_id ASC",
     )?;
-    let rows = stmt.query_map([doc_id], |r| {
-        Ok(TextRow { node_id: r.get(0)?, doc_id: r.get(1)?, text: r.get(2)?, heads_json: r.get(3)?, updated_ms: r.get(4)? })
-    })?;
+    let rows = stmt.query_map([doc_id], row_to_text)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
