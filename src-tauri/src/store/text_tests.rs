@@ -213,8 +213,8 @@ fn attribution_is_stored_beside_the_text_and_absent_means_not_counted() {
 fn the_migration_is_at_nine_and_the_tables_are_strict() {
     let mut conn = Connection::open_in_memory().unwrap();
     migrate::to_latest(&mut conn).unwrap();
-    assert_eq!(migrate::latest_version(), 9);
-    assert_eq!(migrate::user_version(&conn).unwrap(), 9);
+    assert_eq!(migrate::latest_version(), 10);
+    assert_eq!(migrate::user_version(&conn).unwrap(), 10);
     let strict: i64 = conn
         .query_row("SELECT strict FROM pragma_table_list WHERE name = 'node_text'", [], |r| r.get(0))
         .unwrap();

@@ -3,13 +3,13 @@
 **Revised 2026-12-07. Read this before any other doc; it is the only file in `docs/` that claims to describe what is
 actually on disk right now.**
 
-HEAD: the tools-data-layer commit. Working tree **clean**.
+HEAD: the tool-refusals commit. Working tree **clean**.
 
 ## 1. Test state (measured on this tree, not asserted)
 
 ```
 npm test                                                  34 files, 401 tests — PASS
-cargo test --manifest-path src-tauri/Cargo.toml           295 lib + 1 relaunch + 1 doctest — PASS
+cargo test --manifest-path src-tauri/Cargo.toml           298 lib + 1 relaunch + 1 doctest — PASS
 npm exec tsc -- --noEmit                                  exit 0
 ```
 
@@ -35,7 +35,7 @@ Run both before believing anything else in this file. The crate-wide guardrail
 | 4B — Active Mode: recipes, runner, guardrails, mode UI | `1fc673d`, `9c8d9a7`, `0a679c2` + this commit | **shipped**: `workers::agent` (28 runner tests, incl. the 200-op script and the five-card cancellable sweep), six `agent_*` commands, `Modes.tsx`, comment cards. **No real model has ever produced a card**; `commands/` is never entered by a test |
 | 4C — `vault_only`, the promise nothing leaves the app | `b3bd701` | shipped: `0007`, `store::policy`, refusals in both in-process doors + the L3 worker, panel toggle |
 | WP3 step 1 — D1's `node_text` projection | `bac14bf`, `680b560` | shipped: `0008`+`0009` (text and attribution), `store::text` (read, upsert, frontier, `is_current`), 9 Rust + 4 webview tests |
-| WP3 step 2 — the five tools, data layer | this commit | **shipped**: `store::tools` (four reads + the card writer, `vault_only` first in each, 9 tests, 3 mutation checks). Transport and 3 refusals remain |
+| WP3 step 2 — the five tools, data layer | `bb1e9c2` + this commit | **shipped**: `store::tools` (four reads + the card writer), all nine §3 refusals, `0010_tool_calls` for idempotency, 12 tests, 6 mutation checks. Transport remains |
 | WP3 — `stet-mcp` + ACP bridge | — | not started (blocked by D1) |
 | WP5 — Hermes skill pack + taste plugin | — | not started (blocked by D2, D4) |
 
@@ -118,9 +118,9 @@ D1 and D3 are ruled. D2 and D4 are not.
 
 ## 7. Next line of work (in order)
 
-1. **WP3 step 2, remainder:** the three refusals `propose_margin_card` cannot decide alone — `recipe_not_enabled` and
-   `over_budget` (the runner's gate owns the session and the cooldown rows) and `duplicate` (needs an idempotency table).
-   A transport must ask the runner first, or the tool ships an unmuted, unbudgeted agent.
+1. **WP3 step 3: the transport.** A unix socket in the app process (Tauri IPC is not reachable from another process),
+   listening only while the vault is open, a 0600 token in app-data, one JSON-line protocol; then `stet-mcp` as the thin
+   MCP-stdio client, its Agent Plugins manifest, and `hermes mcp test stet` as the acceptance check.
 2. **WP3 step 3: `stet-mcp`** as an IPC client to the running daemon, never a second opener of the encrypted DB (§1),
    plus the Agent Plugins manifest and `hermes mcp add` (§7).
 3. **Rule D2 and D4** (`docs/DECISIONS.md`): whether the in-process lane stays once the Hermes lane works, and whether

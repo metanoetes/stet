@@ -82,6 +82,8 @@ fn every_tool_refuses_a_vault_only_document_before_it_reads_anything() {
         doc_id: D1,
         target_node_id: N1,
         id: "m_aaaaaaaaaaaa",
+        idempotency_key: None,
+        policy: CardPolicy::author(),
         action: CardAction::Comment { thread_id: None, body: "a note".into() },
     };
     let out = propose_margin_card(&tx, &rerequest, AGENT, 100);
@@ -188,6 +190,8 @@ fn a_comment_card_is_a_thread_message_and_never_a_proposal() {
         doc_id: D1,
         target_node_id: N1,
         id: "m_aaaaaaaaaaaa",
+        idempotency_key: None,
+        policy: CardPolicy::author(),
         action: CardAction::Comment { thread_id: None, body: "the heading promises more than it delivers".into() },
     };
     // A comment with no words is refused by name, not stored empty.
@@ -195,6 +199,8 @@ fn a_comment_card_is_a_thread_message_and_never_a_proposal() {
         doc_id: D1,
         target_node_id: N1,
         id: "m_eeeeeeeeeeee",
+        idempotency_key: None,
+        policy: CardPolicy::author(),
         action: CardAction::Comment { thread_id: None, body: "   ".into() },
     };
     assert_eq!(
@@ -222,6 +228,8 @@ fn a_comment_card_is_a_thread_message_and_never_a_proposal() {
         doc_id: D1,
         target_node_id: N1,
         id: "m_bbbbbbbbbbbb",
+        idempotency_key: None,
+        policy: CardPolicy::author(),
         action: CardAction::Comment { thread_id: Some(threads[0].thread_id.clone()), body: "agreed".into() },
     };
     propose_margin_card(&tx, &reply, AGENT, 600).unwrap();
@@ -235,6 +243,8 @@ fn edit_into(tx: &Transaction<'_>, id: &str, before: &str, after: &str) -> ToolR
         doc_id: D1,
         target_node_id: N2,
         id,
+        idempotency_key: None,
+        policy: CardPolicy::author(),
         action: CardAction::InlineEdit {
             before_text: before.into(),
             base_heads: heads,
@@ -265,6 +275,8 @@ fn an_inline_edit_card_is_a_proposal_row_and_its_refusals_are_named() {
         doc_id: D1,
         target_node_id: "n_zzzzzzzzzzzz",
         id: "p_zzzzzzzzzzzz",
+        idempotency_key: None,
+        policy: CardPolicy::author(),
         action: CardAction::Comment { thread_id: None, body: "x".into() },
     };
     assert!(matches!(propose_margin_card(&tx, &gone, AGENT, 1), Err(ToolError::Refused(Refusal { code: "unknown_node", .. }))));
@@ -294,6 +306,8 @@ fn an_inline_edit_card_is_a_proposal_row_and_its_refusals_are_named() {
         doc_id: D1,
         target_node_id: N2,
         id: "p_cccccccccccc",
+        idempotency_key: None,
+        policy: CardPolicy::author(),
         action: CardAction::InlineEdit {
             before_text: "the quick brown fox".into(),
             base_heads: text::frontier(&tx, D1).unwrap(),
@@ -312,6 +326,8 @@ fn an_inline_edit_card_is_a_proposal_row_and_its_refusals_are_named() {
         doc_id: D1,
         target_node_id: N2,
         id: "p_dddddddddddd",
+        idempotency_key: None,
+        policy: CardPolicy::author(),
         action: CardAction::InlineEdit {
             before_text: "the quick brown fox".into(),
             base_heads: vec!["f".repeat(64)],
@@ -330,9 +346,147 @@ fn an_inline_edit_card_is_a_proposal_row_and_its_refusals_are_named() {
 }
 
 #[test]
-fn the_migration_is_at_nine_and_these_tools_need_no_socket() {
+fn a_retried_card_is_refused_as_a_duplicate_and_the_first_id_is_named() {
+    let mut conn = seeded();
+    let tx = conn.transaction().unwrap();
+    let req = NewCardRequest {
+        doc_id: D1,
+        target_node_id: N1,
+        id: "m_aaaaaaaaaaaa",
+        idempotency_key: Some("sha256-of-the-trigger"),
+        policy: CardPolicy::author(),
+        action: CardAction::Comment { thread_id: None, body: "a note".into() },
+    };
+    propose_margin_card(&tx, &req, AGENT, 500).unwrap();
+    // The same key again, even with different words: the request was answered once.
+    let again = NewCardRequest {
+        doc_id: D1,
+        target_node_id: N1,
+        id: "m_bbbbbbbbbbbb",
+        idempotency_key: Some("sha256-of-the-trigger"),
+        policy: CardPolicy::author(),
+        action: CardAction::Comment { thread_id: None, body: "different words".into() },
+    };
+    match propose_margin_card(&tx, &again, AGENT, 600) {
+        Err(ToolError::Refused(Refusal { code: "duplicate", why })) => assert!(why.contains("m_aaaaaaaaaaaa"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    tx.commit().unwrap();
+    assert_eq!(proposals::threads_list(&conn, D1).unwrap()[0].messages.len(), 1, "the retry wrote nothing");
+
+    // A different document may use the same key: the scope is the document.
+    conn.execute("INSERT INTO nodes (node_id, doc_id, born_kind, born_tx) VALUES ('n_cccccccccccc', ?1, 'init', 1)", [D2]).unwrap();
+    let tx = conn.transaction().unwrap();
+    let other_doc = NewCardRequest {
+        doc_id: D2,
+        target_node_id: "n_cccccccccccc",
+        id: "m_cccccccccccc",
+        idempotency_key: Some("sha256-of-the-trigger"),
+        policy: CardPolicy::author(),
+        action: CardAction::Comment { thread_id: None, body: "elsewhere".into() },
+    };
+    assert!(propose_margin_card(&tx, &other_doc, AGENT, 700).is_ok());
+    tx.commit().unwrap();
+}
+
+#[test]
+fn a_card_the_profile_does_not_allow_is_refused_by_name() {
+    let mut conn = seeded();
+    let tx = conn.transaction().unwrap();
+    let req = NewCardRequest {
+        doc_id: D1,
+        target_node_id: N1,
+        id: "m_aaaaaaaaaaaa",
+        idempotency_key: None,
+        policy: CardPolicy {
+            recipe: Some(crate::core::recipes::Recipe::UndoFork),
+            recipe_allowed: false,
+            muted: BTreeSet::new(),
+            session_start_ms: 0,
+        },
+        action: CardAction::Comment { thread_id: None, body: "x".into() },
+    };
+    assert_eq!(
+        match propose_margin_card(&tx, &req, AGENT, 500) {
+            Err(ToolError::Refused(r)) => r.code,
+            _ => "written",
+        },
+        "recipe_not_enabled"
+    );
+    tx.rollback().unwrap();
+}
+
+#[test]
+fn over_budget_covers_the_three_conditions_one_call_can_see() {
+    use crate::core::recipes::Recipe;
+    let mut conn = seeded();
+    let policy_for = |muted: bool| CardPolicy {
+        recipe: Some(Recipe::CutCheck),
+        recipe_allowed: true,
+        muted: if muted { [Recipe::CutCheck].into_iter().collect() } else { BTreeSet::new() },
+        session_start_ms: 0,
+    };
+
+    // 1. muted
+    let tx = conn.transaction().unwrap();
+    let muted = NewCardRequest {
+        doc_id: D1,
+        target_node_id: N1,
+        id: "p_aaaaaaaaaaaa",
+        idempotency_key: None,
+        policy: policy_for(true),
+        action: CardAction::Comment { thread_id: None, body: "x".into() },
+    };
+    assert_eq!(match propose_margin_card(&tx, &muted, AGENT, 500) { Err(ToolError::Refused(r)) => r.code, _ => "written" }, "over_budget");
+    tx.rollback().unwrap();
+
+    // 2. the 90 s cooldown: an agent card written a moment ago
+    let tx = conn.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO proposals (proposal_id, thread_id, doc_id, node_id, agent_pubkey, base_heads, before_text, proposed_text,
+                                created_ms, kind, trigger_json, rationale, evidence_json)
+         VALUES ('p_tttttttttttt', NULL, ?1, ?2, ?3, '[]', 'a', 'b', ?4, 'comment', '{\"recipe\":\"cut_check\",\"node_id\":\"n_aaaaaaaaaaaa\",\"origin\":\"active\"}', 'r', '{}')",
+        rusqlite::params![D1, N1, &AGENT[..], 490],
+    )
+    .unwrap();
+    let cooling = NewCardRequest {
+        doc_id: D1,
+        target_node_id: N1,
+        id: "p_bbbbbbbbbbbb",
+        idempotency_key: None,
+        policy: policy_for(false),
+        action: CardAction::Comment { thread_id: None, body: "x".into() },
+    };
+    assert_eq!(match propose_margin_card(&tx, &cooling, AGENT, 500) { Err(ToolError::Refused(r)) => r.code, _ => "written" }, "over_budget");
+    tx.rollback().unwrap();
+
+    // 3. three unread cards
+    let tx = conn.transaction().unwrap();
+    for i in 0..3 {
+        tx.execute(
+            "INSERT INTO proposals (proposal_id, thread_id, doc_id, node_id, agent_pubkey, base_heads, before_text, proposed_text,
+                                    created_ms, kind, trigger_json, rationale, evidence_json)
+             VALUES (?1, NULL, ?2, ?3, ?4, '[]', 'a', 'b', 1, 'comment', '{\"recipe\":\"cut_check\",\"node_id\":\"n_aaaaaaaaaaaa\",\"origin\":\"active\"}', 'r', '{}')",
+            rusqlite::params![format!("p_{i:012}"), D1, N1, &AGENT[..]],
+        )
+        .unwrap();
+    }
+    let full = NewCardRequest {
+        doc_id: D1,
+        target_node_id: N1,
+        id: "p_cccccccccccc",
+        idempotency_key: None,
+        policy: policy_for(false),
+        action: CardAction::Comment { thread_id: None, body: "x".into() },
+    };
+    assert_eq!(match propose_margin_card(&tx, &full, AGENT, 500) { Err(ToolError::Refused(r)) => r.code, _ => "written" }, "over_budget");
+    tx.rollback().unwrap();
+}
+
+#[test]
+fn the_migration_is_at_ten_and_these_tools_need_no_socket() {
     let mut conn = Connection::open_in_memory().unwrap();
     migrate::to_latest(&mut conn).unwrap();
-    assert_eq!(migrate::latest_version(), 9);
+    assert_eq!(migrate::latest_version(), 10);
     let _ = HUMAN;
 }

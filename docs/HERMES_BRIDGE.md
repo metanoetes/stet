@@ -188,12 +188,16 @@ Answers `{ "written": true, "id": "p_…|t_…", "commit_seq": 12 }` or `{ "writ
 | `over_budget` | ≥3 unread AI cards, inside the 90 s cooldown, or muted on `(node_id, recipe_id)` |
 | `duplicate` | `idempotency_key` already written |
 
-**Status (2026-12-07): built at the data layer** (`store::tools::propose_margin_card`), deciding `vault_only`,
-`unknown_node`, `stale` (heads *and* the paragraph's projected text), `nothing_to_propose`, `not_one_paragraph` and
-`bad_evidence`. Three refusals in the table are **not** decided there and must not be pretended: `recipe_not_enabled` and
-`over_budget` belong to the runner's gate (`workers::agent` owns the session and the cooldown rows), and `duplicate` needs
-an idempotency table that does not exist yet. A transport that calls this tool without first asking the runner's gate
-would ship an unmuted, unbudgeted agent.
+**Status (2026-12-07): built at the data layer** (`store::tools::propose_margin_card`), deciding **all nine** refusals:
+`vault_only`, `unknown_node`, `stale` (heads *and* the paragraph's projected text), `nothing_to_propose`,
+`not_one_paragraph`, `bad_evidence`, `recipe_not_enabled`, `over_budget`, `duplicate`.
+
+Two of them are not the tool's to know alone, and are passed in rather than guessed: `CardPolicy` carries the recipe, the
+session profile's answer for it (`recipe_enabled` — the mode lives in the runner's memory), the session's mutes and its
+start time. `over_budget` is the three §6 conditions one call can see (a mute on the recipe, a card less than 90 s old, three
+unread agent cards); the runner's per-paragraph dismissal rule stays where the session is. `duplicate` is `0010_tool_calls`,
+keyed `(doc_id, idempotency_key)`, and the refusal names the id the first call produced. A transport that omits the key
+gets no idempotency — it is the caller's promise, not the store's guess.
 
 `COMMENT` routes to `thread_create`/`thread_reply`; `INLINE_EDIT` routes to `proposal_create` (`NewProposalIn`).
 Neither path can name a change, so there is no tool in this surface that can name one.

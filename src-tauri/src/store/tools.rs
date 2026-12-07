@@ -25,6 +25,13 @@ use super::text::{self, Attribution};
 use super::wire::BurstDto;
 use super::{policy, Result, StoreError};
 use crate::core::proposals::{validate_new, normalise_heads, ProposalError};
+use crate::core::recipes::Recipe;
+use std::collections::BTreeSet;
+
+/// How long after a card the same document gets no second one (§6's global cooldown), and how many unread cards the
+/// author tolerates. The runner owns the full rule; these two numbers are the part a tool call can enforce on its own.
+const COOLDOWN_MS: i64 = 90_000;
+const MAX_UNREAD: i64 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Refusal {
@@ -205,11 +212,33 @@ pub enum CardAction {
     InlineEdit { before_text: String, base_heads: Vec<String>, proposed_text: String, rationale: String, thread_id: Option<String>, lineage_ids: Vec<String>, burst_ids: Vec<i64> },
 }
 
+/// The gate the tool cannot compute alone: whether the session's profile permits the recipe, and what the author has
+/// muted. The runner knows the mode (it lives in its memory), so it asks the tool to carry the answer rather than the
+/// tool guessing at it. `CardPolicy::author()` is the no-gate case: a card the author asked for.
+#[derive(Debug, Clone, Default)]
+pub struct CardPolicy {
+    pub recipe: Option<Recipe>,
+    pub recipe_allowed: bool,
+    pub muted: BTreeSet<Recipe>,
+    pub session_start_ms: i64,
+}
+
+impl CardPolicy {
+    /// The author's own request: no recipe, so no gate and no mute applies to it.
+    pub fn author() -> Self {
+        CardPolicy { recipe: None, recipe_allowed: true, muted: BTreeSet::new(), session_start_ms: 0 }
+    }
+}
+
 pub struct NewCardRequest<'a> {
     pub doc_id: &'a str,
     pub target_node_id: &'a str,
     /// Minted by the transport (the store keeps no randomness of its own).
     pub id: &'a str,
+    /// The caller's "this is the same request" key (`docs/HERMES_BRIDGE.md` §3). `None` = no idempotency asked for; a
+    /// transport that retries should always send one.
+    pub idempotency_key: Option<&'a str>,
+    pub policy: CardPolicy,
     pub action: CardAction,
 }
 
@@ -224,6 +253,46 @@ pub struct CardWritten {
 pub fn propose_margin_card(tx: &Transaction<'_>, req: &NewCardRequest<'_>, agent_pubkey: [u8; 32], now_ms: i64) -> ToolResult<CardWritten> {
     if policy::vault_only(tx, req.doc_id)? {
         return Err(ToolError::Refused(Refusal::new("vault_only", "this document is vault-only: nothing in it leaves the app")));
+    }
+    // duplicate: this exact request has been answered. The first id is in the reason, so a retrying caller can see what
+    // it already got instead of guessing.
+    if let Some(key) = req.idempotency_key {
+        let existing: Option<String> = tx
+            .query_row("SELECT result_id FROM tool_calls WHERE doc_id = ?1 AND idempotency_key = ?2", rusqlite::params![req.doc_id, key], |r| r.get(0))
+            .optional_refusal()?;
+        if let Some(id) = existing {
+            return Err(ToolError::Refused(Refusal::new("duplicate", format!("this request was already written as {id}"))));
+        }
+    }
+    // recipe_not_enabled: the profile gates recipes BY NAME. A tool call that names a recipe the current mode does not
+    // list must not be able to reach the model's own suggestions.
+    if let Some(recipe) = req.policy.recipe {
+        if !req.policy.recipe_allowed {
+            return Err(ToolError::Refused(Refusal::new(
+                "recipe_not_enabled",
+                format!("{} is not allowed by the current profile", recipe.as_str()),
+            )));
+        }
+        // over_budget: the three conditions of §6 a single call can see — a mute, the global cooldown, unread cards.
+        if req.policy.muted.contains(&recipe) {
+            return Err(ToolError::Refused(Refusal::new("over_budget", format!("{} is muted for this document", recipe.as_str()))));
+        }
+        let recent: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM proposals WHERE doc_id = ?1 AND trigger_json IS NOT NULL AND created_ms > ?2)",
+            rusqlite::params![req.doc_id, now_ms - COOLDOWN_MS],
+            |r| r.get(0),
+        )?;
+        if recent {
+            return Err(ToolError::Refused(Refusal::new("over_budget", "a card was written less than 90 s ago")));
+        }
+        let unread: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM proposals WHERE doc_id = ?1 AND trigger_json IS NOT NULL AND resolution IS NULL",
+            [req.doc_id],
+            |r| r.get(0),
+        )?;
+        if unread >= MAX_UNREAD {
+            return Err(ToolError::Refused(Refusal::new("over_budget", format!("{unread} unread cards already"))));
+        }
     }
     // unknown_node: it must be a paragraph of this document, and it must be alive. A card on a deleted paragraph is a
     // card the author could never act on.
@@ -254,6 +323,7 @@ pub fn propose_margin_card(tx: &Transaction<'_>, req: &NewCardRequest<'_>, agent
                     )?
                 }
             }
+            spend_key(tx, req, now_ms)?;
             Ok(CardWritten { written: true, id: req.id.to_owned(), commit_seq: None })
         }
         CardAction::InlineEdit { before_text, base_heads, proposed_text, rationale, thread_id, lineage_ids, burst_ids } => {
@@ -321,9 +391,21 @@ pub fn propose_margin_card(tx: &Transaction<'_>, req: &NewCardRequest<'_>, agent
                     created_ms: now_ms,
                 },
             )?;
+            spend_key(tx, req, now_ms)?;
             Ok(CardWritten { written: true, id: req.id.to_owned(), commit_seq: None })
         }
     }
+}
+
+/// Record the idempotency key against what the call produced, in the caller's transaction: a refused card never spends it.
+fn spend_key(tx: &Transaction<'_>, req: &NewCardRequest<'_>, now_ms: i64) -> Result<()> {
+    if let Some(key) = req.idempotency_key {
+        tx.execute(
+            "INSERT INTO tool_calls (doc_id, idempotency_key, result_id, created_ms) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![req.doc_id, key, req.id, now_ms],
+        )?;
+    }
+    Ok(())
 }
 
 /// `query_row(...).optional()` without importing the trait at every call site.
