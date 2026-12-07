@@ -50,6 +50,11 @@ hermes mcp test stet            # discovery + tool listing
 
 ## 2. Read tools (four)
 
+**Status (2026-12-07): built at the data layer** — `store::tools`, with no socket, no MCP framing and no Tauri, so every
+refusal below is decided in one place and the transport cannot forget one. Each tool asks `vault_only` first, before it
+reads a row (`docs/DECISIONS.md` § *a model call never rides…* and §6's second constraint). The transport (`stet-mcp`, §7)
+and the remaining §3 refusals are the next slice.
+
 All four are served from a `query_only` reader inside the daemon, the same path Ghost View uses
 (`store/ghost.rs`, `store/taste.rs`). None of them can write; none takes a key; none makes a model call.
 
@@ -182,6 +187,13 @@ Answers `{ "written": true, "id": "p_…|t_…", "commit_seq": 12 }` or `{ "writ
 | `recipe_not_enabled` | the recipe is not licensed by the current profile (`drafting` gates by name, not by prompt) |
 | `over_budget` | ≥3 unread AI cards, inside the 90 s cooldown, or muted on `(node_id, recipe_id)` |
 | `duplicate` | `idempotency_key` already written |
+
+**Status (2026-12-07): built at the data layer** (`store::tools::propose_margin_card`), deciding `vault_only`,
+`unknown_node`, `stale` (heads *and* the paragraph's projected text), `nothing_to_propose`, `not_one_paragraph` and
+`bad_evidence`. Three refusals in the table are **not** decided there and must not be pretended: `recipe_not_enabled` and
+`over_budget` belong to the runner's gate (`workers::agent` owns the session and the cooldown rows), and `duplicate` needs
+an idempotency table that does not exist yet. A transport that calls this tool without first asking the runner's gate
+would ship an unmuted, unbudgeted agent.
 
 `COMMENT` routes to `thread_create`/`thread_reply`; `INLINE_EDIT` routes to `proposal_create` (`NewProposalIn`).
 Neither path can name a change, so there is no tool in this surface that can name one.
