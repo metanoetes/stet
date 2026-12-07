@@ -1,8 +1,9 @@
 //! Ghost View's read side (Phase 3 slice C): three queries over `l3_lineage`, `nodes` and `l2_bursts`.
 //!
 //! **Reading only.** Every function takes a `&Connection` and runs `SELECT`s (a test runs them on a `query_only`
-//! connection, which refuses a write); none can append, update or delete. No migration: the three queries run on the
-//! schema as `0001`–`0004` left it (a test pins `latest_version() == 4`).
+//! connection, which refuses a write); none can append, update or delete. No migration of its own: the three queries
+//! run on the schema as `0004` left it. (Schema version is now 5 — `0005` belongs to Phase 4 slice B — and the pins
+//! are `latest_version() == 5` plus "version == number of shipped `.sql` files".)
 //!
 //! * [`lineage_for_node`] — one paragraph's whole story: every `l3_lineage` row of every paragraph in its *walk*,
 //!   plus those paragraphs' `nodes` facts (alive / merged-into / deleted, split-from), in one read snapshot.
