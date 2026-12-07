@@ -71,6 +71,16 @@ pub fn validate_doc_id(s: &str) -> Res<()> {
     }
 }
 
+/// `nodes.node_id`: `n_` + 12 lowercase base-36 characters (`0001_init.sql` checks `GLOB 'n_[0-9a-z]*'`, length 14).
+pub fn validate_node_id(s: &str) -> Res<()> {
+    let ok = s.len() == 14 && s.starts_with("n_") && s[2..].bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'z'));
+    if ok {
+        Ok(())
+    } else {
+        Err(bad("node_id", "expected 'n_' followed by 12 lowercase letters or digits"))
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // append_change
 

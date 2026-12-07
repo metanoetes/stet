@@ -14,10 +14,13 @@ import type {
   EventsBatch,
   Identity,
   KeyStatus,
+  LineageForNodeDto,
+  LineageMilestoneDto,
   LoadedDoc,
   ModelConfigDto,
   ModelConfigId,
   ModelConfigIn,
+  ParagraphMarkDto,
   SettingsUnavailableReason,
   Storage,
   TasteProfileDto,
@@ -58,6 +61,19 @@ class MemoryStorage implements Storage {
   }
 
   l2Bursts(_docId: string, _fromTx: number | null = null, _toTx: number | null = null): Promise<BurstDto[]> {
+    return Promise.resolve([]);
+  }
+
+  // Ghost View (Phase 3 C): nothing is stored in the browser, so there is no lineage; an honest empty answer.
+  lineageForNode(_docId: string, nodeId: string): Promise<LineageForNodeDto> {
+    return Promise.resolve({ nodeId, lineage: [], nodes: [] });
+  }
+
+  lineageIndex(_docId: string): Promise<LineageMilestoneDto[]> {
+    return Promise.resolve([]);
+  }
+
+  lineageParagraphMap(_docId: string): Promise<ParagraphMarkDto[]> {
     return Promise.resolve([]);
   }
 
@@ -166,6 +182,17 @@ export type SettingsMethods = Pick<
   | "tasteReset"
   | "docSetTasteScope"
 >;
+
+/** Ghost View's three reads, for tests that build a storage fake by hand. */
+export type LineageMethods = Pick<Storage, "lineageForNode" | "lineageIndex" | "lineageParagraphMap">;
+
+export function lineageMethodsOf(s: Storage): LineageMethods {
+  return {
+    lineageForNode: (docId, nodeId) => s.lineageForNode(docId, nodeId),
+    lineageIndex: (docId) => s.lineageIndex(docId),
+    lineageParagraphMap: (docId) => s.lineageParagraphMap(docId),
+  };
+}
 
 /**
  * The Settings half of `s`, bound, so an object-literal storage fake in a test can spread it

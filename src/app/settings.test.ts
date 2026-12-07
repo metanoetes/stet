@@ -103,6 +103,10 @@ function desktopFake(o: FakeOptions = {}): Fake {
     tasteRetireRule: (r) => base.tasteRetireRule(r),
     tasteReset: (sc, d) => base.tasteReset(sc, d),
     docSetTasteScope: (d, sc) => base.docSetTasteScope(d, sc),
+    // Ghost View's reads (slice C): Settings does not use them.
+    lineageForNode: (d, n) => base.lineageForNode(d, n),
+    lineageIndex: (d) => base.lineageIndex(d),
+    lineageParagraphMap: (d) => base.lineageParagraphMap(d),
   };
   // Slot order like the Rust command: background first.
   configs = ["background", "agent"].map((id) => configs.find((c) => c.configId === id) ?? dto(id as ModelConfigId));

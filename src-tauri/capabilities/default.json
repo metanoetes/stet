@@ -1,6 +1,6 @@
 {
   "identifier": "default",
-  "description": "Main window: vault, identity, Layer 2 burst reads, and the Settings surface (model access + recovery-phrase export, Phase 3), and the Author Taste Profile (read, pin/mute, rules, watermark reset, document scope; none of it deletes). Recovery export is reachable only from Settings behind a confirm (G1). No sql:* permissions.",
+  "description": "Main window: vault, identity, Layer 2 burst reads, Ghost View's three read-only lineage queries, and the Settings surface (model access + recovery-phrase export, Phase 3), and the Author Taste Profile (read, pin/mute, rules, watermark reset, document scope; none of it deletes). Recovery export is reachable only from Settings behind a confirm (G1). No sql:* permissions.",
   "windows": ["main"],
   "permissions": [
     "core:default",
@@ -9,6 +9,9 @@
     "allow-load-doc",
     "allow-identity-status",
     "allow-l2-bursts",
+    "allow-lineage-for-node",
+    "allow-lineage-index",
+    "allow-lineage-paragraph-map",
     "allow-model-configs",
     "allow-model-set-config",
     "allow-model-set-key",

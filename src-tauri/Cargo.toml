@@ -38,6 +38,8 @@ tauri-build = { version = "2", optional = true, features = [] }
 
 [dev-dependencies]
 tempfile = "3"
+# Ghost View's tests ask SQLite's own authorizer which columns a statement reads. No new crate: a feature of the same rusqlite.
+rusqlite = { version = "0.43.0", features = ["hooks"] }
 
 [lib]
 name = "stet_lib"

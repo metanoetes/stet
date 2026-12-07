@@ -180,6 +180,48 @@
         letter-spacing: 0.02em;
       }
       .scrubber-empty { color: #8a8378; font-style: italic; }
+      .milestone-glyph { font-size: 0.85rem; line-height: 1; min-width: 1em; text-align: center; }
+
+      /* Ghost View (Phase 3 C): a read-only panel beside the editor. */
+      .ghost-view {
+        width: 24rem;
+        max-width: 38vw;
+        overflow-y: auto;
+        border-left: 1px solid #e5decb;
+        background: #f8f4ea;
+        font: 0.78rem system-ui, sans-serif;
+        color: #3d3933;
+        display: flex;
+        flex-direction: column;
+        gap: 0.6rem;
+        padding: 0.75rem 1rem 1.25rem;
+        box-sizing: border-box;
+      }
+      .ghost-header { display: flex; align-items: baseline; justify-content: space-between; }
+      .ghost-header h2 { margin: 0; font-size: 1rem; font-weight: 600; color: #26231f; }
+      .ghost-view button {
+        border: 1px solid #cfc5ad;
+        background: #faf7f0;
+        color: #3d3933;
+        border-radius: 4px;
+        padding: 0.2rem 0.6rem;
+        font: inherit;
+        cursor: pointer;
+      }
+      .ghost-view button:disabled { opacity: 0.45; cursor: default; }
+      .ghost-view h3, .ghost-view h4 { margin: 0.2rem 0 0; font-size: 0.8rem; font-weight: 600; color: #4a463f; }
+      .ghost-subject { font-family: Georgia, serif; font-weight: 500; line-height: 1.35; }
+      .ghost-view blockquote { margin: 0; padding: 0.4rem 0.6rem; border-left: 3px solid #d8cfb8; background: #fbf8f1; font: 0.9rem Georgia, serif; line-height: 1.5; white-space: pre-wrap; }
+      .ghost-view p { margin: 0; line-height: 1.45; }
+      .ghost-note { padding: 0.5rem 0.65rem; border-left: 3px solid #8a8378; background: #f1ecdf; border-radius: 3px; }
+      .ghost-gone { border-left-color: #b5492a; background: #fcf1ed; color: #7a2912; }
+      .ghost-error { border-left-color: #b5492a; background: #fcf1ed; color: #7a2912; }
+      .ghost-chain ol { margin: 0.25rem 0 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: 0.25rem; }
+      .ghost-chain .chain-edge { color: #8a8378; font-style: italic; }
+      .ghost-chain .chain-link { border: none; background: none; padding: 0; text-decoration: underline; color: #4a463f; text-align: left; }
+      .ghost-pager { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+      .ghost-glyph { font-size: 1rem; }
+      .ghost-provenance { color: #8a8378; font-size: 0.7rem; }
     </style>
   </head>
   <body>

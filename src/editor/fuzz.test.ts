@@ -177,7 +177,10 @@ function run(seed: number, peerCount: number, ops: number): Stats {
 }
 
 describe("fuzz: StateField paragraph map == resolveAnchors(doc), CM text == doc.body, after every op", () => {
-  it("1000 operations over 1, 2 and 3 peers", () => {
+  // 1000 ops of real CRDT + CM work takes ~4.4s alone; under the full suite's 28 parallel workers it
+  // crosses Vitest's 5s default. The explicit budget matches the sweep below, and the test still prints
+  // its own wall time, so a real slowdown stays visible instead of being hidden by the timeout.
+  it("1000 operations over 1, 2 and 3 peers", { timeout: 30_000 }, () => {
     console.log(`FUZZ seed=${BASE_SEED} (STET_FUZZ_SEED to replay)`);
     const t0 = performance.now();
     const plan: [number, number, number][] = [

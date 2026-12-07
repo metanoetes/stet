@@ -46,6 +46,6 @@ export type {
   TasteWriteResult,
 } from "./port";
 export { StorageError } from "./port";
-export { createMemoryStorage, DESKTOP_ONLY, settingsMethodsOf } from "./memory";
-export type { SettingsMethods } from "./memory";
+export { createMemoryStorage, DESKTOP_ONLY, lineageMethodsOf, settingsMethodsOf } from "./memory";
+export type { LineageMethods, SettingsMethods } from "./memory";
 export { createTauriStorage } from "./tauri";

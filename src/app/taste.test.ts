@@ -127,6 +127,10 @@ function desktopFake(init: { traits?: TasteTraitDto[]; rules?: TasteRuleDto[]; s
       state.settings.docScope = scope;
       return done(true);
     },
+    // Ghost View's reads (slice C): the taste panel does not use them.
+    lineageForNode: (d, n) => base.lineageForNode(d, n),
+    lineageIndex: (d) => base.lineageIndex(d),
+    lineageParagraphMap: (d) => base.lineageParagraphMap(d),
   };
   return fake;
 }

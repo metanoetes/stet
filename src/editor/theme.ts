@@ -21,9 +21,36 @@ export const proseTheme = EditorView.theme({
     background: "var(--stet-selection, #e8dfc9)",
   },
   ".cm-gutters": { backgroundColor: "transparent", border: "none", color: DIM },
-  ".cm-node-gutter": { width: "1rem" },
+  ".cm-node-gutter": { width: "1.4rem" },
   ".cm-node-gutter .cm-gutterElement": { display: "flex", alignItems: "flex-start", justifyContent: "center", paddingTop: "0.8em" },
-  ".cm-node-dot": { display: "inline-block", width: "4px", height: "4px", borderRadius: "50%", background: DIM, opacity: "0.55" },
+  // Anchored only: a small dot. The padding widens the click target (Ghost View opens from any dot) without growing the dot.
+  ".cm-node-dot": {
+    display: "inline-block",
+    boxSizing: "content-box",
+    width: "4px",
+    height: "4px",
+    padding: "5px",
+    borderRadius: "50%",
+    background: DIM,
+    backgroundClip: "content-box",
+    opacity: "0.55",
+    cursor: "pointer",
+  },
+  // With lineage: a ring carrying the latest classification's glyph. A different SHAPE, not a different colour.
+  ".cm-node-dot--history": {
+    width: "0.9rem",
+    height: "0.9rem",
+    padding: "0",
+    background: "transparent",
+    border: "1px solid #4a463f",
+    color: INK,
+    opacity: "1",
+    fontSize: "0.62rem",
+    lineHeight: "0.9rem",
+    textAlign: "center",
+    fontFamily: "system-ui, sans-serif",
+  },
+  ".cm-node-dot:focus-visible": { outline: "2px solid #4a463f", outlineOffset: "1px" },
 });
 
 export const proseHighlight = HighlightStyle.define([

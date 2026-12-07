@@ -9,7 +9,8 @@ import type { CmPort, DocRef } from "../automerge/cmBinding";
 import { paraEntriesOf } from "../core/events/derive";
 import type { StetDoc } from "../core/schema/doc";
 import { paragraphEnter } from "./enter";
-import { nodeGutter } from "./gutter";
+import { ghostOpener, nodeGutter, setLineageMarks } from "./gutter";
+import type { LineageMarks } from "./gutter";
 import { paraExtensions, setParas } from "./paraField";
 import type { ParaConfig } from "./paraField";
 import { createSession } from "./session";
@@ -29,6 +30,8 @@ export interface EditorOptions {
   config?: Partial<ParaConfig>;
   /** S5: observes every local change (edits and reconcile changes) in the turn it was made. */
   onLocalChange?: (c: LocalChange) => void;
+  /** Phase 3 C: a gutter dot was activated. Opens Ghost View; the editor itself writes nothing on this path. */
+  onOpenGhost?: (nodeId: string) => void;
 }
 
 export interface EditorHandle {
@@ -43,10 +46,12 @@ export interface EditorHandle {
   exitReplay(): void;
   /** True while the editor is displaying a historical replay snapshot. */
   isReplaying(): boolean;
+  /** Mark the paragraphs that have lineage (an effect-only transaction: no document change, no Automerge change). */
+  setLineageMarks(marks: LineageMarks): void;
   dispose(): void;
 }
 
-export function createEditor({ parent, doc, binding = attach, config, onLocalChange }: EditorOptions): EditorHandle {
+export function createEditor({ parent, doc, binding = attach, config, onLocalChange, onOpenGhost }: EditorOptions): EditorHandle {
   const replayCompartment = new Compartment();
   const replayGuard = [
     EditorState.readOnly.of(true),
@@ -62,6 +67,7 @@ export function createEditor({ parent, doc, binding = attach, config, onLocalCha
       markdown(),
       prose,
       nodeGutter(),
+      ...(onOpenGhost ? [ghostOpener.of(onOpenGhost)] : []),
       EditorView.lineWrapping,
       keymap.of([
         { key: "Enter", run: paragraphEnter },
@@ -103,6 +109,9 @@ export function createEditor({ parent, doc, binding = attach, config, onLocalCha
       });
     },
     isReplaying: () => replaying,
+    setLineageMarks(marks: LineageMarks) {
+      view.dispatch({ effects: setLineageMarks.of(marks) });
+    },
     dispose() {
       session.detach();
       view.destroy();

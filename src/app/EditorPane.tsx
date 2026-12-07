@@ -4,20 +4,34 @@ import { ensureReady } from "../automerge/init";
 import type { DocRef } from "../automerge/cmBinding";
 import { appendReplayStep, buildReplayLog, emptyReplayLog, replayDocAtTx } from "../core/events/replay";
 import type { L1TimelinePoint, ReplayLog } from "../core/events/replay";
+import { paraEntriesOf } from "../core/events/derive";
 import type { L1Row } from "../core/events/derive";
+import type { LineageMilestoneDto } from "../core/lineage/ghost";
 import { initDoc } from "../core/schema/doc";
 import type { StetDoc } from "../core/schema/doc";
 import { createEditor } from "../editor/createEditor";
 import type { EditorHandle } from "../editor/createEditor";
+import { marksFromDto } from "../editor/gutter";
+import type { LineageMarks } from "../editor/gutter";
 import { deriveEvents, persistChange } from "../editor/persist";
 import type { LocalChange } from "../editor/session";
 import { selectStorage } from "../storage";
 import type { BurstDto, Storage } from "../storage";
+import { GhostView } from "./GhostView";
 import { Scrubber } from "./Scrubber";
 import type { ScrubberZoom } from "./Scrubber";
 import type { ReplayStatus, StorageEvent } from "./status";
 
 const BROWSER_REPLAY_ACTOR = "0".repeat(64);
+
+/** Layer 3 rows arrive from a background worker, out of band, so the desktop pane looks again now and then. */
+const LINEAGE_POLL_MS = 10_000;
+
+/** Which paragraph Ghost View is open on, and (when it was opened from a milestone) which entry to show first. */
+interface GhostTarget {
+  nodeId: string;
+  focusLineageId: string | null;
+}
 
 /** 16 random bytes as 32 lowercase hex: the `docs.doc_id` shape. Only the browser (no vault) mints its own. */
 function newDocId(): string {
@@ -33,7 +47,11 @@ export interface EditorPaneProps {
 
 /**
  * Mounts the editor over the vault's document (desktop) or an in-memory scratch pad (browser), plus the bottom
- * Layer 1 / Layer 2 replay scrubber.
+ * Layer 1 / Layer 2 / Layer 3 replay scrubber and the read-only Ghost View beside the editor.
+ *
+ * Ghost View (Phase 3 C) is a reader: it opens from a gutter dot or a timeline milestone, calls only the lineage reads,
+ * and appends nothing. A milestone click does two read-only things: replay the editor to the milestone's `tx_first`
+ * (the existing replay path) and open Ghost View on its paragraph.
  *
  * Boot order, all of it before the first keystroke can land:
  *   1. Automerge WASM; 2. the storage adapter's `ready()` (a vault that cannot open is reported, not hidden);
@@ -58,6 +76,27 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
   const [points, setPoints] = useState<readonly L1TimelinePoint[]>([]);
   const [bursts, setBursts] = useState<readonly BurstDto[]>([]);
   const [replayTxId, setReplayTxId] = useState<number | null>(null);
+  const [milestones, setMilestones] = useState<readonly LineageMilestoneDto[]>([]);
+  const [ghost, setGhost] = useState<GhostTarget | null>(null);
+  const lineageMarks = useRef<LineageMarks | null>(null);
+
+  /** Re-read the timeline's milestones and the gutter's marks (two reads, no writes). Desktop vault only. */
+  const refreshLineage = useCallback(async () => {
+    const s = storageRef.current;
+    const docId = docIdRef.current;
+    if (!s || !docId || !hasVaultRef.current) return;
+    try {
+      const [index, map] = await Promise.all([s.lineageIndex(docId), s.lineageParagraphMap(docId)]);
+      setMilestones((prev) => (sameMilestones(prev, index) ? prev : index));
+      const marks = marksFromDto(map);
+      lineageMarks.current = marks;
+      editor.current?.setLineageMarks(marks);
+    } catch {
+      // A lineage read error never touches the write log; the gutter and timeline simply keep what they had.
+    }
+  }, []);
+
+  const openGhostFromGutter = useCallback((nodeId: string) => setGhost({ nodeId, focusLineageId: null }), []);
 
   const refreshBursts = useCallback(async () => {
     const s = storageRef.current;
@@ -95,8 +134,20 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
       if (nextZoom === "l2") {
         void refreshBursts();
       }
+      if (nextZoom === "l3") {
+        void refreshLineage();
+      }
     },
-    [refreshBursts],
+    [refreshBursts, refreshLineage],
+  );
+
+  /** A milestone: scrub the editor to its `tx_first` (read-only replay) AND open Ghost View on its paragraph. */
+  const handleSelectMilestone = useCallback(
+    (m: LineageMilestoneDto) => {
+      handleSelectTx(m.txFirst);
+      setGhost({ nodeId: m.nodeId, focusLineageId: m.lineageId });
+    },
+    [handleSelectTx],
   );
 
   useEffect(() => {
@@ -199,7 +250,9 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
         }
       }
       if (cancelled || !host.current) return;
-      editor.current = createEditor({ parent: host.current, doc: doc.current, onLocalChange });
+      editor.current = createEditor({ parent: host.current, doc: doc.current, onLocalChange, onOpenGhost: openGhostFromGutter });
+      // A remounted editor (StrictMode) starts with no marks: give it the last ones we read.
+      if (lineageMarks.current) editor.current.setLineageMarks(lineageMarks.current);
       setState("ready");
     })().catch((e: unknown) => {
       console.error(e);
@@ -210,7 +263,17 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
       editor.current?.dispose();
       editor.current = null;
     };
-  }, [injectedStorage, onStorageEvent]);
+  }, [injectedStorage, onStorageEvent, openGhostFromGutter]);
+
+  // Layer 3: read once the editor exists, then look again now and then (the worker writes out of band).
+  useEffect(() => {
+    if (state !== "ready" || !hasVaultRef.current) return;
+    void refreshLineage();
+    const timer = globalThis.setInterval(() => {
+      void refreshLineage();
+    }, LINEAGE_POLL_MS);
+    return () => globalThis.clearInterval(timer);
+  }, [state, refreshLineage]);
 
   // While viewing Bursts (L2) on a desktop vault with an unclosed L1 tail, poll gently so idle `pause` bursts appear.
   const lastPointTx = points.length > 0 ? points[points.length - 1]!.txId : 0;
@@ -223,19 +286,59 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
     return () => globalThis.clearInterval(timer);
   }, [zoom, lastPointTx, lastBurstTx, refreshBursts]);
 
+  // The milestone whose Ghost View is open AND whose state the editor is currently replaying (so "selected" is true only
+  // while it is true: returning to the frontier un-selects it, the open panel stays until it is closed).
+  const selectedMilestoneId =
+    milestones.find((m) => m.lineageId === ghost?.focusLineageId && m.txFirst === replayTxId)?.lineageId ?? null;
+  const ghostStorage = storageRef.current;
+
   return (
-    <div className="workspace-shell">
-      <div className="editor-pane" ref={host} data-testid="editor" data-replaying={replayTxId !== null ? "true" : "false"}>
-        {state === "failed" ? <p role="alert">The editor engine failed to start.</p> : null}
+    <>
+      <div className="workspace-shell">
+        <div className="editor-pane" ref={host} data-testid="editor" data-replaying={replayTxId !== null ? "true" : "false"}>
+          {state === "failed" ? <p role="alert">The editor engine failed to start.</p> : null}
+        </div>
+        <Scrubber
+          zoom={zoom}
+          onZoomChange={handleZoomChange}
+          points={points}
+          bursts={bursts}
+          milestones={milestones}
+          selectedMilestoneId={selectedMilestoneId}
+          onSelectMilestone={handleSelectMilestone}
+          replayTxId={replayTxId}
+          onSelectTx={handleSelectTx}
+        />
       </div>
-      <Scrubber
-        zoom={zoom}
-        onZoomChange={handleZoomChange}
-        points={points}
-        bursts={bursts}
-        replayTxId={replayTxId}
-        onSelectTx={handleSelectTx}
-      />
-    </div>
+      {ghost && ghostStorage ? (
+        <GhostView
+          docId={docIdRef.current ?? ""}
+          nodeId={ghost.nodeId}
+          focusLineageId={ghost.focusLineageId}
+          reader={ghostStorage}
+          nowText={liveTextOf(doc.current?.doc, ghost.nodeId)}
+          onClose={() => setGhost(null)}
+          onOpenNode={(nodeId) => setGhost({ nodeId, focusLineageId: null })}
+        />
+      ) : null}
+    </>
   );
+}
+
+/** The milestones are the same list (so the poll does not re-render the pane for nothing). */
+function sameMilestones(a: readonly LineageMilestoneDto[], b: readonly LineageMilestoneDto[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((m, i) => {
+      const n = b[i]!;
+      return m.lineageId === n.lineageId && m.txFirst === n.txFirst && m.classification === n.classification && m.highFriction === n.highFriction;
+    })
+  );
+}
+
+/** The paragraph's text in the live (frontier) document, or null when no live paragraph has that id. */
+function liveTextOf(frontier: A.Doc<StetDoc> | undefined, nodeId: string): string | null {
+  if (!frontier || typeof frontier.body !== "string") return null;
+  const p = paraEntriesOf(frontier).find((e) => e.id === nodeId);
+  return p ? frontier.body.slice(p.start, p.end) : null;
 }

@@ -21,11 +21,14 @@ import type {
   ChangeMeta,
   Identity,
   KeyStatus,
+  LineageForNodeDto,
+  LineageMilestoneDto,
   LoadedDoc,
   ModelConfigDto,
   ModelConfigId,
   ModelConfigIn,
   OpenFailureCode,
+  ParagraphMarkDto,
   SettingsUnavailableReason,
   Storage,
   TasteProfileDto,
@@ -137,6 +140,28 @@ class TauriStorage implements Storage {
   async l2Bursts(docId: string, fromTx: number | null = null, toTx: number | null = null): Promise<BurstDto[]> {
     const out = await this.call<BurstDto[]>("l2_bursts", { docId, fromTx, toTx });
     if (!Array.isArray(out)) throw new StorageError("invalid", "l2_bursts did not answer an array");
+    return out;
+  }
+
+  // ---- Ghost View (Phase 3 slice C): reads. Argument names are the Rust parameters in camelCase. -----------------------
+
+  async lineageForNode(docId: string, nodeId: string): Promise<LineageForNodeDto> {
+    const out = await this.call<LineageForNodeDto>("lineage_for_node", { docId, nodeId });
+    if (typeof out !== "object" || out === null || typeof out.nodeId !== "string" || !Array.isArray(out.lineage) || !Array.isArray(out.nodes)) {
+      throw new StorageError("invalid", "lineage_for_node did not answer { nodeId, lineage, nodes }");
+    }
+    return out;
+  }
+
+  async lineageIndex(docId: string): Promise<LineageMilestoneDto[]> {
+    const out = await this.call<LineageMilestoneDto[]>("lineage_index", { docId });
+    if (!Array.isArray(out)) throw new StorageError("invalid", "lineage_index did not answer an array");
+    return out;
+  }
+
+  async lineageParagraphMap(docId: string): Promise<ParagraphMarkDto[]> {
+    const out = await this.call<ParagraphMarkDto[]>("lineage_paragraph_map", { docId });
+    if (!Array.isArray(out)) throw new StorageError("invalid", "lineage_paragraph_map did not answer an array");
     return out;
   }
 

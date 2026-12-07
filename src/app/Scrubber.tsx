@@ -1,21 +1,51 @@
 import type { L1TimelinePoint } from "../core/events/replay";
+import { classificationGlyph, classificationLabel } from "../core/lineage/ghost";
+import type { LineageMilestoneDto } from "../core/lineage/ghost";
 import type { BurstDto } from "../storage/port";
 
-export type ScrubberZoom = "l1" | "l2";
+export type ScrubberZoom = "l1" | "l2" | "l3";
 
 export interface ScrubberProps {
   zoom: ScrubberZoom;
   onZoomChange: (zoom: ScrubberZoom) => void;
   points: readonly L1TimelinePoint[];
   bursts: readonly BurstDto[];
+  /**
+   * Layer 3 milestones (`lineage_index`). With none (a fresh document, or AI never turned on) there is no
+   * `Milestones (L3)` control and no L3 rail at all: L1 and L2 are the whole scrubber, exactly as before.
+   */
+  milestones?: readonly LineageMilestoneDto[];
+  /** The milestone whose Ghost View is open, if any. */
+  selectedMilestoneId?: string | null;
+  /** A milestone was chosen: the host scrubs to its `txFirst` and opens Ghost View for its paragraph. */
+  onSelectMilestone?: (m: LineageMilestoneDto) => void;
   /** Currently replayed `tx_id`, or `null` when editing at the live frontier. */
   replayTxId: number | null;
   onSelectTx: (txId: number | null) => void;
 }
 
 const MAX_RENDERED_L1_CHIPS = 200;
+const NO_MILESTONES: readonly LineageMilestoneDto[] = [];
 
-export function Scrubber({ zoom, onZoomChange, points, bursts, replayTxId, onSelectTx }: ScrubberProps) {
+/** `tx_first` order (ties by id), without trusting the caller's order. */
+function byTxFirst(ms: readonly LineageMilestoneDto[]): LineageMilestoneDto[] {
+  return [...ms].sort((a, b) => a.txFirst - b.txFirst || (a.lineageId < b.lineageId ? -1 : a.lineageId > b.lineageId ? 1 : 0));
+}
+
+export function Scrubber({
+  zoom: requestedZoom,
+  onZoomChange,
+  points,
+  bursts,
+  milestones = NO_MILESTONES,
+  selectedMilestoneId = null,
+  onSelectMilestone,
+  replayTxId,
+  onSelectTx,
+}: ScrubberProps) {
+  const hasMilestones = milestones.length > 0;
+  // Asking for L3 when there is nothing to show falls back to L1 rather than drawing an empty rail.
+  const zoom: ScrubberZoom = requestedZoom === "l3" && !hasMilestones ? "l1" : requestedZoom;
   const frontierSliderVal = points.length + 1;
   const activePointIdx = replayTxId === null ? -1 : points.findIndex((p) => p.txId === replayTxId);
   const sliderValue =
@@ -50,6 +80,17 @@ export function Scrubber({ zoom, onZoomChange, points, bursts, replayTxId, onSel
           >
             Bursts (L2)
           </button>
+          {hasMilestones ? (
+            <button
+              type="button"
+              data-testid="zoom-l3"
+              className={zoom === "l3" ? "is-active" : ""}
+              aria-pressed={zoom === "l3"}
+              onClick={() => onZoomChange("l3")}
+            >
+              Milestones (L3)
+            </button>
+          ) : null}
         </div>
 
         <span className="scrubber-readout" data-testid="replay-indicator">
@@ -105,6 +146,44 @@ export function Scrubber({ zoom, onZoomChange, points, bursts, replayTxId, onSel
                   title={`tx #${p.txId}: ${p.opType} (+${p.charsIns} / -${p.charsDel})`}
                 >
                   #{p.txId} {p.opType}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : zoom === "l3" ? (
+        <div className="scrubber-track" data-testid="track-l3">
+          <div className="scrubber-points" role="list" aria-label="Layer 3 milestones">
+            {byTxFirst(milestones).map((m) => {
+              const selected = selectedMilestoneId === m.lineageId;
+              const label = classificationLabel(m.classification);
+              return (
+                <button
+                  key={m.lineageId}
+                  type="button"
+                  role="listitem"
+                  data-testid={`milestone-${m.lineageId}`}
+                  data-tx-first={m.txFirst}
+                  data-node-id={m.nodeId}
+                  data-classification={m.classification}
+                  data-high-friction={m.highFriction ? "true" : "false"}
+                  aria-pressed={selected}
+                  aria-label={`Milestone at tx ${m.txFirst}: ${label}${m.highFriction ? ", high friction" : ""}. Replay to it and open Ghost View`}
+                  className={`scrubber-chip scrubber-milestone${m.highFriction ? " is-high-friction" : ""}${selected ? " is-selected" : ""}`}
+                  onClick={() => onSelectMilestone?.(m)}
+                >
+                  {/* The classification is a glyph AND a word, so it never rests on colour. */}
+                  <span className="milestone-glyph" data-testid={`milestone-glyph-${m.lineageId}`} aria-hidden="true">
+                    {classificationGlyph(m.classification)}
+                  </span>
+                  <span className="milestone-label">
+                    #{m.txFirst} · {label}
+                  </span>
+                  {m.highFriction ? (
+                    <span className="friction-flag" data-testid={`milestone-friction-${m.lineageId}`}>
+                      High friction
+                    </span>
+                  ) : null}
                 </button>
               );
             })}

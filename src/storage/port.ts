@@ -9,10 +9,11 @@
 //
 // `WriteAck` is therefore a union, and the badge (`app/status.ts`) only reads durable on the `durable` branch.
 import type { EventsBatch } from "../core/events/derive";
+import type { LineageForNodeDto, LineageMilestoneDto, ParagraphMarkDto } from "../core/lineage/ghost";
 import type { DocTasteScope, TasteScope, TraitEvidence, TraitState } from "../core/taste/compose";
 import type { DurableAck } from "./tauri";
 
-export type { DurableAck, EventsBatch };
+export type { DurableAck, EventsBatch, LineageForNodeDto, LineageMilestoneDto, ParagraphMarkDto };
 
 /** What the memory adapter resolves a write with. Carries nothing: nothing was saved. */
 export interface MemoryAck {
@@ -230,6 +231,18 @@ export interface Storage {
    * Computed solely in Rust (`workers::l2`); the browser memory adapter never re-implements chunking and answers `[]`.
    */
   l2Bursts(docId: string, fromTx?: number | null, toTx?: number | null): Promise<BurstDto[]>;
+
+  // ---- Ghost View (Phase 3 slice C): three READS over what the lineage extractor wrote ------------------------------
+  // Read-only by construction: each is a `query_only` query in Rust, takes no key, makes no model call and cannot
+  // append. Browser: nothing is stored there, so each answers empty (the honest empty states say why).
+
+  /** One paragraph's lineage plus that of every paragraph in its walk (split-from, merged-into), and what became of each. */
+  lineageForNode(docId: string, nodeId: string): Promise<LineageForNodeDto>;
+  /** The timeline's milestones for `docId`, `txFirst` order. Carries no lineage text. */
+  lineageIndex(docId: string): Promise<LineageMilestoneDto[]>;
+  /** Per paragraph that has lineage: how many rows it has and the classification of its latest (the gutter's marks). */
+  lineageParagraphMap(docId: string): Promise<ParagraphMarkDto[]>;
+
   /**
    * Resolves once the adapter knows whether it can persist: true when writes will be durable (desktop, vault open),
    * false when the vault could not be opened (see `openFailure`). The browser adapter is always "ready", in memory.

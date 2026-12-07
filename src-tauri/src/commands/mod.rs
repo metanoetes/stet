@@ -23,10 +23,11 @@ use crate::core::models::{ConfigId, CatalogEntry, ModelConfig};
 use crate::keychain::{self, KeyStore, KeyringStore};
 use crate::net::{self, HttpTransport, DEFAULT_TIMEOUT};
 use crate::store::vault::{AckRx, Vault};
+use crate::store::ghost::{LineageForNodeOut, LineageMilestoneOut, ParagraphMarkOut};
 use crate::store::taste::{TasteProfileOut, TasteWriteOut};
 use crate::store::wire::{
     encode_doc_frame, hex_encode, parse_doc_scope, parse_reset_target, parse_rule_scope, parse_trait_state,
-    validate_burst_range, validate_config_id, validate_doc_id, validate_row_id, AckOut, ApiError, BurstDto, ChangeMetaIn,
+    validate_burst_range, validate_config_id, validate_doc_id, validate_node_id, validate_row_id, AckOut, ApiError, BurstDto, ChangeMetaIn,
     EventsBatchIn, IdentityOut, KeyStatusOut, ModelConfigDto, ModelConfigIn, ModelKeyIn, TestConnectionOut,
 };
 use crate::store::{Key, StoreError};
@@ -186,6 +187,33 @@ pub fn l2_bursts(
 ) -> Result<Vec<BurstDto>, ApiError> {
     validate_burst_range(&doc_id, from_tx, to_tx)?;
     state.vault()?.l2_bursts(&doc_id, from_tx, to_tx).map_err(|e| ApiError::from_open(&e))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Ghost View (Phase 3 slice C): three reads. Nothing here can write: each opens a `query_only` reader through the
+// vault, takes no key, makes no model call, and never touches the write queue.
+
+/// One paragraph's story: its `l3_lineage` rows and those of every paragraph in its walk (split-from, merged-into),
+/// with what became of each. A paragraph the document does not have answers empty, not an error.
+#[tauri::command]
+pub fn lineage_for_node(state: State<'_, VaultState>, doc_id: String, node_id: String) -> Result<LineageForNodeOut, ApiError> {
+    validate_doc_id(&doc_id)?;
+    validate_node_id(&node_id)?;
+    state.vault()?.lineage_for_node(&doc_id, &node_id).map_err(|e| ApiError::from_open(&e))
+}
+
+/// The timeline's milestones, `tx_first` order. No lineage text.
+#[tauri::command]
+pub fn lineage_index(state: State<'_, VaultState>, doc_id: String) -> Result<Vec<LineageMilestoneOut>, ApiError> {
+    validate_doc_id(&doc_id)?;
+    state.vault()?.lineage_index(&doc_id).map_err(|e| ApiError::from_open(&e))
+}
+
+/// Which paragraphs have history at all (count + latest classification): the gutter's marks.
+#[tauri::command]
+pub fn lineage_paragraph_map(state: State<'_, VaultState>, doc_id: String) -> Result<Vec<ParagraphMarkOut>, ApiError> {
+    validate_doc_id(&doc_id)?;
+    state.vault()?.lineage_paragraph_map(&doc_id).map_err(|e| ApiError::from_open(&e))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

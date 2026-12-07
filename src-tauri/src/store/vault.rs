@@ -18,6 +18,7 @@ use rusqlite::{Connection, OptionalExtension};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+use super::ghost::{self, LineageForNodeOut, LineageMilestoneOut, ParagraphMarkOut};
 use super::model_configs::{self, ModelConfigRecord};
 use super::taste::{self as taste_store, TasteProfileOut};
 use crate::core::taste::{self, DocScope, NewRule, ResetTarget, Scope as TasteScope, StatePlan, TraitState};
@@ -185,6 +186,26 @@ impl Vault {
         let conn = open_reader(&self.path, &self.key)?;
         let rows = bursts::query_bursts(&conn, doc_id, from_tx, to_tx)?;
         Ok(rows.into_iter().map(BurstDto::from).collect())
+    }
+
+    // ---- Ghost View (Phase 3 slice C): reads only, each on its own `query_only` connection --------------------------
+
+    /// One paragraph's story: its lineage rows and those of every paragraph in its walk, plus what became of each.
+    pub fn lineage_for_node(&self, doc_id: &str, node_id: &str) -> Result<LineageForNodeOut, StoreError> {
+        let conn = open_reader(&self.path, &self.key)?;
+        ghost::lineage_for_node(&conn, doc_id, node_id)
+    }
+
+    /// The timeline's milestones for `doc_id`, `tx_first` order, without any lineage text.
+    pub fn lineage_index(&self, doc_id: &str) -> Result<Vec<LineageMilestoneOut>, StoreError> {
+        let conn = open_reader(&self.path, &self.key)?;
+        ghost::lineage_index(&conn, doc_id)
+    }
+
+    /// Per paragraph with lineage: its row count and latest classification (the gutter's marks).
+    pub fn lineage_paragraph_map(&self, doc_id: &str) -> Result<Vec<ParagraphMarkOut>, StoreError> {
+        let conn = open_reader(&self.path, &self.key)?;
+        ghost::paragraph_map(&conn, doc_id)
     }
 
     /// Both model slots (`background`, then `agent`), read through a `query_only` connection. Phase 3: no key is
