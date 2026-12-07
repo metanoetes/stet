@@ -8,7 +8,7 @@ HEAD: the `0008_node_text` commit. Working tree **clean**.
 ## 1. Test state (measured on this tree, not asserted)
 
 ```
-npm test                                                  34 files, 400 tests — PASS
+npm test                                                  34 files, 401 tests — PASS
 cargo test --manifest-path src-tauri/Cargo.toml           285 lib + 1 relaunch + 1 doctest — PASS
 npm exec tsc -- --noEmit                                  exit 0
 ```

@@ -429,3 +429,29 @@ describe("TauriStorage — a model call is off the write chain", () => {
     expect((await pending).proposalId).toBe("p_aaaaaaaaaaaa");
   });
 });
+
+describe("TauriStorage — the text projection crosses IPC in the change's header", () => {
+  it("carries heads and the touched paragraphs as x-stet-meta, never in the body", async () => {
+    let seen: ChangeMeta | null = null;
+    let body: unknown = null;
+    const s = createTauriStorage((async (_cmd: string, args?: unknown, options?: { headers?: Record<string, string> }) => {
+      body = args;
+      const hdrs = options?.headers as Record<string, string>;
+      seen = JSON.parse(hdrs["x-stet-meta"]!) as ChangeMeta;
+      return { commitSeq: 1 };
+    }) as InvokeFn);
+
+    const meta: ChangeMeta = {
+      ...SAMPLE_META,
+      heads: ["a".repeat(64)],
+      texts: [{ nodeId: "n_aaaaaaaaaaaa", text: "the quick brown fox" }],
+    };
+    await s.appendChanges(new Uint8Array([1, 2]), meta);
+
+    expect(body).toBeInstanceOf(Uint8Array);
+    expect(seen!.heads).toEqual(["a".repeat(64)]);
+    expect(seen!.texts).toEqual([{ nodeId: "n_aaaaaaaaaaaa", text: "the quick brown fox" }]);
+    // The bytes stay the raw body: the text never inflates it, so the change remains the primary record.
+    expect((body as Uint8Array).length).toBe(2);
+  });
+});
