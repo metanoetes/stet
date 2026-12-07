@@ -14,6 +14,8 @@ import { proposalState } from "../core/proposals/state";
 import type { ProposalDto, ProposalState, ThreadDto } from "../core/proposals/state";
 import { plainAnchors } from "../core/schema/doc";
 import type { StetDoc } from "../core/schema/doc";
+import { buildThreadTree } from "../core/proposals/thread";
+import type { ThreadTree } from "../core/proposals/thread";
 
 export type ControlId = "accept" | "modify" | "dismiss" | "recompute" | "reply" | "resolve" | "reopen" | "move";
 
@@ -54,6 +56,8 @@ export interface ProposalCard extends CardBase {
 export interface ThreadCard extends CardBase {
   kind: "thread";
   dto: ThreadDto;
+  /** The two-level tree (`docs/thread-dag.md` §4): what the card draws, built from `dto.edges`. */
+  tree: ThreadTree;
 }
 
 export type MarginCard = ProposalCard | ThreadCard;
@@ -154,7 +158,7 @@ export function buildMargin(input: MarginInput): MarginModel {
       controls = open ? ["reply", "resolve"] : ["reopen"];
       if (open && input.cursorNodeId && anchor.nodeId !== input.cursorNodeId && paras.some((e) => e.id === input.cursorNodeId)) controls.push("move");
     }
-    cards.push({ kind: "thread", key: t.threadId, dto: t, anchor, history: !open, controls, createdMs: t.createdMs });
+    cards.push({ kind: "thread", key: t.threadId, dto: t, tree: buildThreadTree(t.messages, t.edges), anchor, history: !open, controls, createdMs: t.createdMs });
   }
 
   const visible = cards.filter((c) => input.showHistory || !c.history);

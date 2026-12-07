@@ -416,13 +416,13 @@ fn all_three_reads_work_on_a_query_only_connection_so_they_cannot_write() {
 }
 
 #[test]
-fn slice_c_needs_no_migration_the_schema_is_at_5_via_slice_b_and_the_reads_run_on_it() {
+fn slice_c_needs_no_migration_of_its_own_and_its_reads_run_on_the_latest_schema() {
     // `db()` is `open_memory`: every shipped migration, applied by the app's own migrator. If any read here needed a
     // column or index that does not exist, one of the tests above would have failed to prepare its statement.
     let mut conn = Connection::open_in_memory().unwrap();
     migrate::to_latest(&mut conn).unwrap();
-    assert_eq!(migrate::latest_version(), 5, "slice C added no migration; 0005 belongs to slice B");
-    assert_eq!(migrate::user_version(&conn).unwrap(), 5);
+    assert_eq!(migrate::latest_version(), 6, "slice C added no migration; 0006 belongs to the thread DAG");
+    assert_eq!(migrate::user_version(&conn).unwrap(), 6);
     assert!(lineage_index(&conn, D1).unwrap().is_empty());
     assert!(paragraph_map(&conn, D1).unwrap().is_empty());
     assert!(lineage_for_node(&conn, D1, &nid('a')).unwrap().nodes.is_empty());

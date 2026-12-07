@@ -399,11 +399,38 @@ impl Vault {
         })))
     }
 
-    pub fn thread_reply(&self, msg_id: String, thread_id: String, body: String, now_ms: i64) -> Result<AckRx, WireError> {
+    /// A message in a thread (`docs/thread-dag.md` §3). With no `parents` it is a level-1 comment, exactly as
+    /// slice A wrote it. With parents it is a level-2 reply: one parent and `reply`, or two or more and `merge`.
+    pub fn thread_reply(
+        &self,
+        msg_id: String,
+        thread_id: String,
+        body: String,
+        parents: Vec<String>,
+        kind: Option<String>,
+        now_ms: i64,
+    ) -> Result<AckRx, WireError> {
         wire::validate_msg_id(&msg_id)?;
         wire::validate_thread_id(&thread_id)?;
+        for p in &parents {
+            wire::validate_msg_id(p)?;
+        }
+        let kind: String = match kind.as_deref() {
+            None => "reply".to_owned(),
+            Some(k @ ("reply" | "merge")) => k.to_owned(),
+            Some(other) => {
+                return Err(wire::WireError { field: "kind", why: format!("expected 'reply' or 'merge', got {other:?}") })
+            }
+        };
         let author = self.identity.human_pubkey;
-        Ok(self.queue.enqueue(Box::new(move |tx| proposals::thread_reply(tx, &msg_id, &thread_id, &body, &author, now_ms))))
+        Ok(self.queue.enqueue(Box::new(move |tx| {
+            if parents.is_empty() {
+                proposals::thread_reply(tx, &msg_id, &thread_id, &body, &author, now_ms)
+            } else {
+                let refs: Vec<&str> = parents.iter().map(String::as_str).collect();
+                proposals::thread_reply_to(tx, &msg_id, &thread_id, &body, &author, now_ms, &refs, &kind)
+            }
+        })))
     }
 
     /// `open` | `resolved`.

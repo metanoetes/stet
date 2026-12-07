@@ -317,7 +317,11 @@ export interface Storage {
   /** Accept / Modify / Dismiss. For the first two the change must already be applied and persisted. */
   proposalResolve(req: ProposalResolveReq): Promise<WriteAck>;
   threadCreate(docId: string, nodeId: string, body: string): Promise<MarginWriteResult>;
-  threadReply(threadId: string, body: string): Promise<MarginWriteResult>;
+  /**
+   * A message in a thread (`docs/thread-dag.md` §3). No parents: a level-1 comment. With parents: a level-2 reply
+   * (`reply` with one, `merge` with two or more).
+   */
+  threadReply(threadId: string, body: string, parents?: readonly string[], kind?: "reply" | "merge"): Promise<MarginWriteResult>;
   threadSetStatus(threadId: string, status: "open" | "resolved"): Promise<WriteAck>;
   /** Re-anchor a thread to another live paragraph (the author's own act: how a comment moves to the other half of a split). */
   threadMove(threadId: string, nodeId: string): Promise<WriteAck>;

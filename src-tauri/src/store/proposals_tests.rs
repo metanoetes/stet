@@ -403,6 +403,171 @@ fn a_split_leaves_the_thread_on_the_original_node_and_only_the_author_moves_it()
     assert!(run(&mut conn, |tx| thread_move(tx, t, "n_zzzzzzzzzzzz")).is_err());
 }
 
+// ---------------------------------------------------------------------------- the two-level thread DAG
+// `docs/thread-dag.md`. Level 1: comments on the paragraph. Level 2: one reply level, which may merge several
+// comments. The store checks what a per-row trigger cannot (a merge's arity, a parent named twice); 0006's
+// triggers are the second belt, and are exercised here by writing SQL directly, past the store.
+
+const T: &str = "t_gggggggggggg";
+const C1: &str = "m_gggggggggggg";
+const C2: &str = "m_hhhhhhhhhhhh";
+
+/// A thread with two level-1 comments.
+fn two_comments(conn: &mut Connection) -> &'static str {
+    run(conn, |tx| {
+        thread_create(tx, &NewThread { thread_id: T, msg_id: C1, doc_id: D1, node_id: N1, body: "first note", author: HUMAN, now_ms: 10 })
+    })
+    .unwrap();
+    run(conn, |tx| thread_reply(tx, C2, T, "second note", &HUMAN, 20)).unwrap();
+    T
+}
+
+#[test]
+fn a_reply_answers_one_comment_and_the_edge_is_listed() {
+    let mut conn = db();
+    two_comments(&mut conn);
+    run(&mut conn, |tx| thread_reply_to(tx, "m_iiiiiiiiiiii", T, "answering the first", &HUMAN, 30, &[C1], "reply")).unwrap();
+    let listed = threads_list(&conn, D1).unwrap();
+    let t = &listed[0];
+    assert_eq!(t.messages.len(), 3, "the reply is a message like any other");
+    assert_eq!(t.messages[2].body, "answering the first");
+    assert_eq!(t.edges, vec![EdgeOut { child_msg_id: "m_iiiiiiiiiiii".into(), parent_msg_id: C1.into(), kind: "reply".into() }]);
+}
+
+#[test]
+fn a_merge_synthesises_two_comments_into_one_reply() {
+    let mut conn = db();
+    two_comments(&mut conn);
+    run(&mut conn, |tx| thread_reply_to(tx, "m_iiiiiiiiiiii", T, "both, in one sentence", &HUMAN, 30, &[C1, C2], "merge"))
+        .unwrap();
+    let listed = threads_list(&conn, D1).unwrap();
+    assert_eq!(listed[0].messages.len(), 3, "a merge is ONE message");
+    assert_eq!(listed[0].edges.len(), 2, "with two parents");
+    assert!(listed[0].edges.iter().all(|e| e.kind == "merge" && e.child_msg_id == "m_iiiiiiiiiiii"));
+    let parents: Vec<&str> = listed[0].edges.iter().map(|e| e.parent_msg_id.as_str()).collect();
+    assert_eq!(parents, [C1, C2]);
+}
+
+#[test]
+fn two_levels_a_reply_may_not_answer_a_reply() {
+    let mut conn = db();
+    two_comments(&mut conn);
+    run(&mut conn, |tx| thread_reply_to(tx, "m_iiiiiiiiiiii", T, "answer", &HUMAN, 30, &[C1], "reply")).unwrap();
+    let err = run(&mut conn, |tx| thread_reply_to(tx, "m_jjjjjjjjjjjj", T, "deeper", &HUMAN, 40, &["m_iiiiiiiiiiii"], "reply"))
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Proposal(ProposalError::ThreadDepth(_))), "{err:?}");
+    // Refused before the message row was written: a refusal leaves nothing behind.
+    assert_eq!(threads_list(&conn, D1).unwrap()[0].messages.len(), 3);
+}
+
+#[test]
+fn a_merge_needs_two_distinct_parents() {
+    let mut conn = db();
+    two_comments(&mut conn);
+    let one = run(&mut conn, |tx| thread_reply_to(tx, "m_iiiiiiiiiiii", T, "x", &HUMAN, 30, &[C1], "merge")).unwrap_err();
+    assert!(matches!(one, StoreError::Proposal(ProposalError::Invalid(_))), "{one:?}");
+    let twice = run(&mut conn, |tx| thread_reply_to(tx, "m_iiiiiiiiiiii", T, "x", &HUMAN, 30, &[C1, C1], "merge")).unwrap_err();
+    assert!(matches!(twice, StoreError::Proposal(ProposalError::Invalid(_))), "{twice:?}");
+    // And a reply may not name two parents either.
+    let two_reply = run(&mut conn, |tx| thread_reply_to(tx, "m_iiiiiiiiiiii", T, "x", &HUMAN, 30, &[C1, C2], "reply")).unwrap_err();
+    assert!(matches!(two_reply, StoreError::Proposal(ProposalError::Invalid(_))), "{two_reply:?}");
+    // Nothing was written by any of the three refusals.
+    assert_eq!(threads_list(&conn, D1).unwrap()[0].messages.len(), 2);
+}
+
+#[test]
+fn an_edge_may_not_cross_threads() {
+    let mut conn = db();
+    two_comments(&mut conn);
+    run(&mut conn, |tx| thread_create(tx, &NewThread { thread_id: "t_bbbbbbbbbbbb", msg_id: "m_kkkkkkkkkkkk", doc_id: D1, node_id: N1, body: "another thread", author: HUMAN, now_ms: 12 }))
+        .unwrap();
+    let err = run(&mut conn, |tx| thread_reply_to(tx, "m_iiiiiiiiiiii", T, "x", &HUMAN, 30, &["m_kkkkkkkkkkkk"], "reply")).unwrap_err();
+    assert!(matches!(err, StoreError::Proposal(ProposalError::ThreadCrossed)), "{err:?}");
+    let link = run(&mut conn, |tx| thread_link(tx, C1, "m_kkkkkkkkkkkk", "echoes", 30)).unwrap_err();
+    assert!(matches!(link, StoreError::Proposal(ProposalError::ThreadCrossed)), "{link:?}");
+}
+
+#[test]
+fn an_associative_link_does_not_nest_anything() {
+    let mut conn = db();
+    two_comments(&mut conn);
+    assert!(run(&mut conn, |tx| thread_link(tx, C2, C1, "contradicts", 30)).unwrap());
+    let listed = threads_list(&conn, D1).unwrap();
+    assert_eq!(listed[0].edges.len(), 1);
+    assert_eq!(listed[0].edges[0].kind, "contradicts");
+    // It is not ancestry: the second comment is still a level-1 message.
+    assert!(!run(&mut conn, |tx| has_causal_edge(tx, C2)).unwrap());
+    // The causal kinds are not links, and a message cannot link to itself.
+    let causal = run(&mut conn, |tx| thread_link(tx, C2, C1, "reply", 30)).unwrap_err();
+    assert!(matches!(causal, StoreError::Proposal(ProposalError::Invalid(_))), "{causal:?}");
+    assert!(run(&mut conn, |tx| thread_link(tx, C1, C1, "echoes", 30)).is_err());
+}
+
+#[test]
+fn the_triggers_refuse_direct_sql_the_store_would_have_refused() {
+    let mut conn = db();
+    two_comments(&mut conn);
+    run(&mut conn, |tx| thread_reply_to(tx, "m_iiiiiiiiiiii", T, "answer", &HUMAN, 30, &[C1], "reply")).unwrap();
+    // A third message, written past the store, so the only thing left to stop an illegal edge is the schema.
+    conn.execute(
+        "INSERT INTO thread_messages (msg_id, thread_id, author_pubkey, body, created_ms) VALUES ('m_zzzzzzzzzzzz', ?1, ?2, 'raw', 99)",
+        params![T, &HUMAN[..]],
+    )
+    .unwrap();
+
+    let deep = conn
+        .execute(
+            "INSERT INTO thread_edges (child_msg_id, parent_msg_id, kind, created_ms) VALUES ('m_zzzzzzzzzzzz', 'm_iiiiiiiiiiii', 'reply', 99)",
+            [],
+        )
+        .unwrap_err();
+    assert!(deep.to_string().contains("two levels"), "{deep}");
+
+    let crossed = conn
+        .execute(
+            "INSERT INTO thread_edges (child_msg_id, parent_msg_id, kind, created_ms) VALUES ('m_zzzzzzzzzzzz', ?1, 'reply', 99)",
+            ["m_kkkkkkkkkkkk"],
+        )
+        .unwrap_err();
+    assert!(crossed.to_string().contains("same thread"), "an unknown parent is not in this thread either: {crossed}");
+
+    let mixed = conn
+        .execute(
+            "INSERT INTO thread_edges (child_msg_id, parent_msg_id, kind, created_ms) VALUES ('m_iiiiiiiiiiii', ?1, 'merge', 99)",
+            [C2],
+        )
+        .unwrap_err();
+    assert!(mixed.to_string().contains("never both"), "{mixed}");
+
+    let second_parent = conn
+        .execute(
+            "INSERT INTO thread_edges (child_msg_id, parent_msg_id, kind, created_ms) VALUES ('m_iiiiiiiiiiii', ?1, 'reply', 99)",
+            [C2],
+        )
+        .unwrap_err();
+    assert!(second_parent.to_string().contains("exactly one parent"), "{second_parent}");
+}
+
+#[test]
+fn an_edge_is_append_only() {
+    let mut conn = db();
+    two_comments(&mut conn);
+    run(&mut conn, |tx| thread_reply_to(tx, "m_iiiiiiiiiiii", T, "answer", &HUMAN, 30, &[C1], "reply")).unwrap();
+    let update = conn.execute("UPDATE thread_edges SET kind = 'merge'", []).unwrap_err();
+    assert!(update.to_string().contains("append-only"), "{update}");
+    let delete = conn.execute("DELETE FROM thread_edges", []).unwrap_err();
+    assert!(delete.to_string().contains("append-only"), "{delete}");
+}
+
+#[test]
+fn a_resolved_thread_takes_no_threaded_reply_either() {
+    let mut conn = db();
+    two_comments(&mut conn);
+    run(&mut conn, |tx| thread_set_status(tx, T, "resolved")).unwrap();
+    let err = run(&mut conn, |tx| thread_reply_to(tx, "m_iiiiiiiiiiii", T, "late", &HUMAN, 30, &[C1], "reply")).unwrap_err();
+    assert!(matches!(err, StoreError::Proposal(ProposalError::Invalid(_))), "{err:?}");
+}
+
 // ---------------------------------------------------------------------------- the file's own promises
 
 #[test]
@@ -416,12 +581,12 @@ fn this_module_never_deletes_and_never_writes_the_document_tables() {
 }
 
 #[test]
-fn slice_a_added_no_migration_of_its_own_the_schema_is_at_5_after_slice_b_and_no_more() {
-    // Slice A genuinely needed none (the ask is a thread message, supersession is derived). Slice B's 0005
-    // (agent cards: `kind`, `trigger_json`) is the only addition since. A hardcoded number cannot express
-    // "no silent migration" across slices, so assert the stronger, rename-proof invariant: the schema
-    // version equals the number of shipped .sql files, which a stray extra migration always trips.
-    assert_eq!(migrate::latest_version(), 5, "0005 is slice B's agent-card migration");
+fn the_schema_version_is_the_number_of_shipped_migrations_and_no_more() {
+    // Slice A needed no migration (the ask is a thread message, supersession is derived); slice B added 0005
+    // (agent cards: `kind`, `trigger_json`) and the thread DAG adds 0006 (`thread_edges`). A hardcoded number
+    // cannot express "no silent migration" across slices, so assert the stronger, rename-proof invariant: the
+    // schema version equals the number of shipped .sql files, which a stray extra migration always trips.
+    assert_eq!(migrate::latest_version(), 6, "0006 is the thread DAG's edges table");
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     let shipped = std::fs::read_dir(&dir)
         .expect("migrations dir")

@@ -111,6 +111,15 @@ pub enum ProposalError {
     ChangeNotHuman,
     #[error("a model reply was not a usable proposal: {0}")]
     BadReply(&'static str),
+    /// A thread has two levels (`docs/thread-dag.md` §1): a message with a causal parent may not parent another.
+    #[error("threads have two levels: {0}")]
+    ThreadDepth(&'static str),
+    /// Both endpoints of an edge must be messages of the same thread.
+    #[error("both messages must be in the same thread")]
+    ThreadCrossed,
+    /// A message's causal edges are all `reply` or all `merge`; the two families do not mix.
+    #[error("one message cannot be both a reply and a merge")]
+    ThreadKindMismatch,
     #[error("{0}")]
     Invalid(&'static str),
 }

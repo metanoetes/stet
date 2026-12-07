@@ -14,6 +14,7 @@ import { useState } from "react";
 import { diffWords } from "../core/proposals/diff";
 import type { DiffPart } from "../core/proposals/diff";
 import { STALE_COPY } from "../core/proposals/state";
+import type { ThreadNode } from "../core/proposals/thread";
 import type { MarginCard, MarginModel, ProposalCard, ThreadCard } from "./marginModel";
 
 /** A handler answers `null` when it worked, or one sentence saying why not (shown on the card). */
@@ -24,7 +25,7 @@ export interface MarginHandlers {
   onModify(c: ProposalCard, finalText: string): Outcome;
   onDismiss(c: ProposalCard): Outcome;
   onRecompute(c: ProposalCard): Outcome;
-  onReply(c: ThreadCard, body: string): Outcome;
+  onReply(c: ThreadCard, body: string, parentMsgId?: string | null): Outcome;
   onThreadStatus(c: ThreadCard, status: "open" | "resolved"): Outcome;
   onMove(c: ThreadCard): Outcome;
   onComment(body: string): Outcome;
@@ -217,17 +218,148 @@ function ProposalBody({ c, handlers }: { c: ProposalCard; handlers: MarginHandle
   );
 }
 
+/**
+ * One message of a thread, drawn from the two-level tree (`docs/thread-dag.md` §4-5).
+ *
+ * Depth is 0 for a comment on the paragraph and 1 for a reply. Nothing renders below 1: the schema refuses a
+ * third level and `buildThreadTree` reports such a row as an orphan instead of indenting it. `depth` is here so
+ * the invariant is visible in the markup (`data-depth`), not so the component may recurse forever.
+ */
+function ThreadMessage({
+  node,
+  card,
+  handlers,
+  depth,
+  collapsed,
+  onToggle,
+}: {
+  node: ThreadNode;
+  card: ThreadCard;
+  handlers: MarginHandlers;
+  depth: 0 | 1;
+  collapsed: ReadonlySet<string>;
+  onToggle(msgId: string): void;
+}) {
+  const { busy, error, run } = useAction();
+  const [replying, setReplying] = useState(false);
+  const [reply, setReply] = useState("");
+  const has = (id: string) => card.controls.includes(id as never);
+  const hidden = collapsed.has(node.msg.msgId);
+  const canReply = depth === 0 && has("reply");
+
+  return (
+    <li className="margin-message" data-testid="margin-thread-node" data-msg-id={node.msg.msgId} data-depth={depth}>
+      <div className="margin-message-head">
+        {node.replies.length > 0 ? (
+          <button
+            type="button"
+            className="margin-collapse"
+            data-testid="margin-thread-collapse"
+            aria-expanded={!hidden}
+            aria-label={hidden ? "Show replies" : "Hide replies"}
+            onMouseDown={keepFocus}
+            onClick={() => onToggle(node.msg.msgId)}
+          >
+            {hidden ? "[+]" : "[−]"}
+          </button>
+        ) : null}
+        <span className="margin-message-body">{node.msg.body}</span>
+      </div>
+      {node.mergedFrom.length > 0 ? (
+        <span
+          className="margin-merge-pill"
+          data-testid="margin-merge-pill"
+          title={node.mergedFrom.map((m) => snippet(m.body, 80)).join("  ·  ")}
+        >
+          merged from {node.mergedFrom.length} replies
+        </span>
+      ) : null}
+      {node.links.map((l) => (
+        <span key={`${l.kind}:${l.parent.msgId}`} className="margin-flair" data-testid="margin-flair" title={snippet(l.parent.body, 80)}>
+          {l.kind}
+        </span>
+      ))}
+      {canReply && !replying ? (
+        <div className="margin-actions">
+          <Btn id={`reply-to-${node.msg.msgId}`} label="Reply" disabled={busy} onClick={() => setReplying(true)} />
+        </div>
+      ) : null}
+      {canReply && replying ? (
+        <div className="margin-reply">
+          <textarea
+            data-testid="margin-reply-to-text"
+            aria-label={`Reply to ${snippet(node.msg.body, 40)}`}
+            rows={2}
+            value={reply}
+            onChange={(e) => setReply(e.target.value)}
+          />
+          <div className="margin-actions">
+            <Btn
+              id={`send-reply-${node.msg.msgId}`}
+              label="Send reply"
+              disabled={busy || reply.trim() === ""}
+              onClick={() =>
+                void run(() => handlers.onReply(card, reply, node.msg.msgId)).then((ok) => {
+                  if (ok) {
+                    setReply("");
+                    setReplying(false);
+                  }
+                })
+              }
+            />
+            <Btn id={`cancel-reply-${node.msg.msgId}`} label="Cancel" disabled={busy} onClick={() => setReplying(false)} />
+          </div>
+        </div>
+      ) : null}
+      {node.replies.length > 0 && !hidden ? (
+        <ol className="margin-replies" data-testid="margin-thread-replies">
+          {node.replies.map((r) => (
+            <ThreadMessage key={r.msg.msgId} node={r} card={card} handlers={handlers} depth={1} collapsed={collapsed} onToggle={onToggle} />
+          ))}
+        </ol>
+      ) : null}
+      {error ? (
+        <p className="margin-error" role="alert" data-testid="margin-error">
+          {error}
+        </p>
+      ) : null}
+    </li>
+  );
+}
+
 function ThreadBody({ c, handlers }: { c: ThreadCard; handlers: MarginHandlers }) {
   const { busy, error, run } = useAction();
   const [reply, setReply] = useState("");
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const has = (id: string) => c.controls.includes(id as never);
+  const toggle = (msgId: string) =>
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(msgId)) next.delete(msgId);
+      else next.add(msgId);
+      return next;
+    });
+
   return (
     <>
-      <ol className="margin-messages">
-        {c.dto.messages.map((m) => (
-          <li key={m.msgId}>{m.body}</li>
+      <ol className="margin-messages" data-testid="margin-thread-messages">
+        {c.tree.roots.map((node) => (
+          <ThreadMessage
+            key={node.msg.msgId}
+            node={node}
+            card={c}
+            handlers={handlers}
+            depth={0}
+            collapsed={collapsed}
+            onToggle={toggle}
+          />
         ))}
       </ol>
+      {c.tree.orphans.length > 0 ? (
+        <p className="margin-note" data-testid="margin-thread-orphans" role="status">
+          {c.tree.orphans.length} comment{c.tree.orphans.length === 1 ? "" : "s"} could not be placed in this thread.
+        </p>
+      ) : null}
       {has("reply") ? (
         <div className="margin-reply">
           <textarea data-testid="margin-reply-text" aria-label="Reply" rows={2} value={reply} onChange={(e) => setReply(e.target.value)} />
@@ -235,7 +367,7 @@ function ThreadBody({ c, handlers }: { c: ThreadCard; handlers: MarginHandlers }
             id="reply"
             label="Reply"
             disabled={busy || reply.trim() === ""}
-            onClick={() => void run(() => handlers.onReply(c, reply)).then((ok) => ok && setReply(""))}
+            onClick={() => void run(() => handlers.onReply(c, reply, null)).then((ok) => ok && setReply(""))}
           />
         </div>
       ) : null}

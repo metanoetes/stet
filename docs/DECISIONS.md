@@ -80,6 +80,22 @@ in the runner**, so Drafting physically cannot reach `undo_fork`/`cut_check`/`vo
   one dismissal silences that node for the session, two silence the document. Every nudge names the
   friction event that fired it. Cooldown state is in memory, never in the CRDT.
 
+## Thread DAG ruling — threads are two levels, not a tree of arbitrary depth (decided 2026-12-07, spec: `docs/thread-dag.md`)
+
+- **Two levels, enforced in the schema.** Level 1 is a comment on the paragraph (`thread_messages`, no causal edge);
+  level 2 is a reply, with one `reply` parent or two-or-more `merge` parents. A message with a causal parent may not
+  parent another: `0006`'s `thread_edges_two_levels` trigger refuses it. The renderer therefore has one indent and no
+  collapse-inside-collapse; relaxing the cap later means dropping one trigger, not rewriting the margin.
+- **A merge is why this is a DAG and not a tree.** Synthesising two comments into one reply is the case a `parent_id`
+  column cannot express, so edges are their own table and are **append-only**.
+- **Associative kinds make no claim about descent.** `contradicts`, `echoes` and `tag` exist in `thread_edges` and are
+  tested at the store layer, but no command writes them yet: a flair is a UI affordance that has to earn its place.
+- **What the schema cannot check, the store checks first.** `merge` needs two or more distinct parents; a per-row
+  trigger cannot see a final count inside a transaction, so `thread_reply_to` validates and the trigger stays the
+  second belt.
+- **Nothing is silently re-parented.** An edge to a message outside the thread is refused; an edge the renderer cannot
+  place (a hand-written third level, or a cycle) becomes an *orphan* the margin reports, never a promoted root.
+
 ## Phase 3 ruling — model access and the taste profile (decided 2026-12-06)
 
 - **AI is off until the author turns it on.** No provider is configured on first launch; nothing is

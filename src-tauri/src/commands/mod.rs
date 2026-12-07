@@ -559,9 +559,15 @@ pub async fn thread_create(state: State<'_, VaultState>, doc_id: String, node_id
 }
 
 #[tauri::command]
-pub async fn thread_reply(state: State<'_, VaultState>, thread_id: String, body: String) -> Result<MarginWriteOut, ApiError> {
+pub async fn thread_reply(
+    state: State<'_, VaultState>,
+    thread_id: String,
+    body: String,
+    parents: Option<Vec<String>>,
+    kind: Option<String>,
+) -> Result<MarginWriteOut, ApiError> {
     let id = mint_id("m_");
-    let rx = state.vault()?.thread_reply(id.clone(), thread_id, body, now_ms())?;
+    let rx = state.vault()?.thread_reply(id.clone(), thread_id, body, parents.unwrap_or_default(), kind, now_ms())?;
     margin_ack(rx, id).await
 }
 

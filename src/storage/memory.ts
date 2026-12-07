@@ -192,7 +192,7 @@ class MemoryStorage implements Storage {
     return desktopOnly();
   }
 
-  threadReply(_threadId: string, _body: string): Promise<MarginWriteResult> {
+  threadReply(_threadId: string, _body: string, _parents?: readonly string[], _kind?: "reply" | "merge"): Promise<MarginWriteResult> {
     return desktopOnly();
   }
 
@@ -255,7 +255,7 @@ export function marginMethodsOf(s: Storage): MarginMethods {
     proposalRecompute: (req) => s.proposalRecompute(req),
     proposalResolve: (req) => s.proposalResolve(req),
     threadCreate: (docId, nodeId, body) => s.threadCreate(docId, nodeId, body),
-    threadReply: (threadId, body) => s.threadReply(threadId, body),
+    threadReply: (threadId, body, parents, kind) => s.threadReply(threadId, body, parents, kind),
     threadSetStatus: (threadId, status) => s.threadSetStatus(threadId, status),
     threadMove: (threadId, nodeId) => s.threadMove(threadId, nodeId),
   };

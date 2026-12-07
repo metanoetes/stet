@@ -53,6 +53,7 @@ function thread(over: Partial<ThreadDto> = {}): ThreadDto {
     status: "open",
     createdMs: 50,
     messages: [{ msgId: "m_aaaaaaaaaaaa", authorPubkey: HUMAN_A, body: "why this word?", createdMs: 50 }],
+    edges: [],
     ...over,
   };
 }

@@ -289,6 +289,37 @@
       }
       .margin-actions { display: flex; gap: 0.4rem; flex-wrap: wrap; margin-top: 0.2rem; }
       .margin-messages { margin: 0; padding-left: 1rem; display: flex; flex-direction: column; gap: 0.25rem; }
+      .margin-message { margin: 0; }
+      .margin-message-head { display: flex; gap: 0.35rem; align-items: baseline; }
+      .margin-message-body { flex: 1; }
+      .margin-collapse {
+        border: none;
+        background: none;
+        padding: 0;
+        font: 0.8rem ui-monospace, monospace;
+        color: #6b6459;
+        cursor: pointer;
+      }
+      .margin-replies {
+        margin: 0.15rem 0 0;
+        padding-left: 1rem;
+        border-left: 2px solid #e5decb;
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 0.2rem;
+      }
+      .margin-merge-pill,
+      .margin-flair {
+        display: inline-block;
+        margin-right: 0.3rem;
+        padding: 0 0.35rem;
+        border-radius: 999px;
+        font: 0.72rem system-ui, sans-serif;
+        background: #efe8d6;
+        color: #5c554a;
+      }
+      .margin-flair { background: transparent; border: 1px solid #d8cfb8; }
       .margin-compose { margin-top: auto; display: flex; flex-direction: column; gap: 0.35rem; border-top: 1px solid #e5decb; padding-top: 0.6rem; }
       .margin-empty { color: #6b6459; }
       .margin-empty p { margin: 0 0 0.35rem; }

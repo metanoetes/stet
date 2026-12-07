@@ -34,7 +34,19 @@ export interface MessageDto {
   createdMs: number;
 }
 
-/** Rust `ThreadOut`. */
+/** The kinds `thread_edges` accepts (`docs/thread-dag.md` §1). */
+export type CausalEdgeKind = "reply" | "merge";
+export type AssociativeEdgeKind = "contradicts" | "echoes" | "tag";
+export type EdgeKind = CausalEdgeKind | AssociativeEdgeKind;
+
+/** Rust `EdgeOut`. `reply`/`merge` nest; the associative kinds never do. */
+export interface EdgeDto {
+  childMsgId: string;
+  parentMsgId: string;
+  kind: EdgeKind;
+}
+
+/** Rust `ThreadOut`. `edges` is empty for a flat thread (slice A's shape). */
 export interface ThreadDto {
   threadId: string;
   docId: string;
@@ -42,6 +54,7 @@ export interface ThreadDto {
   status: "open" | "resolved";
   createdMs: number;
   messages: MessageDto[];
+  edges: EdgeDto[];
 }
 
 export type ProposalState =

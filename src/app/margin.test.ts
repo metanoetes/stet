@@ -89,7 +89,9 @@ interface Bridge {
 function bridge(): Bridge {
   let commitSeq = 0;
   let ids = 0;
-  const mint = (p: string) => `${p}${String(++ids).padStart(12, "a").replace(/\d/g, "b")}`;
+  // Digits map to DISTINCT letters: replacing every digit with "b" made id 1 and id 2 the same string, so a
+  // thread and its messages (or two messages) shared an id — which the real minter never does.
+  const mint = (p: string) => `${p}${String(++ids).padStart(12, "a").replace(/\d/g, (d) => "abcdefghij"[Number(d)]!)}`;
   const hashes = () => new Set(b.changes.map((c) => A.decodeChange(c).hash));
   const b: Bridge = {
     changes: [],
@@ -134,7 +136,7 @@ function bridge(): Bridge {
         case "proposal_list":
           return b.proposals.map((p) => ({ ...p })); // IPC always answers fresh objects
         case "thread_list":
-          return b.threads.map((t) => ({ ...t, messages: [...t.messages] }));
+          return b.threads.map((t) => ({ ...t, messages: [...t.messages], edges: [...t.edges] }));
         case "proposal_resolve": {
           const r = (a as { req: { proposal_id: string; resolution: ProposalDto["resolution"]; final_text: string | null; change_hash: string | null } }).req;
           const p = b.proposals.find((x) => x.proposalId === r.proposal_id)!;
@@ -170,6 +172,7 @@ function bridge(): Bridge {
             status: "open",
             createdMs: 10,
             messages: [{ msgId: mint("m_"), authorPubkey: HUMAN_A, body: r.instruction, createdMs: 10 }],
+            edges: [],
           };
           b.threads.push(t);
           const p: ProposalDto = {
@@ -200,14 +203,20 @@ function bridge(): Bridge {
             status: "open",
             createdMs: 10,
             messages: [{ msgId: mint("m_"), authorPubkey: HUMAN_A, body: (a as { body: string }).body, createdMs: 10 }],
+            edges: [],
           };
           b.threads.push(t);
           return { id: t.threadId, commitSeq: ++commitSeq };
         }
         case "thread_reply": {
-          const t = b.threads.find((x) => x.threadId === (a as { threadId: string }).threadId)!;
-          t.messages.push({ msgId: mint("m_"), authorPubkey: HUMAN_A, body: (a as { body: string }).body, createdMs: 20 });
-          return { id: "m_x", commitSeq: ++commitSeq };
+          const args = a as { threadId: string; body: string; parents?: string[]; kind?: "reply" | "merge" };
+          const t = b.threads.find((x) => x.threadId === args.threadId)!;
+          const id = mint("m_");
+          t.messages.push({ msgId: id, authorPubkey: HUMAN_A, body: args.body, createdMs: 20 });
+          for (const p of args.parents ?? []) {
+            t.edges.push({ childMsgId: id, parentMsgId: p, kind: args.kind ?? "reply" });
+          }
+          return { id, commitSeq: ++commitSeq };
         }
         case "thread_set_status": {
           b.threads.find((x) => x.threadId === (a as { threadId: string }).threadId)!.status = (a as { status: "open" | "resolved" }).status;
@@ -571,6 +580,66 @@ describe("threads", () => {
     expect(q(app.host, "margin-reopen")).not.toBeNull();
     // Comments never touch the document.
     expect(app.br.doc().body).toBe(`first paragraph\n\n${SECOND}`);
+    await app.unmount();
+  });
+
+  it("a reply hangs one level under the comment it answers, and collapse hides only its replies", async () => {
+    const app = await mountApp();
+    await app.type(`first paragraph\n\n${SECOND}`);
+    await act(async () => app.view.dispatch({ selection: { anchor: app.view.state.doc.length - 3 } }));
+    await flush();
+    await typeInto(q(app.host, "margin-compose-text"), "is this the right word?");
+    await click(q(app.host, "margin-comment"));
+
+    const rootId = q(app.host, "margin-thread-node")!.dataset["msgId"]!;
+    await click(q(app.host, `margin-reply-to-${rootId}`));
+    await typeInto(q(app.host, "margin-reply-to-text"), "it is");
+    await click(q(app.host, `margin-send-reply-${rootId}`));
+
+    // The parent travels with the reply: that is the whole difference between a comment and a reply.
+    const call = app.br.calls.filter((c) => c.cmd === "thread_reply").at(-1)!.args as { parents?: string[] };
+    expect(call.parents).toEqual([rootId]);
+
+    await app.poll();
+    expect(all(app.host, "margin-thread-node").map((n) => n.dataset["depth"])).toEqual(["0", "1"]);
+    expect(all(app.host, "margin-thread-replies")[0]!.textContent).toContain("it is");
+
+    await click(q(app.host, "margin-thread-collapse"));
+    expect(all(app.host, "margin-thread-node")).toHaveLength(1);
+    expect(q(app.host, "margin-thread-collapse")!.getAttribute("aria-expanded")).toBe("false");
+    // Comments never touch the document, replies included.
+    expect(app.br.doc().body).toBe(`first paragraph\n\n${SECOND}`);
+    await app.unmount();
+  });
+
+  it("draws a merge as one reply with a pill, and a link as a flair, never as nesting", async () => {
+    const br = bridge();
+    const app = await mountApp(br);
+    await app.type(`first paragraph\n\n${SECOND}`);
+    br.threads.push({
+      threadId: "t_aaaaaaaaaaaa",
+      docId: DOC_ID,
+      nodeId: app.ids()[1]!,
+      status: "open",
+      createdMs: 50,
+      messages: [
+        { msgId: "m_aaaaaaaaaaa1", authorPubkey: HUMAN_A, body: "one reading", createdMs: 50 },
+        { msgId: "m_aaaaaaaaaaa2", authorPubkey: HUMAN_A, body: "another reading", createdMs: 51 },
+        { msgId: "m_aaaaaaaaaaa3", authorPubkey: HUMAN_A, body: "both, in one sentence", createdMs: 52 },
+      ],
+      edges: [
+        { childMsgId: "m_aaaaaaaaaaa3", parentMsgId: "m_aaaaaaaaaaa1", kind: "merge" },
+        { childMsgId: "m_aaaaaaaaaaa3", parentMsgId: "m_aaaaaaaaaaa2", kind: "merge" },
+        { childMsgId: "m_aaaaaaaaaaa2", parentMsgId: "m_aaaaaaaaaaa1", kind: "contradicts" },
+      ],
+    });
+    await app.poll();
+
+    // DOM order: the merge hangs inside the FIRST parent, so it is met before the second root.
+    expect(all(app.host, "margin-thread-node").map((n) => n.dataset["depth"])).toEqual(["0", "1", "0"]);
+    expect(all(app.host, "margin-merge-pill").map((p) => p.textContent)).toEqual(["merged from 2 replies"]);
+    expect(all(app.host, "margin-flair").map((f) => f.textContent)).toEqual(["contradicts"]);
+    expect(all(app.host, "margin-thread-replies")).toHaveLength(1);
     await app.unmount();
   });
 

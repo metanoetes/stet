@@ -287,6 +287,16 @@ pub struct MessageOut {
     pub created_ms: i64,
 }
 
+/// One edge of the two-level DAG (`docs/thread-dag.md` §1). `reply`/`merge` are causal and make the level;
+/// `contradicts`/`echoes`/`tag` are associative and never nest anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EdgeOut {
+    pub child_msg_id: String,
+    pub parent_msg_id: String,
+    pub kind: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadOut {
@@ -296,6 +306,8 @@ pub struct ThreadOut {
     pub status: String,
     pub created_ms: i64,
     pub messages: Vec<MessageOut>,
+    /// Every edge of every message in this thread, in creation order. Empty for a flat thread.
+    pub edges: Vec<EdgeOut>,
 }
 
 fn check_body(body: &str) -> Result<()> {
@@ -348,12 +360,115 @@ fn thread_status(tx: &Transaction<'_>, thread_id: &str) -> Result<String> {
 }
 
 /// Reply to an **open** thread (a resolved one is reopened first, deliberately, by `thread_set_status`).
+/// Level 1 of the thread DAG: a comment on the paragraph, with no causal parent.
 pub fn thread_reply(tx: &Transaction<'_>, msg_id: &str, thread_id: &str, body: &str, author: &[u8; 32], now_ms: i64) -> Result<()> {
     check_body(body)?;
     if thread_status(tx, thread_id)? != "open" {
         return Err(ProposalError::Invalid("the thread is resolved; reopen it to reply").into());
     }
     insert_message(tx, msg_id, thread_id, author, body, now_ms)
+}
+
+/// The two causal families (`docs/thread-dag.md` §1). Everything else that `thread_edges` accepts is associative.
+pub const CAUSAL_KINDS: [&str; 2] = ["reply", "merge"];
+pub const ASSOCIATIVE_KINDS: [&str; 3] = ["contradicts", "echoes", "tag"];
+
+fn message_thread(tx: &Transaction<'_>, msg_id: &str) -> Result<Option<String>> {
+    Ok(tx
+        .query_row("SELECT thread_id FROM thread_messages WHERE msg_id = ?1", [msg_id], |r| r.get(0))
+        .optional()?)
+}
+
+fn has_causal_edge(tx: &Transaction<'_>, msg_id: &str) -> Result<bool> {
+    Ok(tx
+        .query_row(
+            "SELECT 1 FROM thread_edges WHERE child_msg_id = ?1 AND kind IN ('reply','merge') LIMIT 1",
+            [msg_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn insert_edge(tx: &Transaction<'_>, child: &str, parent: &str, kind: &str, now_ms: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO thread_edges (child_msg_id, parent_msg_id, kind, created_ms) VALUES (?1, ?2, ?3, ?4)",
+        params![child, parent, kind, now_ms],
+    )?;
+    Ok(())
+}
+
+/// Level 2: a message that answers one (`reply`) or several (`merge`) level-1 messages. The checks run before
+/// the row is written, so a refusal leaves no message behind; `0006`'s triggers are the second belt.
+pub fn thread_reply_to(
+    tx: &Transaction<'_>,
+    msg_id: &str,
+    thread_id: &str,
+    body: &str,
+    author: &[u8; 32],
+    now_ms: i64,
+    parents: &[&str],
+    kind: &str,
+) -> Result<()> {
+    check_body(body)?;
+    if !CAUSAL_KINDS.contains(&kind) {
+        return Err(ProposalError::Invalid("a threaded reply is 'reply' or 'merge'").into());
+    }
+    if thread_status(tx, thread_id)? != "open" {
+        return Err(ProposalError::Invalid("the thread is resolved; reopen it to reply").into());
+    }
+    if parents.is_empty() {
+        return Err(ProposalError::Invalid("a threaded reply needs at least one parent").into());
+    }
+    if kind == "reply" && parents.len() != 1 {
+        return Err(ProposalError::Invalid("a reply has exactly one parent; use 'merge' to name several").into());
+    }
+    if kind == "merge" && parents.len() < 2 {
+        return Err(ProposalError::Invalid("a merge names two or more parents").into());
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(parents.len());
+    for p in parents {
+        if seen.contains(p) {
+            return Err(ProposalError::Invalid("a parent is named twice").into());
+        }
+        seen.push(p);
+        let Some(t) = message_thread(tx, p)? else {
+            return Err(ProposalError::NotFound((*p).to_owned()).into());
+        };
+        if t != thread_id {
+            return Err(ProposalError::ThreadCrossed.into());
+        }
+        if has_causal_edge(tx, p)? {
+            return Err(ProposalError::ThreadDepth("a reply may not answer a reply").into());
+        }
+    }
+    insert_message(tx, msg_id, thread_id, author, body, now_ms)?;
+    for p in parents {
+        insert_edge(tx, msg_id, p, kind, now_ms)?;
+    }
+    Ok(())
+}
+
+/// An associative edge: `contradicts`, `echoes` or `tag`. It says one message relates to another and makes no
+/// claim about descent, so it never changes a level or the order of the margin. Returns whether the row was new.
+///
+/// Store layer only: no command exposes it yet (`docs/thread-dag.md` §6).
+pub fn thread_link(tx: &Transaction<'_>, child: &str, parent: &str, kind: &str, now_ms: i64) -> Result<bool> {
+    if !ASSOCIATIVE_KINDS.contains(&kind) {
+        return Err(ProposalError::Invalid("a link is 'contradicts', 'echoes' or 'tag'").into());
+    }
+    if child == parent {
+        return Err(ProposalError::Invalid("a message cannot link to itself").into());
+    }
+    let (Some(ct), Some(pt)) = (message_thread(tx, child)?, message_thread(tx, parent)?) else {
+        let missing = if message_thread(tx, child)?.is_none() { child } else { parent };
+        return Err(ProposalError::NotFound(missing.to_owned()).into());
+    };
+    if ct != pt {
+        return Err(ProposalError::ThreadCrossed.into());
+    }
+    insert_edge(tx, child, parent, kind, now_ms)?;
+    Ok(true)
 }
 
 /// `open` | `resolved`. Idempotent: returns whether the row changed.
@@ -390,11 +505,27 @@ pub fn threads_list(conn: &Connection, doc_id: &str) -> Result<Vec<ThreadOut>> {
     )?;
     let mut threads = stmt
         .query_map([doc_id], |r| {
-            Ok(ThreadOut { thread_id: r.get(0)?, doc_id: r.get(1)?, node_id: r.get(2)?, status: r.get(3)?, created_ms: r.get(4)?, messages: vec![] })
+            Ok(ThreadOut {
+                thread_id: r.get(0)?,
+                doc_id: r.get(1)?,
+                node_id: r.get(2)?,
+                status: r.get(3)?,
+                created_ms: r.get(4)?,
+                messages: vec![],
+                edges: vec![],
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut msgs = conn.prepare(
         "SELECT msg_id, author_pubkey, body, created_ms FROM thread_messages WHERE thread_id = ?1 ORDER BY created_ms ASC, rowid ASC",
+    )?;
+    // The DAG, in the same read: the webview builds the tree from rows it already has (`docs/thread-dag.md` §3).
+    let mut edges = conn.prepare(
+        "SELECT e.child_msg_id, e.parent_msg_id, e.kind
+           FROM thread_edges e
+           JOIN thread_messages m ON m.msg_id = e.child_msg_id
+          WHERE m.thread_id = ?1
+          ORDER BY e.created_ms ASC, e.rowid ASC",
     )?;
     for t in &mut threads {
         t.messages = msgs
@@ -402,6 +533,9 @@ pub fn threads_list(conn: &Connection, doc_id: &str) -> Result<Vec<ThreadOut>> {
                 let a: Vec<u8> = r.get(1)?;
                 Ok(MessageOut { msg_id: r.get(0)?, author_pubkey: hex_encode(&a), body: r.get(2)?, created_ms: r.get(3)? })
             })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        t.edges = edges
+            .query_map([&t.thread_id], |r| Ok(EdgeOut { child_msg_id: r.get(0)?, parent_msg_id: r.get(1)?, kind: r.get(2)? }))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
     }
     Ok(threads)

@@ -478,7 +478,8 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
       const context = await agentContext();
       return run((s) => s.proposalRecompute({ proposal_id: c.dto.proposalId, node_id: nodeId, base_heads: base, before_text: before, context }));
     },
-    onReply: (c: ThreadCard, body): Outcome => run((s) => s.threadReply(c.dto.threadId, body)),
+    onReply: (c: ThreadCard, body, parentMsgId): Outcome =>
+      run((s) => s.threadReply(c.dto.threadId, body, parentMsgId ? [parentMsgId] : [])),
     onThreadStatus: (c: ThreadCard, status): Outcome => run((s) => s.threadSetStatus(c.dto.threadId, status)),
     onMove: (c: ThreadCard): Outcome => {
       if (!cursorInfo) return Promise.resolve("Put the cursor in the paragraph you want to move it to.");

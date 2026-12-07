@@ -333,8 +333,15 @@ class TauriStorage implements Storage {
     return this.call<MarginWriteResult>("thread_create", { docId, nodeId, body }).then(marginWrite);
   }
 
-  threadReply(threadId: string, body: string): Promise<MarginWriteResult> {
-    return this.call<MarginWriteResult>("thread_reply", { threadId, body }).then(marginWrite);
+  /**
+   * A message in a thread (`docs/thread-dag.md` §3). No parents: a level-1 comment on the paragraph. One parent
+   * with `reply`, or two or more with `merge`: a level-2 reply.
+   */
+  threadReply(threadId: string, body: string, parents: readonly string[] = [], kind?: "reply" | "merge"): Promise<MarginWriteResult> {
+    const args: Record<string, unknown> = { threadId, body };
+    if (parents.length > 0) args.parents = [...parents];
+    if (kind && parents.length > 0) args.kind = kind;
+    return this.call<MarginWriteResult>("thread_reply", args).then(marginWrite);
   }
 
   threadSetStatus(threadId: string, status: "open" | "resolved"): Promise<WriteAck> {
