@@ -3,13 +3,14 @@
 **Revised 2026-12-07. Read this before any other doc; it is the only file in `docs/` that claims to describe what is
 actually on disk right now.**
 
-HEAD: `9c8d9a7 wip(P4B): preserved core/recipes.rs — the pure half, compiles, NOT tested`. Working tree **clean**.
+HEAD: `43c694c feat(margin): threads become a two-level DAG`. Working tree **clean**.
 
 ## 1. Test state (measured on this tree, not asserted)
 
 ```
-npm test                                                  31 files, 354 tests — PASS   (8.3 s)
-cargo test --manifest-path src-tauri/Cargo.toml           208 lib + 1 relaunch + 1 doctest — PASS
+npm test                                                  32 files, 365 tests — PASS   (6.5 s)
+cargo test --manifest-path src-tauri/Cargo.toml           217 lib + 1 relaunch + 1 doctest — PASS
+npm exec tsc -- --noEmit                                  exit 0
 ```
 
 Run both before believing anything else in this file. The crate-wide guardrail
@@ -25,7 +26,8 @@ Run both before believing anything else in this file. The crate-wide guardrail
 | 3A — model access + Settings (AI off by default) | `bb0fc8b`, `8307cef`, `ff24cbf` | shipped |
 | 3B — L3 extraction + Taste Profile | `4f927c4`, `c079ec9` | shipped |
 | 3C — Ghost View + L3 timeline | `ff843ea` | shipped |
-| 4A — the margin: threads, cards, Accept/Modify/Dismiss, staleness | `35f776b` | **committed.** The "dirty tree" warning in the previous revision of this file is obsolete |
+| 4A — the margin: threads, cards, Accept/Modify/Dismiss, staleness | `35f776b` | committed |
+| 4A′ — threads are a **two-level DAG** (`docs/thread-dag.md`) | `43c694c` | **committed.** `0006` + `thread_edges`; replies, merges, associative links; no command writes a link yet |
 | 4B — Active Mode: recipes, runner, guardrails, mode UI | `1fc673d`, `9c8d9a7` | **half-landed, unverified.** See §3 |
 | WP3 — `stet-mcp` + ACP bridge | — | not started (blocked by D1) |
 | WP5 — Hermes skill pack + taste plugin | — | not started (blocked by D2, D4) |
@@ -104,6 +106,10 @@ Three premise corrections, all material:
 None of D1–D4 is ruled in `docs/DECISIONS.md` yet.
 
 ## 7. Next line of work (in order)
+
+0. **The thread DAG is done** (`43c694c`, spec `docs/thread-dag.md`): `thread_edges` is append-only, depth is capped
+   at two levels by a trigger, merges take two or more distinct parents, and the margin draws one indent with a merge
+   pill. What it does *not* have is a command for the associative kinds — stated in the spec, not an oversight.
 
 1. **Slice 4B, tests first.** Write `core/recipes_tests.rs` against §7 of `docs/active-mode.md` and restore
    `include!`; expect the preserved module to lose arguments — it has never been executed. Then the runner, then the
