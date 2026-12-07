@@ -96,6 +96,24 @@ in the runner**, so Drafting physically cannot reach `undo_fork`/`cut_check`/`vo
 - **Nothing is silently re-parented.** An edge to a message outside the thread is refused; an edge the renderer cannot
   place (a hand-written third level, or a cycle) becomes an *orphan* the margin reports, never a promoted root.
 
+## Hermes lane ruling — D3: loopback `/v1/runs`, and nothing else in the MVP (decided 2026-12-07, detail in `docs/HERMES_BRIDGE.md` §4)
+
+- **The lane is `POST http://127.0.0.1:8642/v1/runs` + `GET /v1/runs/{id}/events`.** ACP is deferred (single-session
+  stdio, awkward for concurrent branches); webhook is ruled out (inverts control flow onto the desktop app). The lane is
+  enabled only after `GET /v1/capabilities` lists `runs` and `run_events`; otherwise Stet says AI is unavailable and
+  writes nothing.
+- **`previous_response_id` is never sent.** Measured in v0.23.5: the response store keeps `[{role, content}]` text pairs
+  only, is an LRU of 100, and an unknown id silently runs the turn with no history. **Explicit `conversation_history`
+  every turn, built from Stet's own rows.** A supplied history is authoritative (Hermes does not also fold its own
+  SessionDB row in); an EMPTY one is not the same request — Hermes then loads its own transcript, so a post with a parent
+  must never send an empty array.
+- **The plaintext boundary is stated, not implied.** Cueing a turn writes paragraph text and bot replies into
+  `~/.hermes/state.db` and `~/.hermes/response_store.db`, plaintext, and then to whatever provider Hermes routes to.
+  The vault stays encrypted; the agent's copy does not. A per-document `vault_only` flag (default off, refused in Rust,
+  enforced on every outbound lane) is the guardrail; it is not built yet and is `0007` when the lane exists.
+- **The in-process `net/` lane is untouched.** This adds a lane; it does not retire one (D2 stays open, and the
+  guardrail tests keep scanning for a second door).
+
 ## Phase 3 ruling — model access and the taste profile (decided 2026-12-06)
 
 - **AI is off until the author turns it on.** No provider is configured on first launch; nothing is

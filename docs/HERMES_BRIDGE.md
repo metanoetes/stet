@@ -1,4 +1,4 @@
-# HERMES_BRIDGE — the MCP tool surface and the ACP trigger
+# HERMES_BRIDGE — the MCP tool surface and the loopback run lane
 
 Status: **design, 2026-12-07.** Binding for WP3 (WP4/WP5 consume it). Nothing here is built yet; every shape below is
 either taken from code that exists (named inline) or marked *proposed*.
@@ -28,7 +28,7 @@ Stet (Tauri)  ──owns──>  SQLCipher vault  (WAL, one write queue, Durable
    ▲   │
    │   └── local IPC (unix socket / Tauri IPC) ──>  stet-mcp  (stdio MCP server, thin client)
    │                                                    │
-   └────────────── ACP (child process) ──────────────────┴──>  hermes acp   (agent runs)
+   └────────────── HTTP `/v1/runs` (loopback :8642) ─────┴──>  hermes gateway (agent runs, SSE events)
 ```
 
 `stet-mcp` **never opens the database.** Reasons, all of them already true of the app: the key lives in the OS keychain
@@ -191,19 +191,84 @@ computed from heads and node text (`check_applied_change`), and a third anchor c
 
 ---
 
-## 4. Stet → Hermes: the trigger
+## 4. Stet → Hermes: one lane — `POST /v1/runs` on loopback
 
-Two routes exist on this machine, verified:
+**D3 is ruled (2026-12-07): loopback `/v1/runs` is the primary and only MVP lane. ACP is deferred. Webhook is ruled
+out.** Everything below is verified against the installed Hermes v0.23.5 (`~/.hermes/hermes-agent`), with file:line.
 
-| route | invocation | shape |
-|---|---|---|
-| **ACP** (preferred) | `hermes acp` — ACP server for editors, v0.23.5 | stateful session, streams; the editor is the client |
-| webhook | `hermes webhook subscribe …`, HMAC POST to `127.0.0.1:8644` | stateless one-shot, testable with `curl` |
+| lane | why it lost or won |
+|---|---|
+| **`/v1/runs` (ruled in)** | Stateless HTTP on `127.0.0.1:8642` (`api_server.py:171`); takes explicit `conversation_history` per turn, per-request `model` / `provider` / `instructions`, and `session_id`; concurrent runs are independent; `curl`-testable; absent server is a connection refusal, which degrades to "AI off" with one sentence |
+| `hermes acp` (deferred) | Single-session editor buffers over stdio JSON-RPC. Multi-branch, multi-bot concurrency means babysitting a child process; nothing Stet needs is unreachable over HTTP. Revisit only if buffer-level IDE sync is ever wanted |
+| `hermes webhook` (ruled out) | Inverts control flow: the desktop app would have to expose a listener, and streaming, approvals and cancellation would have to be rebuilt on top of it (`WEBHOOK_PORT` 8644, `config_defaults.py:3055`) |
 
-ACP is the editor-native fit and is what a Tauri app can speak. Webhook is the fallback while ACP session plumbing is
-young — and it is the only route that is trivial to test in CI. Record the choice as D3.
+The auth and the endpoint list are real, not assumed:
 
-### 4.1 Trigger payload (proposed, versioned)
+- `API_SERVER_KEY` is required even on loopback (`_require_auth` on the session and run routes);
+- `GET /v1/capabilities` lists `runs`, `run_events`, `run_stop`, `sessions`, `session_fork`, `session_chat` by name
+  (`_CAPABILITY_ENDPOINTS`, `api_server.py:60`) — Stet probes it once on launch and enables the lane only if `runs` and
+  `run_events` are listed;
+- `POST /v1/runs` returns a `run_id` immediately and the turn streams from `GET /v1/runs/{run_id}/events` (SSE,
+  `api_server_runs.py:1256`), which carries tool progress and `subagent.start` / `subagent.complete` — the collapsed
+  trace under a bot's reply is that event stream, not a second API.
+
+### 4.1 No `previous_response_id`, on any turn
+
+The chain looks like free state and is not. Measured in the source:
+
+- the response store keeps `conversation_history` as **`[{role, content}]` text pairs** —
+  `_resolve_conversation_history` is typed `list[dict[str, str]]` (`api_server_runs.py:494`). No tool calls, no tool
+  results, no loaded skills. The "Hermes rebuilds everything server-side" economy does not exist;
+- the store is an **LRU of 100** responses (`MAX_STORED_RESPONSES`, `api_server_response_store.py:17`);
+- a miss is **silent**: an unknown id leaves history empty and the turn runs with no context and no error
+  (`api_server_runs.py:516-521`).
+
+So the chain buys nothing and fails quietly. **Every turn sends explicit `conversation_history`, assembled from Stet's
+own rows.** It is deterministic, it cannot evict, and provider-side prompt caching keys on the token prefix either way,
+so nothing is lost.
+
+Two behaviours of that field are load-bearing, both from `api_server_runs.py:850-852`:
+
+- **A supplied history is authoritative.** `session_history_delivery` is `False` whenever `conversation_history` is
+  non-empty, so Hermes does not also fold its own SessionDB row into the turn and there is no double context, no drift
+  between the two copies.
+- **An EMPTY history is not the same request.** With `conversation_history: []` and a `session_id`, Hermes loads the
+  session's stored transcript itself — so a Stet bug that sends nothing would still produce a plausible answer from the
+  *wrong* history. For a non-root post Stet must never send an empty array; the branch's own rows are the context, and a
+  post with no history is a root.
+
+### 4.2 The call
+
+```http
+POST http://127.0.0.1:8642/v1/runs
+Authorization: Bearer $API_SERVER_KEY
+X-Hermes-Session-Key: stet:<doc_id>:<post_id>      # optional: isolates long-term memory per post
+Content-Type: application/json
+Idempotency-Key: <proposal_id>                     # one card per attempt; a replay is the same run
+```
+
+```json
+{
+  "session_id": "stet-<post_id>",
+  "input": "<the trigger object below, rendered as one user message>",
+  "instructions": "<persona + Author Taste Profile + the §3 output contract>",
+  "conversation_history": [ { "role": "user", "content": "…" }, { "role": "assistant", "content": "…" } ],
+  "model": "<optional>", "provider": "<optional>"
+}
+```
+
+`session_id` is stable per post (`stet-<post_id>`); Hermes keeps the transcript under it, and a run with no
+`session_id` simply gets one (`session_id = run_id`, `api_server_runs.py:841`), which is how a root post starts.
+
+`conversation_history` is the branch's own story, built by walking `thread_messages` up the post's causal edges and
+stopping at the root — the same rows the margin draws. It excludes the current turn (that is `input`). A merged reply
+walks to its **first** parent and carries the other parents' text inside `input`: Hermes has one parent per session, and
+the extra parents are content, not ancestry.
+
+`X-Hermes-Session-Key` is a memory-scope key, not an auth token: one per post keeps a pruned experiment out of the
+document's long-term memory (`_parse_session_key_header`, and the declared-conversation tests).
+
+### 4.3 Trigger payload (versioned, unchanged in shape)
 
 ```json
 {
@@ -222,21 +287,42 @@ young — and it is the only route that is trivial to test in CI. Record the cho
 }
 ```
 
-`stage: "gate"` is the two-stage cost gate: a cheap local model answers it, and only a `CARD` verdict wakes the frontier
-lane with the same payload at `stage: "draft"`. The gate is deterministic on the Stet side (it runs a local model, not a
-prompt trick); the frontier is never woken by a trigger that the gate refused.
+`stage: "gate"` is the two-stage cost gate: a cheap local model answers it, and only a `CARD` verdict wakes the
+frontier lane with the same payload at `stage: "draft"`. The gate is deterministic on the Stet side (it runs a local
+model, not a prompt trick); the frontier is never woken by a trigger that the gate refused.
 
-### 4.2 Reply
+### 4.4 The reply, and the failure modes
 
-Exactly `docs/active-mode.md` §5 — `{"action":"NO_OP","reason":"…"}` or
-`{"action":"CARD","card":{"kind","target_node_id","body","diff","rationale","evidence"}}`. Stet **re-validates** it: the
-prompt is not the contract, the validator is. A reply that does not parse, or a card that fails §3's refusals, is a
-`failed` job with the reason recorded, and the author sees nothing.
+The reply is exactly `docs/active-mode.md` §5 — `{"action":"NO_OP","reason":"…"}` or
+`{"action":"CARD","card":{…}}` — arriving as the terminal event of the run, not as a prompt convention. Stet
+**re-validates** it (`core::recipes::validate_card`): the prompt is not the contract, the validator is. A reply that
+does not parse, or a card that fails the six refusals, is a `failed` job with the reason recorded and nothing shown.
 
-### 4.3 What Hermes must not be handed
+| failure | what Stet says |
+|---|---|
+| connection refused (no server) | "Hermes is not running." The lane is off; writing is unaffected |
+| 401 / 403 | "Hermes rejected the key." Once, in the log; never retried in a loop |
+| 429 + `Retry-After` | respected; the turn is re-queued, not hammered (`config_defaults.py:2187` bounds runs) |
+| SSE stream ends with only `subagent.*` events | `failed`, reason "the run produced no verdict". No retry with a firmer prompt |
+
+### 4.5 The plaintext boundary — and the guardrail it demands
+
+Stet's vault is encrypted at rest and AI-off keeps everything inside SQLCipher. Cueing a turn crosses that boundary:
+the paragraph text, the branch history and the bot's reply are written to Hermes's **plaintext** local store —
+`~/.hermes/state.db` (sessions, transcripts) and `~/.hermes/response_store.db` — and then to whichever upstream
+provider Hermes routes to. `docs/DECISIONS.md` must say that out loud rather than let the README's "nothing leaves
+the device" imply more than it can.
+
+The mechanical guardrail (spec'd here, **not built**): a per-document `vault_only` flag on `docs`, default **off**, that
+disables every outbound lane for that document — no Active Mode trigger, no Summoned turn, no Whole-Work sweep — and
+is refused in Rust, not merely hidden in the UI. It is the same shape as `docs.taste_scope`: an ALTER-able column the
+store already tolerates, so it is `0007` when the lane exists, not a rebuild.
+
+### 4.6 What Hermes must not be handed
 
 No key, no mnemonic, no `taste_profile` write path, no settings mutation, no `am_changes`. The trigger payload is a
-*projection*; the model gets text and evidence ids, never a route back into the vault.
+*projection*: text and evidence ids, never a route back into the vault. Stet holds the SQLCipher key; `stet-mcp` (WP3)
+is a thin IPC client that never opens the database, and this lane never sees the file at all.
 
 ---
 

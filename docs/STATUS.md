@@ -100,10 +100,10 @@ Three premise corrections, all material:
 |---|---|---|---|
 | D1 | Where does `get_document_with_attribution` get paragraph text? Nothing in Rust has Automerge; `am_changes` are opaque, `nodes` has no text column | WP3 | `docs/HERMES_BRIDGE.md` §6 — option **A** (webview-maintained `node_text` projection written in the same transaction as the change) is recommended; it also lets the daemon *check* `before_text` instead of trusting the caller. `0006` + one write per change |
 | D2 | Keep the in-process agent lane (`workers/propose.rs` → `net::complete`) and add a Hermes lane, or retire it once the Hermes lane works? | WP3, WP5 | `docs/HERMES_BRIDGE.md` §5 |
-| D3 | ACP (`hermes acp`, v0.23.5, verified present) vs webhook (`hermes webhook`, HMAC POST to `:8644`) for Stet → Hermes dispatch | WP3 | `docs/HERMES_BRIDGE.md` §4 note; ACP is editor-native, webhook is stateless and `curl`-testable |
+| D3 | **RULED 2026-12-07: loopback `POST /v1/runs` (:8642) is the only MVP lane**; ACP deferred, webhook ruled out; `previous_response_id` never used | — | `docs/HERMES_BRIDGE.md` §4, `docs/DECISIONS.md` |
 | D4 | Does the taste plugin read only, or may it write observations back into `taste_profile`? | WP5 | `docs/HERMES_BRIDGE.md` §7 |
 
-None of D1–D4 is ruled in `docs/DECISIONS.md` yet.
+D3 is ruled. D1, D2 and D4 are not.
 
 ## 7. Next line of work (in order)
 
