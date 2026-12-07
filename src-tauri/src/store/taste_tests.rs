@@ -107,9 +107,10 @@ fn migration_0001_to_0004_on_a_populated_database_loses_nothing_and_rebuilds_not
     let before_rows: BTreeMap<String, Vec<Vec<Value>>> = before_tables.keys().map(|t| (t.clone(), dump(&conn, t))).collect();
     assert_eq!(migrate::user_version(&conn).unwrap(), 3);
 
-    migrate::to_latest(&mut conn).unwrap();
+    // Stop at 4: this test asserts what 0004 did, and 0005 legitimately adds its own tables and triggers.
+    migrate::to_version(&mut conn, 4).unwrap();
     assert_eq!(migrate::user_version(&conn).unwrap(), 4);
-    assert_eq!(migrate::latest_version(), 4);
+    assert!(migrate::latest_version() >= 4);
 
     // 1. No row lost; every prior row reads back unchanged. `docs` gained two trailing columns, so compare the old prefix.
     for (table, old) in &before_rows {

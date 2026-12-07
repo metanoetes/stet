@@ -11,6 +11,7 @@ const SCRIPTS: &[&str] = &[
     include_str!("../../migrations/0002_commit_seq.sql"),
     include_str!("../../migrations/0003_model_configs.sql"),
     include_str!("../../migrations/0004_taste.sql"),
+    include_str!("../../migrations/0005_agent.sql"),
 ];
 
 static MIGRATIONS: LazyLock<Migrations<'static>> =
@@ -19,6 +20,13 @@ static MIGRATIONS: LazyLock<Migrations<'static>> =
 /// Apply pending migrations; tracked in `PRAGMA user_version`. A second call is a no-op.
 pub fn to_latest(conn: &mut Connection) -> Result<()> {
     MIGRATIONS.to_latest(conn)?;
+    Ok(())
+}
+
+/// Apply migrations up to and including `version` (1-based). For tests that assert what ONE migration
+/// did: migrating all the way to latest lets a later migration's objects pollute the comparison.
+pub fn to_version(conn: &mut Connection, version: usize) -> Result<()> {
+    MIGRATIONS.to_version(conn, version)?;
     Ok(())
 }
 

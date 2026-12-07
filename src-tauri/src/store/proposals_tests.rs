@@ -416,6 +416,16 @@ fn this_module_never_deletes_and_never_writes_the_document_tables() {
 }
 
 #[test]
-fn no_migration_was_added_for_phase_4_slice_a() {
-    assert_eq!(migrate::latest_version(), 4, "0005 was not needed: the ask is a thread message, supersession is derived");
+fn slice_a_added_no_migration_of_its_own_the_schema_is_at_5_after_slice_b_and_no_more() {
+    // Slice A genuinely needed none (the ask is a thread message, supersession is derived). Slice B's 0005
+    // (agent cards: `kind`, `trigger_json`) is the only addition since. A hardcoded number cannot express
+    // "no silent migration" across slices, so assert the stronger, rename-proof invariant: the schema
+    // version equals the number of shipped .sql files, which a stray extra migration always trips.
+    assert_eq!(migrate::latest_version(), 5, "0005 is slice B's agent-card migration");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let shipped = std::fs::read_dir(&dir)
+        .expect("migrations dir")
+        .filter(|e| e.as_ref().expect("entry").path().to_string_lossy().ends_with(".sql"))
+        .count();
+    assert_eq!(shipped, migrate::latest_version(), "one migration file per schema version, no strays");
 }
