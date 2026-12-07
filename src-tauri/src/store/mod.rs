@@ -9,6 +9,7 @@ pub mod lineage;
 pub mod migrate;
 pub mod model_configs;
 pub mod open;
+pub mod proposals;
 pub mod queue;
 pub mod taste;
 pub mod vault;
@@ -43,6 +44,9 @@ pub enum StoreError {
     /// A taste-profile request the profile's own rules refuse (a trait of another scope, a full cap, empty text).
     #[error("{0}")]
     Taste(#[from] crate::core::taste::TasteError),
+    /// A margin request the proposal rules refuse (stale, already resolved, not human-authored, malformed).
+    #[error("{0}")]
+    Proposal(#[from] crate::core::proposals::ProposalError),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;

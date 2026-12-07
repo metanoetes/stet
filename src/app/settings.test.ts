@@ -5,7 +5,7 @@ import { createElement } from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { beforeAll, describe, expect, it } from "vitest";
-import { createMemoryStorage } from "../storage/memory";
+import { createMemoryStorage, marginMethodsOf } from "../storage/memory";
 import { DESKTOP_ONLY } from "../storage/memory";
 import type { CatalogEntry, ModelConfigDto, ModelConfigId, ModelConfigIn, Storage, TestConnectionResult } from "../storage/port";
 import { StorageError } from "../storage/port";
@@ -107,6 +107,7 @@ function desktopFake(o: FakeOptions = {}): Fake {
     lineageForNode: (d, n) => base.lineageForNode(d, n),
     lineageIndex: (d) => base.lineageIndex(d),
     lineageParagraphMap: (d) => base.lineageParagraphMap(d),
+    ...marginMethodsOf(base),
   };
   // Slot order like the Rust command: background first.
   configs = ["background", "agent"].map((id) => configs.find((c) => c.configId === id) ?? dto(id as ModelConfigId));

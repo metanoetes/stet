@@ -24,11 +24,18 @@ import type {
   LineageForNodeDto,
   LineageMilestoneDto,
   LoadedDoc,
+  MarginWriteResult,
   ModelConfigDto,
   ModelConfigId,
   ModelConfigIn,
   OpenFailureCode,
   ParagraphMarkDto,
+  ProposalCreateReq,
+  ProposalDto,
+  ProposalRecomputeReq,
+  ProposalRequestReq,
+  ProposalResolveReq,
+  ThreadDto,
   SettingsUnavailableReason,
   Storage,
   TasteProfileDto,
@@ -67,7 +74,7 @@ const META_HEADER = "x-stet-meta";
 
 export type InvokeFn = <T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions) => Promise<T>;
 
-const API_ERROR_CODES: readonly ApiErrorCode[] = ["undecryptable", "quarantined", "write_failed", "invalid", "model"];
+const API_ERROR_CODES: readonly ApiErrorCode[] = ["undecryptable", "quarantined", "write_failed", "invalid", "model", "refused"];
 
 function toStorageError(e: unknown): StorageError {
   if (e instanceof StorageError) return e;
@@ -288,6 +295,70 @@ class TauriStorage implements Storage {
   docSetTasteScope(docId: string, scope: DocTasteScope): Promise<TasteWriteResult> {
     return this.call<TasteWriteResult>("doc_set_taste_scope", { docId, scope }).then(tasteWriteResult);
   }
+
+  // ---- The margin (Phase 4 slice A) --------------------------------------------------------------------------------
+  // Reads answer plain DTOs. Requests ride in `req` with snake_case keys (Rust's `deny_unknown_fields` structs); plain
+  // arguments are camelCase like every other command. Resolutions answer `{ commitSeq }` and mint a durable ack; the
+  // rows they write are committed under synchronous=FULL like every other write.
+
+  async proposalList(docId: string): Promise<ProposalDto[]> {
+    const out = await this.call<ProposalDto[]>("proposal_list", { docId });
+    if (!Array.isArray(out)) throw new StorageError("invalid", "proposal_list did not answer an array");
+    return out;
+  }
+
+  async threadList(docId: string): Promise<ThreadDto[]> {
+    const out = await this.call<ThreadDto[]>("thread_list", { docId });
+    if (!Array.isArray(out)) throw new StorageError("invalid", "thread_list did not answer an array");
+    return out;
+  }
+
+  proposalCreate(req: ProposalCreateReq): Promise<MarginWriteResult> {
+    return this.call<MarginWriteResult>("proposal_create", { req: { ...req } }).then(marginWrite);
+  }
+
+  proposalRequest(req: ProposalRequestReq): Promise<ProposalDto> {
+    return this.call<ProposalDto>("proposal_request", { req: { ...req } }).then(oneProposal);
+  }
+
+  proposalRecompute(req: ProposalRecomputeReq): Promise<ProposalDto> {
+    return this.call<ProposalDto>("proposal_recompute", { req: { ...req } }).then(oneProposal);
+  }
+
+  proposalResolve(req: ProposalResolveReq): Promise<WriteAck> {
+    return this.call<AckOut>("proposal_resolve", { req: { ...req } }).then(mintAck);
+  }
+
+  threadCreate(docId: string, nodeId: string, body: string): Promise<MarginWriteResult> {
+    return this.call<MarginWriteResult>("thread_create", { docId, nodeId, body }).then(marginWrite);
+  }
+
+  threadReply(threadId: string, body: string): Promise<MarginWriteResult> {
+    return this.call<MarginWriteResult>("thread_reply", { threadId, body }).then(marginWrite);
+  }
+
+  threadSetStatus(threadId: string, status: "open" | "resolved"): Promise<WriteAck> {
+    return this.call<AckOut>("thread_set_status", { threadId, status }).then(mintAck);
+  }
+
+  threadMove(threadId: string, nodeId: string): Promise<WriteAck> {
+    return this.call<AckOut>("thread_move", { threadId, nodeId }).then(mintAck);
+  }
+}
+
+/** `{ id, commitSeq }` from a margin write that minted an id; anything else is a contract violation. */
+function marginWrite(out: MarginWriteResult): MarginWriteResult {
+  if (typeof out !== "object" || out === null || typeof out.id !== "string" || !Number.isInteger(out.commitSeq) || out.commitSeq <= 0) {
+    throw new StorageError("invalid", "a margin write did not answer { id, commitSeq }");
+  }
+  return { id: out.id, commitSeq: out.commitSeq };
+}
+
+function oneProposal(out: ProposalDto): ProposalDto {
+  if (typeof out !== "object" || out === null || typeof out.proposalId !== "string" || !Array.isArray(out.baseHeads)) {
+    throw new StorageError("invalid", "the proposal command did not answer a proposal");
+  }
+  return out;
 }
 
 /** Build the adapter over `invokeImpl`; only tests pass a fake. */

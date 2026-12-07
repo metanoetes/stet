@@ -22,8 +22,8 @@ use super::ghost::{self, LineageForNodeOut, LineageMilestoneOut, ParagraphMarkOu
 use super::model_configs::{self, ModelConfigRecord};
 use super::taste::{self as taste_store, TasteProfileOut};
 use crate::core::taste::{self, DocScope, NewRule, ResetTarget, Scope as TasteScope, StatePlan, TraitState};
-use super::wire::{BurstDto, ChangeMetaIn, EventsBatchIn, ModelConfigIn, ValidBatch, WireError};
-use super::{batch, bursts, changes, open, open_reader, DurableAck, Key, PostCommitHook, StoreError, WriteHandle, WriteQueue};
+use super::wire::{self, BurstDto, ChangeMetaIn, EventsBatchIn, ModelConfigIn, NewProposalIn, ResolveProposalIn, ValidBatch, WireError};
+use super::{batch, bursts, changes, open, open_reader, proposals, DurableAck, Key, PostCommitHook, StoreError, WriteHandle, WriteQueue};
 use crate::core::burst::{structural_reason, BurstConfig, EventKind, L1Event, OpType};
 use crate::core::doc_id_from_bytes;
 use crate::core::identity::{ensure_identity, export_mnemonic, Identity, IdentityError};
@@ -319,6 +319,104 @@ impl Vault {
         drop(reader);
         let doc_id = doc_id.to_owned();
         Ok(Some(self.queue.enqueue(Box::new(move |tx| taste_store::set_doc_scope(tx, &doc_id, scope, now_ms)))))
+    }
+
+    // ---- the margin (Phase 4 slice A) -----------------------------------------------------------------------------
+    //
+    // Proposals and threads are private rows, never in the CRDT. Nothing here writes the document: `append_change`
+    // is the only door for that, and the webview alone walks through it. Every write is one queued transaction, so a
+    // refusal inside `proposals::resolve` rolls the whole resolution back and the proposal stays pending.
+
+    /// Every proposal of `doc_id`, oldest first (resolved and stale ones included: history). Staleness is the caller's
+    /// to compute against the live document (`store::proposals::state_of`); it is never stored.
+    pub fn proposals(&self, doc_id: &str) -> Result<Vec<proposals::ProposalOut>, StoreError> {
+        let conn = open_reader(&self.path, &self.key)?;
+        proposals::list(&conn, doc_id)
+    }
+
+    pub fn threads(&self, doc_id: &str) -> Result<Vec<proposals::ThreadOut>, StoreError> {
+        let conn = open_reader(&self.path, &self.key)?;
+        proposals::threads_list(&conn, doc_id)
+    }
+
+    /// Store a proposal the caller already has text for (4B's tool call ends here). `agent_pubkey` is this vault's
+    /// agent identity; the caller cannot name another.
+    pub fn proposal_create(&self, proposal_id: String, req: NewProposalIn, now_ms: i64) -> Result<AckRx, WireError> {
+        req.validate()?;
+        wire::validate_proposal_id(&proposal_id)?;
+        let np = proposals::NewProposal {
+            proposal_id,
+            thread_id: req.thread_id,
+            doc_id: req.doc_id,
+            node_id: req.node_id,
+            agent_pubkey: self.identity.agent_pubkey,
+            base_heads: req.base_heads,
+            before_text: req.before_text,
+            proposed_text: req.proposed_text,
+            created_ms: now_ms,
+        };
+        Ok(self.queue.enqueue(Box::new(move |tx| proposals::insert(tx, &np))))
+    }
+
+    /// Accept / Modify / Dismiss, atomically, with the checks of `proposals::resolve`. The L2 worker (when running) is
+    /// woken after COMMIT, because a `proposal_resolved` row is a structural boundary (`ai_resolution`).
+    pub fn proposal_resolve(&self, req: ResolveProposalIn, now_ms: i64) -> Result<AckRx, WireError> {
+        let v = req.validate()?;
+        let human = self.identity.human_pubkey;
+        let wake = self.l2_wake.lock().unwrap().clone();
+        Ok(self.queue.enqueue_with_post_commit(
+            Box::new(move |tx| {
+                proposals::resolve(
+                    tx,
+                    &proposals::ResolveIn {
+                        proposal_id: &v.proposal_id,
+                        resolution: v.resolution,
+                        final_text: v.final_text.as_deref(),
+                        change_hash: v.change_hash,
+                        observed_node_text: v.observed_node_text.as_deref(),
+                        now_ms,
+                    },
+                    &human,
+                )
+                .map(|_| ())
+            }),
+            wake,
+        ))
+    }
+
+    /// A thread with its first message, authored by the human key.
+    pub fn thread_create(&self, thread_id: String, msg_id: String, doc_id: String, node_id: String, body: String, now_ms: i64) -> Result<AckRx, WireError> {
+        wire::validate_thread_id(&thread_id)?;
+        wire::validate_msg_id(&msg_id)?;
+        wire::validate_doc_id(&doc_id)?;
+        wire::validate_node_id(&node_id)?;
+        let author = self.identity.human_pubkey;
+        Ok(self.queue.enqueue(Box::new(move |tx| {
+            proposals::thread_create(
+                tx,
+                &proposals::NewThread { thread_id: &thread_id, msg_id: &msg_id, doc_id: &doc_id, node_id: &node_id, body: &body, author, now_ms },
+            )
+        })))
+    }
+
+    pub fn thread_reply(&self, msg_id: String, thread_id: String, body: String, now_ms: i64) -> Result<AckRx, WireError> {
+        wire::validate_msg_id(&msg_id)?;
+        wire::validate_thread_id(&thread_id)?;
+        let author = self.identity.human_pubkey;
+        Ok(self.queue.enqueue(Box::new(move |tx| proposals::thread_reply(tx, &msg_id, &thread_id, &body, &author, now_ms))))
+    }
+
+    /// `open` | `resolved`.
+    pub fn thread_set_status(&self, thread_id: String, status: String) -> Result<AckRx, WireError> {
+        wire::validate_thread_id(&thread_id)?;
+        Ok(self.queue.enqueue(Box::new(move |tx| proposals::thread_set_status(tx, &thread_id, &status).map(|_| ()))))
+    }
+
+    /// Re-anchor a thread to another live paragraph (the author's own act).
+    pub fn thread_move(&self, thread_id: String, node_id: String) -> Result<AckRx, WireError> {
+        wire::validate_thread_id(&thread_id)?;
+        wire::validate_node_id(&node_id)?;
+        Ok(self.queue.enqueue(Box::new(move |tx| proposals::thread_move(tx, &thread_id, &node_id).map(|_| ()))))
     }
 
     /// The BIP-39 recovery phrase of this vault's identity (guardrail G1: Settings-only, behind a confirm).

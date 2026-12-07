@@ -329,6 +329,151 @@ pub fn parse_rule_scope(s: &str) -> Res<TasteScope> {
     TasteScope::from_sql(s).ok_or_else(|| bad("scope", "expected 'global' or 'document'"))
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// the margin (Phase 4 slice A): proposals and threads
+
+/// `<prefix>` + 12 lowercase base-32 characters (`a-z2-7`): the shape of the ids Rust mints (`p_`, `t_`, `m_`) and of the
+/// `ai` mark value the webview writes (`p_` + the same alphabet). Request ids are minted here, never accepted from the
+/// webview, but a command that *names* an existing one validates it first.
+fn validate_prefixed_id(field: &'static str, prefix: &str, s: &str) -> Res<()> {
+    let ok = s.len() == prefix.len() + 12
+        && s.starts_with(prefix)
+        && s[prefix.len()..].bytes().all(|c| matches!(c, b'a'..=b'z' | b'2'..=b'7'));
+    if ok {
+        Ok(())
+    } else {
+        Err(bad(field, format!("expected '{prefix}' followed by 12 characters of a-z and 2-7")))
+    }
+}
+
+pub fn validate_proposal_id(s: &str) -> Res<()> {
+    validate_prefixed_id("proposal_id", "p_", s)
+}
+
+pub fn validate_thread_id(s: &str) -> Res<()> {
+    validate_prefixed_id("thread_id", "t_", s)
+}
+
+pub fn validate_msg_id(s: &str) -> Res<()> {
+    validate_prefixed_id("msg_id", "m_", s)
+}
+
+/// Heads on the wire: 1..=64 lowercase 64-hex change hashes.
+pub fn validate_heads(heads: &[String]) -> Res<()> {
+    if heads.is_empty() || heads.len() > 64 {
+        return Err(bad("base_heads", "expected between 1 and 64 heads"));
+    }
+    for h in heads {
+        hex32("base_heads", h)?;
+    }
+    Ok(())
+}
+
+/// `proposal_create` (what 4B's tool call uses): a proposal the caller already has text for. No model is involved.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewProposalIn {
+    pub doc_id: String,
+    pub node_id: String,
+    pub thread_id: Option<String>,
+    pub base_heads: Vec<String>,
+    pub before_text: String,
+    pub proposed_text: String,
+}
+
+impl NewProposalIn {
+    pub fn validate(&self) -> Res<()> {
+        validate_doc_id(&self.doc_id)?;
+        validate_node_id(&self.node_id)?;
+        if let Some(t) = &self.thread_id {
+            validate_thread_id(t)?;
+        }
+        validate_heads(&self.base_heads)
+    }
+}
+
+/// `proposal_request`: ask the Main Writing Agent about a paragraph. `thread_id` absent = a new thread is opened
+/// whose first message is `instruction` (the margin comment that got an answer).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalRequestIn {
+    pub doc_id: String,
+    pub node_id: String,
+    pub thread_id: Option<String>,
+    pub instruction: String,
+    pub base_heads: Vec<String>,
+    pub before_text: String,
+    pub context: Option<String>,
+}
+
+impl ProposalRequestIn {
+    pub fn validate(&self) -> Res<()> {
+        validate_doc_id(&self.doc_id)?;
+        validate_node_id(&self.node_id)?;
+        if let Some(t) = &self.thread_id {
+            validate_thread_id(t)?;
+        }
+        validate_heads(&self.base_heads)
+    }
+}
+
+/// `proposal_recompute`: a fresh proposal for the paragraph as it is now.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecomputeIn {
+    pub proposal_id: String,
+    pub node_id: String,
+    pub base_heads: Vec<String>,
+    pub before_text: String,
+    pub context: Option<String>,
+}
+
+impl RecomputeIn {
+    pub fn validate(&self) -> Res<()> {
+        validate_proposal_id(&self.proposal_id)?;
+        validate_node_id(&self.node_id)?;
+        validate_heads(&self.base_heads)
+    }
+}
+
+/// `proposal_resolve`: Accept / Modify / Dismiss. For Accept and Modify the webview has ALREADY applied the change
+/// (inside one Automerge change callback) and persisted it; this names it, and attests the paragraph it read.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveProposalIn {
+    pub proposal_id: String,
+    /// `accepted` | `modified` | `dismissed`.
+    pub resolution: String,
+    pub final_text: Option<String>,
+    /// 64 lowercase hex: the human's change that carries the text. Absent for a dismissal.
+    pub change_hash: Option<String>,
+    pub observed_node_text: Option<String>,
+}
+
+pub struct ValidResolve {
+    pub proposal_id: String,
+    pub resolution: crate::core::proposals::Resolution,
+    pub final_text: Option<String>,
+    pub change_hash: Option<[u8; 32]>,
+    pub observed_node_text: Option<String>,
+}
+
+impl ResolveProposalIn {
+    pub fn validate(self) -> Res<ValidResolve> {
+        validate_proposal_id(&self.proposal_id)?;
+        let resolution = crate::core::proposals::Resolution::from_sql(&self.resolution)
+            .ok_or_else(|| bad("resolution", "expected 'accepted', 'modified' or 'dismissed'"))?;
+        let change_hash = self.change_hash.as_deref().map(|h| hex32("change_hash", h)).transpose()?;
+        Ok(ValidResolve {
+            proposal_id: self.proposal_id,
+            resolution,
+            final_text: self.final_text,
+            change_hash,
+            observed_node_text: self.observed_node_text,
+        })
+    }
+}
+
 pub fn validate_row_id(field: &'static str, id: i64) -> Res<()> {
     if id >= 1 {
         Ok(())
@@ -523,6 +668,9 @@ impl ApiError {
             StoreError::BadKey => ApiError::new("undecryptable", e.to_string()),
             // The profile's own refusal is a bad request, not a failing disk: it must not read as lost writes.
             StoreError::Taste(_) => ApiError::new("invalid", e.to_string()),
+            // A refused margin request (stale, already resolved, not human-authored) is an answer, not a failing disk:
+            // the card says why. It has its own code so it can never move the storage badge.
+            StoreError::Proposal(_) => ApiError::new("refused", e.to_string()),
             _ => ApiError::new("write_failed", e.to_string()),
         }
     }

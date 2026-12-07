@@ -5,7 +5,7 @@ import { createElement } from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { beforeAll, describe, expect, it } from "vitest";
-import { createMemoryStorage } from "../storage/memory";
+import { createMemoryStorage, marginMethodsOf } from "../storage/memory";
 import type { DocTasteScope, TraitState } from "../core/taste/compose";
 import type { Storage, TasteProfileDto, TasteRuleDto, TasteTraitDto, TasteWriteResult } from "../storage/port";
 import { StorageError } from "../storage/port";
@@ -131,6 +131,7 @@ function desktopFake(init: { traits?: TasteTraitDto[]; rules?: TasteRuleDto[]; s
     lineageForNode: (d, n) => base.lineageForNode(d, n),
     lineageIndex: (d) => base.lineageIndex(d),
     lineageParagraphMap: (d) => base.lineageParagraphMap(d),
+    ...marginMethodsOf(base),
   };
   return fake;
 }

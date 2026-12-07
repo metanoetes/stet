@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as A from "@automerge/automerge/slim";
 import { ensureReady } from "../automerge/init";
 import type { DocRef } from "../automerge/cmBinding";
@@ -15,9 +15,17 @@ import { marksFromDto } from "../editor/gutter";
 import type { LineageMarks } from "../editor/gutter";
 import { deriveEvents, persistChange } from "../editor/persist";
 import type { LocalChange } from "../editor/session";
-import { selectStorage } from "../storage";
+import { composeTasteContext } from "../core/taste/compose";
+import { STALE_COPY } from "../core/proposals/state";
+import type { ProposalDto, ThreadDto } from "../core/proposals/state";
+import type { ApplyResult } from "../editor/proposals";
+import { selectStorage, StorageError } from "../storage";
 import type { BurstDto, Storage } from "../storage";
 import { GhostView } from "./GhostView";
+import { Margin } from "./Margin";
+import type { MarginHandlers, Outcome } from "./Margin";
+import { buildMargin } from "./marginModel";
+import type { ProposalCard, ThreadCard } from "./marginModel";
 import { Scrubber } from "./Scrubber";
 import type { ScrubberZoom } from "./Scrubber";
 import type { ReplayStatus, StorageEvent } from "./status";
@@ -31,6 +39,29 @@ const LINEAGE_POLL_MS = 10_000;
 interface GhostTarget {
   nodeId: string;
   focusLineageId: string | null;
+}
+
+/** The words for a refused apply. Never "failed": the document was not touched, and the card says why. */
+function refusalText(r: Extract<ApplyResult, { ok: false }>): string {
+  switch (r.reason) {
+    case "heads_changed":
+    case "node_text_changed":
+      return `${STALE_COPY[r.reason]} Nothing was applied. Recompute it.`;
+    case "raced":
+      return "The document changed while this was being applied, so nothing was applied. Try again.";
+    case "replaying":
+      return "You are replaying history. Return to the present before accepting: nothing is ever accepted from the past.";
+    case "editor_not_in_sync":
+      return "The editor is still catching up with a merge. Nothing was applied; try again in a moment.";
+    case "invalid_text":
+      return `Nothing was applied: ${r.detail}.`;
+  }
+}
+
+/** A storage failure as a sentence for a card ("model: AI is off…" -> "AI is off…"). */
+function sentence(e: unknown): string {
+  if (e instanceof StorageError) return e.message.replace(/^[a-z_]+: /, "");
+  return e instanceof Error ? e.message : String(e);
 }
 
 /** 16 random bytes as 32 lowercase hex: the `docs.doc_id` shape. Only the browser (no vault) mints its own. */
@@ -79,6 +110,29 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
   const [milestones, setMilestones] = useState<readonly LineageMilestoneDto[]>([]);
   const [ghost, setGhost] = useState<GhostTarget | null>(null);
   const lineageMarks = useRef<LineageMarks | null>(null);
+
+  // The margin (Phase 4 A). Rows come from the vault; staleness and card placement are computed from the live document
+  // every render (`docVersion` says the document moved), never stored.
+  const [proposals, setProposals] = useState<readonly ProposalDto[]>([]);
+  const [threads, setThreads] = useState<readonly ThreadDto[]>([]);
+  const [docVersion, setDocVersion] = useState(0);
+  const [showHistory, setShowHistory] = useState(false);
+  const [cursorNode, setCursorNode] = useState<string | null>(null);
+  /** The latest local change's persistence, so a resolution can wait until the change it names is stored. */
+  const lastPersist = useRef<Promise<boolean>>(Promise.resolve(true));
+
+  const refreshMargin = useCallback(async () => {
+    const s = storageRef.current;
+    const docId = docIdRef.current;
+    if (!s || !docId || !hasVaultRef.current) return;
+    try {
+      const [p, t] = await Promise.all([s.proposalList(docId), s.threadList(docId)]);
+      setProposals(p);
+      setThreads(t);
+    } catch {
+      // A margin read error never touches the write log; the margin keeps what it had.
+    }
+  }, []);
 
   /** Re-read the timeline's milestones and the gutter's marks (two reads, no writes). Desktop vault only. */
   const refreshLineage = useCallback(async () => {
@@ -215,8 +269,8 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
       setPoints(replayLog.current.points);
 
       const onLocalChange = identity
-        ? (c: LocalChange) =>
-            persistChange(c, {
+        ? (c: LocalChange) => {
+            lastPersist.current = persistChange(c, {
               storage,
               actorPubkey: identity.humanPubkey,
               now: Date.now,
@@ -232,12 +286,15 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
                   );
                 }
               },
-            })
+            });
+            if (!cancelled) setDocVersion((v) => v + 1);
+          }
         : (c: LocalChange) => {
             const bytes = A.getLastLocalChange(c.after);
             if (!bytes) return;
             const batch = deriveEvents(c, { actorPubkey: BROWSER_REPLAY_ACTOR, now: Date.now });
             recordStep(bytes, batch.rows);
+            if (!cancelled) setDocVersion((v) => v + 1);
           };
 
       if (genesis && doc.current.doc === d) onLocalChange(genesis);
@@ -250,7 +307,16 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
         }
       }
       if (cancelled || !host.current) return;
-      editor.current = createEditor({ parent: host.current, doc: doc.current, onLocalChange, onOpenGhost: openGhostFromGutter });
+      editor.current = createEditor({
+        parent: host.current,
+        doc: doc.current,
+        onLocalChange,
+        onOpenGhost: openGhostFromGutter,
+        onCursorNode: (id) => {
+          if (!cancelled) setCursorNode(id);
+        },
+      });
+      void refreshMargin();
       // A remounted editor (StrictMode) starts with no marks: give it the last ones we read.
       if (lineageMarks.current) editor.current.setLineageMarks(lineageMarks.current);
       setState("ready");
@@ -263,17 +329,20 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
       editor.current?.dispose();
       editor.current = null;
     };
-  }, [injectedStorage, onStorageEvent, openGhostFromGutter]);
+  }, [injectedStorage, onStorageEvent, openGhostFromGutter, refreshMargin]);
 
-  // Layer 3: read once the editor exists, then look again now and then (the worker writes out of band).
+  // Layer 3 and the margin: read once the editor exists, then look again now and then (the lineage worker, and later the
+  // agent's own proposals, write out of band).
   useEffect(() => {
     if (state !== "ready" || !hasVaultRef.current) return;
     void refreshLineage();
+    void refreshMargin();
     const timer = globalThis.setInterval(() => {
       void refreshLineage();
+      void refreshMargin();
     }, LINEAGE_POLL_MS);
     return () => globalThis.clearInterval(timer);
-  }, [state, refreshLineage]);
+  }, [state, refreshLineage, refreshMargin]);
 
   // While viewing Bursts (L2) on a desktop vault with an unclosed L1 tail, poll gently so idle `pause` bursts appear.
   const lastPointTx = points.length > 0 ? points[points.length - 1]!.txId : 0;
@@ -291,6 +360,149 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
   const selectedMilestoneId =
     milestones.find((m) => m.lineageId === ghost?.focusLineageId && m.txFirst === replayTxId)?.lineageId ?? null;
   const ghostStorage = storageRef.current;
+
+  // ---- the margin -------------------------------------------------------------------------------------------------
+  const readOnly = replayTxId !== null;
+  const frontier = doc.current?.doc;
+  const margin = useMemo(
+    () =>
+      frontier
+        ? buildMargin({ proposals, threads, doc: frontier, readOnly, showHistory, cursorNodeId: cursorNode })
+        : { cards: [], hiddenCount: 0, total: 0 },
+    // `docVersion` is the signal that the document moved: `frontier` is a mutable box's value, read fresh each render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [proposals, threads, frontier, docVersion, readOnly, showHistory, cursorNode],
+  );
+  const cursorInfo = useMemo(() => {
+    if (!frontier || !cursorNode) return null;
+    const i = paraEntriesOf(frontier).findIndex((p) => p.id === cursorNode);
+    return i < 0 ? null : { nodeId: cursorNode, paraNumber: i + 1 };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [frontier, docVersion, cursorNode]);
+
+  /** What the Main Writing Agent may be told about the author: the composed, already-filtered positive list. */
+  const agentContext = useCallback(async (): Promise<string | null> => {
+    const s = storageRef.current;
+    const docId = docIdRef.current;
+    if (!s || !docId) return null;
+    try {
+      const p = await s.tasteProfile(docId);
+      const ctx = composeTasteContext(
+        { docId, globalResetAt: p.settings.globalResetAtMs, docResetAt: p.settings.docResetAtMs },
+        p.traits,
+        p.rules,
+        p.settings.docScope,
+        Date.now(),
+      );
+      return ctx.positive.length > 0 ? ctx.positive.map((t) => `- ${t}`).join("\n") : null;
+    } catch {
+      return null; // no profile is not a reason to refuse an edit
+    }
+  }, []);
+
+  const headsNow = () => (doc.current ? [...A.getHeads(doc.current.doc)] : []);
+
+  /** Accept (`text` = proposed) or Modify (`text` = the author's version): ONE human-authored change, then the record of it. */
+  const applyAndRecord = useCallback(
+    async (c: ProposalCard, resolution: "accepted" | "modified", text: string): Promise<string | null> => {
+      const ed = editor.current;
+      const s = storageRef.current;
+      if (!ed || !s) return "The editor is not ready.";
+      const res = ed.applyProposal({
+        proposalId: c.dto.proposalId,
+        nodeId: c.dto.nodeId,
+        baseHeads: c.dto.baseHeads,
+        beforeText: c.dto.beforeText,
+        text,
+        modified: resolution === "modified",
+      });
+      if (!res.ok) {
+        setDocVersion((v) => v + 1); // re-derive staleness now: the card turns to "stale" if that is why
+        return refusalText(res);
+      }
+      // The change is in the document. The store refuses to record a resolution naming a change it has not seen, so wait
+      // for the change (and its events) to be acknowledged first. Typing never waits on this: only this click does.
+      if (!(await lastPersist.current)) {
+        return "Your text was changed, but saving it failed, so the proposal was not marked resolved. Check the storage badge.";
+      }
+      try {
+        await s.proposalResolve({
+          proposal_id: c.dto.proposalId,
+          resolution,
+          final_text: resolution === "modified" ? text : null,
+          change_hash: res.changeHash,
+          observed_node_text: res.observedNodeText,
+        });
+      } catch (e) {
+        void refreshMargin();
+        return `Applied to your text, but recording it failed: ${sentence(e)}`;
+      }
+      await refreshMargin();
+      return null;
+    },
+    [refreshMargin],
+  );
+
+  const run = useCallback(
+    async (what: (s: Storage, docId: string) => Promise<unknown>): Promise<string | null> => {
+      const s = storageRef.current;
+      const docId = docIdRef.current;
+      if (!s || !docId || !hasVaultRef.current) return "The margin needs the desktop app: nothing is stored in the browser.";
+      try {
+        await what(s, docId);
+        await refreshMargin();
+        return null;
+      } catch (e) {
+        void refreshMargin();
+        return sentence(e);
+      }
+    },
+    [refreshMargin],
+  );
+
+  const handlers: MarginHandlers = {
+    onAccept: (c): Outcome => applyAndRecord(c, "accepted", c.dto.proposedText),
+    onModify: (c, finalText): Outcome => applyAndRecord(c, "modified", finalText),
+    // Dismiss touches no part of the document: only the record, and the rejection event Layer 3 reads.
+    onDismiss: (c): Outcome =>
+      run((s) =>
+        s.proposalResolve({ proposal_id: c.dto.proposalId, resolution: "dismissed", final_text: null, change_hash: null, observed_node_text: null }),
+      ),
+    onRecompute: async (c): Outcome => {
+      if (c.anchor.status !== "live" || c.anchor.nodeId === null || c.anchor.text === null) {
+        return "Its paragraph is gone, so there is nothing to recompute against.";
+      }
+      const nodeId = c.anchor.nodeId;
+      const before = c.anchor.text;
+      const base = headsNow();
+      const context = await agentContext();
+      return run((s) => s.proposalRecompute({ proposal_id: c.dto.proposalId, node_id: nodeId, base_heads: base, before_text: before, context }));
+    },
+    onReply: (c: ThreadCard, body): Outcome => run((s) => s.threadReply(c.dto.threadId, body)),
+    onThreadStatus: (c: ThreadCard, status): Outcome => run((s) => s.threadSetStatus(c.dto.threadId, status)),
+    onMove: (c: ThreadCard): Outcome => {
+      if (!cursorInfo) return Promise.resolve("Put the cursor in the paragraph you want to move it to.");
+      return run((s) => s.threadMove(c.dto.threadId, cursorInfo.nodeId));
+    },
+    onComment: (body): Outcome => {
+      if (!cursorInfo) return Promise.resolve("Put the cursor in a paragraph first.");
+      return run((s, docId) => s.threadCreate(docId, cursorInfo.nodeId, body));
+    },
+    onAsk: async (instruction): Outcome => {
+      const info = cursorInfo;
+      const text = info ? liveTextOf(doc.current?.doc, info.nodeId) : null;
+      if (!info || text === null) return "Put the cursor in a paragraph first.";
+      const base = headsNow();
+      const context = await agentContext();
+      return run((s, docId) =>
+        s.proposalRequest({ doc_id: docId, node_id: info.nodeId, thread_id: null, instruction, base_heads: base, before_text: text, context }),
+      );
+    },
+    onFocusNode: (nodeId) => {
+      const p = nodeId ? editor.current?.paragraphs().find((e) => e.id === nodeId) : undefined;
+      editor.current?.setMarginFocus(p ? { start: p.start, end: p.end } : null);
+    },
+  };
 
   return (
     <>
@@ -310,6 +522,15 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
           onSelectTx={handleSelectTx}
         />
       </div>
+      <Margin
+        model={margin}
+        readOnly={readOnly}
+        showHistory={showHistory}
+        onToggleHistory={() => setShowHistory((v) => !v)}
+        cursor={cursorInfo}
+        unavailable={state === "ready" && !hasVaultRef.current ? "Notes are kept in the desktop app's vault; the browser build stores nothing." : null}
+        handlers={handlers}
+      />
       {ghost && ghostStorage ? (
         <GhostView
           docId={docIdRef.current ?? ""}

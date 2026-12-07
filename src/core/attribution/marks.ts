@@ -28,6 +28,28 @@ export interface AiSpan {
   proposal: string;
 }
 
+export interface ProvenanceSpan extends AiSpan {
+  /** The span also carries `ai_modified = "1"`: the author rewrote the proposal before it landed. */
+  modified: boolean;
+}
+
+/**
+ * The `ai` spans with whether each also carries `ai_modified`. Derived from the document's marks on every call; the
+ * margin and the editor's underline read this and never keep their own copy.
+ */
+export function provenanceSpans(doc: A.Doc<StetDoc>): ProvenanceSpan[] {
+  const all = A.marks(doc, ["body"]);
+  const modified = all.filter((m) => m.name === AI_MODIFIED_MARK && m.value === "1");
+  return all
+    .filter((m) => m.name === AI_MARK && typeof m.value === "string")
+    .map((m) => ({
+      start: m.start,
+      end: m.end,
+      proposal: m.value as string,
+      modified: modified.some((x) => x.start < m.end && x.end > m.start),
+    }));
+}
+
 export function aiSpans(doc: A.Doc<StetDoc>): AiSpan[] {
   return A.marks(doc, ["body"])
     .filter((m) => m.name === AI_MARK && typeof m.value === "string")

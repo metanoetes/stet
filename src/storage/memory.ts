@@ -17,10 +17,17 @@ import type {
   LineageForNodeDto,
   LineageMilestoneDto,
   LoadedDoc,
+  MarginWriteResult,
   ModelConfigDto,
   ModelConfigId,
   ModelConfigIn,
   ParagraphMarkDto,
+  ProposalCreateReq,
+  ProposalDto,
+  ProposalRecomputeReq,
+  ProposalRequestReq,
+  ProposalResolveReq,
+  ThreadDto,
   SettingsUnavailableReason,
   Storage,
   TasteProfileDto,
@@ -155,6 +162,47 @@ class MemoryStorage implements Storage {
   docSetTasteScope(_docId: string, _scope: DocTasteScope): Promise<TasteWriteResult> {
     return desktopOnly();
   }
+
+  // The margin (Phase 4 A). Nothing is stored in the browser: reads are honestly empty, writes are refused.
+  proposalList(_docId: string): Promise<ProposalDto[]> {
+    return Promise.resolve([]);
+  }
+
+  threadList(_docId: string): Promise<ThreadDto[]> {
+    return Promise.resolve([]);
+  }
+
+  proposalCreate(_req: ProposalCreateReq): Promise<MarginWriteResult> {
+    return desktopOnly();
+  }
+
+  proposalRequest(_req: ProposalRequestReq): Promise<ProposalDto> {
+    return desktopOnly();
+  }
+
+  proposalRecompute(_req: ProposalRecomputeReq): Promise<ProposalDto> {
+    return desktopOnly();
+  }
+
+  proposalResolve(_req: ProposalResolveReq): Promise<WriteAck> {
+    return desktopOnly();
+  }
+
+  threadCreate(_docId: string, _nodeId: string, _body: string): Promise<MarginWriteResult> {
+    return desktopOnly();
+  }
+
+  threadReply(_threadId: string, _body: string): Promise<MarginWriteResult> {
+    return desktopOnly();
+  }
+
+  threadSetStatus(_threadId: string, _status: "open" | "resolved"): Promise<WriteAck> {
+    return desktopOnly();
+  }
+
+  threadMove(_threadId: string, _nodeId: string): Promise<WriteAck> {
+    return desktopOnly();
+  }
 }
 
 export function createMemoryStorage(): Storage & { readonly writes: number } {
@@ -182,6 +230,36 @@ export type SettingsMethods = Pick<
   | "tasteReset"
   | "docSetTasteScope"
 >;
+
+/** The margin's methods (Phase 4 A), for tests that build a storage fake by hand. */
+export type MarginMethods = Pick<
+  Storage,
+  | "proposalList"
+  | "threadList"
+  | "proposalCreate"
+  | "proposalRequest"
+  | "proposalRecompute"
+  | "proposalResolve"
+  | "threadCreate"
+  | "threadReply"
+  | "threadSetStatus"
+  | "threadMove"
+>;
+
+export function marginMethodsOf(s: Storage): MarginMethods {
+  return {
+    proposalList: (docId) => s.proposalList(docId),
+    threadList: (docId) => s.threadList(docId),
+    proposalCreate: (req) => s.proposalCreate(req),
+    proposalRequest: (req) => s.proposalRequest(req),
+    proposalRecompute: (req) => s.proposalRecompute(req),
+    proposalResolve: (req) => s.proposalResolve(req),
+    threadCreate: (docId, nodeId, body) => s.threadCreate(docId, nodeId, body),
+    threadReply: (threadId, body) => s.threadReply(threadId, body),
+    threadSetStatus: (threadId, status) => s.threadSetStatus(threadId, status),
+    threadMove: (threadId, nodeId) => s.threadMove(threadId, nodeId),
+  };
+}
 
 /** Ghost View's three reads, for tests that build a storage fake by hand. */
 export type LineageMethods = Pick<Storage, "lineageForNode" | "lineageIndex" | "lineageParagraphMap">;

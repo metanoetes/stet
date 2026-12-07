@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-proposal-recompute"
+description = "Enables the proposal_recompute command without any pre-configured scope."
+commands.allow = ["proposal_recompute"]
+
+[[permission]]
+identifier = "deny-proposal-recompute"
+description = "Denies the proposal_recompute command without any pre-configured scope."
+commands.deny = ["proposal_recompute"]

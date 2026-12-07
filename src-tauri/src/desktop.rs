@@ -37,6 +37,16 @@ pub fn run() {
             commands::taste_retire_rule,
             commands::taste_reset,
             commands::doc_set_taste_scope,
+            commands::proposal_list,
+            commands::thread_list,
+            commands::proposal_create,
+            commands::proposal_request,
+            commands::proposal_recompute,
+            commands::proposal_resolve,
+            commands::thread_create,
+            commands::thread_reply,
+            commands::thread_set_status,
+            commands::thread_move,
             commands::export_recovery_phrase,
         ])
         .run(tauri::generate_context!())

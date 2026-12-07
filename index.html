@@ -222,6 +222,76 @@
       .ghost-pager { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
       .ghost-glyph { font-size: 1rem; }
       .ghost-provenance { color: #8a8378; font-size: 0.7rem; }
+
+      /* The margin (Phase 4 A): one column, one card per thread or proposal. It sits beside the editor, always. */
+      .margin {
+        width: 19rem;
+        max-width: 34vw;
+        flex: none;
+        overflow-y: auto;
+        border-left: 1px solid #e5decb;
+        background: #f8f4ea;
+        font: 0.78rem system-ui, sans-serif;
+        color: #3d3933;
+        display: flex;
+        flex-direction: column;
+        gap: 0.6rem;
+        padding: 0.75rem 0.85rem 1rem;
+        box-sizing: border-box;
+      }
+      .margin[data-readonly="true"] { background: #f1ecdf; }
+      .margin-head { display: flex; align-items: baseline; justify-content: space-between; }
+      .margin-head h2 { margin: 0; font-size: 1rem; font-weight: 600; color: #26231f; }
+      .margin button {
+        border: 1px solid #cfc5ad;
+        background: #faf7f0;
+        color: #3d3933;
+        border-radius: 4px;
+        padding: 0.2rem 0.6rem;
+        font: inherit;
+        cursor: pointer;
+      }
+      .margin button.is-primary { background: #4a463f; color: #faf7f0; border-color: #4a463f; }
+      .margin button:disabled { opacity: 0.45; cursor: default; }
+      .margin-cards { display: flex; flex-direction: column; gap: 0.6rem; }
+      .margin-card {
+        border: 1px solid #e0d8c5;
+        border-left: 4px solid #c4aa6e;
+        border-radius: 5px;
+        background: #fbf8f1;
+        padding: 0.5rem 0.65rem 0.6rem;
+        display: flex;
+        flex-direction: column;
+        gap: 0.4rem;
+      }
+      .margin-card[data-kind="thread"] { border-left-color: #8a8378; }
+      .margin-card[data-state="stale"] { border-left-color: #b5492a; background: #fcf1ed; }
+      .margin-card[data-history="true"] { opacity: 0.7; border-left-color: #d8cfb8; }
+      .margin-card-head { display: flex; justify-content: space-between; color: #6b6459; }
+      .margin-where { font-weight: 600; color: #26231f; }
+      .margin-anchor { margin: 0; padding: 0.25rem 0.5rem; border-left: 2px solid #d8cfb8; font: 0.82rem Georgia, serif; color: #5c554b; line-height: 1.4; }
+      .margin-state { margin: 0; font-weight: 600; }
+      .margin-card[data-state="stale"] .margin-state { color: #7a2912; text-transform: uppercase; letter-spacing: 0.04em; }
+      .margin-stale, .margin-error { margin: 0; color: #7a2912; line-height: 1.4; }
+      .margin-note, .margin-hint { margin: 0; color: #6b6459; line-height: 1.4; }
+      .margin-diff { margin: 0; font: 0.88rem Georgia, serif; line-height: 1.5; white-space: pre-wrap; }
+      .margin-diff ins { background: #dcebd3; text-decoration: none; }
+      .margin-diff del { background: #f3d4c8; }
+      .margin-edit textarea, .margin-reply textarea, .margin-compose textarea {
+        width: 100%;
+        box-sizing: border-box;
+        border: 1px solid #d8cfb8;
+        border-radius: 4px;
+        padding: 0.3rem 0.4rem;
+        font: 0.88rem Georgia, serif;
+        background: #fff;
+        color: #26231f;
+      }
+      .margin-actions { display: flex; gap: 0.4rem; flex-wrap: wrap; margin-top: 0.2rem; }
+      .margin-messages { margin: 0; padding-left: 1rem; display: flex; flex-direction: column; gap: 0.25rem; }
+      .margin-compose { margin-top: auto; display: flex; flex-direction: column; gap: 0.35rem; border-top: 1px solid #e5decb; padding-top: 0.6rem; }
+      .margin-empty { color: #6b6459; }
+      .margin-empty p { margin: 0 0 0.35rem; }
     </style>
   </head>
   <body>

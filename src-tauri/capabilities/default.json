@@ -25,6 +25,16 @@
     "allow-taste-retire-rule",
     "allow-taste-reset",
     "allow-doc-set-taste-scope",
+    "allow-proposal-list",
+    "allow-thread-list",
+    "allow-proposal-create",
+    "allow-proposal-request",
+    "allow-proposal-recompute",
+    "allow-proposal-resolve",
+    "allow-thread-create",
+    "allow-thread-reply",
+    "allow-thread-set-status",
+    "allow-thread-move",
     "allow-export-recovery-phrase"
   ]
 }

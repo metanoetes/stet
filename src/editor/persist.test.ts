@@ -9,7 +9,7 @@ import { initDoc } from "../core/schema/doc";
 import type { StetDoc } from "../core/schema/doc";
 import { StorageError } from "../storage/port";
 import type { ChangeMeta, EventsBatch, Storage, WriteAck } from "../storage/port";
-import { lineageMethodsOf, memoryStorage, settingsMethodsOf } from "../storage/memory";
+import { lineageMethodsOf, marginMethodsOf, memoryStorage, settingsMethodsOf } from "../storage/memory";
 import { createTauriStorage } from "../storage/tauri";
 import type { InvokeFn } from "../storage/tauri";
 import { persistChange } from "./persist";
@@ -87,6 +87,7 @@ describe("persistChange", () => {
     const failingStorage: Storage = {
       ...settingsMethodsOf(memoryStorage),
       ...lineageMethodsOf(memoryStorage),
+      ...marginMethodsOf(memoryStorage),
       appendChanges: async () => {
         appendedBytes += 1;
         throw new StorageError("write_failed", "disk full");

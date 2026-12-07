@@ -10,10 +10,11 @@
 // `WriteAck` is therefore a union, and the badge (`app/status.ts`) only reads durable on the `durable` branch.
 import type { EventsBatch } from "../core/events/derive";
 import type { LineageForNodeDto, LineageMilestoneDto, ParagraphMarkDto } from "../core/lineage/ghost";
+import type { ProposalDto, ThreadDto } from "../core/proposals/state";
 import type { DocTasteScope, TasteScope, TraitEvidence, TraitState } from "../core/taste/compose";
 import type { DurableAck } from "./tauri";
 
-export type { DurableAck, EventsBatch, LineageForNodeDto, LineageMilestoneDto, ParagraphMarkDto };
+export type { DurableAck, EventsBatch, LineageForNodeDto, LineageMilestoneDto, ParagraphMarkDto, ProposalDto, ThreadDto };
 
 /** What the memory adapter resolves a write with. Carries nothing: nothing was saved. */
 export interface MemoryAck {
@@ -23,13 +24,13 @@ export interface MemoryAck {
 export type WriteAck = DurableAck | MemoryAck;
 
 /** The codes the Rust boundary answers with (`store::wire::ApiError`). `code` is the only thing the UI branches on. */
-export type ApiErrorCode = "undecryptable" | "quarantined" | "write_failed" | "invalid" | "model";
+export type ApiErrorCode = "undecryptable" | "quarantined" | "write_failed" | "invalid" | "model" | "refused";
 
 /**
  * The codes a vault *open* can fail with. `model` (a Settings/model-access failure) is excluded by type: it can
  * never be an open failure, so it can never reach the badge through `openFailure()`.
  */
-export type OpenFailureCode = Exclude<ApiErrorCode, "model">;
+export type OpenFailureCode = Exclude<ApiErrorCode, "model" | "refused">;
 
 /**
  * Why a privileged Settings action cannot run. Honest by construction: the browser dev build has no keychain and no
@@ -296,4 +297,73 @@ export interface Storage {
   tasteReset(scope: TasteScope, docId?: string): Promise<TasteWriteResult>;
   /** `global` | `document_only` | `excluded`. Settable before the document's first keystroke. */
   docSetTasteScope(docId: string, scope: DocTasteScope): Promise<TasteWriteResult>;
+
+  // ---- The margin (Phase 4 slice A) -------------------------------------------------------------------------------
+  // Proposals and threads are private rows, never in the CRDT. NOTHING here writes the document: a proposal is a row,
+  // and `proposalResolve` records a change the webview already applied and persisted. A request the rules refuse
+  // (stale, already resolved, not human-authored) rejects with code `refused`; the storage badge never hears of it.
+  // Browser: nothing is stored, reads answer empty, writes reject `desktop_only`.
+
+  /** Every proposal of `docId`, oldest first, resolved and stale ones included (history). Staleness is NOT in the answer. */
+  proposalList(docId: string): Promise<ProposalDto[]>;
+  /** Every thread of `docId` with its messages. */
+  threadList(docId: string): Promise<ThreadDto[]>;
+  /** Store a proposal whose text the caller already has (the agent's tool call, slice 4B). No model is involved. */
+  proposalCreate(req: ProposalCreateReq): Promise<MarginWriteResult>;
+  /** Ask the Main Writing Agent about a paragraph. Rejects `model` when AI is off / unconfigured. */
+  proposalRequest(req: ProposalRequestReq): Promise<ProposalDto>;
+  /** A NEW proposal for the paragraph as it is now. The stale row is left exactly as it was. */
+  proposalRecompute(req: ProposalRecomputeReq): Promise<ProposalDto>;
+  /** Accept / Modify / Dismiss. For the first two the change must already be applied and persisted. */
+  proposalResolve(req: ProposalResolveReq): Promise<WriteAck>;
+  threadCreate(docId: string, nodeId: string, body: string): Promise<MarginWriteResult>;
+  threadReply(threadId: string, body: string): Promise<MarginWriteResult>;
+  threadSetStatus(threadId: string, status: "open" | "resolved"): Promise<WriteAck>;
+  /** Re-anchor a thread to another live paragraph (the author's own act: how a comment moves to the other half of a split). */
+  threadMove(threadId: string, nodeId: string): Promise<WriteAck>;
+}
+
+/** What a margin write that mints an id answers (Rust `MarginWriteOut`). */
+export interface MarginWriteResult {
+  id: string;
+  commitSeq: number;
+}
+
+/** Rust `NewProposalIn` (snake_case, strict). */
+export interface ProposalCreateReq {
+  doc_id: string;
+  node_id: string;
+  thread_id: string | null;
+  base_heads: string[];
+  before_text: string;
+  proposed_text: string;
+}
+
+/** Rust `ProposalRequestIn`. `thread_id` null = the instruction opens a new thread. `context` is already-composed author context. */
+export interface ProposalRequestReq {
+  doc_id: string;
+  node_id: string;
+  thread_id: string | null;
+  instruction: string;
+  base_heads: string[];
+  before_text: string;
+  context: string | null;
+}
+
+/** Rust `RecomputeIn`: the paragraph and heads as they are NOW. */
+export interface ProposalRecomputeReq {
+  proposal_id: string;
+  node_id: string;
+  base_heads: string[];
+  before_text: string;
+  context: string | null;
+}
+
+/** Rust `ResolveProposalIn`. */
+export interface ProposalResolveReq {
+  proposal_id: string;
+  resolution: "accepted" | "modified" | "dismissed";
+  final_text: string | null;
+  change_hash: string | null;
+  observed_node_text: string | null;
 }

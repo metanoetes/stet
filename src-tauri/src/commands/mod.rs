@@ -25,6 +25,11 @@ use crate::net::{self, HttpTransport, DEFAULT_TIMEOUT};
 use crate::store::vault::{AckRx, Vault};
 use crate::store::ghost::{LineageForNodeOut, LineageMilestoneOut, ParagraphMarkOut};
 use crate::store::taste::{TasteProfileOut, TasteWriteOut};
+use crate::store::proposals::{ProposalOut, ThreadOut};
+use crate::workers::propose::{
+    recompute, request_proposal, KeyFn as ProposeKeyFn, ProposeEnv, ProposeError, ProposeRequest, RecomputeRequest,
+};
+use crate::store::wire::{NewProposalIn, ProposalRequestIn, RecomputeIn, ResolveProposalIn};
 use crate::store::wire::{
     encode_doc_frame, hex_encode, parse_doc_scope, parse_reset_target, parse_rule_scope, parse_trait_state,
     validate_burst_range, validate_config_id, validate_doc_id, validate_node_id, validate_row_id, AckOut, ApiError, BurstDto, ChangeMetaIn,
@@ -407,4 +412,169 @@ pub fn export_recovery_phrase(state: State<'_, VaultState>) -> Result<RecoveryPh
     let rt = state.runtime()?;
     let phrase = rt.vault.export_mnemonic(rt.ks.as_ref()).map_err(|e| ApiError::from_vault_open(&e))?;
     Ok(RecoveryPhraseOut(phrase))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The margin (Phase 4 slice A): proposals and threads
+//
+// Nothing here can write the document: the only command that appends an Automerge change is `append_change`, and the
+// webview alone calls it. A proposal is a row; `proposal_resolve` records the webview's already-applied, human-authored
+// change (checked against stored rows; see `store::proposals`). A refused request answers code `refused`, which the
+// storage badge ignores. The model-backed commands run on the blocking pool with the one shared transport.
+
+fn mint_id(prefix: &str) -> String {
+    const B32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut bytes = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let tail: String = bytes.iter().map(|b| B32[(b & 31) as usize] as char).collect();
+    format!("{prefix}{tail}")
+}
+
+/// What a margin write answers when the new id matters to the caller.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarginWriteOut {
+    pub id: String,
+    pub commit_seq: u64,
+}
+
+async fn margin_ack(rx: AckRx, id: String) -> Result<MarginWriteOut, ApiError> {
+    let ack = await_ack(rx).await?;
+    Ok(MarginWriteOut { id, commit_seq: ack.commit_seq })
+}
+
+fn propose_error(e: &ProposeError) -> ApiError {
+    match e {
+        // "AI is off" and "no key" are Settings facts, not storage ones: the margin shows the words.
+        ProposeError::Disabled | ProposeError::MissingKey | ProposeError::Config(_) => ApiError::new("model", e.to_string()),
+        ProposeError::Model(m) => ApiError::from_model(m),
+        ProposeError::Reply(p) => ApiError::new("refused", p.to_string()),
+        ProposeError::Store(s) => ApiError::from_write(s),
+    }
+}
+
+fn propose_env(rt: &RuntimeVault) -> Result<ProposeEnv, ApiError> {
+    let access = rt.vault.store_access().map_err(|e| ApiError::from_open(&e))?;
+    let ks = rt.ks.clone();
+    let keys: ProposeKeyFn = Arc::new(move |id: ConfigId| keychain::load_model_key(ks.as_ref(), id.as_str()).ok().flatten());
+    Ok(ProposeEnv::new(access, rt.http.clone(), keys, rt.vault.identity().agent_pubkey))
+}
+
+#[tauri::command]
+pub fn proposal_list(state: State<'_, VaultState>, doc_id: String) -> Result<Vec<ProposalOut>, ApiError> {
+    validate_doc_id(&doc_id)?;
+    state.vault()?.proposals(&doc_id).map_err(|e| ApiError::from_open(&e))
+}
+
+#[tauri::command]
+pub fn thread_list(state: State<'_, VaultState>, doc_id: String) -> Result<Vec<ThreadOut>, ApiError> {
+    validate_doc_id(&doc_id)?;
+    state.vault()?.threads(&doc_id).map_err(|e| ApiError::from_open(&e))
+}
+
+/// Store a proposal whose text the caller already has (the agent's tool call in slice 4B). No model call.
+#[tauri::command]
+pub async fn proposal_create(state: State<'_, VaultState>, req: NewProposalIn) -> Result<MarginWriteOut, ApiError> {
+    let id = mint_id("p_");
+    let rx = state.vault()?.proposal_create(id.clone(), req, now_ms())?;
+    margin_ack(rx, id).await
+}
+
+/// Ask the Main Writing Agent about one paragraph. With no `threadId`, the instruction opens a thread first (the
+/// margin comment that gets an answer), and the proposal belongs to it.
+#[tauri::command]
+pub async fn proposal_request(state: State<'_, VaultState>, req: ProposalRequestIn) -> Result<ProposalOut, ApiError> {
+    req.validate()?;
+    if req.instruction.trim().is_empty() {
+        return Err(ApiError::new("invalid", "say what you want done to the paragraph"));
+    }
+    let rt = state.runtime()?;
+    let thread_id = match req.thread_id.clone() {
+        Some(t) => t,
+        None => {
+            let t = mint_id("t_");
+            let rx = rt.vault.thread_create(t.clone(), mint_id("m_"), req.doc_id.clone(), req.node_id.clone(), req.instruction.clone(), now_ms())?;
+            await_ack(rx).await?;
+            t
+        }
+    };
+    let env = propose_env(rt)?;
+    let proposal_id = mint_id("p_");
+    run_blocking(move || {
+        request_proposal(
+            &env,
+            &ProposeRequest {
+                proposal_id: &proposal_id,
+                doc_id: &req.doc_id,
+                node_id: &req.node_id,
+                thread_id: Some(&thread_id),
+                instruction: &req.instruction,
+                before_text: &req.before_text,
+                base_heads: &req.base_heads,
+                context: req.context.as_deref(),
+                now_ms: now_ms(),
+            },
+        )
+    })
+    .await?
+    .map_err(|e| propose_error(&e))
+}
+
+/// A **new** proposal for the paragraph as it is now. The stale row is left exactly as it was.
+#[tauri::command]
+pub async fn proposal_recompute(state: State<'_, VaultState>, req: RecomputeIn) -> Result<ProposalOut, ApiError> {
+    req.validate()?;
+    let env = propose_env(state.runtime()?)?;
+    let new_id = mint_id("p_");
+    run_blocking(move || {
+        recompute(
+            &env,
+            &RecomputeRequest {
+                old_proposal_id: &req.proposal_id,
+                new_proposal_id: &new_id,
+                node_id: &req.node_id,
+                before_text: &req.before_text,
+                base_heads: &req.base_heads,
+                context: req.context.as_deref(),
+                now_ms: now_ms(),
+            },
+        )
+    })
+    .await?
+    .map_err(|e| propose_error(&e))
+}
+
+/// Accept / Modify / Dismiss. For Accept and Modify the webview has already applied and persisted the human's change.
+#[tauri::command]
+pub async fn proposal_resolve(state: State<'_, VaultState>, req: ResolveProposalIn) -> Result<AckOut, ApiError> {
+    let rx = state.vault()?.proposal_resolve(req, now_ms())?;
+    await_ack(rx).await
+}
+
+#[tauri::command]
+pub async fn thread_create(state: State<'_, VaultState>, doc_id: String, node_id: String, body: String) -> Result<MarginWriteOut, ApiError> {
+    let id = mint_id("t_");
+    let rx = state.vault()?.thread_create(id.clone(), mint_id("m_"), doc_id, node_id, body, now_ms())?;
+    margin_ack(rx, id).await
+}
+
+#[tauri::command]
+pub async fn thread_reply(state: State<'_, VaultState>, thread_id: String, body: String) -> Result<MarginWriteOut, ApiError> {
+    let id = mint_id("m_");
+    let rx = state.vault()?.thread_reply(id.clone(), thread_id, body, now_ms())?;
+    margin_ack(rx, id).await
+}
+
+/// `open` | `resolved`.
+#[tauri::command]
+pub async fn thread_set_status(state: State<'_, VaultState>, thread_id: String, status: String) -> Result<AckOut, ApiError> {
+    let rx = state.vault()?.thread_set_status(thread_id, status)?;
+    await_ack(rx).await
+}
+
+/// Re-anchor a thread to another live paragraph: how the author puts a comment on the other half of a split.
+#[tauri::command]
+pub async fn thread_move(state: State<'_, VaultState>, thread_id: String, node_id: String) -> Result<AckOut, ApiError> {
+    let rx = state.vault()?.thread_move(thread_id, node_id)?;
+    await_ack(rx).await
 }

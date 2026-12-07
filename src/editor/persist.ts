@@ -32,6 +32,11 @@ export function describeChange(c: LocalChange, nowMs: number): ChangeDescription
   const bytes = A.getLastLocalChange(c.after);
   if (!bytes) throw new Error("no local change to describe");
   const m = A.decodeChange(bytes);
+  // `decodeChange` does NOT carry the 3.5 `author` field (measured: its keys are ops, actor, hash, seq, startOp, time,
+  // message, deps). The author lives in the change METADATA, so read it there: the changes since `before`'s heads are
+  // this change (and nothing else), found by hash. Without this every stored change had `author = NULL`, and the
+  // proposal store (which refuses an acceptance not authored by the human key) could never record one.
+  const author = A.getChangesMetaSince(c.after, A.getHeads(c.before)).find((x) => x.hash === m.hash)?.author ?? null;
   return {
     bytes,
     meta: {
@@ -39,7 +44,7 @@ export function describeChange(c: LocalChange, nowMs: number): ChangeDescription
       hash: m.hash,
       actor: m.actor,
       seq: m.seq,
-      author: m.author,
+      author,
       am_time_s: m.time,
       deps: [...m.deps],
       ingested_ms: nowMs,
@@ -85,23 +90,37 @@ const codeOf = (e: unknown): ErrorCode => {
   if (!(e instanceof StorageError)) return "invalid";
   // `model` is a Settings-only failure code (Phase 3) and cannot arise on the write path. If it ever did, the
   // contract is broken, and "invalid" is the badge's word for that (it quarantines, never "Saved").
-  return e.code === "model" ? "invalid" : e.code;
+  return e.code === "model" || e.code === "refused" ? "invalid" : e.code;
 };
 
-function watch(p: Promise<WriteAck>, deps: PersistDeps): void {
-  void p.then(
-    (ack) => deps.onEvent({ type: "ack", ack }),
-    (e: unknown) => deps.onEvent({ type: "error", code: codeOf(e), message: messageOf(e) }),
+/** Tell the badge what happened; resolves true when the write was acknowledged, false when it failed. Never rejects. */
+function watch(p: Promise<WriteAck>, deps: PersistDeps): Promise<boolean> {
+  return p.then(
+    (ack) => {
+      deps.onEvent({ type: "ack", ack });
+      return true;
+    },
+    (e: unknown) => {
+      deps.onEvent({ type: "error", code: codeOf(e), message: messageOf(e) });
+      return false;
+    },
   );
 }
 
-export function persistChange(c: LocalChange, deps: PersistDeps): void {
+/**
+ * Persist one local change (see the header: the writes are CALLED synchronously, in order).
+ *
+ * Returns a promise for callers that must not proceed until the change is stored (Phase 4: a proposal's resolution names
+ * the change, and the store refuses a change it has not seen). It resolves `true` once the change AND its events were
+ * acknowledged, `false` if anything failed, and never rejects. The editor ignores it: typing never waits on this.
+ */
+export function persistChange(c: LocalChange, deps: PersistDeps): Promise<boolean> {
   let desc: ChangeDescription;
   try {
     desc = describeChange(c, deps.now());
   } catch (e) {
     deps.onEvent({ type: "error", code: "invalid", message: messageOf(e) });
-    return;
+    return Promise.resolve(false);
   }
   // 1. The bytes first. If this throws synchronously the adapter is broken and nothing was written.
   let write: Promise<WriteAck>;
@@ -109,9 +128,9 @@ export function persistChange(c: LocalChange, deps: PersistDeps): void {
     write = deps.storage.appendChanges(desc.bytes, desc.meta);
   } catch (e) {
     deps.onEvent({ type: "error", code: "invalid", message: messageOf(e) });
-    return;
+    return Promise.resolve(false);
   }
-  watch(write, deps);
+  const changeDone = watch(write, deps);
 
   // 2. The derived rows, still synchronously.
   let batch: EventsBatch;
@@ -119,13 +138,15 @@ export function persistChange(c: LocalChange, deps: PersistDeps): void {
     batch = deriveEvents(c, deps);
   } catch (e) {
     deps.onEvent({ type: "error", code: "invalid", message: messageOf(e) });
-    return;
+    return changeDone.then(() => false);
   }
   deps.onRecordedStep?.(desc.bytes, batch.rows);
-  if (batch.rows.length === 0 && batch.births.length === 0 && batch.ends.length === 0) return;
+  if (batch.rows.length === 0 && batch.births.length === 0 && batch.ends.length === 0) return changeDone;
   try {
-    watch(deps.storage.appendEvents(batch), deps);
+    const eventsDone = watch(deps.storage.appendEvents(batch), deps);
+    return Promise.all([changeDone, eventsDone]).then(([a, b]) => a && b);
   } catch (e) {
     deps.onEvent({ type: "error", code: "invalid", message: messageOf(e) });
+    return changeDone.then(() => false);
   }
 }
