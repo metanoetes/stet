@@ -57,6 +57,12 @@ input loop on rapid typing. `DurableAck` is minted by the queue's commit, not by
 
 ## Phase 4 ruling — margin proposals, Modify, staleness, Active mode (decided 2026-12-06, spec: `docs/margin-and-modes.md`)
 
+**Active Mode has its own binding spec: `docs/active-mode.md` (2026-12-07).** It supersedes any looser
+reading of the toggle below: three modes (Summoned / Active-Drafting / Active-Revising), five named
+recipes with explicit `NO_OP` contracts, one shared system prompt, and an output schema whose violations
+are rejected by a validator rather than by retrying with a firmer prompt. Profiles gate recipes **by name
+in the runner**, so Drafting physically cannot reach `undo_fork`/`cut_check`/`voice_drift`.
+
 - **Split/merge lineage is Phase 1, not Phase 4.** `nodes.parent_id` / `merged_into` / `end_kind` and
   `Anchor.parent` / `end.into` already exist; S4 must **write** them in the same Automerge change as
   the edit and prove a lineage walk resolves for both halves of a split. Without it Ghost View silently
