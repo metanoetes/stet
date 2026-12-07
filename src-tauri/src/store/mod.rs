@@ -9,6 +9,7 @@ pub mod migrate;
 pub mod model_configs;
 pub mod open;
 pub mod queue;
+pub mod taste;
 pub mod vault;
 pub mod wire;
 
@@ -38,6 +39,9 @@ pub enum StoreError {
     /// A write referred to a row that does not exist (e.g. ending a node that was never born).
     #[error("integrity: {0}")]
     Integrity(String),
+    /// A taste-profile request the profile's own rules refuse (a trait of another scope, a full cap, empty text).
+    #[error("{0}")]
+    Taste(#[from] crate::core::taste::TasteError),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;

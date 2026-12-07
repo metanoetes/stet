@@ -34,6 +34,8 @@ import type {
   TestConnectionResult,
 } from "../storage";
 import { StorageError } from "../storage";
+import { Taste } from "./Taste";
+import { unavailableReasonText } from "./unavailable";
 
 export interface SettingsProps {
   storage: Storage;
@@ -80,15 +82,7 @@ export function emptySlot(configId: ModelConfigId): ModelConfig {
   return { configId, kind: "ollama", baseUrl: null, modelId: "", enabled: false };
 }
 
-/** Why the privileged controls are disabled, in words. Shown next to the panel, never hidden. */
-export function unavailableReasonText(reason: SettingsUnavailableReason): string {
-  switch (reason) {
-    case "desktop_only":
-      return "Desktop only. The browser build has no keychain, no store and no network transport, so nothing here can be read, saved or tested.";
-    case "vault_unavailable":
-      return "The vault did not open on this device, so settings cannot be read or saved. See the status badge.";
-  }
-}
+export { unavailableReasonText };
 
 function describeError(e: unknown): string {
   if (e instanceof StorageError) return e.message;
@@ -495,6 +489,16 @@ export function Settings({ storage, onClose }: SettingsProps) {
             </fieldset>
           );
         })}
+      </section>
+
+      <section className="settings-section" data-testid="settings-taste">
+        <h3>Writing profile</h3>
+        <p className="settings-lede">
+          What the app has concluded about how you write, your own rules, and what a document is allowed to
+          contribute. Inspect, pin, mute or reset it here; nothing in it is ever deleted.
+        </p>
+        {/* Always mounted: in the browser it is read-only with every control disabled and the reason shown. */}
+        <Taste storage={storage} />
       </section>
 
       <section className="settings-section" data-testid="settings-recovery">

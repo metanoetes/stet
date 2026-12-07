@@ -1,6 +1,6 @@
 {
   "identifier": "default",
-  "description": "Main window: vault, identity, Layer 2 burst reads, and the Settings surface (model access + recovery-phrase export, Phase 3). Recovery export is reachable only from Settings behind a confirm (G1). No sql:* permissions.",
+  "description": "Main window: vault, identity, Layer 2 burst reads, and the Settings surface (model access + recovery-phrase export, Phase 3), and the Author Taste Profile (read, pin/mute, rules, watermark reset, document scope; none of it deletes). Recovery export is reachable only from Settings behind a confirm (G1). No sql:* permissions.",
   "windows": ["main"],
   "permissions": [
     "core:default",
@@ -16,6 +16,12 @@
     "allow-model-clear-key",
     "allow-model-catalog",
     "allow-model-test-connection",
+    "allow-taste-profile",
+    "allow-taste-set-trait-state",
+    "allow-taste-add-rule",
+    "allow-taste-retire-rule",
+    "allow-taste-reset",
+    "allow-doc-set-taste-scope",
     "allow-export-recovery-phrase"
   ]
 }

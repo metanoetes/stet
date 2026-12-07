@@ -204,7 +204,7 @@ fn one_pass_enqueues_runs_and_writes_lineage_high_friction_first() {
     let h = harness(3);
     h.enable(true);
     let before = h.reader();
-    assert!(!crate::store::lineage::docs_have_taste_scope(&before).unwrap(), "B1 adds no taste column: the exclusion gate is inert");
+    assert!(crate::store::lineage::docs_have_taste_scope(&before).unwrap(), "B2's migration 0004 added the column: the exclusion gate is live");
     drop(before);
     assert_eq!((h.count("l3_jobs"), h.count("l3_lineage")), (0, 0));
 
@@ -550,9 +550,8 @@ fn a_provider_that_needs_a_key_and_has_none_changes_nothing() {
 fn an_excluded_document_gets_no_jobs_and_no_lineage_and_is_never_sent() {
     let h = harness(3);
     h.enable(true);
-    // B2's migration adds this column; simulated here with the shape the Phase 1 test proved ALTER-able.
+    // The column is real now (0004_taste.sql); this test used to simulate it with an ALTER on a side connection.
     let side = h.side_writer();
-    side.execute_batch("ALTER TABLE docs ADD COLUMN taste_scope TEXT NOT NULL DEFAULT 'global' CHECK (taste_scope IN ('global','document_only','excluded'))").unwrap();
     side.execute("UPDATE docs SET taste_scope = 'excluded' WHERE doc_id = ?1", [&h.doc_id]).unwrap();
     assert!(crate::store::lineage::docs_have_taste_scope(&h.reader()).unwrap());
 
@@ -582,7 +581,6 @@ fn excluding_a_document_after_jobs_exist_stops_extraction_without_touching_them(
     assert_eq!(h.jobs(), vec![(1, "queued".into(), 0), (2, "queued".into(), 0)]);
 
     let side = h.side_writer();
-    side.execute_batch("ALTER TABLE docs ADD COLUMN taste_scope TEXT NOT NULL DEFAULT 'global'").unwrap();
     side.execute("UPDATE docs SET taste_scope = 'excluded' WHERE doc_id = ?1", [&h.doc_id]).unwrap();
     let calls = t.calls();
     let report = run_pass(&env, 2).unwrap();

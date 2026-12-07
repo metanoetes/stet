@@ -23,9 +23,11 @@ use crate::core::models::{ConfigId, CatalogEntry, ModelConfig};
 use crate::keychain::{self, KeyStore, KeyringStore};
 use crate::net::{self, HttpTransport, DEFAULT_TIMEOUT};
 use crate::store::vault::{AckRx, Vault};
+use crate::store::taste::{TasteProfileOut, TasteWriteOut};
 use crate::store::wire::{
-    encode_doc_frame, hex_encode, validate_burst_range, validate_config_id, validate_doc_id, AckOut, ApiError, BurstDto,
-    ChangeMetaIn, EventsBatchIn, IdentityOut, KeyStatusOut, ModelConfigDto, ModelConfigIn, ModelKeyIn, TestConnectionOut,
+    encode_doc_frame, hex_encode, parse_doc_scope, parse_reset_target, parse_rule_scope, parse_trait_state,
+    validate_burst_range, validate_config_id, validate_doc_id, validate_row_id, AckOut, ApiError, BurstDto, ChangeMetaIn,
+    EventsBatchIn, IdentityOut, KeyStatusOut, ModelConfigDto, ModelConfigIn, ModelKeyIn, TestConnectionOut,
 };
 use crate::store::{Key, StoreError};
 use crate::workers::l2::{L2Worker, DEFAULT_TICK_INTERVAL};
@@ -273,6 +275,89 @@ where
     R: Send + 'static,
 {
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| ApiError::new("model", format!("the model call could not be scheduled: {e}")))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The Author Taste Profile (Phase 3 slice B2)
+//
+// Typed in, typed out, no key material anywhere (nothing here touches the keychain or the network). Every write
+// answers `{ changed, commitSeq }`: an idempotent or refused call writes NOTHING and says `changed: false`. Nothing
+// deletes: a reset is a watermark, a mute is a state, a retired rule keeps its row (`store::taste` is held to that by
+// a test). The Tauri layer only parses strings into the core's enums and moves the answer back out.
+
+/// `None` = the vault decided there was nothing to write, so no commit exists to wait for.
+async fn await_taste(rx: Option<AckRx>) -> Result<TasteWriteOut, ApiError> {
+    match rx {
+        None => Ok(TasteWriteOut { changed: false, commit_seq: None }),
+        Some(rx) => {
+            let ack = await_ack(rx).await?;
+            Ok(TasteWriteOut { changed: true, commit_seq: Some(ack.commit_seq) })
+        }
+    }
+}
+
+/// Everything the panel (and, in slice C, Ghost View and the context preview) reads, for one document. Read-only.
+#[tauri::command]
+pub fn taste_profile(vault: State<'_, VaultState>, doc_id: String) -> Result<TasteProfileOut, ApiError> {
+    validate_doc_id(&doc_id)?;
+    vault.vault()?.taste_profile(&doc_id, now_ms()).map_err(|e| ApiError::from_open(&e))
+}
+
+/// Pin / unpin / mute / unmute: `state` is the state the trait should end in (`active` undoes a pin or a mute).
+#[tauri::command]
+pub async fn taste_set_trait_state(
+    vault: State<'_, VaultState>,
+    doc_id: String,
+    trait_id: i64,
+    state: String,
+) -> Result<TasteWriteOut, ApiError> {
+    validate_doc_id(&doc_id)?;
+    validate_row_id("trait_id", trait_id)?;
+    let target = parse_trait_state(&state)?;
+    let rx = vault.vault()?.taste_set_trait_state(&doc_id, trait_id, target, now_ms()).map_err(|e| ApiError::from_write(&e))?;
+    await_taste(rx).await
+}
+
+/// Add an Author Rule. `scope` is explicit (`global` | `document`) because a rule that silently followed the document's
+/// scope would be a surprise write.
+#[tauri::command]
+pub async fn taste_add_rule(
+    vault: State<'_, VaultState>,
+    doc_id: String,
+    scope: String,
+    text: String,
+    priority: i64,
+) -> Result<TasteWriteOut, ApiError> {
+    validate_doc_id(&doc_id)?;
+    let scope = parse_rule_scope(&scope)?;
+    let rx = vault.vault()?.taste_add_rule(&doc_id, scope, &text, priority, now_ms()).map_err(|e| ApiError::from_write(&e))?;
+    await_taste(Some(rx)).await
+}
+
+/// Soft retire: `retired_ms` is set and the row stays.
+#[tauri::command]
+pub async fn taste_retire_rule(vault: State<'_, VaultState>, rule_id: i64) -> Result<TasteWriteOut, ApiError> {
+    validate_row_id("rule_id", rule_id)?;
+    let rx = vault.vault()?.taste_retire_rule(rule_id, now_ms()).map_err(|e| ApiError::from_write(&e))?;
+    await_taste(rx).await
+}
+
+/// Reset the profile by moving a watermark. `scope` = `global` (no `doc_id`) or `document` (with one). Deletes nothing:
+/// the edit history, bursts, lineage and every Ghost View evidence pointer are untouched.
+#[tauri::command]
+pub async fn taste_reset(vault: State<'_, VaultState>, scope: String, doc_id: Option<String>) -> Result<TasteWriteOut, ApiError> {
+    let target = parse_reset_target(&scope, doc_id.as_deref())?;
+    let rx = vault.vault()?.taste_reset(target, now_ms()).map_err(|e| ApiError::from_write(&e))?;
+    await_taste(Some(rx)).await
+}
+
+/// `docs.taste_scope`: `global` | `document_only` | `excluded`. Works before the document's first keystroke.
+#[tauri::command]
+pub async fn doc_set_taste_scope(vault: State<'_, VaultState>, doc_id: String, scope: String) -> Result<TasteWriteOut, ApiError> {
+    validate_doc_id(&doc_id)?;
+    let scope = parse_doc_scope(&scope)?;
+    let rx = vault.vault()?.doc_set_taste_scope(&doc_id, scope, now_ms()).map_err(|e| ApiError::from_write(&e))?;
+    await_taste(rx).await
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

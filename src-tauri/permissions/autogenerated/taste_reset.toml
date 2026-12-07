@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-taste-reset"
+description = "Enables the taste_reset command without any pre-configured scope."
+commands.allow = ["taste_reset"]
+
+[[permission]]
+identifier = "deny-taste-reset"
+description = "Denies the taste_reset command without any pre-configured scope."
+commands.deny = ["taste_reset"]

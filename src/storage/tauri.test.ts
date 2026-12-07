@@ -296,3 +296,72 @@ describe("TauriStorage Settings (Phase 3)", () => {
     await expect(createTauriStorage((async () => "") as InvokeFn).exportRecoveryPhrase()).rejects.toThrow(/phrase/);
   });
 });
+
+describe("taste profile commands (Phase 3 B2)", () => {
+  const profile = {
+    traits: [],
+    rules: [],
+    settings: { docId: DOC_ID, docScope: "global", globalResetAtMs: null, docResetAtMs: null },
+    effective: { traits: [], rules: [], negative: [], omitted: 0, omittedIds: [] },
+  };
+
+  it("calls each command by name with the Rust parameter names, camelCased", async () => {
+    const calls: Array<{ cmd: string; args: unknown }> = [];
+    const s = createTauriStorage((async (cmd: string, args?: unknown) => {
+      calls.push({ cmd, args });
+      return cmd === "taste_profile" ? profile : { changed: true, commitSeq: 12 };
+    }) as InvokeFn);
+
+    expect((await s.tasteProfile(DOC_ID)).settings.docScope).toBe("global");
+    expect(await s.tasteSetTraitState(DOC_ID, 4, "muted")).toEqual({ changed: true, commitSeq: 12 });
+    await s.tasteAddRule(DOC_ID, "document", "no em-dashes", 3);
+    await s.tasteRetireRule(9);
+    await s.tasteReset("global");
+    await s.tasteReset("document", DOC_ID);
+    await s.docSetTasteScope(DOC_ID, "excluded");
+
+    const by = (cmd: string) => calls.filter((c) => c.cmd === cmd).map((c) => c.args);
+    expect(by("taste_profile")).toEqual([{ docId: DOC_ID }]);
+    expect(by("taste_set_trait_state")).toEqual([{ docId: DOC_ID, traitId: 4, state: "muted" }]);
+    expect(by("taste_add_rule")).toEqual([{ docId: DOC_ID, scope: "document", text: "no em-dashes", priority: 3 }]);
+    expect(by("taste_retire_rule")).toEqual([{ ruleId: 9 }]);
+    expect(by("taste_reset")).toEqual([
+      { scope: "global", docId: null },
+      { scope: "document", docId: DOC_ID },
+    ]);
+    expect(by("doc_set_taste_scope")).toEqual([{ docId: DOC_ID, scope: "excluded" }]);
+  });
+
+  it("never mints a DurableAck from a taste write, and a write that changed nothing carries no commit", async () => {
+    const noop = createTauriStorage((async () => ({ changed: false, commitSeq: null })) as InvokeFn);
+    expect(await noop.tasteRetireRule(1)).toEqual({ changed: false, commitSeq: null });
+    const r = (await createTauriStorage((async () => ({ changed: true, commitSeq: 5 })) as InvokeFn).tasteRetireRule(1)) as unknown as Record<string, unknown>;
+    expect(Object.keys(r).sort()).toEqual(["changed", "commitSeq"]);
+    expect("kind" in r).toBe(false);
+    // `changed` and a commit must agree; anything else is a contract violation.
+    for (const bad of [{ changed: true, commitSeq: null }, { changed: false, commitSeq: 3 }, { changed: "yes", commitSeq: 3 }, null, { commitSeq: 3 }]) {
+      await expect(createTauriStorage((async () => bad) as InvokeFn).tasteReset("global")).rejects.toBeInstanceOf(StorageError);
+    }
+    await expect(createTauriStorage((async () => ({ traits: [] })) as InvokeFn).tasteProfile(DOC_ID)).rejects.toThrow(/taste_profile/);
+  });
+
+  it("maps the profile's own refusal to `invalid`, not to a failing disk, and leaves the storage state alone", async () => {
+    const s = createTauriStorage((async () => {
+      throw { code: "invalid", message: "trait 9 belongs to a different scope than this document's profile" };
+    }) as InvokeFn);
+    const e = (await s.tasteSetTraitState(DOC_ID, 9, "pinned").catch((x: unknown) => x)) as StorageError;
+    expect(e).toBeInstanceOf(StorageError);
+    expect(e.code).toBe("invalid");
+    expect(s.openFailure()).toBeNull();
+  });
+
+  it("the browser adapter reads an empty profile and refuses every write", async () => {
+    const empty = await memoryStorage.tasteProfile(DOC_ID);
+    expect(empty).toMatchObject({ traits: [], rules: [], settings: { docId: DOC_ID, docScope: "global" } });
+    await expect(memoryStorage.tasteSetTraitState(DOC_ID, 1, "muted")).rejects.toBeInstanceOf(StorageError);
+    await expect(memoryStorage.tasteAddRule(DOC_ID, "global", "x", 0)).rejects.toBeInstanceOf(StorageError);
+    await expect(memoryStorage.tasteRetireRule(1)).rejects.toBeInstanceOf(StorageError);
+    await expect(memoryStorage.tasteReset("global")).rejects.toBeInstanceOf(StorageError);
+    await expect(memoryStorage.docSetTasteScope(DOC_ID, "excluded")).rejects.toBeInstanceOf(StorageError);
+  });
+});

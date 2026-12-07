@@ -19,6 +19,8 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use super::model_configs::{self, ModelConfigRecord};
+use super::taste::{self as taste_store, TasteProfileOut};
+use crate::core::taste::{self, DocScope, NewRule, ResetTarget, Scope as TasteScope, StatePlan, TraitState};
 use super::wire::{BurstDto, ChangeMetaIn, EventsBatchIn, ModelConfigIn, ValidBatch, WireError};
 use super::{batch, bursts, changes, open, open_reader, DurableAck, Key, PostCommitHook, StoreError, WriteHandle, WriteQueue};
 use crate::core::burst::{structural_reason, BurstConfig, EventKind, L1Event, OpType};
@@ -197,6 +199,105 @@ impl Vault {
     pub fn set_model_config(&self, cfg: ModelConfigIn) -> Result<AckRx, WireError> {
         let rec = cfg.into_record()?;
         Ok(self.queue.enqueue(Box::new(move |tx| model_configs::upsert(tx, &rec))))
+    }
+
+    // ---- the taste profile (Phase 3 slice B2) ----------------------------------------------------------------------
+    //
+    // Every write here is decided twice: once on a reader (so an idempotent call, or a refused one, never costs a
+    // commit and is answered honestly) and again inside the writer's transaction (so a race cannot slip a pin past
+    // the cap). `None` from a method below means "nothing to write", and nothing was queued. No method deletes.
+
+    /// The panel's whole answer for `doc_id`, one read snapshot.
+    pub fn taste_profile(&self, doc_id: &str, now_ms: i64) -> Result<TasteProfileOut, StoreError> {
+        let conn = open_reader(&self.path, &self.key)?;
+        taste_store::build_profile(&conn, doc_id, now_ms)
+    }
+
+    /// Pin / unpin / mute / unmute (`target` is the state the trait should end in; `Active` undoes a pin or a mute).
+    pub fn taste_set_trait_state(
+        &self,
+        doc_id: &str,
+        trait_id: i64,
+        target: TraitState,
+        now_ms: i64,
+    ) -> Result<Option<AckRx>, StoreError> {
+        fn plan(conn: &Connection, doc_id: &str, trait_id: i64, target: TraitState, now_ms: i64) -> Result<Option<StatePlan>, StoreError> {
+            let settings = taste_store::load_settings(conn, doc_id)?;
+            let mut traits = taste_store::load_traits(conn, doc_id)?;
+            if !traits.iter().any(|t| t.trait_id == trait_id) {
+                traits.extend(taste_store::load_trait(conn, trait_id)?);
+            }
+            Ok(taste::set_state(&settings, &traits, trait_id, target, now_ms)?)
+        }
+        let reader = open_reader(&self.path, &self.key)?;
+        if plan(&reader, doc_id, trait_id, target, now_ms)?.is_none() {
+            return Ok(None);
+        }
+        drop(reader);
+        let doc_id = doc_id.to_owned();
+        Ok(Some(self.queue.enqueue(Box::new(move |tx| match plan(tx, &doc_id, trait_id, target, now_ms)? {
+            Some(p) => taste_store::apply_state(tx, &p),
+            None => Ok(()),
+        }))))
+    }
+
+    /// Add an Author Rule. Refused up front (empty / over-long text, a full cap), never queued half-checked.
+    pub fn taste_add_rule(
+        &self,
+        doc_id: &str,
+        scope: TasteScope,
+        text: &str,
+        priority: i64,
+        now_ms: i64,
+    ) -> Result<AckRx, StoreError> {
+        fn shape(conn: &Connection, doc_id: &str, scope: TasteScope, text: &str, priority: i64, now_ms: i64) -> Result<NewRule, StoreError> {
+            let settings = taste_store::load_settings(conn, doc_id)?;
+            let rules = taste_store::load_rules(conn, doc_id)?;
+            Ok(taste::add_rule(&settings, &rules, scope, text, priority, now_ms)?)
+        }
+        let reader = open_reader(&self.path, &self.key)?;
+        shape(&reader, doc_id, scope, text, priority, now_ms)?;
+        drop(reader);
+        let (doc_id, text) = (doc_id.to_owned(), text.to_owned());
+        Ok(self.queue.enqueue(Box::new(move |tx| {
+            let rule = shape(tx, &doc_id, scope, &text, priority, now_ms)?;
+            // A document-scoped rule's foreign key needs the document row; a rule can be written before a keystroke.
+            if let Some(d) = &rule.doc_id {
+                changes::ensure_doc(tx, d, now_ms)?;
+            }
+            taste_store::insert_rule(tx, &rule).map(|_| ())
+        })))
+    }
+
+    /// Soft-retire a rule (`retired_ms`; the row stays). `None` when it was already retired.
+    pub fn taste_retire_rule(&self, rule_id: i64, now_ms: i64) -> Result<Option<AckRx>, StoreError> {
+        let reader = open_reader(&self.path, &self.key)?;
+        let rule = taste_store::load_rule(&reader, rule_id)?.ok_or(taste::TasteError::RuleNotFound(rule_id))?;
+        if taste::retire_rule(&rule, now_ms).is_none() {
+            return Ok(None);
+        }
+        drop(reader);
+        Ok(Some(self.queue.enqueue(Box::new(move |tx| {
+            taste_store::apply_retire(tx, &taste::RetirePlan { rule_id, retired_ms: now_ms })
+        }))))
+    }
+
+    /// Reset the profile: write a watermark. Never a delete. `Global` resets the global traits everywhere;
+    /// `Document` resets that document's traits only.
+    pub fn taste_reset(&self, target: ResetTarget, now_ms: i64) -> Result<AckRx, StoreError> {
+        let plan = taste::reset_watermark(target, now_ms);
+        Ok(self.queue.enqueue(Box::new(move |tx| taste_store::apply_reset(tx, &plan, now_ms))))
+    }
+
+    /// `docs.taste_scope`. `None` when the document already has that scope (nothing is written).
+    pub fn doc_set_taste_scope(&self, doc_id: &str, scope: DocScope, now_ms: i64) -> Result<Option<AckRx>, StoreError> {
+        let reader = open_reader(&self.path, &self.key)?;
+        if taste_store::load_settings(&reader, doc_id)?.doc_scope == scope {
+            return Ok(None);
+        }
+        drop(reader);
+        let doc_id = doc_id.to_owned();
+        Ok(Some(self.queue.enqueue(Box::new(move |tx| taste_store::set_doc_scope(tx, &doc_id, scope, now_ms)))))
     }
 
     /// The BIP-39 recovery phrase of this vault's identity (guardrail G1: Settings-only, behind a confirm).

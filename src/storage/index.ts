@@ -37,6 +37,13 @@ export type {
   KeyStatus,
   CatalogEntry,
   TestConnectionResult,
+  TraitStatus,
+  TasteTraitDto,
+  TasteRuleDto,
+  TasteSettingsDto,
+  TasteEffectiveDto,
+  TasteProfileDto,
+  TasteWriteResult,
 } from "./port";
 export { StorageError } from "./port";
 export { createMemoryStorage, DESKTOP_ONLY, settingsMethodsOf } from "./memory";

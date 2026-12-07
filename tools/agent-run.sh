@@ -82,7 +82,7 @@ try:
 except Exception:
     sys.exit(1)
 r=(d.get("result") or "") + " " + str(d.get("api_error_status") or "")
-if re.search(r"ECONNRESET|ETIMEDOUT|socket hang up|overloaded|Connection dropped|502|503|529|fetch failed", r, re.I): print("yes")' "$out" 2>/dev/null)
+if re.search(r"ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|overloaded|Connection dropped|Can.t reach the API server|502|503|529|fetch failed", r, re.I): print("yes")' "$out" 2>/dev/null)
     say "-- claude rc=$rc attempt=$attempt subtype=${subtype:-none} limited=${limited:-no} transient=${transient:-no}"
     if [ "$rc" -eq 0 ] && [ -z "$limited" ] && verify; then
       say "== DONE on stage 1 (claude)"; exit 0

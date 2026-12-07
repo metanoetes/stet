@@ -96,6 +96,13 @@ function desktopFake(o: FakeOptions = {}): Fake {
       rec("exportRecoveryPhrase", []);
       return o.phrase ?? PHRASE;
     },
+    // The taste profile has its own panel and its own tests (taste.test.ts); Settings only links to it.
+    tasteProfile: (d) => base.tasteProfile(d),
+    tasteSetTraitState: (d, t, s) => base.tasteSetTraitState(d, t, s),
+    tasteAddRule: (d, sc, t, p) => base.tasteAddRule(d, sc, t, p),
+    tasteRetireRule: (r) => base.tasteRetireRule(r),
+    tasteReset: (sc, d) => base.tasteReset(sc, d),
+    docSetTasteScope: (d, sc) => base.docSetTasteScope(d, sc),
   };
   // Slot order like the Rust command: background first.
   configs = ["background", "agent"].map((id) => configs.find((c) => c.configId === id) ?? dto(id as ModelConfigId));

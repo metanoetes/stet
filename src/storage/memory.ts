@@ -20,10 +20,13 @@ import type {
   ModelConfigIn,
   SettingsUnavailableReason,
   Storage,
+  TasteProfileDto,
+  TasteWriteResult,
   TestConnectionResult,
   WriteAck,
 } from "./port";
 import { StorageError } from "./port";
+import type { DocTasteScope, TasteScope, TraitState } from "../core/taste/compose";
 
 const MEMORY: WriteAck = { kind: "memory" };
 
@@ -105,6 +108,37 @@ class MemoryStorage implements Storage {
   exportRecoveryPhrase(): Promise<string> {
     return desktopOnly();
   }
+
+  // The taste profile (Phase 3 B2). Nothing is stored in the browser, so the profile read is honestly empty (the panel
+  // renders, read-only, with the reason); every write is refused.
+  tasteProfile(docId: string): Promise<TasteProfileDto> {
+    return Promise.resolve({
+      traits: [],
+      rules: [],
+      settings: { docId, docScope: "global", globalResetAtMs: null, docResetAtMs: null },
+      effective: { traits: [], rules: [], negative: [], omitted: 0, omittedIds: [] },
+    });
+  }
+
+  tasteSetTraitState(_docId: string, _traitId: number, _state: TraitState): Promise<TasteWriteResult> {
+    return desktopOnly();
+  }
+
+  tasteAddRule(_docId: string, _scope: TasteScope, _text: string, _priority: number): Promise<TasteWriteResult> {
+    return desktopOnly();
+  }
+
+  tasteRetireRule(_ruleId: number): Promise<TasteWriteResult> {
+    return desktopOnly();
+  }
+
+  tasteReset(_scope: TasteScope, _docId?: string): Promise<TasteWriteResult> {
+    return desktopOnly();
+  }
+
+  docSetTasteScope(_docId: string, _scope: DocTasteScope): Promise<TasteWriteResult> {
+    return desktopOnly();
+  }
 }
 
 export function createMemoryStorage(): Storage & { readonly writes: number } {
@@ -125,6 +159,12 @@ export type SettingsMethods = Pick<
   | "modelCatalog"
   | "testModelConnection"
   | "exportRecoveryPhrase"
+  | "tasteProfile"
+  | "tasteSetTraitState"
+  | "tasteAddRule"
+  | "tasteRetireRule"
+  | "tasteReset"
+  | "docSetTasteScope"
 >;
 
 /**
@@ -142,5 +182,11 @@ export function settingsMethodsOf(s: Storage): SettingsMethods {
     modelCatalog: (baseUrl) => s.modelCatalog(baseUrl),
     testModelConnection: (configId) => s.testModelConnection(configId),
     exportRecoveryPhrase: () => s.exportRecoveryPhrase(),
+    tasteProfile: (docId) => s.tasteProfile(docId),
+    tasteSetTraitState: (docId, traitId, state) => s.tasteSetTraitState(docId, traitId, state),
+    tasteAddRule: (docId, scope, text, priority) => s.tasteAddRule(docId, scope, text, priority),
+    tasteRetireRule: (ruleId) => s.tasteRetireRule(ruleId),
+    tasteReset: (scope, docId) => s.tasteReset(scope, docId),
+    docSetTasteScope: (docId, scope) => s.docSetTasteScope(docId, scope),
   };
 }

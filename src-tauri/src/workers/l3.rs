@@ -54,6 +54,7 @@ use crate::core::models::{ConfigId, GenOptions, ModelConfig, ModelError, Prompt,
 use crate::net::{complete, Transport};
 use crate::store::lineage::{self as jobs, JobRow};
 use crate::store::model_configs;
+use crate::store::taste as taste_store;
 use crate::store::vault::StoreAccess;
 use crate::store::{open_reader, PostCommitHook, StoreError, WriteHandle};
 use crate::workers::l2::ClockFn;
@@ -326,8 +327,11 @@ fn extract(env: &L3Env, reader: &rusqlite::Connection, cfg: &ModelConfig, key: O
         return Ok(Outcome::Failed { error: "no Layer 1 edits were found in the burst's range".into(), stop: false });
     }
 
-    // B2: `muted_traits` comes from `taste_traits` (state = 'muted') and `doc_excerpt` from the paragraph's text.
-    let ctx = ExtractionContext { muted_traits: &[], doc_excerpt: None, edits: &edits };
+    // The author's standing refusals (`taste_traits.state = 'muted'`, in this document's view), read per job on the
+    // reader so a mute takes effect on the very next model call. `doc_excerpt` stays `None`: Rust has no Automerge
+    // materialiser, and the Layer 1 deltas in `edits` are what exists.
+    let muted = taste_store::muted_statements(reader, &job.doc_id)?;
+    let ctx = ExtractionContext { muted_traits: &muted, doc_excerpt: None, edits: &edits };
     let base = build_extraction_prompt(std::slice::from_ref(&burst), &ctx);
 
     let call = |prompt: &Prompt| complete(cfg, key, prompt, &env.config.gen, env.transport.as_ref(), env.config.timeout);
@@ -482,3 +486,5 @@ fn worker_loop(env: L3Env, tick_interval: Duration, clock: ClockFn, rx: mpsc::Re
 
 #[cfg(test)]
 include!("l3_tests.rs");
+#[cfg(test)]
+include!("l3_taste_tests.rs");

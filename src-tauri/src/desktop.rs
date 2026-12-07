@@ -28,6 +28,12 @@ pub fn run() {
             commands::model_clear_key,
             commands::model_catalog,
             commands::model_test_connection,
+            commands::taste_profile,
+            commands::taste_set_trait_state,
+            commands::taste_add_rule,
+            commands::taste_retire_rule,
+            commands::taste_reset,
+            commands::doc_set_taste_scope,
             commands::export_recovery_phrase,
         ])
         .run(tauri::generate_context!())

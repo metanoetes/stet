@@ -96,8 +96,19 @@ fn migration_applies_and_is_idempotent() {
 fn docs_accepts_taste_columns_future_migration() {
     // Phase 1's only obligation to Phase 3 (docs/taste-profile.md §7): `docs` must stay ALTER-able,
     // so the taste migration is two ADD COLUMNs and never a table rebuild.
-    let key = Key::random();
-    let conn = open_memory(&key).unwrap();
+    //
+    // Phase 3 B2: `open_memory` now migrates to latest, and 0004 has already added these columns, so the throwaway ALTER
+    // below would be a duplicate. The assertions are unchanged; what changed is the starting schema: the Phase 1-3
+    // scripts (0001-0003), applied to a plain connection, which is the database this test was always about.
+    // `store::taste::migration_0001_to_0004_…` proves the same thing against the real 0004 on a populated database.
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    for script in [
+        include_str!("../../migrations/0001_init.sql"),
+        include_str!("../../migrations/0002_commit_seq.sql"),
+        include_str!("../../migrations/0003_model_configs.sql"),
+    ] {
+        conn.execute_batch(script).unwrap();
+    }
     conn.execute(
         "INSERT INTO docs (doc_id, title, created_ms) VALUES (?1, ?2, ?3)",
         rusqlite::params![doc_id(1), "essay one", 1],

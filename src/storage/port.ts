@@ -9,6 +9,7 @@
 //
 // `WriteAck` is therefore a union, and the badge (`app/status.ts`) only reads durable on the `durable` branch.
 import type { EventsBatch } from "../core/events/derive";
+import type { DocTasteScope, TasteScope, TraitEvidence, TraitState } from "../core/taste/compose";
 import type { DurableAck } from "./tauri";
 
 export type { DurableAck, EventsBatch };
@@ -88,6 +89,73 @@ export interface TestConnectionResult {
   ok: boolean;
   message: string;
   replyPreview: string | null;
+}
+
+// ---- the Author Taste Profile (Phase 3 slice B2; Rust `store::taste`) ---------------------------------------------------
+
+/** Why a listed trait is, or is not, in the assembled context. */
+export type TraitStatus = "in_context" | "omitted" | "set_aside" | "muted";
+
+/**
+ * One trait. `evidence` is pointers into history (`l3_lineage` ids and `tx` ranges), carried for Ghost View (slice C);
+ * the panel shows only `evidenceCount` and never renders an id as a link.
+ */
+export interface TasteTraitDto {
+  traitId: number;
+  scope: TasteScope;
+  docId: string | null;
+  statement: string;
+  evidence: TraitEvidence;
+  evidenceCount: number;
+  observedMs: number;
+  weight: number;
+  state: TraitState;
+  stateMs: number | null;
+  modelId: string;
+  status: TraitStatus;
+}
+
+export interface TasteRuleDto {
+  ruleId: number;
+  scope: TasteScope;
+  docId: string | null;
+  text: string;
+  priority: number;
+  createdMs: number;
+  retiredMs: number | null;
+  /** False once `retiredMs` has passed. A retired rule is still listed: nothing is ever deleted. */
+  live: boolean;
+}
+
+export interface TasteSettingsDto {
+  docId: string;
+  docScope: DocTasteScope;
+  globalResetAtMs: number | null;
+  docResetAtMs: number | null;
+}
+
+/** Rust `core::taste::EffectiveProfile` on the wire: what is actually in force, ordered, with the cap's casualties. */
+export interface TasteEffectiveDto {
+  traits: { traitId: number; statement: string; pinned: boolean }[];
+  rules: { ruleId: number; text: string; priority: number }[];
+  /** Muted statements in this document's view: sent to the Layer 3 extractor, never to the Main Agent. */
+  negative: { traitId: number; statement: string }[];
+  omitted: number;
+  omittedIds: number[];
+}
+
+/** `taste_profile`'s whole answer. `traits` / `rules` are the ones in this document's view (§4). */
+export interface TasteProfileDto {
+  traits: TasteTraitDto[];
+  rules: TasteRuleDto[];
+  settings: TasteSettingsDto;
+  effective: TasteEffectiveDto;
+}
+
+/** What a taste write answers. `changed: false`: an idempotent call, nothing was written and there is no commit. */
+export interface TasteWriteResult {
+  changed: boolean;
+  commitSeq: number | null;
 }
 
 /** A failed storage call. Never thrown by the memory adapter. */
@@ -197,4 +265,22 @@ export interface Storage {
   testModelConnection(configId: ModelConfigId): Promise<TestConnectionResult>;
   /** The BIP-39 recovery phrase. The ONLY secret that crosses back; the caller drops it on dismiss. */
   exportRecoveryPhrase(): Promise<string>;
+
+  // ---- The Author Taste Profile (Phase 3 slice B2) -----------------------------------------------------------------
+  // Nothing here deletes. A reset moves a watermark, a mute is a state, a retired rule keeps its row, and every write
+  // answers `{ changed, commitSeq }` so an idempotent call is never reported as a write. Browser: `tasteProfile`
+  // answers an empty profile (nothing is stored there) and every write rejects.
+
+  /** Everything the panel needs for `docId`: traits and rules in its view, its scope and watermarks, the effective profile. */
+  tasteProfile(docId: string): Promise<TasteProfileDto>;
+  /** Pin / unpin / mute / unmute: `state` is the state the trait should end in (`active` undoes a pin or a mute). */
+  tasteSetTraitState(docId: string, traitId: number, state: TraitState): Promise<TasteWriteResult>;
+  /** Add an Author Rule. `scope` is explicit: a rule never silently follows the document's scope. */
+  tasteAddRule(docId: string, scope: TasteScope, text: string, priority: number): Promise<TasteWriteResult>;
+  /** Soft retire: sets `retiredMs`; the row stays. */
+  tasteRetireRule(ruleId: number): Promise<TasteWriteResult>;
+  /** Move a watermark. `global` takes no document; `document` needs one. Deletes nothing. */
+  tasteReset(scope: TasteScope, docId?: string): Promise<TasteWriteResult>;
+  /** `global` | `document_only` | `excluded`. Settable before the document's first keystroke. */
+  docSetTasteScope(docId: string, scope: DocTasteScope): Promise<TasteWriteResult>;
 }

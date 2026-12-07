@@ -15,6 +15,12 @@ fn main() {
                 "model_clear_key",
                 "model_catalog",
                 "model_test_connection",
+                "taste_profile",
+                "taste_set_trait_state",
+                "taste_add_rule",
+                "taste_retire_rule",
+                "taste_reset",
+                "doc_set_taste_scope",
                 "export_recovery_phrase",
             ])),
         )

@@ -20,6 +20,7 @@ use super::vault::VaultError;
 use super::StoreError;
 use crate::core::identity::IdentityError;
 use crate::core::models::{validate_base_url, ConfigId, ModelConfig, ModelError, ProviderKind};
+use crate::core::taste::{DocScope, ResetTarget, Scope as TasteScope, TraitState};
 use crate::keychain::ModelKeyError;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -302,6 +303,45 @@ pub fn validate_config_id(s: &str) -> Res<()> {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// the taste profile (Phase 3 slice B2). Arguments arrive as plain strings/ints (like `config_id`) and are parsed here
+// so a typo is an `invalid` answer, never a silent default.
+
+pub fn parse_trait_state(s: &str) -> Res<TraitState> {
+    TraitState::from_sql(s).ok_or_else(|| bad("state", "expected 'active', 'pinned' or 'muted'"))
+}
+
+pub fn parse_doc_scope(s: &str) -> Res<DocScope> {
+    DocScope::from_sql(s).ok_or_else(|| bad("scope", "expected 'global', 'document_only' or 'excluded'"))
+}
+
+pub fn parse_rule_scope(s: &str) -> Res<TasteScope> {
+    TasteScope::from_sql(s).ok_or_else(|| bad("scope", "expected 'global' or 'document'"))
+}
+
+pub fn validate_row_id(field: &'static str, id: i64) -> Res<()> {
+    if id >= 1 {
+        Ok(())
+    } else {
+        Err(bad(field, "expected a positive integer"))
+    }
+}
+
+/// `taste_reset(scope, doc_id?)`: `global` takes no document (so a stray id cannot make a global reset look scoped), and
+/// `document` requires a valid one.
+pub fn parse_reset_target(scope: &str, doc_id: Option<&str>) -> Res<ResetTarget> {
+    match (scope, doc_id) {
+        ("global", None) => Ok(ResetTarget::Global),
+        ("global", Some(_)) => Err(bad("doc_id", "a global reset takes no doc_id")),
+        ("document", Some(d)) => {
+            validate_doc_id(d)?;
+            Ok(ResetTarget::Document(d.to_owned()))
+        }
+        ("document", None) => Err(bad("doc_id", "a document reset needs a doc_id")),
+        _ => Err(bad("scope", "expected 'global' or 'document'")),
+    }
+}
+
 /// `model_set_config`'s argument: snake_case like the row, strict. No key field, ever.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -471,6 +511,8 @@ impl ApiError {
     pub fn from_write(e: &StoreError) -> Self {
         match e {
             StoreError::BadKey => ApiError::new("undecryptable", e.to_string()),
+            // The profile's own refusal is a bad request, not a failing disk: it must not read as lost writes.
+            StoreError::Taste(_) => ApiError::new("invalid", e.to_string()),
             _ => ApiError::new("write_failed", e.to_string()),
         }
     }

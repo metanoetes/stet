@@ -28,9 +28,12 @@ import type {
   OpenFailureCode,
   SettingsUnavailableReason,
   Storage,
+  TasteProfileDto,
+  TasteWriteResult,
   TestConnectionResult,
   WriteAck,
 } from "./port";
+import type { DocTasteScope, TasteScope, TraitState } from "../core/taste/compose";
 import { StorageError } from "./port";
 import type { ApiErrorCode, EventsBatch } from "./port";
 
@@ -73,6 +76,16 @@ function toStorageError(e: unknown): StorageError {
   }
   // Not our error shape: the IPC layer itself failed (deserialisation, a missing command, a dead webview).
   return new StorageError("invalid", e instanceof Error ? e.message : String(e));
+}
+
+/** A taste write's `{ changed, commitSeq }`. `changed` and a commit sequence must agree, or it is a contract violation. */
+function tasteWriteResult(out: TasteWriteResult): TasteWriteResult {
+  if (typeof out !== "object" || out === null || typeof out.changed !== "boolean") {
+    throw new StorageError("invalid", "a taste write did not answer { changed, commitSeq }");
+  }
+  const hasSeq = Number.isInteger(out.commitSeq) && (out.commitSeq as number) > 0;
+  if (out.changed !== hasSeq) throw new StorageError("invalid", "a taste write answered changed without a commit, or a commit without a change");
+  return { changed: out.changed, commitSeq: hasSeq ? (out.commitSeq as number) : null };
 }
 
 /** A `{ commitSeq }` from Rust, or an error. Never an ack for anything else. */
@@ -208,6 +221,47 @@ class TauriStorage implements Storage {
     const out = await this.call<string>("export_recovery_phrase");
     if (typeof out !== "string" || out.length === 0) throw new StorageError("invalid", "export_recovery_phrase did not answer a phrase");
     return out;
+  }
+
+  // ---- The Author Taste Profile (Phase 3 slice B2) -----------------------------------------------------------------
+  // Argument names are the Rust parameters in camelCase (`docId`, `traitId`, `ruleId`). Nothing here is a DurableAck:
+  // the answer is `{ changed, commitSeq }`, and `changed: false` carries no commit at all.
+
+  async tasteProfile(docId: string): Promise<TasteProfileDto> {
+    const out = await this.call<TasteProfileDto>("taste_profile", { docId });
+    if (
+      typeof out !== "object" ||
+      out === null ||
+      !Array.isArray(out.traits) ||
+      !Array.isArray(out.rules) ||
+      typeof out.settings !== "object" ||
+      typeof out.effective !== "object"
+    ) {
+      throw new StorageError("invalid", "taste_profile did not answer { traits, rules, settings, effective }");
+    }
+    return out;
+  }
+
+  tasteSetTraitState(docId: string, traitId: number, state: TraitState): Promise<TasteWriteResult> {
+    return this.call<TasteWriteResult>("taste_set_trait_state", { docId, traitId, state }).then(tasteWriteResult);
+  }
+
+  tasteAddRule(docId: string, scope: TasteScope, text: string, priority: number): Promise<TasteWriteResult> {
+    return this.call<TasteWriteResult>("taste_add_rule", { docId, scope, text, priority }).then(tasteWriteResult);
+  }
+
+  tasteRetireRule(ruleId: number): Promise<TasteWriteResult> {
+    return this.call<TasteWriteResult>("taste_retire_rule", { ruleId }).then(tasteWriteResult);
+  }
+
+  tasteReset(scope: TasteScope, docId?: string): Promise<TasteWriteResult> {
+    // `docId` is sent as null (not omitted) for a global reset: Rust's `Option<String>` reads both the same way, and
+    // an explicit null keeps the call's shape identical in the two cases.
+    return this.call<TasteWriteResult>("taste_reset", { scope, docId: docId ?? null }).then(tasteWriteResult);
+  }
+
+  docSetTasteScope(docId: string, scope: DocTasteScope): Promise<TasteWriteResult> {
+    return this.call<TasteWriteResult>("doc_set_taste_scope", { docId, scope }).then(tasteWriteResult);
   }
 }
 

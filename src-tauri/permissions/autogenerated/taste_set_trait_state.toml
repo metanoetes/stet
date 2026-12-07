@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-taste-set-trait-state"
+description = "Enables the taste_set_trait_state command without any pre-configured scope."
+commands.allow = ["taste_set_trait_state"]
+
+[[permission]]
+identifier = "deny-taste-set-trait-state"
+description = "Denies the taste_set_trait_state command without any pre-configured scope."
+commands.deny = ["taste_set_trait_state"]

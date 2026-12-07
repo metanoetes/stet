@@ -11,6 +11,7 @@ pub mod keys;
 pub mod lineage;
 pub mod models;
 pub mod seal;
+pub mod taste;
 
 /// `docs.doc_id`: 16 random bytes as 32 lowercase hex chars. The caller supplies the bytes.
 pub fn doc_id_from_bytes(bytes: [u8; 16]) -> String {
