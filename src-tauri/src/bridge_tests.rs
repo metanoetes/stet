@@ -230,7 +230,7 @@ fn the_socket_answers_one_line_and_stops() {
     });
     let socket_for_thread = socket.clone();
     std::thread::spawn(move || {
-        let _ = serve(&socket_for_thread, TOKEN, bridge);
+        let _ = serve(&socket_for_thread, bridge);
     });
     // The listener binds asynchronously: wait for the socket to exist rather than sleeping a fixed time.
     for _ in 0..200 {

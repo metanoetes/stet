@@ -253,7 +253,7 @@ fn arg_str(args: &Value, key: &str) -> Result<String, Response> {
 
 /// Bind `socket`, publish `token` beside it at 0600, and answer lines until the process ends. One thread per connection;
 /// a connection is a client that is already allowed to read the user's files.
-pub fn serve(socket: &Path, token: &str, bridge: Arc<Bridge>) -> std::io::Result<()> {
+pub fn serve(socket: &Path, bridge: Arc<Bridge>) -> std::io::Result<()> {
     let _ = std::fs::remove_file(socket); // a stale socket from a crashed run is not a listener
     let listener = UnixListener::bind(socket)?;
     restrict(socket)?;

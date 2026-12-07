@@ -3,6 +3,15 @@ use tauri::Manager;
 use crate::commands::{self, VaultState};
 use crate::store::wire::ApiError;
 
+/// 32 random bytes, hex. A token is not a secret on this machine (the socket is 0600 too): it stops a stale socket from
+/// another build or profile answering.
+fn mint_bridge_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
@@ -10,6 +19,24 @@ pub fn run() {
                 Ok(dir) => VaultState::open_at(&dir.join("stet.db")),
                 Err(e) => VaultState::failed(ApiError::new("quarantined", e.to_string())),
             };
+            // The MCP bridge (`docs/HERMES_BRIDGE.md` §7): a socket in the app's own data dir, a token beside it, and a
+            // thread that serves the line protocol. Started only when the vault opened, and never restarted: a socket
+            // with no vault behind it would answer "the store is closed" forever.
+            if let Ok(dir) = app.path().app_data_dir() {
+                let token = mint_bridge_token();
+                if let Ok(bridge) = state.bridge(token.clone()) {
+                    let token_file = dir.join("stet.token");
+                    let socket = dir.join("stet.sock");
+                    if crate::bridge::write_token(&token_file, &token).is_ok() {
+                        let bridge = std::sync::Arc::new(bridge);
+                        std::thread::spawn(move || {
+                            if let Err(e) = crate::bridge::serve(&socket, bridge) {
+                                eprintln!("stet: the MCP bridge stopped: {e}");
+                            }
+                        });
+                    }
+                }
+            }
             app.manage(state);
             Ok(())
         })

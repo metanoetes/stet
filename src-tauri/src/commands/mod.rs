@@ -84,6 +84,50 @@ impl VaultState {
     }
 }
 
+impl VaultState {
+    /// Everything the MCP bridge needs, or the error that stopped the vault opening. Called once, at startup: the bridge
+    /// outlives every command, so it owns duplicable handles rather than borrowing the state.
+    pub fn bridge(&self, token: String) -> Result<crate::bridge::Bridge, ApiError> {
+        use crate::store::tools::ToolError;
+        let rt = self.runtime()?;
+        let access = rt.vault.store_access().map_err(|e| ApiError::from_open(&e))?;
+        let (path, key) = (access.path.clone(), access.key.duplicate());
+        let writer = access.writer.clone();
+        let agent_pubkey = rt.vault.agent_pubkey();
+        let session = Arc::clone(&rt.session);
+        Ok(crate::bridge::Bridge {
+            token,
+            open: Box::new(move || crate::store::open::open_reader(&path, &key)),
+            write: Box::new(move |job| {
+                // The refusal has to survive the writer's error type: the job stashes it and fails the transaction so
+                // nothing commits, and the caller reads the stash rather than the (deliberately opaque) store error.
+                let refused: Arc<std::sync::Mutex<Option<crate::store::tools::Refusal>>> = Arc::new(std::sync::Mutex::new(None));
+                let stash = Arc::clone(&refused);
+                let rx = writer.enqueue(Box::new(move |tx| match job(tx) {
+                    Ok(()) => Ok(()),
+                    Err(ToolError::Refused(r)) => {
+                        *stash.lock().unwrap() = Some(r);
+                        Err(crate::core::proposals::ProposalError::Invalid("the card was refused").into())
+                    }
+                    Err(ToolError::Store(e)) => Err(e),
+                }));
+                match rx.blocking_recv() {
+                    Ok(Ok(_)) => Ok(crate::bridge::WriteOutcome::Committed),
+                    Ok(Err(e)) => match refused.lock().unwrap().take() {
+                        Some(r) => Ok(crate::bridge::WriteOutcome::Refused(r)),
+                        None => Err(e),
+                    },
+                    Err(_) => Err(crate::store::StoreError::QueueClosed),
+                }
+            }),
+            session,
+            clock: Arc::new(now_ms),
+            mint: Arc::new(mint_id),
+            agent_pubkey,
+        })
+    }
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

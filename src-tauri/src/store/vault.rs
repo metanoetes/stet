@@ -128,6 +128,12 @@ impl Vault {
     }
 
     /// Everything a background worker (Layer 3) needs to open readers and enqueue writes. Starts nothing.
+    /// This vault's agent identity — the NIP-06 child key a card is written under. Never the human's: a card that read
+    /// under the author's key could be mistaken for the author.
+    pub fn agent_pubkey(&self) -> [u8; 32] {
+        self.identity.agent_pubkey
+    }
+
     pub fn store_access(&self) -> Result<StoreAccess, StoreError> {
         Ok(StoreAccess { path: self.path.clone(), key: self.key.duplicate(), writer: self.queue.handle()? })
     }
