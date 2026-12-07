@@ -1113,7 +1113,4 @@ pub fn with_card_feedback(prompt: &Prompt, error: &str) -> Prompt {
 }
 
 #[cfg(test)]
-// The dying attempt never wrote `recipes_tests.rs`. Deliberately not stubbed: a placeholder test would
-// make this file look covered. Slice B must add the §7 tests; until then this module is unverified code.
-// To restore the original wiring, add `include!("recipes_tests.rs");` here once that file exists.
-mod recipes_unverified_standin {}
+include!("recipes_tests.rs");

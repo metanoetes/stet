@@ -192,3 +192,55 @@ and dismissals come from `proposalList` rows whose `resolution === 'dismissed'` 
 
 **What 4B must not break:** `applyProposal` is the only way a proposal becomes text; the agent must call `proposal_create`
 (a row), never a document write. `assertNoAgentAuthors` is asserted after every Accept and Modify in the tests.
+
+## Slice B, first half — the pure half, verified (2026-12-07)
+
+The parked slice left `core/recipes.rs` (1,119 lines, `0005`'s migration) unexecuted: its `include!("recipes_tests.rs")`
+pointed at a file nobody wrote, and the tail said so in a standin module. This run wrote that file from
+`docs/active-mode.md` rather than from the code, and wired it back in.
+
+### What is now proven
+
+| area | tests |
+|---|---|
+| the gate (§2) | `the_gate_is_a_table_and_summoned_runs_no_automatic_recipe`, `profile_gates_recipes_by_name_not_by_prompt` — five predicates armed on one paragraph: Revising yields exactly one card (undo_fork), Drafting yields one (loop_breaker) and **cannot** produce undo_fork, cut_check or voice_drift |
+| precedence (§4) | `precedence_is_undo_cut_voice_loop_stall_and_declaration_order_is_that_order`, `one_card_per_pass_and_precedence_walks_down_the_list` — blocking the winner cumulatively walks the list down in order, one card per pass throughout |
+| silence (§4) | `no_op_is_the_default_in_a_lively_session` — a drafting session (no stall, no loop, converging rewrites, no tone shift) yields zero fires from all five predicates |
+| one test per recipe, both directions | `stall_bridge…`, `loop_breaker…`, `undo_fork…`, `cut_check…`, `voice_drift…` — each fires on its predicate and returns NO_OP on every case in the spec table's last column |
+| the validator (§5) | `the_validator_accepts_the_two_legal_shapes`, `validator_rejects_every_illegal_shape_by_name` — 13 refusals, each by variant |
+| cooldowns (§6) | `a_dismissal_silences_the_paragraph_and_two_silence_the_document`, `cooldowns_survive_a_profile_switch_and_a_mute_is_one_lookup`, `a_question_already_asked_is_not_asked_again` |
+| the prompt (§3) | `taste_lines…` (muted traits never reach the agent), `build_prompt_names_the_target_and_counts_what_it_dropped`, `build_prompt_keeps_the_target_even_past_the_budget`, `with_card_feedback…` |
+| helpers the runner will lean on | `modes_and_recipes_round_trip…`, `fires_can_be_walked_in_document_order`, `a_trigger_serialises_the_friction_it_names`, `a_sweep_reads_the_whole_history…`, `sentence_count_is_deliberately_conservative` |
+
+### Mutation checks (each reverted; the table above is the unmutated tree)
+
+| mutation | caught by |
+|---|---|
+| `stall_bridge` ignores `high_friction` | `stall_bridge_fires_on_a_pause_then_silences_itself` |
+| `evaluate` keeps every fire (no one-per-paragraph) | `profile_gates_recipes_by_name…` **and** `one_card_per_pass…` |
+| validator accepts unverifiable lineage evidence | `validator_rejects_every_illegal_shape_by_name` |
+| `PRECEDENCE` swaps voice_drift and loop_breaker | two tests |
+| `loop_breaker` drops the convergence stand-down | `loop_breaker_fires_on_rewrites_and_stands_down_when_they_converge` |
+
+### What the module did *not* need, and what the tests did
+
+The preserved code survived the spec reading without a change. Four of my own fixtures were wrong, and each is a trap a
+runner would otherwise fall into: precedence walking must skip winners **cumulatively**; the Drafting stall case needs
+`high_friction = false` to be about `high_friction` at all; a muted trait "predicts" a drift only at 60 % of its own
+content words; and a card quiets its paragraph for 20 minutes **from creation**, so testing "for the session" means
+moving both timestamps back.
+
+### Still missing (the second half of slice B)
+
+`workers::agent` (the runner that reads rows, calls `evaluate`, applies `hold`, and spends the model call), the
+Summoned/Drafting/Revising toggle, `Whole-Work Review`, and `agent_turns` writes. Two §7 criteria need it and are
+listed in the test file rather than approximated: the 200-op script, and the sweep capped at five and cancellable.
+
+### Exit criteria (final tree; run bare)
+
+| # | Command | Result |
+|---|---|---|
+| 1 | `cargo test --manifest-path src-tauri/Cargo.toml` | exit 0. **241 unit tests** (217 → 241, +24) + 1 integration + 1 doctest |
+| 2 | `npm test` | exit 0. 32 files, 365 tests (unchanged: this slice is Rust-only) |
+| 3 | `npm exec tsc -- --noEmit` | exit 0 |
+| 4 | `cargo check --features desktop` | exit 0 |

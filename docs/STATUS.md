@@ -3,13 +3,13 @@
 **Revised 2026-12-07. Read this before any other doc; it is the only file in `docs/` that claims to describe what is
 actually on disk right now.**
 
-HEAD: `43c694c feat(margin): threads become a two-level DAG`. Working tree **clean**.
+HEAD: the slice-B test commit. Working tree **clean**.
 
 ## 1. Test state (measured on this tree, not asserted)
 
 ```
-npm test                                                  32 files, 365 tests — PASS   (6.5 s)
-cargo test --manifest-path src-tauri/Cargo.toml           217 lib + 1 relaunch + 1 doctest — PASS
+npm test                                                  32 files, 365 tests — PASS   (6.2 s)
+cargo test --manifest-path src-tauri/Cargo.toml           241 lib + 1 relaunch + 1 doctest — PASS
 npm exec tsc -- --noEmit                                  exit 0
 ```
 
@@ -28,7 +28,7 @@ Run both before believing anything else in this file. The crate-wide guardrail
 | 3C — Ghost View + L3 timeline | `ff843ea` | shipped |
 | 4A — the margin: threads, cards, Accept/Modify/Dismiss, staleness | `35f776b` | committed |
 | 4A′ — threads are a **two-level DAG** (`docs/thread-dag.md`) | `43c694c` | **committed.** `0006` + `thread_edges`; replies, merges, associative links; no command writes a link yet |
-| 4B — Active Mode: recipes, runner, guardrails, mode UI | `1fc673d`, `9c8d9a7` | **half-landed, unverified.** See §3 |
+| 4B — Active Mode: recipes, runner, guardrails, mode UI | `1fc673d`, `9c8d9a7` + this commit | **pure half verified** (24 tests, 5 mutation checks). Runner, mode toggle and Whole-Work still absent — see §3 |
 | WP3 — `stet-mcp` + ACP bridge | — | not started (blocked by D1) |
 | WP5 — Hermes skill pack + taste plugin | — | not started (blocked by D2, D4) |
 
@@ -49,9 +49,10 @@ Two commits are on disk and green *for the tests that exist*:
   one-fire-per-paragraph, `hold()` deriving cooldowns from rows, `build_prompt()` that keeps muted traits out of the
   agent context, `validate_card()` with the six rejections.
 
-**It has no tests.** The dying run's `include!("recipes_tests.rs")` pointed at a file that was never written; the tail
-of the module is `mod recipes_unverified_standin {}` and a comment saying exactly that. Do not "fix" this by adding a
-placeholder test.
+**It now has tests** (`core/recipes_tests.rs`, 24 of them, written from the spec — see `docs/PHASE4-NOTES.md`
+§ *Slice B, first half*). The module itself needed no change; four fixture assumptions did. The gate, the precedence,
+every recipe's NO_OP column, the 13 validator refusals, the cooldowns and the prompt are all exercised, and five
+mutations of the module are each caught. What remains is the runner, not the logic.
 
 **What does not exist at all:** the runner that ticks the recipes, the cooldown/budget/dismissal wiring, the
 Summoned/Drafting/Revising toggle, `Whole-Work Review`, and any TS counterpart. `docs/PHASE4-NOTES.md`
