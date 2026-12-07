@@ -10,6 +10,7 @@ pub mod identity;
 pub mod keys;
 pub mod lineage;
 pub mod models;
+pub mod recipes;
 pub mod proposals;
 pub mod seal;
 pub mod taste;
