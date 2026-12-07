@@ -13,11 +13,11 @@
 // The desktop adapter serialises the two invokes (see storage/tauri.ts), so the events batch can never reach
 // SQLite before the change it describes.
 import * as A from "@automerge/automerge/slim";
-import { patchesToL1Events, preEntriesOf } from "../core/events/derive";
+import { paraEntriesOf, patchesToL1Events, preEntriesOf } from "../core/events/derive";
 import type { EventsBatch, L1Row } from "../core/events/derive";
 import { plainAnchors } from "../core/schema/doc";
 import { StorageError } from "../storage/port";
-import type { ChangeMeta, Storage, WriteAck } from "../storage/port";
+import type { ChangeMeta, ProjectedText, Storage, WriteAck } from "../storage/port";
 import type { StorageEvent } from "../app/status";
 import { paraField } from "./paraField";
 import type { LocalChange } from "./session";
@@ -25,6 +25,30 @@ import type { LocalChange } from "./session";
 export interface ChangeDescription {
   bytes: Uint8Array;
   meta: ChangeMeta;
+}
+
+/**
+ * The paragraphs whose TEXT this change changed, with the text each holds now (D1: `0008_node_text`).
+ *
+ * Only what changed: a keystroke in one paragraph sends that paragraph, not the document. A change that touched no text
+ * (an anchor write, a settings write) sends nothing — the projection is restamped at the new frontier either way, so
+ * `is_current` stays true and the row's text is never rewritten for no reason. A deleted paragraph sends nothing: its
+ * row keeps the last text, and `nodes.end_kind` is the authority on whether it is alive.
+ */
+export function projectedTexts(c: LocalChange): ProjectedText[] {
+  const tr = c.tr;
+  const plan = tr?.state.field(paraField, false)?.plan ?? null;
+  const beforeText = tr ? tr.startState.doc.toString() : (c.before.body ?? "");
+  const beforeParas = tr ? (tr.startState.field(paraField, false)?.paras ?? preEntriesOf(c.before)) : preEntriesOf(c.before);
+  const afterText = tr && plan ? tr.newDoc.toString() : c.after.body;
+  const afterParas = tr && plan ? plan.paras : paraEntriesOf(c.after);
+  const before = new Map(beforeParas.map((p) => [p.id, beforeText.slice(p.start, p.end)]));
+  const out: ProjectedText[] = [];
+  for (const p of afterParas) {
+    const text = afterText.slice(p.start, p.end);
+    if (before.get(p.id) !== text) out.push({ nodeId: p.id, text });
+  }
+  return out;
 }
 
 /** The change's bytes and the metadata Rust stores beside them, read from the document after the change landed. */
@@ -48,6 +72,8 @@ export function describeChange(c: LocalChange, nowMs: number): ChangeDescription
       am_time_s: m.time,
       deps: [...m.deps],
       ingested_ms: nowMs,
+      heads: [...A.getHeads(c.after)],
+      texts: projectedTexts(c),
     },
   };
 }

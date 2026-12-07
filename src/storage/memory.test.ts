@@ -15,6 +15,8 @@ const SAMPLE_META: ChangeMeta = {
   am_time_s: 1_700_000_000,
   deps: [],
   ingested_ms: 1_000,
+  heads: [],
+  texts: [],
 };
 
 const EMPTY_BATCH: EventsBatch = {

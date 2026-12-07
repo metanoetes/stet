@@ -70,6 +70,8 @@ fn relaunch_persists_change_l1_row_and_commit_seq_continuity() {
                     am_time_s: 1_700_000_000,
                     deps: vec![],
                     ingested_ms: 1_001,
+                    heads: vec![],
+                texts: vec![],
                 },
                 change_1_bytes.clone(),
             )
@@ -167,7 +169,9 @@ fn relaunch_persists_change_l1_row_and_commit_seq_continuity() {
                 am_time_s: 1_700_000_001,
                 deps: vec![change_1_hash],
                 ingested_ms: 2_001,
-            },
+                heads: vec![],
+                texts: vec![],
+                },
             change_2_bytes.clone(),
         )
         .unwrap()
@@ -206,7 +210,9 @@ fn relaunch_persists_change_l1_row_and_commit_seq_continuity() {
                 am_time_s: 1_700_000_001,
                 deps: vec![],
                 ingested_ms: 2_002,
-            },
+                heads: vec![],
+                texts: vec![],
+                },
             change_2_bytes.clone(),
         )
         .unwrap()

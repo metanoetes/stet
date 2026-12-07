@@ -72,11 +72,11 @@ fn the_layer_three_worker_gets_no_jobs_for_a_vault_only_document() {
 }
 
 #[test]
-fn the_flag_lives_on_a_migrated_row_and_the_schema_is_at_seven() {
+fn the_flag_lives_on_a_migrated_row_and_the_schema_is_current() {
     let mut conn = Connection::open_in_memory().unwrap();
     migrate::to_latest(&mut conn).unwrap();
-    assert_eq!(migrate::latest_version(), 7);
-    assert_eq!(migrate::user_version(&conn).unwrap(), 7);
+    assert_eq!(migrate::latest_version(), 8);
+    assert_eq!(migrate::user_version(&conn).unwrap(), 8);
     conn.execute("INSERT INTO docs (doc_id, title, created_ms) VALUES (?1, 't', 1)", [D]).unwrap();
     let v: i64 = conn.query_row("SELECT vault_only FROM docs WHERE doc_id = ?1", [D], |r| r.get(0)).unwrap();
     assert_eq!(v, 0, "an existing row reads the default, no backfill needed");

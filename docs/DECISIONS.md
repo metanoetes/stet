@@ -122,7 +122,7 @@ in the runner**, so Drafting physically cannot reach `undo_fork`/`cut_check`/`vo
   read from the same row and the same panel as the taste scope because it is a column on `docs`, not a taste trait.
 - **Queued `l3_jobs` rows are skipped, not deleted,** while the flag is on: turning it back off resumes the work
   instead of losing it.
-- **D1 is ruled: the webview projects `node_text`.** Rust cannot read a paragraph (no `automerge` in the crate), so the
+- **D1 is ruled and now built (`0008_node_text`, 2026-12-07).** The webview projects `node_text`. Rust cannot read a paragraph (no `automerge` in the crate), so the
   write that commits a change also upserts the text of the paragraphs it touched, with the heads it produced. A read
   whose heads do not match the frontier is refused rather than served. This also turns `before_text` in
   `propose_margin_card` and `observed_node_text` in a resolution from *trusted* into *checked* (`docs/HERMES_BRIDGE.md`

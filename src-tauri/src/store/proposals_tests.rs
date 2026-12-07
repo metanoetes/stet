@@ -587,7 +587,7 @@ fn the_schema_version_is_the_number_of_shipped_migrations_and_no_more() {
     // added 0007 (`docs.vault_only`). A hardcoded number
     // cannot express "no silent migration" across slices, so assert the stronger, rename-proof invariant: the
     // schema version equals the number of shipped .sql files, which a stray extra migration always trips.
-    assert_eq!(migrate::latest_version(), 7, "0007 is the vault-only flag");
+    assert_eq!(migrate::latest_version(), 8, "0008 is the node_text projection");
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     let shipped = std::fs::read_dir(&dir)
         .expect("migrations dir")

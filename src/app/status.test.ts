@@ -54,6 +54,8 @@ describe("reduceStorage", () => {
       am_time_s: 1,
       deps: [],
       ingested_ms: 1,
+      heads: [],
+      texts: [],
     });
     const tauri3 = createTauriStorage((async () => ({ commitSeq: 3 })) as never);
     const ack3 = await tauri3.appendEvents({ doc_id: DOC_ID, rows: [], births: [], ends: [] });

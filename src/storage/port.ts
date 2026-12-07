@@ -192,6 +192,20 @@ export interface ChangeMeta {
   deps: string[];
   /** Local wall clock at capture, ms. */
   ingested_ms: number;
+  /**
+   * The frontier the webview saw AFTER this change (64-hex hashes). With `texts`, this is what stamps the paragraph
+   * projection (`0008_node_text`): the change and the text it produced commit in one transaction, so no reader can see
+   * one without the other.
+   */
+  heads: string[];
+  /** The paragraphs whose text this change changed, as they read now. Empty for a change that touched no text. */
+  texts: ProjectedText[];
+}
+
+/** One paragraph as the webview projects it into `node_text` (`docs/HERMES_BRIDGE.md` §6). */
+export interface ProjectedText {
+  nodeId: string;
+  text: string;
 }
 
 /** What `loadDoc` returns: the latest snapshot (none until compaction exists) and the changes after it, in ingest order. */

@@ -386,7 +386,12 @@ Two constraints the projection inherits, both load-bearing:
    a card into one. The check belongs in the IPC handler in the daemon (one place, before any row is read), not in each
    tool's SQL.
 
-**Not built.** It is the first task of WP3, and it is a migration, so it lands before any tool code.
+**Built (2026-12-07, `0008_node_text`).** `ChangeMeta` carries `heads` and `texts`; `vault.append_change` upserts them in
+the change's own transaction; `store::text` reads them back (`text_of`, `texts_of`) and answers [`is_current`] by
+recomputing the document's frontier from `am_changes`/`am_change_deps` — no CRDT in the crate, so a reader can tell a
+current projection from a stale one without parsing a change. Residue, stated: a paragraph deleted before this build has
+no row, and an old vault's first projection covers only the paragraphs the author edits afterwards (there is no backfill;
+`is_current` returns false until the next change lands).
 
 ---
 

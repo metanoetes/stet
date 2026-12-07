@@ -48,6 +48,8 @@ pub(crate) fn append_step(
     vault
         .append_change(
             ChangeMetaIn {
+                heads: vec![],
+                texts: vec![],
                 doc_id: doc_id.clone(),
                 hash: hash_hex.clone(),
                 actor: "11".repeat(16),

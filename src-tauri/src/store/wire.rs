@@ -99,9 +99,57 @@ pub struct ChangeMetaIn {
     pub am_time_s: i64,
     pub deps: Vec<String>,
     pub ingested_ms: i64,
+    /// The frontier the webview saw AFTER this change (64-hex hashes). With `texts`, this is the projection's stamp.
+    #[serde(default)]
+    pub heads: Vec<String>,
+    /// The paragraphs this change touched, with the text each holds now (D1: `0008_node_text`). Written in the same
+    /// transaction as the change, so no reader can see the change without the text it produced.
+    #[serde(default)]
+    pub texts: Vec<ProjectedTextIn>,
+}
+
+/// One paragraph as the webview projected it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectedTextIn {
+    pub node_id: String,
+    pub text: String,
 }
 
 impl ChangeMetaIn {
+    /// The change, plus the projection it carries. Everything that can be refused is refused here, before the writer is
+    /// asked to commit anything.
+    pub fn into_parts(self, bytes: Vec<u8>) -> Res<(NewChange, Vec<String>, Vec<(String, String)>)> {
+        let change = self.clone().into_new_change(bytes)?;
+        let mut heads = Vec::with_capacity(self.heads.len());
+        for h in &self.heads {
+            let raw = hex32("heads", h)?;
+            heads.push(super::wire::hex_encode(&raw));
+        }
+        if heads.len() > 64 {
+            return Err(bad("heads", "at most 64 heads"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0usize;
+        let mut texts = Vec::with_capacity(self.texts.len());
+        for t in &self.texts {
+            validate_node_id(&t.node_id)?;
+            if !seen.insert(t.node_id.as_str()) {
+                return Err(bad("texts", "a paragraph appears twice"));
+            }
+            let chars = t.text.chars().count();
+            if chars > super::text::MAX_PARAGRAPH_CHARS {
+                return Err(bad("texts", format!("a paragraph is over {} characters", super::text::MAX_PARAGRAPH_CHARS)));
+            }
+            total += chars;
+            texts.push((t.node_id.clone(), t.text.clone()));
+        }
+        if total > super::text::MAX_PROJECTED_CHARS {
+            return Err(bad("texts", format!("the projection is over {} characters (the meta header's bound)", super::text::MAX_PROJECTED_CHARS)));
+        }
+        Ok((change, heads, texts))
+    }
+
     pub fn into_new_change(self, bytes: Vec<u8>) -> Res<NewChange> {
         validate_doc_id(&self.doc_id)?;
         if bytes.is_empty() {

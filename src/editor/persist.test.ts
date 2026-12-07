@@ -121,6 +121,72 @@ describe("persistChange", () => {
     peer.session.detach();
   });
 
+  /** A storage wrapper that records the metadata of every change, so the projection can be asserted where it is built. */
+  const recording = () => {
+    const metas: ChangeMeta[] = [];
+    const base = memoryStorage;
+    const storage: Storage = {
+      ...base,
+      appendChanges(bytes: Uint8Array, meta: ChangeMeta): Promise<WriteAck> {
+        metas.push(meta);
+        return base.appendChanges(bytes, meta);
+      },
+    };
+    return { metas, storage };
+  };
+
+  it("projects only the paragraph the keystroke changed, at the heads the change produced", async () => {
+    const { metas, storage } = recording();
+    const ref = { doc: initDoc(DOC_ID, { author: HUMAN_A }) };
+    const peer = headlessPeer(ref, { mint: seededMint(7) }, (c) =>
+      persistChange(c, { storage, actorPubkey: HUMAN_A, now: () => 1_000, onEvent: () => {} }),
+    );
+
+    peer.port.dispatch({ changes: { from: 0, insert: "Hello durable world" } });
+    const meta = metas[0]!;
+    expect(meta.texts.map((t) => t.text)).toEqual(["Hello durable world"]);
+    expect(meta.texts[0]!.nodeId).toMatch(/^n_[0-9a-z]{12}$/);
+    // The heads are the frontier AFTER the change: the stamp a reader compares against (`store::text::is_current`).
+    expect(meta.heads).toEqual([...A.getHeads(ref.doc)]);
+    expect(meta.hash).toBe(A.decodeChange(A.getLastLocalChange(ref.doc)!).hash);
+    peer.session.detach();
+  });
+
+  it("projects the tail a split creates, and the survivor of a join under its own id", async () => {
+    const { metas, storage } = recording();
+    const ref = { doc: initDoc(DOC_ID, { author: HUMAN_A }) };
+    const peer = headlessPeer(ref, { mint: seededMint(9) }, (c) =>
+      persistChange(c, { storage, actorPubkey: HUMAN_A, now: () => 2_000, onEvent: () => {} }),
+    );
+    // One dispatch can produce more than one change (the paragraph hook writes anchors), so never index by dispatch:
+    // take the changes a step produced and read the one that carries text.
+    const step = () => metas.splice(0, metas.length);
+    const textsOf = (changes: ChangeMeta[]) => changes.flatMap((m) => m.texts);
+
+    peer.port.dispatch({ changes: { from: 0, insert: "alpha" } });
+    const first = step();
+    expect(textsOf(first).map((t) => t.text)).toEqual(["alpha"]);
+    const headId = textsOf(first)[0]!.nodeId;
+
+    // Enter splits the paragraph. The head keeps its text and its id, so it is NOT reprojected; the tail is a new node
+    // and is. A split is a birth, not a rewrite of the paragraph above it.
+    peer.port.dispatch({ changes: { from: 5, insert: "\n\nbeta" } });
+    const split = textsOf(step());
+    expect(split.map((t) => t.text)).toEqual(["beta"]);
+    expect(split[0]!.nodeId).not.toBe(headId);
+
+    // Backspace across the boundary joins them: the survivor's text changed, so it is projected under its own id.
+    peer.port.dispatch({ changes: { from: 5, to: 7 } }); // CM6 deletes with `to`; `delete` is not a ChangeSpec key
+    const join = textsOf(step());
+    expect(join.map((t) => t.text)).toEqual(["alphabeta"]);
+    expect(join[0]!.nodeId).toBe(headId);
+
+    // A paragraph nothing touched is never sent: the projection is a diff, not a document dump.
+    peer.port.dispatch({ changes: { from: 0, insert: "X" } });
+    expect(textsOf(step())).toHaveLength(1);
+    peer.session.detach();
+  });
+
   it("persists a fresh document's genesis change cleanly without quarantining on an uninitialised before-doc", async () => {
     const calls: string[] = [];
     const storage = createTauriStorage((async (cmd: string) => {

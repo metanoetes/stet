@@ -2,8 +2,9 @@
 //!
 //! **Reading only.** Every function takes a `&Connection` and runs `SELECT`s (a test runs them on a `query_only`
 //! connection, which refuses a write); none can append, update or delete. No migration of its own: the three queries
-//! run on the schema as `0004` left it. (Schema version is now 7 — `0005` slice B, `0006` the thread DAG, `0007`
-//! `docs.vault_only` — and the pins are `latest_version() == 7` plus "version == number of shipped `.sql` files".)
+//! run on the schema as `0004` left it. (Schema version is now 8 — `0005` slice B, `0006` the thread DAG, `0007`
+//! `docs.vault_only`, `0008` the text projection — and the pins are `latest_version() == 8` plus "version == number of
+//! shipped `.sql` files".)
 //!
 //! * [`lineage_for_node`] — one paragraph's whole story: every `l3_lineage` row of every paragraph in its *walk*,
 //!   plus those paragraphs' `nodes` facts (alive / merged-into / deleted, split-from), in one read snapshot.

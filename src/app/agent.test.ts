@@ -523,7 +523,7 @@ describe("Whole-Work Upgrade", () => {
 });
 
 describe("the desktop adapter keeps the agent off the write chain", () => {
-  const META: ChangeMeta = { doc_id: DOC_ID, hash: "c".repeat(64), actor: "22".repeat(16), seq: 1, author: HUMAN_A, am_time_s: 1, deps: [], ingested_ms: 1 };
+  const META: ChangeMeta = { doc_id: DOC_ID, hash: "c".repeat(64), actor: "22".repeat(16), seq: 1, author: HUMAN_A, am_time_s: 1, deps: [], ingested_ms: 1, heads: [], texts: [] };
   const BATCH: EventsBatch = { doc_id: DOC_ID, rows: [], births: [], ends: [] };
 
   it("a model call in flight does not hold up append_change, append_events, or agent_cancel", async () => {

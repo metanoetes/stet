@@ -23,7 +23,7 @@ use super::model_configs::{self, ModelConfigRecord};
 use super::taste::{self as taste_store, TasteProfileOut};
 use crate::core::taste::{self, DocScope, NewRule, ResetTarget, Scope as TasteScope, StatePlan, TraitState};
 use super::wire::{self, BurstDto, ChangeMetaIn, EventsBatchIn, ModelConfigIn, NewProposalIn, ResolveProposalIn, ValidBatch, WireError};
-use super::{batch, bursts, changes, open, open_reader, policy, proposals, DurableAck, Key, PostCommitHook, StoreError, WriteHandle, WriteQueue};
+use super::{batch, bursts, changes, open, open_reader, policy, proposals, text, DurableAck, Key, PostCommitHook, StoreError, WriteHandle, WriteQueue};
 use crate::core::burst::{structural_reason, BurstConfig, EventKind, L1Event, OpType};
 use crate::core::doc_id_from_bytes;
 use crate::core::identity::{ensure_identity, export_mnemonic, Identity, IdentityError};
@@ -140,10 +140,13 @@ impl Vault {
 
     /// Queue one Automerge change. Idempotent on its hash. The receiver resolves only after COMMIT.
     pub fn append_change(&self, meta: ChangeMetaIn, bytes: Vec<u8>) -> Result<AckRx, WireError> {
-        let change = meta.into_new_change(bytes)?;
+        let (change, heads, texts) = meta.into_parts(bytes)?;
         Ok(self.queue.enqueue(Box::new(move |tx| {
             changes::ensure_doc(tx, &change.doc_id, change.ingested_ms)?;
             changes::append(tx, &change)?;
+            // The projection rides the same transaction as the change it describes (D1). A reader therefore cannot see a
+            // change without the text that change produced — no window in which a card could be built on old prose.
+            text::upsert_projection(tx, &change.doc_id, &heads, &texts, change.ingested_ms)?;
             Ok(())
         })))
     }

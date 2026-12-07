@@ -38,6 +38,8 @@ const SAMPLE_META: ChangeMeta = {
   am_time_s: 1_700_000_000,
   deps: [],
   ingested_ms: 5_000,
+  heads: [],
+  texts: [],
 };
 
 const SAMPLE_BATCH: EventsBatch = {

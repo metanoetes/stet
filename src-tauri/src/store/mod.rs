@@ -14,6 +14,7 @@ pub mod policy;
 pub mod proposals;
 pub mod queue;
 pub mod taste;
+pub mod text;
 pub mod vault;
 pub mod wire;
 
