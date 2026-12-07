@@ -7,7 +7,13 @@
 // Settings (Phase 3): the browser has no keychain, no store and no transport, so every privileged action is
 // refused with the honest reason `desktop_only`. The panel still renders (it must, so the surface is visible in
 // `npm run dev`), but each control is disabled and names the reason.
+import { SUMMONED_SESSION } from "../core/agent/modes";
 import type {
+  AgentMode,
+  AgentPassResult,
+  AgentSessionView,
+  AgentSnapshot,
+  AgentSweepResult,
   BurstDto,
   CatalogEntry,
   ChangeMeta,
@@ -27,6 +33,7 @@ import type {
   ProposalRecomputeReq,
   ProposalRequestReq,
   ProposalResolveReq,
+  RecipeName,
   ThreadDto,
   SettingsUnavailableReason,
   Storage,
@@ -207,6 +214,31 @@ class MemoryStorage implements Storage {
   threadMove(_threadId: string, _nodeId: string): Promise<WriteAck> {
     return desktopOnly();
   }
+
+  // The margin agent (Phase 4 B). The browser has no agent: it reads as Summoned and nothing can change that.
+  agentSession(_docId: string): Promise<AgentSessionView> {
+    return Promise.resolve(SUMMONED_SESSION());
+  }
+
+  agentSetMode(_docId: string, _mode: AgentMode): Promise<AgentSessionView> {
+    return desktopOnly();
+  }
+
+  agentSetRecipeMuted(_docId: string, _recipe: RecipeName, _muted: boolean): Promise<AgentSessionView> {
+    return desktopOnly();
+  }
+
+  agentPass(_snapshot: AgentSnapshot): Promise<AgentPassResult> {
+    return desktopOnly();
+  }
+
+  agentWholeWork(_snapshot: AgentSnapshot, _profile: Exclude<AgentMode, "summoned">): Promise<AgentSweepResult> {
+    return desktopOnly();
+  }
+
+  agentCancel(_docId: string): Promise<boolean> {
+    return Promise.resolve(false);
+  }
 }
 
 export function createMemoryStorage(): Storage & { readonly writes: number } {
@@ -249,6 +281,12 @@ export type MarginMethods = Pick<
   | "threadReply"
   | "threadSetStatus"
   | "threadMove"
+  | "agentSession"
+  | "agentSetMode"
+  | "agentSetRecipeMuted"
+  | "agentPass"
+  | "agentWholeWork"
+  | "agentCancel"
 >;
 
 export function marginMethodsOf(s: Storage): MarginMethods {
@@ -263,6 +301,12 @@ export function marginMethodsOf(s: Storage): MarginMethods {
     threadReply: (threadId, body, parents, kind) => s.threadReply(threadId, body, parents, kind),
     threadSetStatus: (threadId, status) => s.threadSetStatus(threadId, status),
     threadMove: (threadId, nodeId) => s.threadMove(threadId, nodeId),
+    agentSession: (docId) => s.agentSession(docId),
+    agentSetMode: (docId, mode) => s.agentSetMode(docId, mode),
+    agentSetRecipeMuted: (docId, recipe, muted) => s.agentSetRecipeMuted(docId, recipe, muted),
+    agentPass: (snapshot) => s.agentPass(snapshot),
+    agentWholeWork: (snapshot, profile) => s.agentWholeWork(snapshot, profile),
+    agentCancel: (docId) => s.agentCancel(docId),
   };
 }
 

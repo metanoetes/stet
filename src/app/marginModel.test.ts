@@ -41,6 +41,10 @@ function proposal(over: Partial<ProposalDto> = {}): ProposalDto {
     acceptedChangeHash: null,
     resolvedTx: null,
     supersededBy: null,
+    kind: "edit",
+    trigger: null,
+    rationale: null,
+    evidence: null,
     ...over,
   };
 }

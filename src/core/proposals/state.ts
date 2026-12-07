@@ -7,6 +7,27 @@
 export type Resolution = "accepted" | "modified" | "dismissed";
 export type StaleReason = "heads_changed" | "node_text_changed";
 
+/** The five margin-agent recipes (Rust `core::recipes::Recipe`, snake_case on the wire). */
+export type RecipeName = "undo_fork" | "cut_check" | "voice_drift" | "loop_breaker" | "stall_bridge";
+
+/**
+ * What fired an agent-initiated card (Rust `core::recipes::Trigger`, camelCase): the recipe, the paragraph, and the one
+ * row that fired it. `origin` says whether Active Mode noticed on its own or the author ran a Whole-Work Upgrade.
+ */
+export interface CardTrigger {
+  recipe: RecipeName;
+  nodeId: string;
+  burstId?: number;
+  lineageId?: string;
+  origin: "active" | "whole_work";
+}
+
+/** The ids a validated card cites; every one is a row the app can show (Rust `Evidence`). */
+export interface CardEvidence {
+  lineageIds: string[];
+  burstIds: number[];
+}
+
 /** Rust `ProposalOut`. */
 export interface ProposalDto {
   proposalId: string;
@@ -25,6 +46,12 @@ export interface ProposalDto {
   resolvedTx: number | null;
   /** The later proposal that replaced this one (a recompute). Derived in Rust, never stored. */
   supersededBy: string | null;
+  /** `edit`: Accept / Modify / Dismiss. `comment`: Dismiss only; `proposedText` is its body, never applied. */
+  kind: "edit" | "comment";
+  /** What fired the margin agent to write this. `null` = the author asked for it. */
+  trigger: CardTrigger | null;
+  rationale: string | null;
+  evidence: CardEvidence | null;
 }
 
 export interface MessageDto {

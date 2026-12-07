@@ -11,6 +11,8 @@
  *     text field the author clicks into (Modify, reply, compose) holds focus, and nothing here calls `.focus()`.
  */
 import { useState } from "react";
+import type { ReactNode } from "react";
+import { RECIPE_LABEL, RECIPE_NOTICED, triggerLine } from "../core/agent/modes";
 import { diffWords } from "../core/proposals/diff";
 import type { DiffPart } from "../core/proposals/diff";
 import { STALE_COPY } from "../core/proposals/state";
@@ -25,6 +27,8 @@ export interface MarginHandlers {
   onModify(c: ProposalCard, finalText: string): Outcome;
   onDismiss(c: ProposalCard): Outcome;
   onRecompute(c: ProposalCard): Outcome;
+  /** Mute the recipe that fired this card for this document, for this session: one click, in every mode. */
+  onMuteRecipe(c: ProposalCard): Outcome;
   onReply(c: ThreadCard, body: string, parentMsgId?: string | null): Outcome;
   onThreadStatus(c: ThreadCard, status: "open" | "resolved"): Outcome;
   onMove(c: ThreadCard): Outcome;
@@ -44,6 +48,8 @@ export interface MarginProps {
   /** Why nothing can be written here at all (the browser has no store), or null. */
   unavailable: string | null;
   handlers: MarginHandlers;
+  /** The mode bar (slice B), drawn at the top of the margin so the mode sits beside the cards it produces. */
+  modeBar?: ReactNode;
 }
 
 export const MARGIN_COPY = {
@@ -65,7 +71,7 @@ function stateLabel(c: ProposalCard): string {
   if (c.supersededBy && c.state.kind !== "accepted" && c.state.kind !== "modified" && c.state.kind !== "dismissed") return MARGIN_COPY.replaced;
   switch (c.state.kind) {
     case "pending":
-      return "Proposed edit";
+      return c.isComment ? "Note" : "Proposed edit";
     case "stale":
       return MARGIN_COPY.stale;
     case "accepted":
@@ -139,6 +145,35 @@ function validateDraft(draft: string, proposed: string): string | null {
   return null;
 }
 
+/**
+ * What an agent-initiated card says about itself (docs/active-mode.md §6): the recipe and the row that fired it, what that
+ * recipe noticed, and the one-line reason it thinks this helps. The mute control lives with the card, not in a settings page.
+ */
+function AgentCardNote({ c }: { c: ProposalCard }) {
+  const t = c.dto.trigger;
+  if (!t) return null;
+  return (
+    <div className="margin-agent" data-testid="margin-agent">
+      <p className="margin-trigger" data-testid="margin-trigger">
+        {triggerLine(t, c.anchor.paraNumber)}
+      </p>
+      <p className="margin-noticed" data-testid="margin-noticed">
+        {RECIPE_NOTICED[t.recipe]}
+      </p>
+      {c.dto.rationale ? (
+        <p className="margin-rationale" data-testid="margin-rationale">
+          {c.dto.rationale}
+        </p>
+      ) : null}
+      {c.recipeMuted ? (
+        <p className="margin-hint" data-testid="margin-muted-note">
+          {RECIPE_LABEL[t.recipe]} is muted for this document this session.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function ProposalBody({ c, handlers }: { c: ProposalCard; handlers: MarginHandlers }) {
   const { busy, error, run } = useAction();
   const [editing, setEditing] = useState(false);
@@ -153,12 +188,18 @@ function ProposalBody({ c, handlers }: { c: ProposalCard; handlers: MarginHandle
       <p className="margin-state" data-testid="margin-state">
         {stateLabel(c)}
       </p>
+      <AgentCardNote c={c} />
       {stale && c.state.kind === "stale" ? (
         <p className="margin-stale" data-testid="margin-stale-reason" role="status">
           {STALE_COPY[c.state.reason]}
         </p>
       ) : null}
-      {c.dto.resolution === "modified" && c.dto.finalText !== null ? (
+      {c.isComment ? (
+        // A comment is words, not a replacement: there is no diff to draw and nothing that could be applied.
+        <p className="margin-comment" data-testid="margin-comment-body">
+          {c.dto.proposedText}
+        </p>
+      ) : c.dto.resolution === "modified" && c.dto.finalText !== null ? (
         <>
           <Diff parts={diffWords(c.dto.beforeText, c.dto.proposedText)} label="What the writing agent proposed" />
           <Diff parts={diffWords(c.dto.proposedText, c.dto.finalText)} label="What you changed in it" />
@@ -207,6 +248,9 @@ function ProposalBody({ c, handlers }: { c: ProposalCard; handlers: MarginHandle
           ) : null}
           {has("dismiss") ? <Btn id="dismiss" label="Dismiss" disabled={busy} onClick={() => void run(() => handlers.onDismiss(c))} /> : null}
           {has("recompute") ? <Btn id="recompute" label="Recompute" primary disabled={busy} onClick={() => void run(() => handlers.onRecompute(c))} /> : null}
+          {has("mute") && c.dto.trigger ? (
+            <Btn id="mute" label={`Mute ${RECIPE_LABEL[c.dto.trigger.recipe]} here`} disabled={busy} onClick={() => void run(() => handlers.onMuteRecipe(c))} />
+          ) : null}
         </div>
       )}
       {error ? (
@@ -407,7 +451,7 @@ function Card({ c, handlers }: { c: MarginCard; handlers: MarginHandlers }) {
         <span className="margin-where" data-testid="margin-where">
           {where}
         </span>
-        <span className="margin-kind">{c.kind === "proposal" ? "writing agent" : "comment"}</span>
+        <span className="margin-kind">{c.kind === "proposal" ? (c.dto.trigger ? "margin agent" : "writing agent") : "comment"}</span>
       </header>
       {a.text !== null ? (
         <blockquote className="margin-anchor" data-testid="margin-anchor-text">
@@ -464,9 +508,10 @@ function Compose({ readOnly, unavailable, cursor, handlers }: Pick<MarginProps, 
   );
 }
 
-export function Margin({ model, readOnly, showHistory, onToggleHistory, cursor, unavailable, handlers }: MarginProps) {
+export function Margin({ model, readOnly, showHistory, onToggleHistory, cursor, unavailable, handlers, modeBar }: MarginProps) {
   return (
     <aside className="margin" data-testid="margin" aria-label="Margin" data-readonly={readOnly ? "true" : "false"}>
+      {modeBar}
       <header className="margin-head">
         <h2>Margin</h2>
         {model.total > 0 && (model.hiddenCount > 0 || showHistory) ? (

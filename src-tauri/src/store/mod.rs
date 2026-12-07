@@ -1,5 +1,6 @@
 //! SQLite persistence. Encrypted at rest (SQLCipher); one writer thread; JS owns the live Automerge doc.
 
+pub mod agent;
 pub mod batch;
 pub mod bursts;
 pub mod changes;

@@ -253,6 +253,29 @@
       }
       .margin button.is-primary { background: #4a463f; color: #faf7f0; border-color: #4a463f; }
       .margin button:disabled { opacity: 0.45; cursor: default; }
+      /* The mode bar (Phase 4 B). Summoned is the resting state and draws the least; Drafting is the quieter Active mode,
+         so the louder border goes to Revising only. */
+      .modebar { display: flex; flex-direction: column; gap: 0.4rem; padding-bottom: 0.6rem; border-bottom: 1px solid #e5decb; }
+      .modebar-title { margin: 0; font-size: 0.85rem; font-weight: 600; color: #4a463f; }
+      .modebar-modes { display: flex; flex-direction: column; gap: 0.3rem; }
+      .margin .modebar-mode {
+        display: flex; flex-direction: column; gap: 0.1rem; align-items: flex-start; text-align: left; width: 100%;
+        padding: 0.3rem 0.5rem; border-left-width: 3px; border-left-color: #e5decb;
+      }
+      .modebar-mode.is-selected { background: #fff; border-color: #4a463f; border-left-color: #4a463f; }
+      .modebar-mode[data-testid="mode-active_drafting"].is-selected { border-left-color: #8a8378; }
+      .modebar-mode[data-testid="mode-active_revising"].is-selected { border-left-color: #b5492a; }
+      .modebar-label { font-weight: 600; color: #26231f; }
+      .modebar-desc { color: #6b6459; line-height: 1.35; }
+      .modebar-muted { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 0.2rem; }
+      .modebar-muted li { display: flex; justify-content: space-between; align-items: center; }
+      .modebar-sweep { display: flex; flex-direction: column; gap: 0.25rem; }
+      .modebar-sweep select { font: inherit; max-width: 100%; }
+      .margin-agent { display: flex; flex-direction: column; gap: 0.15rem; }
+      .margin-trigger { margin: 0; color: #6b6459; font-size: 0.72rem; letter-spacing: 0.02em; }
+      .margin-noticed { margin: 0; color: #5c554b; font-style: italic; line-height: 1.35; }
+      .margin-rationale { margin: 0; color: #3d3933; line-height: 1.35; }
+      .margin-comment { margin: 0; font: 0.88rem Georgia, serif; line-height: 1.5; }
       .margin-cards { display: flex; flex-direction: column; gap: 0.6rem; }
       .margin-card {
         border: 1px solid #e0d8c5;

@@ -1,7 +1,6 @@
 // Included into `store::policy` by `include!`, so these tests are addressable as `store::policy::<name>`.
 // Real SQLite, the app's own migrations, no keychain and no network.
 
-use super::*;
 use crate::store::{changes, migrate, open_memory, Key};
 
 const D: &str = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1";

@@ -48,6 +48,12 @@ pub fn run() {
             commands::thread_reply,
             commands::thread_set_status,
             commands::thread_move,
+            commands::agent_session,
+            commands::agent_set_mode,
+            commands::agent_set_recipe_muted,
+            commands::agent_pass,
+            commands::agent_whole_work,
+            commands::agent_cancel,
             commands::export_recovery_phrase,
         ])
         .run(tauri::generate_context!())

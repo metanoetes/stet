@@ -71,6 +71,7 @@ impl Rig {
             traits: &self.traits,
             profile_readable: self.profile_readable,
             big_delete_chars: self.big_delete_chars,
+            last_edit_ms: self.bursts.iter().map(|b| b.t_end_ms).max(),
         }
     }
 
@@ -83,6 +84,7 @@ impl Rig {
             node_id: A.into(),
             tx_first: 8,
             tx_last: 10,
+            t_start_ms: self.now_ms - 3_000,
             t_end_ms: self.now_ms - 1_000,
             close_reason: "pause".into(),
             chars_ins: 0,
@@ -133,6 +135,7 @@ fn burst(id: i64, node: &str, tx_last: i64, close: &str, ins: i64, del: i64, rew
         node_id: node.into(),
         tx_first: tx_last.saturating_sub(2),
         tx_last,
+        t_start_ms: 899_000,
         t_end_ms: 900_000,
         close_reason: close.into(),
         chars_ins: ins,
@@ -262,6 +265,9 @@ fn no_op_is_the_default_in_a_lively_session() {
     let mut rig = Rig::new();
     rig.doc = vec![para(A, "a first paragraph that is still being written"), para(B, "and a second"), para(C, "and a third")];
     rig.bursts = vec![burst(1, A, 4, "pause", 60, 5, 1, 900, false), burst(2, B, 8, "pause", 40, 2, 0, 300, false)];
+    // Lively means the author is still here: five seconds after the last burst, not a hundred (a `pause` burst followed by
+    // 100 s of silence IS a stall, and `stall_bridge` is right to say so — see the stall tests).
+    rig.now_ms = 905_000;
     rig.lineage = vec![
         lineage("lin_a", A, 3, "refinement", "a first", "a first paragraph that is being"),
         lineage("lin_b", A, 4, "refinement", "a first paragraph that is being", "a first paragraph that is still being written"),
@@ -321,12 +327,66 @@ fn stall_bridge_fires_on_a_pause_then_silences_itself() {
     // Drafting asks for twice the pause AND Layer 2's own flag.
     let mut rig = Rig::new();
     rig.bursts = vec![burst(5, A, 10, "pause", 12, 0, 0, 25_000, true)];
+    // The author stopped just now: the real stall is 1 s, so only the burst's own 25 s is in play. (The default fixture
+    // puts the burst 100 s ago, which since `stopped_for` is a 100 s stall and a different question.)
+    rig.bursts[0].t_end_ms = rig.now_ms - 1_000;
     assert!(stall_bridge(&rig.facts(), &Thresholds::drafting(&BurstConfig::default())).is_empty(), "25 s < 40 s in Drafting");
     rig.bursts[0].stall_ms = 40_000;
     rig.bursts[0].high_friction = false;
     assert!(stall_bridge(&rig.facts(), &Thresholds::drafting(&BurstConfig::default())).is_empty(), "high_friction is required in Drafting");
     rig.bursts[0].high_friction = true;
     assert_eq!(stall_bridge(&rig.facts(), &Thresholds::drafting(&BurstConfig::default())).len(), 1);
+}
+
+#[test]
+fn stall_bridge_reads_the_silence_after_the_burst_because_layer_two_cannot_report_one() {
+    // A burst as Layer 2 really writes it: a gap longer than `pause_ms` closes the burst BEFORE it is counted, so
+    // `stall_ms` is at most ~4 s whatever the author did next. With the old reading (`stall_ms >= 20 s`) this recipe
+    // could never fire on a real vault; it only ever fired on synthetic fixtures.
+    let cfg = BurstConfig::default();
+    assert!(cfg.pause_ms < cfg.high_friction_stall_ms, "the premise: an in-burst gap cannot reach the stall threshold");
+    let mut rig = Rig::new();
+    rig.bursts = vec![burst(5, A, 10, "pause", 12, 0, 0, cfg.pause_ms, false)];
+    let th = standard();
+
+    rig.bursts[0].t_end_ms = rig.now_ms - 30_000;
+    assert_eq!(stall_bridge(&rig.facts(), &th).len(), 1, "30 s of silence after the burst is a stall");
+    rig.bursts[0].t_end_ms = rig.now_ms - 10_000;
+    assert!(stall_bridge(&rig.facts(), &th).is_empty(), "10 s is thinking, not stuck");
+
+    // …and the author is still stopped: an edit whose burst is still OPEN (so not in `bursts`) is an edit since.
+    rig.bursts[0].t_end_ms = rig.now_ms - 30_000;
+    let mut facts = rig.facts();
+    facts.last_edit_ms = Some(rig.now_ms - 2_000);
+    assert!(stall_bridge(&facts, &th).is_empty(), "the author is typing somewhere; no card lands beside them");
+    facts.last_edit_ms = Some(rig.now_ms - 30_000);
+    assert_eq!(stall_bridge(&facts, &th).len(), 1);
+
+    // Drafting: twice the silence, and the burst itself must have been Layer 2 high-friction.
+    let drafting = Thresholds::drafting(&cfg);
+    assert!(stall_bridge(&rig.facts(), &drafting).is_empty(), "30 s < 40 s, and not high_friction");
+    rig.bursts[0].t_end_ms = rig.now_ms - 45_000;
+    assert!(stall_bridge(&rig.facts(), &drafting).is_empty(), "40 s of silence is not enough without high_friction");
+    rig.bursts[0].high_friction = true;
+    assert_eq!(stall_bridge(&rig.facts(), &drafting).len(), 1);
+}
+
+#[test]
+fn a_sweep_measures_the_stall_as_the_gap_before_the_author_came_back() {
+    let cfg = BurstConfig::default();
+    let sweep = Thresholds::sweep(Mode::ActiveRevising, &cfg);
+    let mut rig = Rig::new();
+    // A paused at 100 s; the next burst anywhere (on B) began at 130 s: a 30 s stall. Then a second case, 5 s.
+    let mut a = burst(5, A, 10, "pause", 12, 0, 0, cfg.pause_ms, false);
+    a.t_end_ms = 100_000;
+    let mut b = burst(6, B, 20, "jump", 10, 0, 0, 0, false);
+    b.t_start_ms = 130_000;
+    rig.bursts = vec![a, b];
+    assert_eq!(rig.facts().stopped_for(&rig.bursts[0]), 30_000);
+    assert_eq!(stall_bridge(&rig.facts(), &sweep).len(), 1);
+    rig.bursts[1].t_start_ms = 105_000;
+    assert_eq!(rig.facts().stopped_for(&rig.bursts[0]), 5_000);
+    assert!(stall_bridge(&rig.facts(), &sweep).is_empty(), "the author came straight back: not a stall");
 }
 
 #[test]
@@ -803,9 +863,10 @@ fn with_card_feedback_appends_the_refusal_without_touching_the_original() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Not covered here, and why (docs/active-mode.md §7)
+// Not covered here, and where they are (docs/active-mode.md §7)
 //
 // `modes::no_op_is_the_default` as a 200-op script and `whole_work::caps_at_five_and_is_cancellable` both need the
 // runner: the first needs a session replayed through `l1_events → l2_bursts → triggers` over time, the second needs an
-// actual sweep that walks paragraphs and can be cancelled mid-flight. Neither exists yet — `workers::agent` is the next
-// slice — so they are listed here rather than approximated by a unit test that would look like coverage.
+// actual sweep that walks paragraphs and can be cancelled mid-flight. They live in `workers::agent` (`agent_tests.rs`),
+// next to the rest of the runner-level §7 tests: `profile_gates_recipes_by_name`, `one_card_per_pass_and_precedence`,
+// `cooldowns_survive_profile_switch`, `dismissal_silences_the_recipe_for_the_document`.

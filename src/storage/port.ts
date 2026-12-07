@@ -10,11 +10,13 @@
 // `WriteAck` is therefore a union, and the badge (`app/status.ts`) only reads durable on the `durable` branch.
 import type { EventsBatch } from "../core/events/derive";
 import type { LineageForNodeDto, LineageMilestoneDto, ParagraphMarkDto } from "../core/lineage/ghost";
-import type { ProposalDto, ThreadDto } from "../core/proposals/state";
+import type { AgentMode, AgentPassResult, AgentSessionView, AgentSnapshot, AgentSweepResult } from "../core/agent/modes";
+import type { ProposalDto, RecipeName, ThreadDto } from "../core/proposals/state";
 import type { DocTasteScope, TasteScope, TraitEvidence, TraitState } from "../core/taste/compose";
 import type { DurableAck } from "./tauri";
 
 export type { DurableAck, EventsBatch, LineageForNodeDto, LineageMilestoneDto, ParagraphMarkDto, ProposalDto, ThreadDto };
+export type { AgentMode, AgentPassResult, AgentSessionView, AgentSnapshot, AgentSweepResult, RecipeName };
 
 /** What the memory adapter resolves a write with. Carries nothing: nothing was saved. */
 export interface MemoryAck {
@@ -335,6 +337,26 @@ export interface Storage {
   threadSetStatus(threadId: string, status: "open" | "resolved"): Promise<WriteAck>;
   /** Re-anchor a thread to another live paragraph (the author's own act: how a comment moves to the other half of a split). */
   threadMove(threadId: string, nodeId: string): Promise<WriteAck>;
+
+  // ---- The margin agent (Phase 4 slice B) -------------------------------------------------------------------------
+  // Mode and muted recipes are per document, in Rust's memory for the life of the process: never in the CRDT, never in a
+  // row. A pass produces at most one proposal ROW; nothing here can write the document. Browser: there is no agent, so
+  // the session reads as Summoned and every write rejects `desktop_only`.
+  //
+  // These calls do NOT queue behind the write chain (a model call can take a minute, and the author's typing must not
+  // wait for it; `agentCancel` must reach a sweep that is running). Callers therefore wait for their own pending write
+  // to be acknowledged before asking a pass, so Rust has the paragraphs the snapshot names.
+
+  agentSession(docId: string): Promise<AgentSessionView>;
+  agentSetMode(docId: string, mode: AgentMode): Promise<AgentSessionView>;
+  /** The one-click mute on a card: that recipe stays quiet for that document for the session, in every mode. */
+  agentSetRecipeMuted(docId: string, recipe: RecipeName, muted: boolean): Promise<AgentSessionView>;
+  /** One Active-mode pass: at most one card, usually none. The answer says why when nothing happened. */
+  agentPass(snapshot: AgentSnapshot): Promise<AgentPassResult>;
+  /** Whole-Work Upgrade: manual, Summoned only. `profile` is whose recipe list the sweep walks with. At most five cards. */
+  agentWholeWork(snapshot: AgentSnapshot, profile: Exclude<AgentMode, "summoned">): Promise<AgentSweepResult>;
+  /** Stop a running sweep after the turn in flight; the cards already made stay. `false` = nothing was running. */
+  agentCancel(docId: string): Promise<boolean>;
 }
 
 /** What a margin write that mints an id answers (Rust `MarginWriteOut`). */

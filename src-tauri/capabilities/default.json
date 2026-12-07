@@ -36,6 +36,12 @@
     "allow-thread-reply",
     "allow-thread-set-status",
     "allow-thread-move",
+    "allow-agent-session",
+    "allow-agent-set-mode",
+    "allow-agent-set-recipe-muted",
+    "allow-agent-pass",
+    "allow-agent-whole-work",
+    "allow-agent-cancel",
     "allow-export-recovery-phrase"
   ]
 }

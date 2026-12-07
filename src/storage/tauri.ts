@@ -14,8 +14,14 @@
 // is issued only after the previous one settled. No timers anywhere on this path; the editor never awaits any of it.
 import { invoke } from "@tauri-apps/api/core";
 import type { InvokeArgs, InvokeOptions } from "@tauri-apps/api/core";
+import { MODE_ORDER } from "../core/agent/modes";
 import { decodeDocFrame } from "./frame";
 import type {
+  AgentMode,
+  AgentPassResult,
+  AgentSessionView,
+  AgentSnapshot,
+  AgentSweepResult,
   BurstDto,
   CatalogEntry,
   ChangeMeta,
@@ -35,6 +41,7 @@ import type {
   ProposalRecomputeReq,
   ProposalRequestReq,
   ProposalResolveReq,
+  RecipeName,
   ThreadDto,
   SettingsUnavailableReason,
   Storage,
@@ -355,6 +362,66 @@ class TauriStorage implements Storage {
   threadMove(threadId: string, nodeId: string): Promise<WriteAck> {
     return this.call<AckOut>("thread_move", { threadId, nodeId }).then(mintAck);
   }
+
+  // ---- The margin agent (Phase 4 slice B) --------------------------------------------------------------------------
+  // OFF the serialisation chain, on purpose. The chain exists so `append_events` for change N cannot overtake
+  // `append_change` N; none of these touch that order. What they must NOT do is sit on it: a pass is a model call that can
+  // take a minute, and every keystroke's persistence would queue behind it. `agent_cancel` would queue behind the very
+  // sweep it is meant to stop. The pane waits for its own pending write before it asks a pass (`lastPersist`), so Rust
+  // already has every paragraph the snapshot names.
+
+  private detached<T>(cmd: string, args: InvokeArgs): Promise<T> {
+    return this.invokeImpl<T>(cmd, args).catch((e: unknown) => {
+      throw toStorageError(e);
+    });
+  }
+
+  agentSession(docId: string): Promise<AgentSessionView> {
+    return this.detached<AgentSessionView>("agent_session", { docId }).then(sessionView);
+  }
+
+  agentSetMode(docId: string, mode: AgentMode): Promise<AgentSessionView> {
+    return this.detached<AgentSessionView>("agent_set_mode", { docId, mode }).then(sessionView);
+  }
+
+  agentSetRecipeMuted(docId: string, recipe: RecipeName, muted: boolean): Promise<AgentSessionView> {
+    return this.detached<AgentSessionView>("agent_set_recipe_muted", { docId, recipe, muted }).then(sessionView);
+  }
+
+  agentPass(snapshot: AgentSnapshot): Promise<AgentPassResult> {
+    return this.detached<AgentPassResult>("agent_pass", { req: { ...snapshot } }).then(passResult);
+  }
+
+  agentWholeWork(snapshot: AgentSnapshot, profile: Exclude<AgentMode, "summoned">): Promise<AgentSweepResult> {
+    return this.detached<AgentSweepResult>("agent_whole_work", { req: { ...snapshot }, profile }).then(sweepResult);
+  }
+
+  async agentCancel(docId: string): Promise<boolean> {
+    const out = await this.detached<boolean>("agent_cancel", { docId });
+    if (typeof out !== "boolean") throw new StorageError("invalid", "agent_cancel did not answer a boolean");
+    return out;
+  }
+}
+
+function sessionView(out: AgentSessionView): AgentSessionView {
+  if (typeof out !== "object" || out === null || !MODE_ORDER.includes(out.mode) || !Array.isArray(out.mutedRecipes)) {
+    throw new StorageError("invalid", "the agent session answer is not { mode, mutedRecipes, … }");
+  }
+  return out;
+}
+
+function passResult(out: AgentPassResult): AgentPassResult {
+  if (typeof out !== "object" || out === null || typeof out.fired !== "number" || !Array.isArray(out.held)) {
+    throw new StorageError("invalid", "agent_pass did not answer a pass report");
+  }
+  return out;
+}
+
+function sweepResult(out: AgentSweepResult): AgentSweepResult {
+  if (typeof out !== "object" || out === null || typeof out.cards !== "number" || !Array.isArray(out.turns)) {
+    throw new StorageError("invalid", "agent_whole_work did not answer a sweep report");
+  }
+  return out;
 }
 
 /** `{ id, commitSeq }` from a margin write that minted an id; anything else is a contract violation. */

@@ -33,9 +33,10 @@ use super::events::{append, NewEvent};
 use super::wire::hex_encode;
 use super::Result;
 use crate::core::proposals::{
-    check_applied_change, l1_payload, normalise_heads, staleness, validate_new, validate_resolution, AppliedChange,
-    ProposalError, Resolution, Staleness, MAX_MESSAGE_CHARS,
+    check_applied_change, l1_payload, normalise_heads, staleness, validate_new, validate_paragraph_text, validate_resolution,
+    AppliedChange, ProposalError, Resolution, Staleness, MAX_MESSAGE_CHARS,
 };
+use crate::core::recipes::{CardKind, Evidence, Trigger};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // proposals
@@ -69,6 +70,13 @@ pub struct ProposalOut {
     pub resolved_tx: Option<i64>,
     /// The later proposal that replaced this one (a recompute), if any. Derived, never stored.
     pub superseded_by: Option<String>,
+    /// `edit` (Accept / Modify / Dismiss) or `comment` (Dismiss only: `proposed_text` is its body, `before_text` the
+    /// paragraph it is about). 0005.
+    pub kind: String,
+    /// What fired the margin agent to write this; `None` = the author asked for it (slice A). 0005.
+    pub trigger: Option<Trigger>,
+    pub rationale: Option<String>,
+    pub evidence: Option<Evidence>,
 }
 
 /// The state of `p` given what the caller sees of the document now. A resolved proposal is never stale.
@@ -140,8 +148,85 @@ pub fn insert(tx: &Transaction<'_>, p: &NewProposal) -> Result<()> {
     Ok(())
 }
 
+/// What an agent-initiated card is, ready to store (`workers::agent` builds it from a *validated* `core::recipes::Card`).
+pub struct NewCard {
+    pub proposal_id: String,
+    pub doc_id: String,
+    pub node_id: String,
+    pub agent_pubkey: [u8; 32],
+    pub base_heads: Vec<String>,
+    /// The paragraph as the agent read it.
+    pub before_text: String,
+    pub kind: CardKind,
+    /// `Comment`: the comment's body. `InlineEdit`: the replacement paragraph (`diff.to`).
+    pub text: String,
+    pub rationale: String,
+    pub evidence: Evidence,
+    pub trigger: Trigger,
+    pub created_ms: i64,
+}
+
+/// Insert an agent-initiated card: a proposal row whose `kind`, `trigger_json`, `rationale` and `evidence_json` are set.
+/// Same refusals as [`insert`] (node and heads), plus: the card's trigger must name the node it is anchored to, a
+/// comment's body must be one non-empty paragraph, and an edit must really change the paragraph. Never touches the
+/// document.
+pub fn insert_card(tx: &Transaction<'_>, c: &NewCard) -> Result<()> {
+    if c.trigger.node_id != c.node_id {
+        return Err(ProposalError::Invalid("the card is not anchored to the paragraph its trigger named").into());
+    }
+    if c.rationale.trim().is_empty() {
+        return Err(ProposalError::Invalid("a card needs a one-line rationale").into());
+    }
+    match c.kind {
+        CardKind::InlineEdit => validate_new(&c.before_text, &c.text, "")?,
+        CardKind::Comment => validate_paragraph_text(&c.text)?,
+    }
+    if !valid_heads(&c.base_heads) {
+        return Err(ProposalError::Invalid("base_heads must be a non-empty list of 64-hex change hashes").into());
+    }
+    let node_doc: Option<String> =
+        tx.query_row("SELECT doc_id FROM nodes WHERE node_id = ?1", [&c.node_id], |r| r.get(0)).optional()?;
+    if node_doc.as_deref() != Some(c.doc_id.as_str()) {
+        return Err(ProposalError::Invalid("the node is not a paragraph of this document").into());
+    }
+    let heads_json = serde_json::to_string(&normalise_heads(&c.base_heads)).expect("heads serialise");
+    tx.execute(
+        "INSERT INTO proposals (proposal_id, thread_id, doc_id, node_id, agent_pubkey, base_heads, before_text,
+                                proposed_text, created_ms, kind, trigger_json, rationale, evidence_json)
+         VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            c.proposal_id,
+            c.doc_id,
+            c.node_id,
+            &c.agent_pubkey[..],
+            heads_json,
+            c.before_text,
+            c.text,
+            c.created_ms,
+            match c.kind {
+                CardKind::Comment => "comment",
+                CardKind::InlineEdit => "edit",
+            },
+            serde_json::to_string(&c.trigger).expect("a trigger serialises"),
+            c.rationale,
+            serde_json::to_string(&c.evidence).expect("evidence serialises"),
+        ],
+    )?;
+    Ok(())
+}
+
 const PROPOSAL_COLUMNS: &str = "proposal_id, thread_id, doc_id, node_id, agent_pubkey, base_heads, before_text, proposed_text,
-    created_ms, resolution, resolved_ms, final_text, accepted_change_hash, resolved_tx";
+    created_ms, resolution, resolved_ms, final_text, accepted_change_hash, resolved_tx, kind, trigger_json, rationale,
+    evidence_json";
+
+fn json_column<T: serde::de::DeserializeOwned>(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<T>> {
+    let raw: Option<String> = r.get(i)?;
+    raw.map(|s| {
+        serde_json::from_str(&s)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Text, format!("column {i} is not the JSON it should be: {e}").into()))
+    })
+    .transpose()
+}
 
 fn row_to_out(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalOut> {
     let agent: Vec<u8> = r.get(4)?;
@@ -166,6 +251,10 @@ fn row_to_out(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalOut> {
         accepted_change_hash: hash.map(|h| hex_encode(&h)),
         resolved_tx: r.get(13)?,
         superseded_by: None,
+        kind: r.get(14)?,
+        trigger: json_column(r, 15)?,
+        rationale: r.get(16)?,
+        evidence: json_column(r, 17)?,
     })
 }
 
@@ -229,6 +318,11 @@ pub fn resolve(tx: &Transaction<'_>, req: &ResolveIn<'_>, human_pubkey: &[u8; 32
     let p = load(tx, req.proposal_id)?.ok_or_else(|| ProposalError::NotFound(req.proposal_id.to_owned()))?;
     if let Some(done) = p.resolution.as_deref().and_then(Resolution::from_sql) {
         return Err(ProposalError::AlreadyResolved(done.as_sql()).into());
+    }
+    // A comment has no replacement text. Refused here, in the writer's transaction, so no webview and no future caller
+    // can route a margin comment into the document by calling Accept on it.
+    if p.kind == "comment" && req.resolution.touches_document() {
+        return Err(ProposalError::CommentHasNoText.into());
     }
     let final_text = validate_resolution(req.resolution, &p.proposed_text, req.final_text)?;
 

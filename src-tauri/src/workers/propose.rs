@@ -150,6 +150,10 @@ pub fn recompute(env: &ProposeEnv, req: &RecomputeRequest<'_>) -> Result<Proposa
         };
         return Err(ProposalError::AlreadyResolved(done).into());
     }
+    // A comment has no text to rewrite: recomputing it would turn the agent's remark into an edit nobody asked for.
+    if old.kind == "comment" {
+        return Err(ProposalError::CommentHasNoText.into());
+    }
     // The ask is the author's first message in the proposal's thread; a thread-less proposal has none to repeat.
     let ask = match &old.thread_id {
         Some(t) => proposals::thread_first_message(&reader, t)?,

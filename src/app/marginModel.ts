@@ -11,13 +11,13 @@ import * as A from "@automerge/automerge/slim";
 import { paraEntriesOf } from "../core/events/derive";
 import { resolveHome } from "../core/proposals/home";
 import { proposalState } from "../core/proposals/state";
-import type { ProposalDto, ProposalState, ThreadDto } from "../core/proposals/state";
+import type { ProposalDto, ProposalState, RecipeName, ThreadDto } from "../core/proposals/state";
 import { plainAnchors } from "../core/schema/doc";
 import type { StetDoc } from "../core/schema/doc";
 import { buildThreadTree } from "../core/proposals/thread";
 import type { ThreadTree } from "../core/proposals/thread";
 
-export type ControlId = "accept" | "modify" | "dismiss" | "recompute" | "reply" | "resolve" | "reopen" | "move";
+export type ControlId = "accept" | "modify" | "dismiss" | "recompute" | "mute" | "reply" | "resolve" | "reopen" | "move";
 
 export interface CardAnchor {
   /** `live`: on a paragraph now. `deleted`: its paragraph is gone. `unknown`: the document has no such paragraph. */
@@ -51,6 +51,10 @@ export interface ProposalCard extends CardBase {
   state: ProposalState;
   /** The proposal that replaced this one (a recompute), when it has been replaced. */
   supersededBy: string | null;
+  /** The margin agent wrote a COMMENT (slice B): words with nothing to apply, so it is never stale and has one resolution. */
+  isComment: boolean;
+  /** This card's recipe is muted for the document this session (the mute control is then not offered). */
+  recipeMuted: boolean;
 }
 
 export interface ThreadCard extends CardBase {
@@ -80,6 +84,8 @@ export interface MarginInput {
   showHistory: boolean;
   /** The paragraph the author's cursor is in; enables "move here" on a thread that sits elsewhere. */
   cursorNodeId?: string | null;
+  /** Recipes the author muted for this document this session (Rust's session view). */
+  mutedRecipes?: readonly RecipeName[];
 }
 
 function anchorFor(
@@ -129,13 +135,23 @@ export function buildMargin(input: MarginInput): MarginModel {
     // The node's text for staleness is the ORIGINAL node's: if it was merged away it is no longer that paragraph.
     const original = paras.find((e) => e.id === p.nodeId);
     const nodeText = original ? body.slice(original.start, original.end) : null;
-    const state = proposalState(p, heads, nodeText);
+    // A comment has no text to apply, so it cannot go stale: there is nothing for the document to have outrun. Its only
+    // resolution is Dismiss (Rust refuses Accept and Modify on it in the writer's transaction).
+    const isComment = p.kind === "comment";
+    const state: ProposalState = isComment
+      ? p.resolution === "dismissed"
+        ? { kind: "dismissed" }
+        : { kind: "pending" }
+      : proposalState(p, heads, nodeText);
     const superseded = p.supersededBy !== null && p.resolution === null;
     const resolved = state.kind === "accepted" || state.kind === "modified" || state.kind === "dismissed";
+    const recipeMuted = p.trigger !== null && (input.mutedRecipes ?? []).includes(p.trigger.recipe);
     let controls: ControlId[] = [];
     if (!input.readOnly && !superseded) {
-      if (state.kind === "pending") controls = ["accept", "modify", "dismiss"];
+      if (state.kind === "pending") controls = isComment ? ["dismiss"] : ["accept", "modify", "dismiss"];
       else if (state.kind === "stale") controls = ["recompute"];
+      // One click to quiet the recipe that fired this card, on any unresolved card that names one.
+      if (p.trigger !== null && !recipeMuted && !resolved) controls.push("mute");
     }
     cards.push({
       kind: "proposal",
@@ -143,6 +159,8 @@ export function buildMargin(input: MarginInput): MarginModel {
       dto: p,
       state,
       supersededBy: p.supersededBy,
+      isComment,
+      recipeMuted,
       anchor,
       history: resolved || superseded,
       controls,

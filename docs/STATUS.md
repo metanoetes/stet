@@ -3,13 +3,13 @@
 **Revised 2026-12-07. Read this before any other doc; it is the only file in `docs/` that claims to describe what is
 actually on disk right now.**
 
-HEAD: the vault-only commit. Working tree **clean**.
+HEAD: the slice-B runner commit. Working tree **clean**.
 
 ## 1. Test state (measured on this tree, not asserted)
 
 ```
-npm test                                                  32 files, 366 tests — PASS   (6.3 s)
-cargo test --manifest-path src-tauri/Cargo.toml           247 lib + 1 relaunch + 1 doctest — PASS
+npm test                                                  34 files, 397 tests — PASS
+cargo test --manifest-path src-tauri/Cargo.toml           277 lib + 1 relaunch + 1 doctest — PASS
 npm exec tsc -- --noEmit                                  exit 0
 ```
 
@@ -28,7 +28,7 @@ Run both before believing anything else in this file. The crate-wide guardrail
 | 3C — Ghost View + L3 timeline | `ff843ea` | shipped |
 | 4A — the margin: threads, cards, Accept/Modify/Dismiss, staleness | `35f776b` | committed |
 | 4A′ — threads are a **two-level DAG** (`docs/thread-dag.md`) | `43c694c` | **committed.** `0006` + `thread_edges`; replies, merges, associative links; no command writes a link yet |
-| 4B — Active Mode: recipes, runner, guardrails, mode UI | `1fc673d`, `9c8d9a7`, `0a679c2` | **pure half verified** (24 tests, 5 mutation checks). Runner, mode toggle and Whole-Work still absent — see §3 |
+| 4B — Active Mode: recipes, runner, guardrails, mode UI | `1fc673d`, `9c8d9a7`, `0a679c2` + this commit | **shipped**: `workers::agent` (28 runner tests, incl. the 200-op script and the five-card cancellable sweep), six `agent_*` commands, `Modes.tsx`, comment cards. **No real model has ever produced a card**; `commands/` is never entered by a test |
 | 4C — `vault_only`, the promise nothing leaves the app | this commit | **shipped**: `0007`, `store::policy`, refusals in both in-process doors + the L3 worker, panel toggle, 6 Rust + 1 webview test, 1 mutation check |
 | WP3 — `stet-mcp` + ACP bridge | — | not started (blocked by D1) |
 | WP5 — Hermes skill pack + taste plugin | — | not started (blocked by D2, D4) |
@@ -50,7 +50,10 @@ Two commits are on disk and green *for the tests that exist*:
   one-fire-per-paragraph, `hold()` deriving cooldowns from rows, `build_prompt()` that keeps muted traits out of the
   agent context, `validate_card()` with the six rejections.
 
-**It now has tests** (`core/recipes_tests.rs`, 24 of them, written from the spec — see `docs/PHASE4-NOTES.md`
+**Slice B is complete** — the runner, its 28 tests and the mode UI are in, and `core/recipes.rs` gained one real fix (the
+`stall_bridge` predicate could never fire: Layer 2's `stall_ms` is an intra-burst gap capped by `pause_ms`; it now measures
+the silence *after* the burst, plus `last_edit_ms` for a burst still open). The rest of §3 below still describes what the
+slice had to work around. `core/recipes_tests.rs`, 26 tests, written from the spec — see `docs/PHASE4-NOTES.md`
 § *Slice B, first half*). The module itself needed no change; four fixture assumptions did. The gate, the precedence,
 every recipe's NO_OP column, the 13 validator refusals, the cooldowns and the prompt are all exercised, and five
 mutations of the module are each caught. What remains is the runner, not the logic.
@@ -110,14 +113,18 @@ D1 and D3 are ruled. D2 and D4 are not.
 ## 7. Next line of work (in order)
 
 1. **WP3 step 1: `0008_node_text`** — the projection D1 ruled (webview upserts the text of every paragraph a change
-   touched, with the heads it produced; a read whose heads do not match the frontier is refused). It is a migration, so
-   it lands before any tool code, and it turns `before_text` / `observed_node_text` from trusted into checked.
+   touched, with the heads it produced; a read whose heads do not match the frontier is refused). A migration, so it
+   lands before any tool code, and it turns `before_text` / `observed_node_text` from trusted into checked.
 2. **WP3: the five tools, then `stet-mcp`** as an IPC client to the running daemon — never a second opener of the
    encrypted DB (`docs/HERMES_BRIDGE.md` §1, §3).
-3. **Slice 4B, second half: `workers::agent`** — the runner that reads rows, calls `evaluate`, applies `hold` and spends
-   the call; then the Summoned/Drafting/Revising toggle and Whole-Work. Two §7 criteria still need it and are listed in
-   `core/recipes_tests.rs` rather than approximated: the 200-op script, and the sweep capped at five.
+3. **Fix slice A's model calls holding up typing's persistence.** `proposalRequest` / `proposalRecompute` sit on the
+   Tauri serialisation chain, so a 60 s (about 120 s with the connect retry) model call queues every keystroke's
+   `append_change` behind it and the badge says nothing. The six `agent_*` calls already bypass the chain; these two need
+   the same plus an `await lastPersist` first, because the chain is also what stores a paragraph's birth events before a
+   row that references it (`docs/PHASE4-NOTES.md` slice B, finding 2; the vault note is
+   `raw/2026-12-07-stet-tauri-adapter-serialises-model-calls-ahead-of-typing`).
 4. **Rule D2 and D4** (`docs/DECISIONS.md`): whether the in-process lane stays once the Hermes lane works, and whether
    the taste plugin may write observations back into the profile.
-5. **E2E:** the WP6 walkthrough (trigger → gatekeeper → Hermes call → card → staleness drop → accept + dismiss) has never
-   been run end to end. Nothing in the repo claims otherwise, and nothing should until it has.
+5. **A first real session** — the largest untested claim in the repo: no real model has ever produced a card, so card
+   quality, the 40 s Drafting threshold, `undo_fork`'s word-overlap test and the two-sentence rule are all unmeasured.
+   Then the WP6 end-to-end walkthrough (trigger → gatekeeper → Hermes call → card → staleness drop → accept + dismiss).

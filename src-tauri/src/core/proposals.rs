@@ -120,6 +120,9 @@ pub enum ProposalError {
     /// A message's causal edges are all `reply` or all `merge`; the two families do not mix.
     #[error("one message cannot be both a reply and a merge")]
     ThreadKindMismatch,
+    /// A margin comment carries words, not a replacement: there is nothing to apply, so only Dismiss exists for it.
+    #[error("a comment has no text to apply: it can only be dismissed")]
+    CommentHasNoText,
     #[error("{0}")]
     Invalid(&'static str),
 }

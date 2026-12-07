@@ -35,6 +35,12 @@ fn main() {
                 "thread_reply",
                 "thread_set_status",
                 "thread_move",
+                "agent_session",
+                "agent_set_mode",
+                "agent_set_recipe_muted",
+                "agent_pass",
+                "agent_whole_work",
+                "agent_cancel",
                 "export_recovery_phrase",
             ])),
         )

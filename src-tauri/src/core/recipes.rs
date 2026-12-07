@@ -222,11 +222,15 @@ pub struct BurstRow {
     pub node_id: String,
     pub tx_first: i64,
     pub tx_last: i64,
+    pub t_start_ms: i64,
     pub t_end_ms: i64,
     pub close_reason: String,
     pub chars_ins: i64,
     pub chars_del: i64,
     pub rewrite_count: i64,
+    /// Layer 2's `stall_ms`: the longest gap BETWEEN EVENTS INSIDE the burst. A gap longer than `pause_ms` closes the
+    /// burst before it is counted, so on real data this never exceeds `pause_ms` (3-5 s). The stall `stall_bridge` means
+    /// — the author stopped — is the silence AFTER the burst: [`Facts::stopped_for`].
     pub stall_ms: i64,
     pub high_friction: bool,
 }
@@ -303,6 +307,9 @@ pub struct Facts<'a> {
     pub profile_readable: bool,
     /// The Layer 2 `big_delete_chars` the bursts were chunked with.
     pub big_delete_chars: i64,
+    /// When the author last changed anything in the document, **including an edit whose burst is still open** (not yet
+    /// in `bursts`). `None` = no edit at all. Without it, a card could land on a paragraph the author is typing beside.
+    pub last_edit_ms: Option<i64>,
 }
 
 impl Facts<'_> {
@@ -316,6 +323,13 @@ impl Facts<'_> {
 
     fn latest_burst(&self, node_id: &str) -> Option<&BurstRow> {
         self.bursts.iter().filter(|b| b.node_id == node_id).max_by_key(|b| b.tx_last)
+    }
+
+    /// How long the author was stopped after `b`: until the next burst anywhere in the document began, or until now when
+    /// none has. This is the real stall — Layer 2's own `stall_ms` cannot reach 20 s (see [`BurstRow::stall_ms`]).
+    pub fn stopped_for(&self, b: &BurstRow) -> i64 {
+        let until = self.bursts.iter().filter(|o| o.tx_first > b.tx_last).map(|o| o.t_start_ms).min().unwrap_or(self.now_ms);
+        until.saturating_sub(b.t_end_ms).max(0)
     }
 
     fn fresh(&self, b: &BurstRow, th: &Thresholds) -> bool {
@@ -380,7 +394,8 @@ fn chars(s: &str) -> usize {
 // ---------------------------------------------------------------------------------------------------------------------
 // the five predicates
 
-/// `stall_bridge`: the last burst on the node closed with `pause` and a stall of `stall_ms`, and nothing was edited since.
+/// `stall_bridge`: the last burst on the node closed with `pause`, the author has been stopped for `stall_ms` since
+/// ([`Facts::stopped_for`]), and nothing was edited since.
 ///
 /// NO_OP (early returns): the stall is at the very end of the document; the previous agent card on this node was
 /// dismissed; the node already has a `stall_bridge` card this session.
@@ -388,14 +403,18 @@ pub fn stall_bridge(f: &Facts<'_>, th: &Thresholds) -> Vec<Fire> {
     let mut out = Vec::new();
     for p in f.doc {
         let Some(b) = f.latest_burst(&p.node_id) else { continue };
-        if b.close_reason != "pause" || b.stall_ms < th.stall_ms || (th.require_high_friction && !b.high_friction) {
+        if b.close_reason != "pause" || (th.require_high_friction && !b.high_friction) {
+            continue;
+        }
+        // The stall is the silence after the burst (or Layer 2's in-burst gap if that is somehow larger).
+        if b.stall_ms.max(f.stopped_for(b)) < th.stall_ms {
             continue;
         }
         if !f.fresh(b, th) {
             continue;
         }
-        // "no edit since": the author is still stopped.
-        if th.doc_idle && f.bursts.iter().any(|o| o.tx_last > b.tx_last) {
+        // "no edit since": the author is still stopped — no later burst, and no edit whose burst is still open.
+        if th.doc_idle && (f.bursts.iter().any(|o| o.tx_last > b.tx_last) || f.last_edit_ms.is_some_and(|t| t > b.t_end_ms)) {
             continue;
         }
         // --- NO_OP: the stall is at the very end of the document (there is no "next paragraph" to bridge to) ---
@@ -1043,6 +1062,38 @@ pub fn taste_lines(p: &EffectiveProfile) -> Vec<String> {
     lines
 }
 
+/// The target block's lineage and friction rows the prompt shows: the newest [`MAX_CONTEXT_ROWS`] of each, **plus the
+/// row that fired the trigger** even when it is older (an `undo_fork` abandoned branch is, by definition, old: a prompt
+/// that told the model to "quote it from the lineage" without showing it would invite an invented quote).
+pub fn context_rows<'a>(fire: &Fire, lineage: &'a [LineageRow], bursts: &'a [BurstRow]) -> (Vec<&'a LineageRow>, Vec<&'a BurstRow>) {
+    let mut l: Vec<&LineageRow> = lineage.iter().filter(|r| r.node_id == fire.node_id).collect();
+    l.sort_by_key(|r| (r.tx_last, r.tx_first));
+    let mut keep_l: Vec<&LineageRow> = l[l.len().saturating_sub(MAX_CONTEXT_ROWS)..].to_vec();
+    if let Some(id) = &fire.lineage_id {
+        if !keep_l.iter().any(|r| &r.lineage_id == id) {
+            keep_l.extend(l.iter().find(|r| &r.lineage_id == id));
+            keep_l.sort_by_key(|r| (r.tx_last, r.tx_first));
+        }
+    }
+    let mut b: Vec<&BurstRow> = bursts.iter().filter(|b| b.node_id == fire.node_id).collect();
+    b.sort_by_key(|b| b.tx_last);
+    let mut keep_b: Vec<&BurstRow> = b[b.len().saturating_sub(MAX_CONTEXT_ROWS)..].to_vec();
+    if let Some(id) = fire.burst_id {
+        if !keep_b.iter().any(|r| r.burst_id == id) {
+            keep_b.extend(b.iter().find(|r| r.burst_id == id));
+            keep_b.sort_by_key(|r| r.tx_last);
+        }
+    }
+    (keep_l, keep_b)
+}
+
+/// The ids the prompt shows the model, which is exactly what the validator lets a card cite: "evidence the app cannot
+/// show the author" is evidence that was never in the prompt.
+pub fn shown_evidence(fire: &Fire, lineage: &[LineageRow], bursts: &[BurstRow]) -> (HashSet<String>, HashSet<i64>) {
+    let (l, b) = context_rows(fire, lineage, bursts);
+    (l.iter().map(|r| r.lineage_id.clone()).collect(), b.iter().map(|r| r.burst_id).collect())
+}
+
 pub fn build_prompt(input: &PromptInput<'_>) -> Prompt {
     let system = SYSTEM_TEMPLATE.replace("{{recipe_instructions}}", input.fire.recipe.instructions()) + OUTPUT_CONTRACT;
     let target = input.doc.iter().find(|p| p.node_id == input.fire.node_id);
@@ -1068,9 +1119,8 @@ pub fn build_prompt(input: &PromptInput<'_>) -> Prompt {
         .map(|(_, p)| json!({ "node_id": p.node_id, "author": p.origin.as_str(), "text": p.text }))
         .collect();
 
-    let mut lineage: Vec<&LineageRow> = input.lineage.iter().filter(|r| r.node_id == input.fire.node_id).collect();
-    lineage.sort_by_key(|r| (r.tx_last, r.tx_first));
-    let lineage: Vec<Value> = lineage[lineage.len().saturating_sub(MAX_CONTEXT_ROWS)..]
+    let (lineage, bursts) = context_rows(input.fire, input.lineage, input.bursts);
+    let lineage: Vec<Value> = lineage
         .iter()
         .map(|r| {
             json!({ "lineage_id": r.lineage_id, "tx_range": [r.tx_first, r.tx_last], "classification": r.classification,
@@ -1078,9 +1128,7 @@ pub fn build_prompt(input: &PromptInput<'_>) -> Prompt {
                     "inferred_intent": clip(&r.inferred_intent, 300), "ai_involvement": r.ai_involvement })
         })
         .collect();
-    let mut bursts: Vec<&BurstRow> = input.bursts.iter().filter(|b| b.node_id == input.fire.node_id).collect();
-    bursts.sort_by_key(|b| b.tx_last);
-    let friction: Vec<Value> = bursts[bursts.len().saturating_sub(MAX_CONTEXT_ROWS)..]
+    let friction: Vec<Value> = bursts
         .iter()
         .map(|b| {
             json!({ "burst_id": b.burst_id, "tx_range": [b.tx_first, b.tx_last], "close_reason": b.close_reason, "chars_inserted": b.chars_ins,

@@ -417,6 +417,60 @@ impl ProposalRequestIn {
     }
 }
 
+/// One paragraph as the webview reads it now. Rust cannot parse the Automerge document (D1 in `docs/DECISIONS.md`), so
+/// this is the only way the margin agent learns what the document says.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentParagraphIn {
+    pub node_id: String,
+    pub text: String,
+    /// `human` | `accepted_ai` | `mixed`: the attribution marker the prompt carries.
+    pub origin: String,
+}
+
+/// `agent_pass` / `agent_whole_work`: the document as it is *now* and the heads it was read at (which a card's staleness
+/// is later measured against). `replaying` = the editor is showing history: the agent produces nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSnapshotIn {
+    pub doc_id: String,
+    pub paragraphs: Vec<AgentParagraphIn>,
+    pub base_heads: Vec<String>,
+    pub replaying: bool,
+}
+
+/// A document the agent will read: bounded, so a request cannot make the runner build a prompt from a megabyte of IPC.
+pub const MAX_AGENT_PARAGRAPHS: usize = 5_000;
+pub const MAX_AGENT_TOTAL_CHARS: usize = 2_000_000;
+
+impl AgentSnapshotIn {
+    /// Everything that can be refused is refused here, **before** a model call is paid for: a card built on malformed heads
+    /// would only fail at the store, after the tokens were spent.
+    pub fn validate(&self) -> Res<()> {
+        validate_doc_id(&self.doc_id)?;
+        validate_heads(&self.base_heads)?;
+        if self.paragraphs.len() > MAX_AGENT_PARAGRAPHS {
+            return Err(bad("paragraphs", format!("at most {MAX_AGENT_PARAGRAPHS} paragraphs")));
+        }
+        let mut total = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        for p in &self.paragraphs {
+            validate_node_id(&p.node_id)?;
+            if !seen.insert(p.node_id.as_str()) {
+                return Err(bad("paragraphs", "a node appears twice"));
+            }
+            if !matches!(p.origin.as_str(), "human" | "accepted_ai" | "mixed") {
+                return Err(bad("origin", "expected 'human', 'accepted_ai' or 'mixed'"));
+            }
+            total += p.text.chars().count();
+        }
+        if total > MAX_AGENT_TOTAL_CHARS {
+            return Err(bad("paragraphs", "the document is too large to send"));
+        }
+        Ok(())
+    }
+}
+
 /// `proposal_recompute`: a fresh proposal for the paragraph as it is now.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]

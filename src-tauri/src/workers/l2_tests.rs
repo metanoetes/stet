@@ -572,13 +572,17 @@ fn l2_has_zero_network_or_llm_dependency_surface() {
         // Phase 4 slice A: the proposal worker is the second place that calls a model, through `net::complete` and an
         // injected `Transport`. What it may NOT name is pinned separately by
         // `workers::propose::propose_names_the_complete_door_and_never_the_wire`.
+        // Phase 4 slice B: the margin agent's runner is the third, through the same door; pinned by
+        // `workers::agent::agent_names_the_complete_door_and_never_the_wire`.
         let may_name_net =
             rel.starts_with("commands/")
                 || rel.starts_with("net/")
                 || rel == "workers/l3.rs"
                 || rel == "workers/l3_tests.rs"
                 || rel == "workers/propose.rs"
-                || rel == "workers/propose_tests.rs";
+                || rel == "workers/propose_tests.rs"
+                || rel == "workers/agent.rs"
+                || rel == "workers/agent_tests.rs";
         if !may_name_net {
             // Doc comments may *mention* `net::complete`; code may not reach it. Only code lines are checked.
             // Needles are assembled with `concat!` so this scanner does not trip over its own source.

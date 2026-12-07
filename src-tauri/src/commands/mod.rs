@@ -26,10 +26,14 @@ use crate::store::vault::{AckRx, Vault};
 use crate::store::ghost::{LineageForNodeOut, LineageMilestoneOut, ParagraphMarkOut};
 use crate::store::taste::{TasteProfileOut, TasteWriteOut};
 use crate::store::proposals::{ProposalOut, ThreadOut};
+use crate::workers::agent::{
+    run_pass, run_whole_work, AgentConfig, AgentEnv, DocSnapshot, KeyFn as AgentKeyFn, PassOut, Session, SessionView, SweepOut, SweepRequest,
+};
 use crate::workers::propose::{
     recompute, request_proposal, KeyFn as ProposeKeyFn, ProposeEnv, ProposeError, ProposeRequest, RecomputeRequest,
 };
-use crate::store::wire::{NewProposalIn, ProposalRequestIn, RecomputeIn, ResolveProposalIn};
+use crate::core::recipes::{Mode, Recipe};
+use crate::store::wire::{AgentSnapshotIn, NewProposalIn, ProposalRequestIn, RecomputeIn, ResolveProposalIn};
 use crate::store::wire::{
     encode_doc_frame, hex_encode, parse_doc_scope, parse_reset_target, parse_rule_scope, parse_trait_state,
     validate_burst_range, validate_config_id, validate_doc_id, validate_node_id, validate_row_id, AckOut, ApiError, BurstDto, ChangeMetaIn,
@@ -52,6 +56,9 @@ struct RuntimeVault {
     ks: Arc<KeyringStore>,
     /// The one HTTP transport, shared by every model call.
     http: Arc<HttpTransport>,
+    /// What the author chose this session: each document's mode and muted recipes. In memory, never in the CRDT, and
+    /// gone with the process (cooldowns are *not* here: they are read back from rows).
+    session: Arc<Session>,
 }
 
 /// Managed state held for the life of the desktop process. If the vault failed to open (wrong key, missing
@@ -128,7 +135,7 @@ fn open_runtime_vault(db_path: &Path) -> Result<RuntimeVault, ApiError> {
     let l2 = vault
         .spawn_l2_worker(DEFAULT_TICK_INTERVAL, Arc::new(now_ms))
         .map_err(|e| ApiError::from_open(&e))?;
-    Ok(RuntimeVault { _l2: l2, vault, ks, http: Arc::new(HttpTransport::new()) })
+    Ok(RuntimeVault { _l2: l2, vault, ks, http: Arc::new(HttpTransport::new()), session: Session::new(now_ms()) })
 }
 
 async fn await_ack(rx: AckRx) -> Result<AckOut, ApiError> {
@@ -601,4 +608,85 @@ pub async fn thread_set_status(state: State<'_, VaultState>, thread_id: String, 
 pub async fn thread_move(state: State<'_, VaultState>, thread_id: String, node_id: String) -> Result<AckOut, ApiError> {
     let rx = state.vault()?.thread_move(thread_id, node_id)?;
     await_ack(rx).await
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The margin agent (Phase 4 slice B): modes, passes, Whole-Work Upgrade
+//
+// The webview owns the document and Rust cannot read a paragraph (D1), so every pass carries the paragraphs and heads the
+// webview read in the same turn. The agent's output is a proposal ROW; nothing here can write the document. A pass is
+// one bounded, synchronous decision run on the blocking pool; the first thing it does is look the mode up in a table
+// (`core::recipes::allowed_recipes`), and the agent slot (`config_id = 'agent'`) is the only model it ever calls.
+
+fn agent_env(rt: &RuntimeVault) -> Result<AgentEnv, ApiError> {
+    let access = rt.vault.store_access().map_err(|e| ApiError::from_open(&e))?;
+    let ks = rt.ks.clone();
+    let keys: AgentKeyFn = Arc::new(move |id: ConfigId| keychain::load_model_key(ks.as_ref(), id.as_str()).ok().flatten());
+    Ok(AgentEnv {
+        access,
+        transport: rt.http.clone(),
+        keys,
+        agent_pubkey: rt.vault.identity().agent_pubkey,
+        clock: Arc::new(now_ms),
+        mint_id: Arc::new(|| mint_id("p_")),
+        session: rt.session.clone(),
+        config: AgentConfig { burst: rt.vault.l2_config().clone(), ..AgentConfig::default() },
+    })
+}
+
+fn parse_mode(s: &str) -> Result<Mode, ApiError> {
+    Mode::from_str(s).ok_or_else(|| ApiError::new("invalid", "mode must be 'summoned', 'active_drafting' or 'active_revising'"))
+}
+
+/// The document's mode and muted recipes for this session (`summoned` and none until the author says otherwise).
+#[tauri::command]
+pub fn agent_session(state: State<'_, VaultState>, doc_id: String) -> Result<SessionView, ApiError> {
+    validate_doc_id(&doc_id)?;
+    Ok(state.runtime()?.session.view(&doc_id))
+}
+
+/// Takes effect on the next pass: a pass already running keeps the mode it started with.
+#[tauri::command]
+pub fn agent_set_mode(state: State<'_, VaultState>, doc_id: String, mode: String) -> Result<SessionView, ApiError> {
+    validate_doc_id(&doc_id)?;
+    let mode = parse_mode(&mode)?;
+    let rt = state.runtime()?;
+    rt.session.set_mode(&doc_id, mode);
+    Ok(rt.session.view(&doc_id))
+}
+
+/// The one-click mute on a card: this recipe stays quiet for this document for the session, in every mode.
+#[tauri::command]
+pub fn agent_set_recipe_muted(state: State<'_, VaultState>, doc_id: String, recipe: String, muted: bool) -> Result<SessionView, ApiError> {
+    validate_doc_id(&doc_id)?;
+    let recipe = Recipe::from_str(&recipe).ok_or_else(|| ApiError::new("invalid", "unknown recipe"))?;
+    let rt = state.runtime()?;
+    rt.session.set_muted(&doc_id, recipe, muted);
+    Ok(rt.session.view(&doc_id))
+}
+
+/// One Active-mode pass: at most one card, usually none. The answer says why nothing happened when nothing did.
+#[tauri::command]
+pub async fn agent_pass(state: State<'_, VaultState>, req: AgentSnapshotIn) -> Result<PassOut, ApiError> {
+    let snapshot = DocSnapshot::from_wire(req)?;
+    let env = agent_env(state.runtime()?)?;
+    let report = run_blocking(move || run_pass(&env, &snapshot)).await?.map_err(|e| ApiError::from_write(&e))?;
+    Ok(PassOut::from(&report))
+}
+
+/// Whole-Work Upgrade: manual, Summoned only, walks the paragraphs with `profile`'s recipes, at most five cards.
+#[tauri::command]
+pub async fn agent_whole_work(state: State<'_, VaultState>, req: AgentSnapshotIn, profile: String) -> Result<SweepOut, ApiError> {
+    let profile = parse_mode(&profile)?;
+    let snapshot = DocSnapshot::from_wire(req)?;
+    let env = agent_env(state.runtime()?)?;
+    let report = run_blocking(move || run_whole_work(&env, &SweepRequest { snapshot, profile })).await?.map_err(|e| ApiError::from_write(&e))?;
+    Ok(SweepOut::from(&report))
+}
+
+/// Stop a running sweep after the turn in flight. Cards already made stay. `false` = nothing was running.
+#[tauri::command]
+pub fn agent_cancel(state: State<'_, VaultState>, doc_id: String) -> Result<bool, ApiError> {
+    validate_doc_id(&doc_id)?;
+    Ok(state.runtime()?.session.cancel(&doc_id))
 }

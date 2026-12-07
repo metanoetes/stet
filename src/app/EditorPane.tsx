@@ -16,6 +16,8 @@ import type { LineageMarks } from "../editor/gutter";
 import { deriveEvents, persistChange } from "../editor/persist";
 import type { LocalChange } from "../editor/session";
 import { composeTasteContext } from "../core/taste/compose";
+import { buildSnapshot, passDue, passNote, sweepNote, SUMMONED_SESSION } from "../core/agent/modes";
+import type { AgentMode, AgentSessionView } from "../core/agent/modes";
 import { STALE_COPY } from "../core/proposals/state";
 import type { ProposalDto, ThreadDto } from "../core/proposals/state";
 import type { ApplyResult } from "../editor/proposals";
@@ -26,6 +28,7 @@ import { Margin } from "./Margin";
 import type { MarginHandlers, Outcome } from "./Margin";
 import { buildMargin } from "./marginModel";
 import type { ProposalCard, ThreadCard } from "./marginModel";
+import { ModeBar } from "./Modes";
 import { Scrubber } from "./Scrubber";
 import type { ScrubberZoom } from "./Scrubber";
 import type { ReplayStatus, StorageEvent } from "./status";
@@ -34,6 +37,9 @@ const BROWSER_REPLAY_ACTOR = "0".repeat(64);
 
 /** Layer 3 rows arrive from a background worker, out of band, so the desktop pane looks again now and then. */
 const LINEAGE_POLL_MS = 10_000;
+
+/** How often an Active mode considers asking for a pass. `passDue` decides whether this tick actually asks. */
+const AGENT_TICK_MS = 5_000;
 
 /** Which paragraph Ghost View is open on, and (when it was opened from a milestone) which entry to show first. */
 interface GhostTarget {
@@ -120,6 +126,15 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
   const [cursorNode, setCursorNode] = useState<string | null>(null);
   /** The latest local change's persistence, so a resolution can wait until the change it names is stored. */
   const lastPersist = useRef<Promise<boolean>>(Promise.resolve(true));
+
+  // The margin agent (Phase 4 B). The mode lives in Rust's memory for this session (never in the document); this is its
+  // mirror, read on mount and replaced by every answer. Pacing state is refs: it must not re-render anything.
+  const [session, setSession] = useState<AgentSessionView>(SUMMONED_SESSION);
+  const [agentNote, setAgentNote] = useState<string | null>(null);
+  const [sweep, setSweep] = useState<{ running: boolean; note: string | null }>({ running: false, note: null });
+  const lastEditMs = useRef<number | null>(null);
+  const lastPassMs = useRef<number | null>(null);
+  const passInFlight = useRef(false);
 
   const refreshMargin = useCallback(async () => {
     const s = storageRef.current;
@@ -270,6 +285,7 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
 
       const onLocalChange = identity
         ? (c: LocalChange) => {
+            lastEditMs.current = Date.now();
             lastPersist.current = persistChange(c, {
               storage,
               actorPubkey: identity.humanPubkey,
@@ -290,6 +306,7 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
             if (!cancelled) setDocVersion((v) => v + 1);
           }
         : (c: LocalChange) => {
+            lastEditMs.current = Date.now();
             const bytes = A.getLastLocalChange(c.after);
             if (!bytes) return;
             const batch = deriveEvents(c, { actorPubkey: BROWSER_REPLAY_ACTOR, now: Date.now });
@@ -344,6 +361,69 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
     return () => globalThis.clearInterval(timer);
   }, [state, refreshLineage, refreshMargin]);
 
+  // The agent's session (mode, muted recipes) lives in Rust for the life of the process: read it once the editor exists, so
+  // a remounted pane shows what the author chose. A bridge that has no such command leaves the pane Summoned.
+  useEffect(() => {
+    if (state !== "ready" || !hasVaultRef.current) return;
+    const s = storageRef.current;
+    const docId = docIdRef.current;
+    if (!s || !docId) return;
+    let live = true;
+    s.agentSession(docId).then(
+      (v) => {
+        if (live) setSession(v);
+      },
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [state]);
+
+  // Active modes: now and then, when the author has been still, ask Rust for ONE pass. `passDue` is only pacing; whether a
+  // pass may run a recipe at all is Rust's lookup of the mode in a table, so nothing here can reach a recipe the mode lacks.
+  // The pass waits for the author's own pending write to be acknowledged first, so Rust already has the paragraphs and the
+  // snapshot's heads are the ones a card's staleness will be measured against.
+  const modeRef = useRef(session.mode);
+  modeRef.current = session.mode;
+  const replayingRef = useRef(false);
+  replayingRef.current = replayTxId !== null;
+  const sweepRunning = useRef(false);
+  sweepRunning.current = sweep.running;
+  useEffect(() => {
+    if (state !== "ready" || !hasVaultRef.current || session.mode === "summoned") return;
+    const tick = async () => {
+      const s = storageRef.current;
+      const docId = docIdRef.current;
+      const live = doc.current?.doc;
+      if (!s || !docId || !live) return;
+      const decision = passDue({
+        mode: modeRef.current,
+        replaying: replayingRef.current,
+        busy: passInFlight.current || sweepRunning.current,
+        hasVault: hasVaultRef.current,
+        nowMs: Date.now(),
+        lastEditMs: lastEditMs.current,
+        lastPassMs: lastPassMs.current,
+      });
+      if (!decision.run) return;
+      passInFlight.current = true;
+      lastPassMs.current = Date.now();
+      try {
+        if (!(await lastPersist.current)) return; // the author's last change did not save: do not read a half-stored document
+        const result = await s.agentPass(buildSnapshot(doc.current?.doc ?? live, docId, replayingRef.current));
+        setAgentNote(passNote(result));
+        if (result.turn?.outcome === "card") await refreshMargin();
+      } catch (e) {
+        setAgentNote(sentence(e));
+      } finally {
+        passInFlight.current = false;
+      }
+    };
+    const timer = globalThis.setInterval(() => void tick(), AGENT_TICK_MS);
+    return () => globalThis.clearInterval(timer);
+  }, [state, session.mode, refreshMargin]);
+
   // While viewing Bursts (L2) on a desktop vault with an unclosed L1 tail, poll gently so idle `pause` bursts appear.
   const lastPointTx = points.length > 0 ? points[points.length - 1]!.txId : 0;
   const lastBurstTx = bursts.length > 0 ? bursts[bursts.length - 1]!.txLast : 0;
@@ -367,11 +447,11 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
   const margin = useMemo(
     () =>
       frontier
-        ? buildMargin({ proposals, threads, doc: frontier, readOnly, showHistory, cursorNodeId: cursorNode })
+        ? buildMargin({ proposals, threads, doc: frontier, readOnly, showHistory, cursorNodeId: cursorNode, mutedRecipes: session.mutedRecipes })
         : { cards: [], hiddenCount: 0, total: 0 },
     // `docVersion` is the signal that the document moved: `frontier` is a mutable box's value, read fresh each render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [proposals, threads, frontier, docVersion, readOnly, showHistory, cursorNode],
+    [proposals, threads, frontier, docVersion, readOnly, showHistory, cursorNode, session.mutedRecipes],
   );
   const cursorInfo = useMemo(() => {
     if (!frontier || !cursorNode) return null;
@@ -460,7 +540,73 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
     [refreshMargin],
   );
 
+  // ---- the margin agent: mode, mutes, Whole-Work Upgrade ----------------------------------------------------------------
+  /** Take an answer from Rust, or one sentence saying why not. */
+  const agentCall = useCallback(async (what: (s: Storage, docId: string) => Promise<AgentSessionView>): Promise<string | null> => {
+    const s = storageRef.current;
+    const docId = docIdRef.current;
+    if (!s || !docId || !hasVaultRef.current) return "The margin agent runs in the desktop app.";
+    try {
+      setSession(await what(s, docId));
+      return null;
+    } catch (e) {
+      return sentence(e);
+    }
+  }, []);
+
+  const onSetMode = useCallback(
+    async (mode: AgentMode): Promise<string | null> => {
+      // Allowed at any moment, replaying included: it takes effect on the next pass, never retroactively.
+      const out = await agentCall((s, docId) => s.agentSetMode(docId, mode));
+      if (out === null) {
+        lastPassMs.current = null; // a new mode is worth a look soon (after the author is next idle)
+        setAgentNote(null);
+      }
+      return out;
+    },
+    [agentCall],
+  );
+
+  const onUnmute = useCallback((recipe: AgentSessionView["mutedRecipes"][number]) => agentCall((s, docId) => s.agentSetRecipeMuted(docId, recipe, false)), [agentCall]);
+
+  const onWholeWork = useCallback(
+    async (profile: Exclude<AgentMode, "summoned">): Promise<string | null> => {
+      const s = storageRef.current;
+      const docId = docIdRef.current;
+      const live = doc.current?.doc;
+      if (!s || !docId || !live || !hasVaultRef.current) return "The margin agent runs in the desktop app.";
+      if (replayingRef.current) return "You are replaying history. Return to the present first.";
+      if (passInFlight.current || sweepRunning.current) return "The agent is already working on this document.";
+      setSweep({ running: true, note: null });
+      passInFlight.current = true;
+      try {
+        if (!(await lastPersist.current)) return "Your last change did not save yet, so the sweep did not start. Check the storage badge.";
+        const result = await s.agentWholeWork(buildSnapshot(doc.current?.doc ?? live, docId, false), profile);
+        setSweep({ running: false, note: sweepNote(result) });
+        await refreshMargin();
+        return null;
+      } catch (e) {
+        return sentence(e);
+      } finally {
+        passInFlight.current = false;
+        setSweep((p) => ({ ...p, running: false }));
+      }
+    },
+    [refreshMargin],
+  );
+
+  const onCancelSweep = useCallback(() => {
+    const s = storageRef.current;
+    const docId = docIdRef.current;
+    if (s && docId) void s.agentCancel(docId).catch(() => undefined);
+  }, []);
+
   const handlers: MarginHandlers = {
+    onMuteRecipe: async (c): Outcome => {
+      const t = c.dto.trigger;
+      if (!t) return null;
+      return agentCall((s, docId) => s.agentSetRecipeMuted(docId, t.recipe, true));
+    },
     onAccept: (c): Outcome => applyAndRecord(c, "accepted", c.dto.proposedText),
     onModify: (c, finalText): Outcome => applyAndRecord(c, "modified", finalText),
     // Dismiss touches no part of the document: only the record, and the rejection event Layer 3 reads.
@@ -531,6 +677,19 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
         cursor={cursorInfo}
         unavailable={state === "ready" && !hasVaultRef.current ? "Notes are kept in the desktop app's vault; the browser build stores nothing." : null}
         handlers={handlers}
+        modeBar={
+          <ModeBar
+            session={session}
+            unavailable={state === "ready" && !hasVaultRef.current ? "The margin agent runs in the desktop app; the browser build has none." : null}
+            replaying={readOnly}
+            note={agentNote}
+            sweep={sweep}
+            onSetMode={onSetMode}
+            onUnmute={onUnmute}
+            onWholeWork={onWholeWork}
+            onCancelSweep={onCancelSweep}
+          />
+        }
       />
       {ghost && ghostStorage ? (
         <GhostView

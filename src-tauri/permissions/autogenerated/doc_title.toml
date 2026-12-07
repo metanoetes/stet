@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-doc-title"
+description = "Enables the doc_title command without any pre-configured scope."
+commands.allow = ["doc_title"]
+
+[[permission]]
+identifier = "deny-doc-title"
+description = "Denies the doc_title command without any pre-configured scope."
+commands.deny = ["doc_title"]

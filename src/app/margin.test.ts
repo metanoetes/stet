@@ -191,6 +191,10 @@ function bridge(): Bridge {
             acceptedChangeHash: null,
             resolvedTx: null,
             supersededBy: null,
+            kind: "edit",
+            trigger: null,
+            rationale: null,
+            evidence: null,
           };
           b.proposals.push(p);
           return p;
@@ -273,6 +277,10 @@ async function mountApp(br = bridge()) {
     acceptedChangeHash: null,
     resolvedTx: null,
     supersededBy: null,
+    kind: "edit",
+    trigger: null,
+    rationale: null,
+    evidence: null,
     ...over,
   });
   return { br, host, root, view, type, poll, ids, text, dto, unmount: async () => { await act(async () => root.unmount()); host.remove(); } };
