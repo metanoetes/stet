@@ -328,12 +328,17 @@ class TauriStorage implements Storage {
     return this.call<MarginWriteResult>("proposal_create", { req: { ...req } }).then(marginWrite);
   }
 
+  // OFF the serialisation chain, like the agent's six. These two are MODEL calls (a minute, two on a retry); on the chain
+  // they queued every keystroke's `append_change` behind them, so the badge sat silent while the author typed into a
+  // document that was not persisting. The chain exists for ordering `append_change` against `append_events`, and a model
+  // call is not part of that order. The pane awaits its own pending write before asking (`lastPersist`), so Rust already
+  // has the paragraph and its birth events when the command inserts a row that references them.
   proposalRequest(req: ProposalRequestReq): Promise<ProposalDto> {
-    return this.call<ProposalDto>("proposal_request", { req: { ...req } }).then(oneProposal);
+    return this.detached<ProposalDto>("proposal_request", { req: { ...req } }).then(oneProposal);
   }
 
   proposalRecompute(req: ProposalRecomputeReq): Promise<ProposalDto> {
-    return this.call<ProposalDto>("proposal_recompute", { req: { ...req } }).then(oneProposal);
+    return this.detached<ProposalDto>("proposal_recompute", { req: { ...req } }).then(oneProposal);
   }
 
   proposalResolve(req: ProposalResolveReq): Promise<WriteAck> {

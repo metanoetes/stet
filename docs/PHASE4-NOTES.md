@@ -425,3 +425,22 @@ called by anything but a script; the Hermes bridge lane in `docs/HERMES_BRIDGE.m
 still hold up typing's persistence (finding 2); behaviour on long documents, the new UI's appearance and the quality of every Layer 3 and
 agent output are unmeasured; the browser build has no vault, no margin and no agent; and old changes in existing vaults still carry a NULL
 author. Nothing in this slice is committed.
+
+## Follow-up after review — a model call never rides the write chain (2026-12-07)
+
+Slice B's finding 2, fixed. `proposalRequest` and `proposalRecompute` sat on the Tauri serialisation chain, so a model
+call (60 s, about 120 s with the connect retry) queued every keystroke's `append_change` behind it: the author typed into
+a document that was not persisting, and the badge said nothing, because there was no ack to report.
+
+- `storage/tauri.ts`: both calls use `detached` (the same `invokeImpl` path the six `agent_*` calls already used), with
+  the reason written where the next reader will look.
+- `app/EditorPane.tsx`: `onAsk` and `onRecompute` await `lastPersist` first and say so if the write failed. Without the
+  chain, a command that inserts a row naming a paragraph could otherwise run before that paragraph's birth events were
+  stored — the chain had been silently protecting that ordering, which is why the fix is two changes and not one.
+- `docs/DECISIONS.md` records the invariant; `storage/tauri.test.ts` pins it: a keystroke's `append_change` settles while
+  `proposal_request` is still in flight. Mutation-checked — putting the call back on the chain makes the test time out
+  (5 s), which is the deadlock the bug caused.
+
+Exit criteria: `npm test` 34 files, 398 tests (+1), exit 0; `tsc --noEmit` exit 0; `cargo test` unchanged at 277 (no Rust
+change). `proposalResolve`, `proposalCreate`, `thread_*` and `taste_*` stay on the chain: they are local writes whose
+ordering is what the chain is for.

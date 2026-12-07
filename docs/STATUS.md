@@ -3,12 +3,12 @@
 **Revised 2026-12-07. Read this before any other doc; it is the only file in `docs/` that claims to describe what is
 actually on disk right now.**
 
-HEAD: the slice-B runner commit. Working tree **clean**.
+HEAD: the write-chain fix. Working tree **clean**.
 
 ## 1. Test state (measured on this tree, not asserted)
 
 ```
-npm test                                                  34 files, 397 tests — PASS
+npm test                                                  34 files, 398 tests — PASS
 cargo test --manifest-path src-tauri/Cargo.toml           277 lib + 1 relaunch + 1 doctest — PASS
 npm exec tsc -- --noEmit                                  exit 0
 ```
@@ -16,6 +16,10 @@ npm exec tsc -- --noEmit                                  exit 0
 Run both before believing anything else in this file. The crate-wide guardrail
 `workers::l2::l2_has_zero_network_or_llm_dependency_surface` scans every `.rs` file for network reach, so a green
 `cargo test` is also a statement about the architecture, not only about behaviour.
+
+**Fixed after the slice-B review (2026-12-07):** `proposal_request` / `proposal_recompute` are off the Tauri write chain
+(`storage/tauri.ts`), and the pane awaits `lastPersist` before either. The invariant and its test are in
+`docs/DECISIONS.md` § *a model call never rides the persistence chain*.
 
 ## 2. Where the phases actually stand
 
@@ -117,14 +121,10 @@ D1 and D3 are ruled. D2 and D4 are not.
    lands before any tool code, and it turns `before_text` / `observed_node_text` from trusted into checked.
 2. **WP3: the five tools, then `stet-mcp`** as an IPC client to the running daemon — never a second opener of the
    encrypted DB (`docs/HERMES_BRIDGE.md` §1, §3).
-3. **Fix slice A's model calls holding up typing's persistence.** `proposalRequest` / `proposalRecompute` sit on the
-   Tauri serialisation chain, so a 60 s (about 120 s with the connect retry) model call queues every keystroke's
-   `append_change` behind it and the badge says nothing. The six `agent_*` calls already bypass the chain; these two need
-   the same plus an `await lastPersist` first, because the chain is also what stores a paragraph's birth events before a
-   row that references it (`docs/PHASE4-NOTES.md` slice B, finding 2; the vault note is
-   `raw/2026-12-07-stet-tauri-adapter-serialises-model-calls-ahead-of-typing`).
-4. **Rule D2 and D4** (`docs/DECISIONS.md`): whether the in-process lane stays once the Hermes lane works, and whether
+3. **Rule D2 and D4** (`docs/DECISIONS.md`): whether the in-process lane stays once the Hermes lane works, and whether
    the taste plugin may write observations back into the profile.
-5. **A first real session** — the largest untested claim in the repo: no real model has ever produced a card, so card
+4. **A first real session** — the largest untested claim in the repo: no real model has ever produced a card, so card
    quality, the 40 s Drafting threshold, `undo_fork`'s word-overlap test and the two-sentence rule are all unmeasured.
    Then the WP6 end-to-end walkthrough (trigger → gatekeeper → Hermes call → card → staleness drop → accept + dismiss).
+   Gate on doing this: the write-chain invariant (§ *Fixed* below) must hold, because a slow call would otherwise mask
+   the in-flight staleness check.

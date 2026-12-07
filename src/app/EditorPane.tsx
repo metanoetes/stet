@@ -620,6 +620,11 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
       }
       const nodeId = c.anchor.nodeId;
       const before = c.anchor.text;
+      // The command inserts a row that names this paragraph, and it no longer queues behind the write chain: wait for the
+      // change that made the paragraph (and its birth events) to be stored, or Rust refuses it for the wrong reason.
+      if (!(await lastPersist.current)) {
+        return "Your text changed, but saving it failed, so the agent was not asked. Check the storage badge.";
+      }
       const base = headsNow();
       const context = await agentContext();
       return run((s) => s.proposalRecompute({ proposal_id: c.dto.proposalId, node_id: nodeId, base_heads: base, before_text: before, context }));
@@ -639,6 +644,10 @@ export function EditorPane({ onStorageEvent, onReplayChange, storage: injectedSt
       const info = cursorInfo;
       const text = info ? liveTextOf(doc.current?.doc, info.nodeId) : null;
       if (!info || text === null) return "Put the cursor in a paragraph first.";
+      // Same reason as Recompute: this call is off the write chain and names a fresh paragraph.
+      if (!(await lastPersist.current)) {
+        return "Your text changed, but saving it failed, so the agent was not asked. Check the storage badge.";
+      }
       const base = headsNow();
       const context = await agentContext();
       return run((s, docId) =>

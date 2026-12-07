@@ -373,6 +373,19 @@ batch already knows which paragraphs the change touched), and ~1 MB per 100k cha
 the row is what makes a stale projection detectable instead of silently wrong: a read whose heads do not match the
 document's `am_changes` frontier is refused, not served.
 
+Two constraints the projection inherits, both load-bearing:
+
+1. **Same transaction as the change.** `node_text` is upserted in the transaction that already commits the Automerge
+   change, so no reader can ever see a `tx_id` whose text row is stale. A projection written by a second connection or a
+   later job would make `before_text` and staleness checks race the document — a false stale card, or worse, a card that
+   looks fresh against text that no longer exists. The row carries the heads it was written at for exactly this reason.
+2. **`vault_only` is checked at every MCP door, not only in the runner.** A vault-only document is refused by
+   `proposal_request`, `proposal_recompute` and the Layer 3 worker today. The four read tools are a *new* way for prose to
+   leave the vault — into `~/.hermes/state.db` — so `get_document_with_attribution`, `replay_node_lineage`,
+   `get_recent_friction_events` and `get_taste_profile` must refuse it too, and `propose_margin_card` must refuse to write
+   a card into one. The check belongs in the IPC handler in the daemon (one place, before any row is read), not in each
+   tool's SQL.
+
 **Not built.** It is the first task of WP3, and it is a migration, so it lands before any tool code.
 
 ---

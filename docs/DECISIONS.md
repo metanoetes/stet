@@ -128,6 +128,19 @@ in the runner**, so Drafting physically cannot reach `undo_fork`/`cut_check`/`vo
   `propose_margin_card` and `observed_node_text` in a resolution from *trusted* into *checked* (`docs/HERMES_BRIDGE.md`
   §6). Cost: migration `0008`, one upsert per changed paragraph, ~1 MB per 100k characters.
 
+## Invariant ruling — a model call never rides the persistence chain (decided 2026-12-07)
+
+- Every IPC call goes through one promise chain so that `append_events` for change N cannot overtake `append_change` N.
+  **Model-backed commands are detached from it**: `proposal_request`, `proposal_recompute` and the six `agent_*` calls.
+  A 60 s call (about 120 s with the connect retry) on the chain queued every keystroke's `append_change` behind it, so
+  the badge sat silent while the author typed into a document that was not persisting.
+- `DurableAck` is the only honest persistence signal the interface has. Nothing slow may delay it, and nothing may make
+  the badge lie.
+- The price is ordering, paid at the call site: a detached command that inserts a row naming a fresh paragraph waits for
+  the caller's own write first (`lastPersist` in the pane), and Rust still refuses a row whose node it has not seen.
+- Pinned by a test: a keystroke's `append_change` must settle while `proposal_request` is still in flight. Put the call
+  back on the chain and it hangs.
+
 ## Phase 3 ruling — model access and the taste profile (decided 2026-12-06)
 
 - **AI is off until the author turns it on.** No provider is configured on first launch; nothing is

@@ -365,3 +365,65 @@ describe("taste profile commands (Phase 3 B2)", () => {
     await expect(memoryStorage.docSetTasteScope(DOC_ID, "excluded")).rejects.toBeInstanceOf(StorageError);
   });
 });
+
+describe("TauriStorage — a model call is off the write chain", () => {
+  it("a keystroke's append_change settles while proposalRequest is still in flight", async () => {
+    const calls: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const HEADS = ["a".repeat(64)];
+    const dto = {
+      proposalId: "p_aaaaaaaaaaaa",
+      threadId: null,
+      docId: DOC_ID,
+      nodeId: "n_aaaaaaaaaaaa",
+      agentPubkey: AGENT_A,
+      baseHeads: HEADS,
+      beforeText: "the quick fox",
+      proposedText: "the quick brown fox",
+      createdMs: 1,
+      resolution: null,
+      resolvedMs: null,
+      finalText: null,
+      acceptedChangeHash: null,
+      resolvedTx: null,
+      supersededBy: null,
+      kind: "edit",
+      trigger: null,
+      rationale: null,
+      evidence: null,
+    };
+
+    const s = createTauriStorage((async (cmd: string) => {
+      calls.push(cmd);
+      if (cmd === "proposal_request") {
+        await gate;
+        return { ...dto };
+      }
+      if (cmd === "append_change") return { commitSeq: 3 };
+      throw new Error(`unexpected invoke: ${cmd}`);
+    }) as InvokeFn);
+
+    const pending = s.proposalRequest({
+      doc_id: DOC_ID,
+      node_id: "n_aaaaaaaaaaaa",
+      thread_id: null,
+      instruction: "tighten this",
+      base_heads: HEADS,
+      before_text: "the quick fox",
+      context: null,
+    });
+    await Promise.resolve();
+    // The model call has started and has not answered: on the chain, the next expect would hang for its timeout.
+    expect(calls).toEqual(["proposal_request"]);
+    const ack = await s.appendChanges(new Uint8Array([1]), SAMPLE_META);
+    expect(ack.kind).toBe("durable");
+    if (ack.kind === "durable") expect(ack.commitSeq).toBe(3);
+    expect(calls).toEqual(["proposal_request", "append_change"]);
+
+    release();
+    expect((await pending).proposalId).toBe("p_aaaaaaaaaaaa");
+  });
+});
