@@ -2,11 +2,13 @@
 //! No rng either, with three named exceptions, all in the identity path: `keys::new_entropy()` (the
 //! seed), the 24-byte nonce inside `seal::seal`, and `seal::Key32::random()` (the KEK).
 //! `identity` is the one service here that also takes a `Connection` and a `KeyStore`; `keys`,
-//! `seal`, `burst`, and `models` (the provider request builders / reply parsers) are pure.
+//! `seal`, `burst`, `lineage` (the Layer 3 prompt builder and strict reply parser) and `models` (the provider
+//! request builders / reply parsers) are pure.
 
 pub mod burst;
 pub mod identity;
 pub mod keys;
+pub mod lineage;
 pub mod models;
 pub mod seal;
 

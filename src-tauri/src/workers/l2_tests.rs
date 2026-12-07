@@ -12,7 +12,7 @@ use crate::store::wire::{hex_encode, ChangeMetaIn, EventsBatchIn, L1RowIn, NodeB
 use crate::store::open;
 
 #[derive(Default)]
-struct MemKs(Mutex<HashMap<String, Vec<u8>>>);
+pub(crate) struct MemKs(Mutex<HashMap<String, Vec<u8>>>);
 
 impl KeyStore for MemKs {
     fn load_kek(&self, r: &str) -> Result<Option<Vec<u8>>, KeychainError> {
@@ -27,7 +27,8 @@ impl KeyStore for MemKs {
     }
 }
 
-fn append_step(
+// `pub(crate)` so `workers::l3`'s tests seed real Layer 1 rows through the same path the app uses.
+pub(crate) fn append_step(
     vault: &Vault,
     seq: i64,
     t_ms: i64,
@@ -430,8 +431,10 @@ fn l2_has_zero_network_or_llm_dependency_surface() {
     //        `tauri` for other OSes, so we inspect `stet`'s own resolved package stanza plus the entire Cargo.toml.)
     //    (c) tokio stays `default-features = false` with `sync` only (no `net`, no `rt`, no `process`).
     //    (d) No file outside `net/http.rs` may name the client or the standard library's socket module, and nothing
-    //        outside `commands/` and `net/` may name `crate::net` at all — so no Layer 2 module (or anything it
-    //        imports) can reach the transport even indirectly. Checked in step 3 below over every `.rs` file in `src/`.
+    //        outside `commands/`, `net/` and (since slice B1) the Layer 3 worker `workers/l3.rs` + its tests may name
+    //        `crate::net` at all — so no Layer 2 module (or anything it imports) can reach the transport even
+    //        indirectly. Checked in step 3 below over every `.rs` file in `src/`; what `workers/l3.rs` may name is
+    //        pinned narrowly by `workers::l3::l3_names_the_complete_door_and_never_the_wire`.
     let stet_stanza = cargo_lock
         .split("[[package]]")
         .find(|block| block.contains("name = \"stet\""))
@@ -563,7 +566,11 @@ fn l2_has_zero_network_or_llm_dependency_surface() {
             }
             assert!(!text.contains(tok), "{rel}: network token {tok} outside net/http.rs");
         }
-        let may_name_net = rel.starts_with("commands/") || rel.starts_with("net/");
+        // Phase 3 slice B1: the Layer 3 worker is the one other place that calls a model, through `net::complete`
+        // and an injected `Transport`. What it may NOT name is pinned separately by
+        // `workers::l3::l3_names_the_complete_door_and_never_the_wire`; the network tokens above still apply to it.
+        let may_name_net =
+            rel.starts_with("commands/") || rel.starts_with("net/") || rel == "workers/l3.rs" || rel == "workers/l3_tests.rs";
         if !may_name_net {
             // Doc comments may *mention* `net::complete`; code may not reach it. Only code lines are checked.
             // Needles are assembled with `concat!` so this scanner does not trip over its own source.

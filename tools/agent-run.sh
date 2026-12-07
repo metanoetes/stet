@@ -54,7 +54,7 @@ if [ "$FROM" -le 1 ]; then
   attempt=0
   while :; do
     attempt=$((attempt+1))
-    timeout "$TMO" claude -p "$PROMPT" \
+    timeout -k 30 "$TMO" claude -p "$PROMPT" \
         --model sonnet --effort high \
         --permission-mode acceptEdits \
         --add-dir "$HOME/.cargo" \
@@ -108,7 +108,7 @@ fi
 if [ "$FROM" -le 2 ]; then
   say "== stage 2: agy gemini-4-carbon-medium (accept-edits)"
   out="$LOG.carbon.json"
-  timeout "$TMO" agy -p "$PROMPT" \
+  timeout -k 30 "$TMO" agy -p "$PROMPT" \
       --model gemini-4-carbon-medium \
       --mode accept-edits \
       --dangerously-skip-permissions \

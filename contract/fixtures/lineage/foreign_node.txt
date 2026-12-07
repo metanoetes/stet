@@ -1,0 +1,12 @@
+[
+  {
+    "lineage_id": "lin_1",
+    "node_id": "n_ffff0000ffff",
+    "tx_range": [4010, 4095],
+    "classification": "refinement",
+    "before_state": "A sentence from some other paragraph.",
+    "after_state": "A shorter sentence from some other paragraph.",
+    "inferred_intent": "The model attributed this to the wrong paragraph.",
+    "ai_involvement": "none"
+  }
+]

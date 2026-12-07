@@ -1,0 +1,14 @@
+```json
+[
+  {
+    "lineage_id": "lin_7",
+    "node_id": "n_8a2f0000a1b2",
+    "tx_range": [4010, 4095],
+    "classification": "abandoned_branch",
+    "before_state": "The storm had been coming for days.",
+    "after_state": "The storm arrived.",
+    "inferred_intent": "Dropped the slow build-up sentence and kept the arrival.",
+    "ai_involvement": "none"
+  }
+]
+```

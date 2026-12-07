@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 use super::model_configs::{self, ModelConfigRecord};
 use super::wire::{BurstDto, ChangeMetaIn, EventsBatchIn, ModelConfigIn, ValidBatch, WireError};
-use super::{batch, bursts, changes, open, open_reader, DurableAck, Key, PostCommitHook, StoreError, WriteQueue};
+use super::{batch, bursts, changes, open, open_reader, DurableAck, Key, PostCommitHook, StoreError, WriteHandle, WriteQueue};
 use crate::core::burst::{structural_reason, BurstConfig, EventKind, L1Event, OpType};
 use crate::core::doc_id_from_bytes;
 use crate::core::identity::{ensure_identity, export_mnemonic, Identity, IdentityError};
@@ -44,6 +44,15 @@ pub struct LoadedDoc {
 }
 
 pub type AckRx = oneshot::Receiver<Result<DurableAck, StoreError>>;
+
+/// What a background worker needs to read and write this vault without owning it: where the database is, a copy of
+/// the (zeroize-on-drop) key for its own `query_only` readers, and a handle onto the single writer. It names no
+/// network type, so `store/` stays free of `crate::net`; the Layer 3 worker brings its own transport.
+pub struct StoreAccess {
+    pub path: PathBuf,
+    pub key: Key,
+    pub writer: WriteHandle,
+}
 
 pub struct Vault {
     queue: WriteQueue,
@@ -113,6 +122,11 @@ impl Vault {
         );
         *self.l2_wake.lock().unwrap() = Some(worker.wake_hook());
         Ok(worker)
+    }
+
+    /// Everything a background worker (Layer 3) needs to open readers and enqueue writes. Starts nothing.
+    pub fn store_access(&self) -> Result<StoreAccess, StoreError> {
+        Ok(StoreAccess { path: self.path.clone(), key: self.key.duplicate(), writer: self.queue.handle()? })
     }
 
     /// Run one synchronous, deterministic Layer 2 pass at `now_ms` (reads via `open_reader`, writes closed bursts only).

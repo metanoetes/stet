@@ -4,6 +4,7 @@ pub mod batch;
 pub mod bursts;
 pub mod changes;
 pub mod events;
+pub mod lineage;
 pub mod migrate;
 pub mod model_configs;
 pub mod open;

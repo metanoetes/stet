@@ -88,3 +88,191 @@ stet_lib::net::complete(&cfg, key.as_deref(), &Prompt::system_user(sys, user), &
 - The repo is not `rustfmt`-clean (145 diffs, nearly all pre-existing); not part of any exit criterion.
 - `cargo test` with `--features net` alone is not a supported combination (it needs `desktop`'s commands);
   the superset build `--features desktop` is the one that must pass and does.
+
+## Slice B1 — Layer 3 lineage extraction (prompt, strict parser, worker, persistence)
+
+Extraction only. No `taste_*` tables, no `author_rules`, no settings UI, no Ghost View, no migration, no TypeScript.
+**The worker is built and tested but deliberately not started by the desktop runtime** — see "Decisions I made that
+you may want to overrule", item 5.
+
+### Exit-criteria commands (run unpiped on the final tree)
+
+| # | Command | Exit | Evidence |
+|---|---|---|---|
+| 1 | `cargo test --manifest-path src-tauri/Cargo.toml` | `0` | **123 unit tests** (69 prior + **28** `core::lineage` + **26** `workers::l3`) + 1 integration (`tests/relaunch.rs`) + 1 `compile_fail` doctest; no warnings |
+| 2 | `npm test` | `0` | Vitest: 22 files, **206 tests** (unchanged; no TS touched) |
+| 3 | `npm run build` | `0` | `tsc --noEmit` + Vite; the >500 kB chunk warning predates Phase 3 |
+| 4 | `cargo check --manifest-path src-tauri/Cargo.toml --features desktop` | `0` | zero warnings |
+| 5 | `npm run tauri build -- --debug` | `0` | **vacuous, see below** |
+| 5b | `npm run tauri build -- --debug --features desktop` | `0` | 1 m 15 s; recompiled `stet` with tauri + keyring + the HTTP client; `Cargo.lock` untouched |
+
+**Row 5 proves nothing about Rust.** `[[bin]]` has `required-features = ["desktop"]`, so without the flag Cargo prints
+`target filter 'bins' specified, but no targets matched`, finishes in 0.24 s, exits 0, and prints "Built application at
+…/stet" while the binary on disk is months old (mtime Aug 24, older than every file in this slice). I only noticed
+because 0.24 s was too fast. Row 5b is the real check. Slice A's table lists the same command as "exit 0"; I did not
+re-run slice A's tree, so I cannot say whether its binary was stale too. From here on the criterion should read
+`--features desktop`.
+
+### What exists
+
+- **`core/lineage.rs` (pure; no tauri, store, net, clock or rng — asserted by test).**
+  `build_extraction_prompt(bursts, ctx) -> Prompt`: a system text with `## Task`, `## Output format` (the eight
+  `SPEC.md` keys, both closed vocabularies generated from `Classification::ALL` / `AiInvolvement::ALL` so prompt and
+  parser cannot drift; a test also checks both against the `0001_init.sql` CHECK lists), `## Rules`, and — only when
+  traits are muted — a last section headed `## Do not conclude any of the following`, each trait as
+  `- Do not conclude that: <trait>`. Traits are collapsed to one line, stripped of leading `#`, and capped (64 traits ×
+  200 chars), so a trait cannot forge a heading. The author's text goes in the user message as **JSON string
+  literals** (a quote, newline, fence or fake heading in a paragraph cannot end the data block; tested with a hostile
+  paragraph). Bounds: excerpt 2 000 chars, 1 500 per inserted/deleted text, 60 edits per burst, each with an explicit
+  "omitted" count so the model is never shown silent truncation.
+  `parse_lineage(reply, burst) -> Result<ParsedLineage, LineageError>`: finds the first JSON array of objects by trying
+  each `[` (so a fence, leading/trailing prose, and a decoy `[see below]` are all fine; at most 64 candidates), then
+  validates every element on its own. Refuses: unknown `classification`/`ai_involvement`, blank
+  `before_state`/`after_state`/`inferred_intent`, `tx_range` that is not two integers inside the burst, foreign
+  `node_id`, malformed or repeated `lineage_id` (first use wins). **Truncation is an error and nothing is salvaged.**
+  An empty array, no array, or zero valid nodes is an `Err`. Extra keys on an element are ignored.
+- **`store/lineage.rs`** — every SQL statement for `l3_jobs`/`l3_lineage`, one short transaction per state change:
+  `has_unjobbed_bursts` (a read, so an idle pass is zero writes), `enqueue_missing_jobs`, `runnable_jobs`,
+  `load_burst`, `load_edit_evidence`, `mark_running`, `finish_done`, `finish_failed`, `requeue_unattempted`,
+  `recover_interrupted`, `doc_is_excluded`, `lineage_for_node`, and `GHOST_VIEW_SQL`.
+- **`workers/l3.rs`** — `L3Env`, `run_pass(env, now_ms)`, `recover_interrupted(env)`, `L3Worker` (spawn / wake /
+  wake_hook / shutdown, same shape as `L2Worker`), `L3Config { max_jobs_per_pass: 4, min_interval_ms: 15 000,
+  timeout: 60 s, max_attempts: 3, gen: temp 0 / 4 096 tokens }`, `pass_is_due`. Plus `Vault::store_access()` (path +
+  key copy + `WriteHandle`; names no network type, so `store/` still cannot reach `crate::net`).
+- **`contract/fixtures/lineage/`** — `happy`, `fenced`, `bad_classification` (one valid node + one bad, to prove the
+  valid one survives), `truncated`, `foreign_node`, `empty_array`, `prose_wrapped` (with a decoy bracket).
+
+### How a job moves (the table's CHECK allows only four states; no migration was added)
+
+```
+ (enqueue) -> queued -> running -> done            rows + done in ONE transaction; last_error non-null = partial
+                ^  ^        |-----> failed         retry-eligible while attempts < 3, then permanent
+                |  |        '-----> queued         provider unreachable/refusing: NO attempt charged
+                |  '-- recover_interrupted         a `running` row left by a crash: charged, queued (failed at the limit)
+```
+
+- **Order:** `queued` first (high-friction, then `tx_first`), then retry-eligible `failed`. `high_friction` comes from
+  joining `l2_bursts` on `(doc_id, tx_first)`; there is no FK, by design (rebuild-safe).
+- **No transaction across the model call:** `mark_running` commits, `complete` runs with nothing open, then the rows
+  and `done` commit together. A test performs a write from *inside* `Transport::send` and requires it to commit, and
+  reads the job as `running, attempts 0` during the call.
+- **Malformed reply:** one retry in the same job, the validation error merged into the last user message (not a new
+  turn; providers disagree about consecutive user turns). After the retry: valid nodes from the **second** reply are
+  written and the job is `done` with `last_error = "partial: N node(s) kept, refused: …"`; no valid node → `failed` with
+  `malformed reply after one retry: <the real parse error>`. A partly-valid *first* reply is also retried rather than
+  silently trimmed. Two model calls, one attempt charged.
+- **Whose fault:** charged and `failed`: timeout (also ends the pass), bad/blocked envelope, 400/413/422/500, transport
+  I/O. **Not charged, requeued, pass stops:** connect/TLS failure, 401/403/404/429/502/503/504/529, an error object
+  in a 200 (Ollama "model not found"), key/config errors. Without this, an Ollama that is simply not running burns
+  every job's three attempts in three passes.
+- **Gates, all tested:** `enabled = 0` → the pass reads one row, changes nothing, never calls the key closure, never
+  calls the transport (row counts for six tables and `commit_seq` compared before/after; then the same env does the
+  work once enabled, so it is not a broken harness). Provider needs a key and has none → same no-op.
+  `taste_scope = 'excluded'` → no `l3_jobs` row at all, filtered again at selection and a third time per job just
+  before the call. The column does not exist yet; every gate looks at `pragma_table_info('docs')` and is inert until
+  it does. Tests simulate B2's `ALTER TABLE docs ADD COLUMN taste_scope …` on a side connection.
+- **Keys:** the worker takes a `KeyFn` closure, never a `KeyStore`; the key is fetched once per pass and dropped
+  (`Zeroizing`). A test sends a real key, has the provider echo it in a 401, and asserts it is in the request header and
+  in no `last_error`, no `PassReport`, no row.
+- **Zero-network proof:** the crate-wide scanner now lets `workers/l3.rs` and `workers/l3_tests.rs` name `crate::net`
+  (it did not allow it before) and nothing else changed for other files. A narrower test,
+  `l3_names_the_complete_door_and_never_the_wire`, requires that the only `crate::net` line in `l3.rs` is
+  `use crate::net::{complete, Transport};`, that no `catalog`/`test_connection`/`HttpTransport`/client/`std::net`/socket/
+  URL token appears, and that `core/lineage.rs` and `store/lineage.rs` name no network, no clock, and (core) no store.
+  Existing L2 assertions are unweakened; the only edit to `l2_tests.rs` besides that allowance is `pub(crate)` on
+  `MemKs` and `append_step` so L3's tests seed rows through the app's own path.
+
+### Test-suite honesty
+
+I mutation-checked the two gates that matter most. With `enabled` ignored AND the exclusion SQL made a no-op together,
+4 tests failed (`a_disabled_provider_is_a_verified_no_op`, `an_excluded_document_gets_no_jobs…`,
+`raw_queue_can_be_driven_without_a_vault`, `shutting_the_worker_down_with_a_disabled_model…`). With only the exclusion
+SQL made a no-op, exactly 1 failed (`an_excluded_document_gets_no_jobs…`); `excluding_a_document_after_jobs_exist…`
+still passed because the per-job `doc_is_excluded` check also catches it, so selection-level exclusion is covered only
+through that second layer. I did not run the `enabled` mutation on its own, and did not mutate any other behaviour.
+Both mutations were reverted; the final runs above are on the unmutated tree.
+
+### Decisions I made that you may want to overrule
+
+1. **`ExtractionContext` has a third field, `edits: &[EditEvidence]`.** The brief named `{ muted_traits, doc_excerpt }`,
+   but a `Burst` is counts and ratios; without the Layer 1 `inserted`/`deleted` text a model cannot write a
+   `before_state`, so it would invent one. `doc_excerpt` is wired through but the worker passes `None`: Rust has no
+   Automerge materialiser, and the L1 deltas are what exists.
+2. **`parse_lineage` returns `ParsedLineage { nodes, rejections }`, not `Vec<LineageNode>`.** The brief asks for "valid
+   nodes plus the rejection reasons", which a bare `Vec` cannot carry.
+3. **`lineage_id` is minted, not stored from the model.** `l3_lineage.lineage_id` is a *global* primary key and a model
+   says `lin_1` in every reply. Stored id: `lin_<tx_first>_<tx_last>_<n>` of the job's range (stable across an `l2_bursts`
+   rebuild). The model's id is validated for shape and uniqueness, then discarded.
+4. **Retry-eligible is `failed AND attempts < 3`**, not a new state. A malformed-reply failure is therefore also retried
+   on later passes (≤ 3 passes × 2 calls = 6 calls worst case per job).
+5. **The runtime does not start `L3Worker`.** Two reasons. (a) Until B2 there is no way to set a document `excluded`, so
+   a user who switched a cloud model on in B1 would have no way to keep a document out of it. (b) **Enabling the model
+   backfills the author's entire history** — `has_unjobbed_bursts` is true for every burst ever closed, so the first pass
+   after "enabled" starts walking all of it at 4 jobs per 15 s, sending old paragraphs to whatever endpoint was just
+   configured. That is a privacy decision (watermark at enable time? an explicit "analyse past writing" action?) and it
+   should be yours, not a default I slipped in. Wiring is ~8 lines in `open_runtime_vault`: `vault.store_access()` →
+   `L3Env::new(access, http.clone(), key_closure_over_keychain, L3Config::default())` →
+   `L3Worker::spawn(env, DEFAULT_TICK_INTERVAL, Arc::new(now_ms))`, declared before `vault` in `RuntimeVault`.
+6. **Excluded gate is checked on the literal `'excluded'`.** NULL or any other scope string is *not* excluded.
+
+### Known gaps / risks (not fixed here)
+
+- **Shutdown can block for up to `timeout` (60 s)**: `L3Worker::shutdown`/`Drop` sets a stop flag checked between jobs
+  and between the two attempts, but a call already in flight is waited for. Fine in tests; for a desktop quit, B2 should
+  join with a deadline or detach before wiring the worker.
+- **No index on `l3_jobs`.** `has_unjobbed_bursts` and `enqueue_missing_jobs` are correlated `NOT EXISTS` over
+  `(doc_id, tx_first, tx_last)`. SQLite may build a transient index; I did **not** measure it on a large history. A
+  `UNIQUE INDEX l3_jobs_range ON l3_jobs(doc_id, tx_first, tx_last)` in B2's migration would fix the scan and make the
+  enqueue race-proof (today it is safe only because one writer thread serialises it).
+- **Head-of-line risk:** a job that deterministically draws a provider-level error is re-selected first on every pass at
+  no attempt cost. Bounded to one call per `min_interval_ms`, and its `last_error` says why; there is no per-job backoff
+  without a column.
+- **`ai_involvement` is the model's claim, unchecked against the burst** beyond the vocabulary. The prompt instructs
+  `none` unless an `accept`/`modify`/`dismiss` op is present, but `parse_lineage` takes only the `Burst`, which does not
+  carry the ops. A hallucinated `accepted_ai_suggestion` is stored.
+- Excluding a document after its jobs exist leaves those jobs `queued` (never run, tested); nothing cancels them.
+- `tauri build` row 5 above.
+
+### What B2 must know
+
+**Where lineage is read from.** `l3_lineage` (`0001_init.sql`), one row per validated node, `PRIMARY KEY lineage_id`,
+index `l3_node(node_id, tx_last)`. Columns: `lineage_id, doc_id, node_id, tx_first, tx_last, classification,
+before_state, after_state, inferred_intent, ai_involvement, model_id, created_ms`. `tx_first/tx_last` are the **node's**
+range (inside its burst's), `model_id` is what the provider reported (falling back to the configured id),
+`created_ms` is the pass's `now_ms`. Job state is `l3_jobs`; `done` with non-null `last_error` is a partial result.
+Rust entry point: `store::lineage::lineage_for_node(conn, doc_id, node_id) -> Vec<StoredLineage>`.
+
+**The Ghost View query** (`store::lineage::GHOST_VIEW_SQL`; `?1` = doc_id, `?2` = node_id; read it on an `open_reader`
+connection). It returns the node's own history **and** that of every paragraph it descends from — up `parent_id` for a
+split child, and down `merged_into` for paragraphs merged into it — oldest first:
+
+```sql
+WITH RECURSIVE ancestry(node_id) AS (
+    SELECT ?2
+  UNION
+    SELECT n.parent_id FROM nodes n JOIN ancestry a ON n.node_id = a.node_id WHERE n.parent_id IS NOT NULL
+  UNION
+    SELECT n.node_id FROM nodes n JOIN ancestry a ON n.merged_into = a.node_id
+)
+SELECT l.lineage_id, l.node_id, l.tx_first, l.tx_last, l.classification, l.before_state, l.after_state,
+       l.inferred_intent, l.ai_involvement, l.model_id, l.created_ms
+FROM l3_lineage l
+WHERE l.doc_id = ?1 AND l.node_id IN (SELECT node_id FROM ancestry)
+ORDER BY l.tx_last ASC, l.tx_first ASC, l.lineage_id ASC
+```
+
+Tested: own rows, a split child inheriting its parent's, a merge pulling the merged node's rows into the survivor,
+another document's rows never leaking, an unrelated paragraph seeing only its own. `UNION` (not `ALL`) so a cycle in
+bad data terminates. Each row's `(doc_id, node_id, tx_first, tx_last)` is the evidence pointer into `l1_events` /
+`l2_bursts`; nothing here deletes or rewrites L1–L3, which is what resets must preserve.
+
+**Where B2 plugs in.**
+- `workers/l3.rs::extract`, at the `// B2` marker: `muted_traits` (from `taste_traits WHERE state = 'muted'`) and
+  `doc_excerpt`. Read them on the reader there, per job, so a mute takes effect on the next call.
+- **`docs.taste_scope` must be named exactly that and use the literal `'excluded'`** — the gates in
+  `store/lineage.rs` (`docs_have_taste_scope`, `not_excluded`, `doc_is_excluded`) switch on the moment a column of that
+  name exists. If B2 names it differently, extraction silently stops honouring exclusion; there is a test that simulates
+  the column, not one that ties it to B2's migration, so add one when the migration lands.
+- For weighting (human edits to AI proposals highest), `ai_involvement = 'modified_ai_suggestion'` is the stored signal;
+  remember it is unchecked (see gaps).
+- Before wiring the worker: decide the backfill question (item 5), the shutdown deadline, and the `l3_jobs` index above.
