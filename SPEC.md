@@ -79,7 +79,7 @@ Unlike standard AI editors that only see a flattened snapshot of the current doc
 * **Active Mode:** Grants the AI permission to initiate in the margins *only* when Layer 2 detects a friction trigger (e.g., rewriting the same sentence 3+ times, deleting a full paragraph, stalling). Still strictly margin-only.
 
 
-* **Main Agent Context Strategy (BYOK Frontier Model):**
+* **Main Agent Context Strategy:**
 * *Always in context:* Current document (with lightweight attribution markers distinguishing human vs. accepted-AI text) + the rolling Author Taste Profile.
 * *On-demand via tool calls:* Expose tools to the agent such as `replay_node_lineage(node_id)` and `get_recent_friction_events(limit)` so it fetches granular history only for the relevant passage.
 
@@ -108,20 +108,29 @@ Execute one phase at a time. Verify each phase works end-to-end before moving to
 * Build the timeline scrubber UI to replay a writing session across Layer 1 and Layer 2 states.
 
 
-* **Phase 3 — Layer 3 Lineage Worker & Ghost View:**
-* Add a BYOK settings panel supporting OpenAI-compatible, Anthropic, Gemini, and local Ollama endpoints (separate config for "Background/Lineage Model" vs. "Main Writing Agent").
+* **Phase 3 — Layer 3 Lineage Worker & Ghost View:** *(implemented — see `docs/STATUS.md`)*
+* Settings for model access supporting OpenAI-compatible, Anthropic, Gemini, and local Ollama endpoints, in two slots ("Background/Lineage Model" vs. "Main Writing Agent"). Keys are keychain-only and never stored in the vault; AI is **off** until the author enables it.
 * Implement the async Layer 3 lineage extractor and rolling Author Taste Profile (structured traits with `active`/`pinned`/`muted` states, manual Author Rules, non-destructive watermark resets, per-document scoping — spec: `docs/taste-profile.md`).
 * Add `Milestones (L3)` to the scrubber and build the per-paragraph Ghost View.
 
 
-* **Phase 4 — Margin Agent & Mode Toggle:**
-* Build the margin sidebar with threaded comments and inline-edit proposal cards (`Accept` / `Dismiss`).
-* Wire up the Main Agent with tool calls (`replay_node_lineage`, `get_recent_friction_events`).
-* Implement the `Summoned` / `Active` mode toggle driven by Layer 2 friction triggers.
+* **Phase 4 — Margin Agent & Mode Toggle:** *(in progress — margin backend is uncommitted; see `docs/STATUS.md`)*
+* Build the margin sidebar with threaded comments and inline-edit proposal cards (`Accept` / `Modify` / `Dismiss`; lifecycle, staleness and cooldowns in `docs/margin-and-modes.md`).
+* Wire up the Main Agent with tool calls (`replay_node_lineage`, `get_recent_friction_events`), served by a local stdio MCP server (`docs/HERMES_BRIDGE.md`).
+* Implement the `Summoned` / `Active — Drafting` / `Active — Revising` modes and the five Active Mode recipes (`docs/active-mode.md`), with the four runner guardrails enforced deterministically in Stet.
 
 
 
 *(Out of scope for MVP, do not implement yet: Nostr relay connections, WebRTC P2P sync, NIP-23 publishing, multi-user login UI.)*
+
+**Addendum 2026-12-07 — the agent runtime is delegated, not built here.** Stet keeps the vault, the instrumented editor, the
+layers, the deterministic runner and the validator; the *agent* (model routing, tool loop, prompt library) is Hermes.
+Stet exposes a local stdio MCP server for reads and for the one margin-card write, and dispatches Active Mode triggers to
+Hermes (`hermes acp`, v0.23.5) — contract: `docs/HERMES_BRIDGE.md`. Delegation changes **nothing** about the strict
+authorship boundary: no MCP tool, skill or agent session may append an Automerge change, and an Accept is refused unless
+the change it names is human-authored and built on the proposal's `base_heads`. The in-process `net/` lanes stay for
+offline use. Three decisions gate the bridge — D1 (where paragraph text comes from), D2 (bare coexistence of the two
+lanes), D3 (ACP or webhook) — recorded in `docs/STATUS.md` §4; do not assume answers to them.
 
 ---
 
