@@ -55,7 +55,7 @@ function desktopFake(init: { traits?: TasteTraitDto[]; rules?: TasteRuleDto[]; s
   const state: TasteProfileDto = {
     traits: init.traits ?? [],
     rules: init.rules ?? [],
-    settings: { docId: DOC, docScope: init.scope ?? "global", globalResetAtMs: null, docResetAtMs: null },
+    settings: { docId: DOC, docScope: init.scope ?? "global", globalResetAtMs: null, docResetAtMs: null, vaultOnly: false },
     effective: { traits: [], rules: [], negative: [], omitted: init.omitted ?? 0, omittedIds: [] },
   };
   const recompute = () => {
@@ -125,6 +125,12 @@ function desktopFake(init: { traits?: TasteTraitDto[]; rules?: TasteRuleDto[]; s
       rec("docSetTasteScope", docId, scope);
       if (state.settings.docScope === scope) return done(false);
       state.settings.docScope = scope;
+      return done(true);
+    },
+    docSetVaultOnly: async (docId, vaultOnly) => {
+      rec("docSetVaultOnly", docId, vaultOnly);
+      if (state.settings.vaultOnly === vaultOnly) return done(false);
+      state.settings.vaultOnly = vaultOnly;
       return done(true);
     },
     // Ghost View's reads (slice C): the taste panel does not use them.
@@ -352,6 +358,34 @@ describe("Taste panel: desktop", () => {
     await unmount(root, host);
   });
 
+  it("records the vault-only promise, and says what it covers", async () => {
+    const fake = seeded();
+    const { host, root } = await mount(createElement(Taste, { storage: fake }));
+    const toggle = q<HTMLInputElement>(host, "[data-testid=vault-only-toggle]");
+    expect(toggle.checked).toBe(false);
+    expect(has(host, "[data-testid=vault-only-note]")).toBe(false);
+
+    // React wires a checkbox's onChange to `click`, not to a synthetic `change`.
+    await act(async () => {
+      toggle.click();
+    });
+    await settle();
+    expect(fake.calls.find((c) => c.name === "docSetVaultOnly")?.args).toEqual([DOC, true]);
+    expect(q<HTMLInputElement>(host, "[data-testid=vault-only-toggle]").checked).toBe(true);
+    expect(q(host, "[data-testid=vault-only-note]").textContent).toContain("no Hermes turns");
+
+    // The promise is reversible — it is the author's, not the app's.
+    await act(async () => {
+      q<HTMLInputElement>(host, "[data-testid=vault-only-toggle]").click();
+    });
+    await settle();
+    expect(fake.calls.filter((c) => c.name === "docSetVaultOnly").at(-1)?.args).toEqual([DOC, false]);
+    expect(q(host, "[data-testid=taste-notice]").textContent).toBe("Vault-only turned off for this document.");
+    expect(has(host, "[data-testid=vault-only-note]")).toBe(false);
+    expect(q<HTMLInputElement>(host, "[data-testid=vault-only-toggle]").checked).toBe(false);
+    await unmount(root, host);
+  });
+
   it("sets the document's scope through the port, and says what excluded means", async () => {
     const fake = seeded();
     const { host, root } = await mount(createElement(Taste, { storage: fake }));
@@ -415,7 +449,7 @@ describe("Taste panel: desktop", () => {
         traitDto(4, { observedMs: 500, status: "set_aside" }),
       ],
       rules: [ruleDto(1, { text: "third person only", priority: 5 }), ruleDto(2, { text: "old rule", live: false, retiredMs: 9 })],
-      settings: { docId: DOC, docScope: "global", globalResetAtMs: 600, docResetAtMs: null },
+      settings: { docId: DOC, docScope: "global", globalResetAtMs: 600, docResetAtMs: null, vaultOnly: false },
       effective: {
         traits: [
           { traitId: 1, statement: "trait statement 1", pinned: true },

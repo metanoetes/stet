@@ -301,7 +301,7 @@ describe("taste profile commands (Phase 3 B2)", () => {
   const profile = {
     traits: [],
     rules: [],
-    settings: { docId: DOC_ID, docScope: "global", globalResetAtMs: null, docResetAtMs: null },
+    settings: { docId: DOC_ID, docScope: "global", globalResetAtMs: null, docResetAtMs: null, vaultOnly: false },
     effective: { traits: [], rules: [], negative: [], omitted: 0, omittedIds: [] },
   };
 

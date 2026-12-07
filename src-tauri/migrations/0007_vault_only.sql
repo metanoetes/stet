@@ -1,0 +1,14 @@
+-- 0007_vault_only: the author's promise that a document stays inside the app.
+--
+-- Everything in Phase 3 and 4 that reaches a model already has a gate — `taste_scope = 'excluded'` stops the Layer 3
+-- worker, and the provider slot has to be on. Neither of those is a *per-document* promise the author can make and then
+-- trust: the taste scope is about the profile, and a model being on is app-wide.
+--
+-- `vault_only = 1` is that promise. It is refused in Rust at every door that would send text off the machine — the
+-- in-process agent lane (`proposal_request`, `proposal_recompute`) and the Layer 3 worker — and, when the Hermes lane
+-- lands (`docs/HERMES_BRIDGE.md` §4.5), at that door too. It is a column, not a UI state: hiding a button is not a
+-- guardrail.
+--
+-- Default 0: the flag is something the author turns ON for a document, never something the app decides. A one-way
+-- integer, not a nullable one — "unknown" is not a state a promise can be in.
+ALTER TABLE docs ADD COLUMN vault_only INTEGER NOT NULL DEFAULT 0 CHECK (vault_only IN (0, 1));

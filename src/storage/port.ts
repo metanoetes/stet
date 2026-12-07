@@ -132,6 +132,11 @@ export interface TasteRuleDto {
 export interface TasteSettingsDto {
   docId: string;
   docScope: DocTasteScope;
+  /**
+   * `docs.vault_only` (0007): the author's promise that nothing in this document leaves the app. Read here because it
+   * is a column on the same row and shown in the same panel — not because it belongs to the taste profile.
+   */
+  vaultOnly: boolean;
   globalResetAtMs: number | null;
   docResetAtMs: number | null;
 }
@@ -297,6 +302,11 @@ export interface Storage {
   tasteReset(scope: TasteScope, docId?: string): Promise<TasteWriteResult>;
   /** `global` | `document_only` | `excluded`. Settable before the document's first keystroke. */
   docSetTasteScope(docId: string, scope: DocTasteScope): Promise<TasteWriteResult>;
+  /**
+   * The per-document promise that nothing leaves the app (`0007`). Refused in Rust at every outbound door — this call
+   * only records it. `changed: false` when it already had that value.
+   */
+  docSetVaultOnly(docId: string, vaultOnly: boolean): Promise<TasteWriteResult>;
 
   // ---- The margin (Phase 4 slice A) -------------------------------------------------------------------------------
   // Proposals and threads are private rows, never in the CRDT. NOTHING here writes the document: a proposal is a row,

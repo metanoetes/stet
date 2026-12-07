@@ -130,7 +130,7 @@ function bridge(): Bridge {
           return {
             traits: [],
             rules: [],
-            settings: { docId: DOC_ID, docScope: "global", globalResetAtMs: null, docResetAtMs: null },
+            settings: { docId: DOC_ID, docScope: "global", globalResetAtMs: null, docResetAtMs: null, vaultOnly: false },
             effective: { traits: [], rules: [], negative: [], omitted: 0, omittedIds: [] },
           };
         case "proposal_list":

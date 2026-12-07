@@ -9,6 +9,7 @@ pub mod lineage;
 pub mod migrate;
 pub mod model_configs;
 pub mod open;
+pub mod policy;
 pub mod proposals;
 pub mod queue;
 pub mod taste;

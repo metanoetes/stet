@@ -498,6 +498,13 @@ pub fn thread_move(tx: &Transaction<'_>, thread_id: &str, node_id: &str) -> Resu
     Ok(tx.execute("UPDATE threads SET node_id = ?2 WHERE thread_id = ?1 AND node_id <> ?2", params![thread_id, node_id])? == 1)
 }
 
+/// The document a proposal belongs to. `None` for an unknown id (the caller has a better refusal for that).
+pub fn doc_id_of(conn: &Connection, proposal_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT doc_id FROM proposals WHERE proposal_id = ?1", [proposal_id], |r| r.get(0))
+        .optional()?)
+}
+
 /// Every thread of `doc_id`, oldest first, each with its messages oldest first.
 pub fn threads_list(conn: &Connection, doc_id: &str) -> Result<Vec<ThreadOut>> {
     let mut stmt = conn.prepare(

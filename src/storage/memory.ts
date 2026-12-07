@@ -138,7 +138,7 @@ class MemoryStorage implements Storage {
     return Promise.resolve({
       traits: [],
       rules: [],
-      settings: { docId, docScope: "global", globalResetAtMs: null, docResetAtMs: null },
+      settings: { docId, docScope: "global", globalResetAtMs: null, docResetAtMs: null, vaultOnly: false },
       effective: { traits: [], rules: [], negative: [], omitted: 0, omittedIds: [] },
     });
   }
@@ -160,6 +160,10 @@ class MemoryStorage implements Storage {
   }
 
   docSetTasteScope(_docId: string, _scope: DocTasteScope): Promise<TasteWriteResult> {
+    return desktopOnly();
+  }
+
+  docSetVaultOnly(_docId: string, _vaultOnly: boolean): Promise<TasteWriteResult> {
     return desktopOnly();
   }
 
@@ -229,6 +233,7 @@ export type SettingsMethods = Pick<
   | "tasteRetireRule"
   | "tasteReset"
   | "docSetTasteScope"
+  | "docSetVaultOnly"
 >;
 
 /** The margin's methods (Phase 4 A), for tests that build a storage fake by hand. */
@@ -293,5 +298,6 @@ export function settingsMethodsOf(s: Storage): SettingsMethods {
     tasteRetireRule: (ruleId) => s.tasteRetireRule(ruleId),
     tasteReset: (scope, docId) => s.tasteReset(scope, docId),
     docSetTasteScope: (docId, scope) => s.docSetTasteScope(docId, scope),
+    docSetVaultOnly: (docId, vaultOnly) => s.docSetVaultOnly(docId, vaultOnly),
   };
 }

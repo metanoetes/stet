@@ -296,6 +296,10 @@ class TauriStorage implements Storage {
     return this.call<TasteWriteResult>("doc_set_taste_scope", { docId, scope }).then(tasteWriteResult);
   }
 
+  docSetVaultOnly(docId: string, vaultOnly: boolean): Promise<TasteWriteResult> {
+    return this.call<TasteWriteResult>("doc_set_vault_only", { docId, vaultOnly }).then(tasteWriteResult);
+  }
+
   // ---- The margin (Phase 4 slice A) --------------------------------------------------------------------------------
   // Reads answer plain DTOs. Requests ride in `req` with snake_case keys (Rust's `deny_unknown_fields` structs); plain
   // arguments are camelCase like every other command. Resolutions answer `{ commitSeq }` and mint a durable ack; the

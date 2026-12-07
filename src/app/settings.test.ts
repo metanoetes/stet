@@ -103,6 +103,7 @@ function desktopFake(o: FakeOptions = {}): Fake {
     tasteRetireRule: (r) => base.tasteRetireRule(r),
     tasteReset: (sc, d) => base.tasteReset(sc, d),
     docSetTasteScope: (d, sc) => base.docSetTasteScope(d, sc),
+    docSetVaultOnly: (d, v) => base.docSetVaultOnly(d, v),
     // Ghost View's reads (slice C): Settings does not use them.
     lineageForNode: (d, n) => base.lineageForNode(d, n),
     lineageIndex: (d) => base.lineageIndex(d),

@@ -24,6 +24,7 @@ fn main() {
                 "taste_retire_rule",
                 "taste_reset",
                 "doc_set_taste_scope",
+                "doc_set_vault_only",
                 "proposal_list",
                 "thread_list",
                 "proposal_create",

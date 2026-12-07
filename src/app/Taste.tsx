@@ -157,6 +157,7 @@ export function Taste({ storage, docId: docIdProp, onClose }: TasteProps) {
   const liveRules = profile ? profile.rules.filter((r) => r.live) : [];
   const retiredRules = profile ? profile.rules.filter((r) => !r.live) : [];
   const docScope: DocTasteScope = profile?.settings.docScope ?? "global";
+  const vaultOnly = profile?.settings.vaultOnly ?? false;
 
   const submitRule = async () => {
     const priority = Number(rulePriority);
@@ -222,6 +223,34 @@ export function Taste({ storage, docId: docIdProp, onClose }: TasteProps) {
             <p className="slot-hint" data-testid="taste-excluded-note">
               This document is excluded: nothing from it reaches the profile and none of it is sent to a model for
               lineage extraction. Change the scope back at any time.
+            </p>
+          ) : null}
+          <label className="field">
+            <span>
+              <input
+                type="checkbox"
+                data-testid="vault-only-toggle"
+                checked={vaultOnly}
+                disabled={controlsOff}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  if (docId !== null) {
+                    void act(
+                      "vault-only",
+                      () => storage.docSetVaultOnly(docId, next),
+                      next ? "This document is vault-only." : "Vault-only turned off for this document.",
+                    );
+                  }
+                }}
+              />{" "}
+              Vault-only
+            </span>
+          </label>
+          {vaultOnly ? (
+            <p className="slot-hint" data-testid="vault-only-note">
+              Vault-only: nothing from this document is sent to a model or an agent — no edit requests, no lineage
+              extraction, and no Hermes turns. Refused in the store, not hidden in the interface. Change it back at any
+              time.
             </p>
           ) : null}
         </section>

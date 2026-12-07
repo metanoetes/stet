@@ -23,7 +23,7 @@ use super::model_configs::{self, ModelConfigRecord};
 use super::taste::{self as taste_store, TasteProfileOut};
 use crate::core::taste::{self, DocScope, NewRule, ResetTarget, Scope as TasteScope, StatePlan, TraitState};
 use super::wire::{self, BurstDto, ChangeMetaIn, EventsBatchIn, ModelConfigIn, NewProposalIn, ResolveProposalIn, ValidBatch, WireError};
-use super::{batch, bursts, changes, open, open_reader, proposals, DurableAck, Key, PostCommitHook, StoreError, WriteHandle, WriteQueue};
+use super::{batch, bursts, changes, open, open_reader, policy, proposals, DurableAck, Key, PostCommitHook, StoreError, WriteHandle, WriteQueue};
 use crate::core::burst::{structural_reason, BurstConfig, EventKind, L1Event, OpType};
 use crate::core::doc_id_from_bytes;
 use crate::core::identity::{ensure_identity, export_mnemonic, Identity, IdentityError};
@@ -319,6 +319,36 @@ impl Vault {
         drop(reader);
         let doc_id = doc_id.to_owned();
         Ok(Some(self.queue.enqueue(Box::new(move |tx| taste_store::set_doc_scope(tx, &doc_id, scope, now_ms)))))
+    }
+
+    /// `docs.vault_only` (0007). `None` when the flag already is what the caller asked for: nothing is written, so
+    /// there is no commit to wait for and the badge has nothing to say.
+    pub fn doc_set_vault_only(&self, doc_id: &str, vault_only: bool, now_ms: i64) -> Result<Option<AckRx>, StoreError> {
+        let reader = open_reader(&self.path, &self.key)?;
+        if policy::vault_only(&reader, doc_id)? == vault_only {
+            return Ok(None);
+        }
+        drop(reader);
+        let doc_id = doc_id.to_owned();
+        Ok(Some(self.queue.enqueue(Box::new(move |tx| {
+            policy::set_vault_only(tx, &doc_id, vault_only, now_ms).map(|_| ())
+        }))))
+    }
+
+    /// The gate every outbound lane asks before it spends a model call. Read-only, no key in the answer.
+    pub fn doc_is_vault_only(&self, doc_id: &str) -> Result<bool, StoreError> {
+        let reader = open_reader(&self.path, &self.key)?;
+        policy::vault_only(&reader, doc_id)
+    }
+
+    /// The same gate for a call that names a proposal rather than a document (`proposal_recompute`). An unknown
+    /// proposal is `false` here: the worker refuses it with a better message than "vault-only".
+    pub fn proposal_is_vault_only(&self, proposal_id: &str) -> Result<bool, StoreError> {
+        let reader = open_reader(&self.path, &self.key)?;
+        match proposals::doc_id_of(&reader, proposal_id)? {
+            Some(doc) => policy::vault_only(&reader, &doc),
+            None => Ok(false),
+        }
     }
 
     // ---- the margin (Phase 4 slice A) -----------------------------------------------------------------------------

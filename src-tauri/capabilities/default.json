@@ -25,6 +25,7 @@
     "allow-taste-retire-rule",
     "allow-taste-reset",
     "allow-doc-set-taste-scope",
+    "allow-doc-set-vault-only",
     "allow-proposal-list",
     "allow-thread-list",
     "allow-proposal-create",

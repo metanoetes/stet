@@ -583,10 +583,11 @@ fn this_module_never_deletes_and_never_writes_the_document_tables() {
 #[test]
 fn the_schema_version_is_the_number_of_shipped_migrations_and_no_more() {
     // Slice A needed no migration (the ask is a thread message, supersession is derived); slice B added 0005
-    // (agent cards: `kind`, `trigger_json`) and the thread DAG adds 0006 (`thread_edges`). A hardcoded number
+    // (agent cards: `kind`, `trigger_json`), the thread DAG added 0006 (`thread_edges`) and the vault-only promise
+    // added 0007 (`docs.vault_only`). A hardcoded number
     // cannot express "no silent migration" across slices, so assert the stronger, rename-proof invariant: the
     // schema version equals the number of shipped .sql files, which a stray extra migration always trips.
-    assert_eq!(migrate::latest_version(), 6, "0006 is the thread DAG's edges table");
+    assert_eq!(migrate::latest_version(), 7, "0007 is the vault-only flag");
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     let shipped = std::fs::read_dir(&dir)
         .expect("migrations dir")

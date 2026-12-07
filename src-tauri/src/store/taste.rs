@@ -243,6 +243,9 @@ pub struct SettingsOut {
     pub doc_scope: &'static str,
     pub global_reset_at_ms: Option<i64>,
     pub doc_reset_at_ms: Option<i64>,
+    /// `docs.vault_only` (0007): the author's promise that nothing in this document leaves the app. Read here because
+    /// it is a column on the same row and shown in the same panel — not because it is part of the taste profile.
+    pub vault_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -377,6 +380,7 @@ pub fn build_profile(conn: &Connection, doc_id: &str, now_ms: i64) -> Result<Tas
             doc_scope: settings.doc_scope.as_str(),
             global_reset_at_ms: settings.global_reset_at_ms,
             doc_reset_at_ms: settings.doc_reset_at_ms,
+            vault_only: super::policy::vault_only(conn, doc_id)?,
         },
         effective: EffectiveOut::from(&effective),
     })

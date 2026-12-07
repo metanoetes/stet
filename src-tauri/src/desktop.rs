@@ -37,6 +37,7 @@ pub fn run() {
             commands::taste_retire_rule,
             commands::taste_reset,
             commands::doc_set_taste_scope,
+            commands::doc_set_vault_only,
             commands::proposal_list,
             commands::thread_list,
             commands::proposal_create,

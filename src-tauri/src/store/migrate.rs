@@ -13,6 +13,7 @@ const SCRIPTS: &[&str] = &[
     include_str!("../../migrations/0004_taste.sql"),
     include_str!("../../migrations/0005_agent.sql"),
     include_str!("../../migrations/0006_thread_dag.sql"),
+    include_str!("../../migrations/0007_vault_only.sql"),
 ];
 
 static MIGRATIONS: LazyLock<Migrations<'static>> =

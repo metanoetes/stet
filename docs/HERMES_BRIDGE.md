@@ -344,21 +344,36 @@ guardrail tests will otherwise be updated by whoever is in a hurry.
 
 ---
 
-## 6. D1 — where paragraph text comes from (blocks WP3)
+## 6. D1 — ruled: the webview projects `node_text` (blocks WP3)
 
-`grep automerge src-tauri/src` → nothing. The vault stores `am_changes` (opaque blobs), `am_change_deps`,
-`am_snapshots`, and `nodes` — and `nodes` has **no text column**. The text lives in the webview's Automerge document.
-Options:
+`grep automerge src-tauri/src` → nothing. Rust cannot read a paragraph's text: `am_changes` are opaque blobs,
+`am_change_deps` are hashes, and `nodes` has no text column. The text lives only in the webview's Automerge document.
 
-| option | shape | cost | honestly |
-|---|---|---|---|
-| **A. webview-projected read model** | the webview maintains a `node_text` table (or a JSON projection per head) inside the same write transaction as the change | one migration, one write per change, +~1 MB per 100k chars | **recommended.** Keeps the CRDT where it is, gives the daemon text for MCP *and* for staleness checks that today need `observed_node_text` passed in from the webview |
-| B. daemon-side Automerge | compile `automerge` into Rust, load `am_changes`, project text | a second CRDT implementation in the build; the guardrail tests must learn a new dependency; risk of a projection that disagrees with the webview's | acceptable only if a headless daemon is needed for sync later |
-| C. no text through MCP | the tool returns node ids and heads only; Hermes asks the author to paste | zero new storage | defeats the purpose: Active Mode must read the paragraph it is about |
+**Ruled 2026-12-07: the webview maintains the projection.** On the same write transaction as the change — the batch
+`append_change` already commits — it also upserts the text of every paragraph the change touched into a
+`node_text(node_id, doc_id, text, heads_json, tx_id)` row. `stet-mcp` and the daemon read that table like any other.
 
-Option A also retires a wart already in the tree: `propose_margin_card`'s `before_text` is currently trusted from the
-caller, and `ResolveProposalIn.observed_node_text` is passed in by the webview. With A, the daemon can *check* both
-instead of believing them.
+Why not the alternatives:
+
+| option | why not |
+|---|---|
+| compile `automerge` into Rust and project there | a second CRDT implementation in the build, and the guardrail tests that scan for dependencies would have to learn a new one; two projections can disagree, and the one the author sees would be the wrong one to trust |
+| no text over MCP (ids and heads only) | Active Mode must read the paragraph it is about. A tool that cannot show the text is a tool that cannot propose an edit |
+| ask the author to paste | the same thing, with extra steps and a worse privacy story |
+
+What the projection buys beyond WP3:
+
+- `propose_margin_card`'s `before_text` is currently *trusted* from the caller. With `node_text` the daemon can check it.
+- `ResolveProposalIn.observed_node_text` is an attestation from the webview for the same reason. It can become a check.
+- `get_document_with_attribution` gets its paragraph text, and its attribution comes from the existing `ai` /
+  `ai_modified` marks (`docs/binding-provenance.md`), which the webview already projects per paragraph.
+
+Cost, stated: one migration (`0008`), one write per change (an upsert per touched paragraph, not per keystroke — the
+batch already knows which paragraphs the change touched), and ~1 MB per 100k characters of prose. The `heads_json` on
+the row is what makes a stale projection detectable instead of silently wrong: a read whose heads do not match the
+document's `am_changes` frontier is refused, not served.
+
+**Not built.** It is the first task of WP3, and it is a migration, so it lands before any tool code.
 
 ---
 

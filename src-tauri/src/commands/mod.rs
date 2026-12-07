@@ -393,6 +393,14 @@ pub async fn doc_set_taste_scope(vault: State<'_, VaultState>, doc_id: String, s
     await_taste(rx).await
 }
 
+/// The author's promise that a document stays inside the app (`0007`). Idempotent: `changed: false` writes nothing.
+#[tauri::command]
+pub async fn doc_set_vault_only(vault: State<'_, VaultState>, doc_id: String, vault_only: bool) -> Result<TasteWriteOut, ApiError> {
+    validate_doc_id(&doc_id)?;
+    let rx = vault.vault()?.doc_set_vault_only(&doc_id, vault_only, now_ms()).map_err(|e| ApiError::from_write(&e))?;
+    await_taste(rx).await
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Settings: recovery phrase export (guardrail G1)
 
@@ -421,6 +429,9 @@ pub fn export_recovery_phrase(state: State<'_, VaultState>) -> Result<RecoveryPh
 // webview alone calls it. A proposal is a row; `proposal_resolve` records the webview's already-applied, human-authored
 // change (checked against stored rows; see `store::proposals`). A refused request answers code `refused`, which the
 // storage badge ignores. The model-backed commands run on the blocking pool with the one shared transport.
+
+/// One sentence for both model-backed doors, so the author reads the same promise wherever they hit it.
+const VAULT_ONLY: &str = "This document is vault-only: nothing in it is sent to a model or an agent.";
 
 fn mint_id(prefix: &str) -> String {
     const B32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -489,6 +500,10 @@ pub async fn proposal_request(state: State<'_, VaultState>, req: ProposalRequest
         return Err(ApiError::new("invalid", "say what you want done to the paragraph"));
     }
     let rt = state.runtime()?;
+    // The document's promise, before any thread row or model call: nothing in a vault-only document leaves the app.
+    if rt.vault.doc_is_vault_only(&req.doc_id).map_err(|e| ApiError::from_open(&e))? {
+        return Err(ApiError::new("refused", VAULT_ONLY));
+    }
     let thread_id = match req.thread_id.clone() {
         Some(t) => t,
         None => {
@@ -524,6 +539,9 @@ pub async fn proposal_request(state: State<'_, VaultState>, req: ProposalRequest
 #[tauri::command]
 pub async fn proposal_recompute(state: State<'_, VaultState>, req: RecomputeIn) -> Result<ProposalOut, ApiError> {
     req.validate()?;
+    if state.vault()?.proposal_is_vault_only(&req.proposal_id).map_err(|e| ApiError::from_open(&e))? {
+        return Err(ApiError::new("refused", VAULT_ONLY));
+    }
     let env = propose_env(state.runtime()?)?;
     let new_id = mint_id("p_");
     run_blocking(move || {

@@ -114,6 +114,20 @@ in the runner**, so Drafting physically cannot reach `undo_fork`/`cut_check`/`vo
 - **The in-process `net/` lane is untouched.** This adds a lane; it does not retire one (D2 stays open, and the
   guardrail tests keep scanning for a second door).
 
+## Document policy ruling — `vault_only`, and D1 (decided 2026-12-07)
+
+- **`docs.vault_only` (0007) is the author's promise, enforced in Rust.** With it on, the in-process agent lane
+  (`proposal_request`, `proposal_recompute`) and the Layer 3 worker refuse a document, and the Hermes lane will refuse it
+  at its door. The panel toggle only records the flag; hiding a button is not a guardrail. Default off, reversible, and
+  read from the same row and the same panel as the taste scope because it is a column on `docs`, not a taste trait.
+- **Queued `l3_jobs` rows are skipped, not deleted,** while the flag is on: turning it back off resumes the work
+  instead of losing it.
+- **D1 is ruled: the webview projects `node_text`.** Rust cannot read a paragraph (no `automerge` in the crate), so the
+  write that commits a change also upserts the text of the paragraphs it touched, with the heads it produced. A read
+  whose heads do not match the frontier is refused rather than served. This also turns `before_text` in
+  `propose_margin_card` and `observed_node_text` in a resolution from *trusted* into *checked* (`docs/HERMES_BRIDGE.md`
+  §6). Cost: migration `0008`, one upsert per changed paragraph, ~1 MB per 100k characters.
+
 ## Phase 3 ruling — model access and the taste profile (decided 2026-12-06)
 
 - **AI is off until the author turns it on.** No provider is configured on first launch; nothing is

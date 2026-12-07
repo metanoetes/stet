@@ -421,8 +421,8 @@ fn slice_c_needs_no_migration_of_its_own_and_its_reads_run_on_the_latest_schema(
     // column or index that does not exist, one of the tests above would have failed to prepare its statement.
     let mut conn = Connection::open_in_memory().unwrap();
     migrate::to_latest(&mut conn).unwrap();
-    assert_eq!(migrate::latest_version(), 6, "slice C added no migration; 0006 belongs to the thread DAG");
-    assert_eq!(migrate::user_version(&conn).unwrap(), 6);
+    assert_eq!(migrate::latest_version(), 7, "slice C added no migration; 0007 belongs to the vault-only flag");
+    assert_eq!(migrate::user_version(&conn).unwrap(), 7);
     assert!(lineage_index(&conn, D1).unwrap().is_empty());
     assert!(paragraph_map(&conn, D1).unwrap().is_empty());
     assert!(lineage_for_node(&conn, D1, &nid('a')).unwrap().nodes.is_empty());

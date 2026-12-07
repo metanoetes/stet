@@ -46,15 +46,21 @@ fn not_excluded(has_scope: bool, doc_col: &str) -> String {
 }
 
 /// Is this document excluded from the taste profile (and so from extraction)? False before the column exists.
+/// Does `doc_id` get no model work? Two independent reasons, and either one is enough: the profile's scope is
+/// `excluded` (Phase 3 ruling), or the document is **vault-only** (0007) — the author's promise that nothing in it
+/// leaves the app. A queued `l3_jobs` row is left in place rather than deleted, so flipping the flag back off resumes
+/// the work instead of losing it.
 pub fn doc_is_excluded(conn: &Connection, doc_id: &str) -> Result<bool> {
-    if !docs_have_taste_scope(conn)? {
-        return Ok(false);
+    if docs_have_taste_scope(conn)?
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM docs WHERE doc_id = ?1 AND taste_scope = 'excluded')",
+            [doc_id],
+            |r| r.get(0),
+        )?
+    {
+        return Ok(true);
     }
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM docs WHERE doc_id = ?1 AND taste_scope = 'excluded')",
-        [doc_id],
-        |r| r.get(0),
-    )?)
+    Ok(super::policy::vault_only(conn, doc_id)?)
 }
 
 // ------------------------------------------------------------------------------------------------
