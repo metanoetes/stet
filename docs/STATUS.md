@@ -3,13 +3,13 @@
 **Revised 2026-12-07. Read this before any other doc; it is the only file in `docs/` that claims to describe what is
 actually on disk right now.**
 
-HEAD: the bridge-protocol commit. Working tree **clean**.
+HEAD: the `stet-mcp` commit. Working tree **clean**.
 
 ## 1. Test state (measured on this tree, not asserted)
 
 ```
 npm test                                                  34 files, 401 tests — PASS
-cargo test --manifest-path src-tauri/Cargo.toml           306 lib + 1 relaunch + 1 doctest — PASS
+cargo test --manifest-path src-tauri/Cargo.toml           315 lib + 1 relaunch + 1 doctest — PASS
 npm exec tsc -- --noEmit                                  exit 0
 ```
 
@@ -36,7 +36,9 @@ Run both before believing anything else in this file. The crate-wide guardrail
 | 4C — `vault_only`, the promise nothing leaves the app | `b3bd701` | shipped: `0007`, `store::policy`, refusals in both in-process doors + the L3 worker, panel toggle |
 | WP3 step 1 — D1's `node_text` projection | `bac14bf`, `680b560` | shipped: `0008`+`0009` (text and attribution), `store::text` (read, upsert, frontier, `is_current`), 9 Rust + 4 webview tests |
 | WP3 step 2 — the five tools, data layer | `bb1e9c2`, `b05192f` | shipped: `store::tools` (four reads + the card writer), all nine §3 refusals, `0010_tool_calls`, 12 tests, 6 mutation checks |
-| WP3 step 3a — the bridge protocol | this commit | **shipped as a library**: `bridge::Bridge` (line in → line out), token check first, tool dispatch, `0010` idempotency through the writer, unix-socket loop + 0600 socket/token. **Not yet started by the app** — needs one accessor on `VaultState` |
+| WP3 step 3a — the bridge protocol | `2b7833b` | shipped as a library: `bridge::Bridge`, token first, tool dispatch, `0010` idempotency through the writer, socket loop, 0600 socket/token |
+| WP3 step 3b — the app serves it | `99930ef` | shipped: `VaultState::bridge`, started in `desktop.rs`; refusals survive the writer's error type |
+| WP3 step 3c — `stet-mcp` | this commit | **shipped**: MCP over stdio, five tool schemas, refusals as `isError` content, `hermes mcp add` line documented. Live handshake unverified (needs the app running) |
 | WP3 — `stet-mcp` + ACP bridge | — | not started (blocked by D1) |
 | WP5 — Hermes skill pack + taste plugin | — | not started (blocked by D2, D4) |
 
@@ -119,9 +121,8 @@ D1 and D3 are ruled. D2 and D4 are not.
 
 ## 7. Next line of work (in order)
 
-1. **WP3 step 3b: wire the bridge into the app, then `stet-mcp`.** One accessor on `VaultState` (store access + session +
-   agent key + mint), a thread started in `desktop.rs` that serves the socket in the app-data dir, then the MCP-stdio
-   client binary, its Agent Plugins manifest, and `hermes mcp test stet` as the acceptance check.
+1. **WP3 acceptance: run it.** Launch the app, `hermes mcp add stet --command …/stet-mcp`, `hermes mcp test stet`, then a
+   real turn against a real document. Everything below that line is tested; the live handshake is not.
 2. **WP3 step 3: `stet-mcp`** as an IPC client to the running daemon, never a second opener of the encrypted DB (§1),
    plus the Agent Plugins manifest and `hermes mcp add` (§7).
 3. **Rule D2 and D4** (`docs/DECISIONS.md`): whether the in-process lane stays once the Hermes lane works, and whether

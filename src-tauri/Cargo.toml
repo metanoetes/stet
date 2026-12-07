@@ -51,6 +51,12 @@ name = "stet"
 path = "src/main.rs"
 required-features = ["desktop"]
 
+# The MCP client is a process of its own and needs no window, so it builds in the default profile: `cargo build`
+# produces it beside the app without a desktop feature flag.
+[[bin]]
+name = "stet-mcp"
+path = "src/bin/stet_mcp.rs"
+
 [features]
 default = []
 keychain = ["dep:keyring"]

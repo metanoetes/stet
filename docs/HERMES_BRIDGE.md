@@ -413,7 +413,26 @@ no row, and an old vault's first projection covers only the paragraphs the autho
 
 ## 7. Packaging
 
-- `stet-mcp` ships as a binary inside the app bundle; discovery is one line (`hermes mcp add stet --command …`).
+**Built (2026-12-07).** `stet-mcp` is a second binary (`cargo build --bin stet-mcp`) that needs no window, so it builds in
+the default profile. It is MCP over stdio (JSON-RPC 2.0, `initialize` / `tools/list` / `tools/call`, notifications
+unanswered) and forwards each call verbatim to the app's socket. It holds no state, opens no database, and makes no
+decision: a refusal from the daemon becomes MCP content with `isError: true`, so the model reads it rather than
+mistaking it for a dead server, and a dead server is `-32000` with "Stet is not answering".
+
+Discovery, development build (no bundle yet):
+
+```bash
+cargo build --bin stet-mcp
+hermes mcp add stet --command "$(pwd)/target/debug/stet-mcp"
+hermes mcp test stet        # needs the app running: it binds the socket at launch
+```
+
+`STET_DATA_DIR` overrides the app-data directory the socket and token are read from (the default is
+`~/Library/Application Support/com.stet.app`). **Not verified here:** the live handshake, because it needs the app running
+and this machine has no display for it. The binary's stdio loop, the tool schemas, the refusal mapping and the socket
+client are covered by nine tests, and the daemon side by ten more.
+
+- `stet-mcp` ships as a binary inside the app bundle once the app is packaged; the line above is the whole discovery.
 - Hermes-side recipes live in the Hermes profile, not in this repo (`~/.hermes/skills/stet/`), because they are prompts
   that will churn faster than the app. The repo pins only what the app validates: §3 and §4.
 - The taste provider plugin reads §2.4 read-only at first (D4), and must degrade to "no profile" silently when Stet is

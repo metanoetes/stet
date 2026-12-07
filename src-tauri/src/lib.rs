@@ -1,5 +1,6 @@
 pub mod bridge;
 pub mod core;
+pub mod mcp;
 pub mod keychain;
 pub mod net;
 pub mod store;
