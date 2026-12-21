@@ -81,7 +81,10 @@ edge flairs, Reply, Prune, Cue Turn, a Reader Mode toggle, and a single active c
 **Arrows** toggle switches to a read-only lens over `post_edges` (grouped by `edge_type`, with
 direction, status and rationale); its small form creates `tag`, `next` or `starts` edges through
 `createEdge`, then reloads state. Each Arrow also has human-only **Canonize** (only while
-`proposed`) and **Prune** actions through `setEdgeStatus`. A live
+`proposed`) and **Prune** actions through `setEdgeStatus`. Proposed margin cards from `state.cards`
+render under their post: inline cards show their from→to diff with **Accept**, **Modify** (an editable
+replacement) and **Dismiss**; comment cards offer **Dismiss** only. Each action calls the host and
+refreshes state; Reader Mode hides the card suggestions. A live
 composer sends at least one canonical pulse batch through `ingestPulse` before it posts; posting uses
 `createPost`. Existing posts can be opened in a document tab and edited through `updatePost`, with
 per-tab draft state and the captured base transaction. `Inject document` inserts the text snapshot

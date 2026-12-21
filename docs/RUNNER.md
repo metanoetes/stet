@@ -3,11 +3,10 @@
 **Status:** partial WP4. `crates/stet-vault/src/lineage/{recipe,active,runner,manual_sweep}.rs` implement the
 deterministic recipe predicates, model-output validation, and in-memory G1–G4 guardrail state
 machine with scripted transports. The headless ACTIVE_MODE §6 test floor is covered (including the
-scripted end-to-end gate); there is no live model transport, margin-card UI/Accept-Modify workflow,
-or scheduler yet. The
+scripted end-to-end gate), and margin cards now have a host API plus DSH Accept/Modify/Dismiss UI;
+there is no live model transport or host-scheduled timer yet. The
 persistent `margin_cards` store exists as schema v4 (see `docs/CORE_SCHEMA.md` §4.3) and the runner
-has a seed/resolution bridge to it; automatic proposal persistence, the host route and UI are not
-wired yet.
+has a seed/resolution bridge to it. Automatic proposal persistence is not wired yet.
 
 `docs/ACTIVE_MODE.md` remains the binding contract.
 
@@ -75,7 +74,9 @@ resumes from that index. `should_cancel` is checked before and after each node a
 
 The bridge is tested with a real in-memory `Vault`: 3 stored unresolved cards seed `OverBudget`;
 stored dismissal syncs mute; a fresh session gets cooldown but not the old mute. The runner still
-does not call `Vault::add_margin_card` automatically; that wiring belongs to the future host/UI.
+does not call `Vault::add_margin_card` automatically. The host exposes `state.cards` plus
+`acceptMarginCard`/`dismissMarginCard`, the DSH client renders proposed cards and human review controls,
+and the scripted host and jsdom tests cover the Accepted/Modified/Dismissed paths.
 
 The scripted end-to-end gate (`crates/stet-vault/tests/wp4_gate.rs`) covers a stored synthetic L2
 burst → parsed `abandoned_branch` lineage → `undo_fork` selection → gate/draft → one stored card,
@@ -96,10 +97,11 @@ for every recipe. `lineage::active` covers the output shape and context validati
 - The manual sweep engine is implemented; the user-facing manual-summon control (and association
   with a document/burst list) is not wired to the DSH UI yet.
 - The runner's claim/card ledger remains in memory with a seed/sync bridge to stored rows. Automatic
-  proposal persistence into `Vault::add_margin_card`, the host route, and the UI/Accept-Modify
-  workflow are not wired yet.
+  proposal persistence into `Vault::add_margin_card` is not wired yet; the host route and card UI
+  exist.
 - No live model transport is wired. Tests use scripted transports only.
-- No routine taste-reanalysis scheduler is wired.
+- The deterministic reanalysis policy + Vault helper exist; the host startup/interval timer and
+  **Reanalyze my voice** UI control are not wired.
 - Drafting adds the `high_friction` protected-flow gate; the binding doc does not give separate numeric
   "stricter" thresholds, so no invented values were added.
 - `cut_check` uses a conservative aggregate proxy (`chars_deleted > big_delete_chars` and

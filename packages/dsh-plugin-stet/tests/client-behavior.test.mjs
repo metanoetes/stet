@@ -148,6 +148,45 @@ async function createApp(options = {}) {
       }))
       return { post_id: params.post_id, tx_id: txId }
     },
+    acceptMarginCard(params) {
+      const card = host.state.cards.find((row) => row.card_id === params.card_id)
+      if (!card) throw new Error('card not found: ' + params.card_id)
+      if (card.status !== 'proposed') {
+        const error = new Error('card is ' + card.status)
+        error.code = 'card_not_proposed'
+        throw error
+      }
+      if (card.kind !== 'inline_edit' || !card.diff) {
+        const error = new Error('card is not inline_edit')
+        error.code = 'card_not_actionable'
+        throw error
+      }
+      const post = host.state.posts.find((row) => row.post_id === card.post_id)
+      const node = post && post.nodes.find((row) => row.node_id === card.target_node_id)
+      if (!node) throw new Error('card target not found: ' + card.target_node_id)
+      if (node.text !== card.diff.from) {
+        const error = new Error('the target text changed')
+        error.code = 'stale_card'
+        throw error
+      }
+      host.nextId += 1
+      const txId = host.nextId
+      post.tx_id = txId
+      node.text = params.text === undefined ? card.diff.to : params.text
+      card.status = params.text === undefined ? 'accepted' : 'modified'
+      return { card_id: card.card_id, status: card.status, tx_id: txId }
+    },
+    dismissMarginCard(params) {
+      const card = host.state.cards.find((row) => row.card_id === params.card_id)
+      if (!card) throw new Error('card not found: ' + params.card_id)
+      if (card.status !== 'proposed') {
+        const error = new Error('card is ' + card.status)
+        error.code = 'card_not_proposed'
+        throw error
+      }
+      card.status = 'dismissed'
+      return { card_id: card.card_id, status: 'dismissed' }
+    },
     cueTurn(params) {
       const id = 'p_cue' + host.nextId
       host.nextId += 1
@@ -1034,4 +1073,71 @@ test('Save keeps existing node metadata and detects a heading for a fresh block'
   assert.equal(nodes[1].kind, 'heading', 'a fresh block beginning with # is a heading')
   assert.equal(nodes[1].text, '# New heading')
   assert.equal(nodes[1].attribution_json, '[]')
+})
+
+test('margin cards render and Accept, Modify and Dismiss call the host and refresh state', async (t) => {
+  const state = initialState()
+  state.cards = [
+    {
+      card_id: 'mc_accept', post_id: 'p_root', target_node_id: 'n_root',
+      recipe: 'cut_check', kind: 'inline_edit', body: 'Bring this phrase back.',
+      diff: { from: 'Root **body**', to: 'Root body restored' },
+      rationale: 'The cut removed a useful contrast.', status: 'proposed', created_at: 1000,
+    },
+    {
+      card_id: 'mc_modify', post_id: 'p_open', target_node_id: 'n_open',
+      recipe: 'undo_fork', kind: 'inline_edit', body: 'Make this yours.',
+      diff: { from: 'Open child', to: 'Open child, proposed' },
+      rationale: 'A less clipped phrasing.', status: 'proposed', created_at: 1000,
+    },
+    {
+      card_id: 'mc_comment', post_id: 'p_grand', target_node_id: 'n_grand',
+      recipe: 'stall_bridge', kind: 'comment', body: 'A margin comment.',
+      rationale: 'An observation, not a change.', status: 'proposed', created_at: 1000,
+    },
+  ]
+  const app = await createApp({ state })
+  t.after(() => app.cleanup())
+  const { container, click, button, waitFor, host, dom } = app
+  const byId = (id) => container.querySelector('[data-stet-card-id="' + id + '"]')
+  const callsOf = (method, id) => host.calls.filter((row) =>
+    row.method === method && row.params.card_id === id)
+
+  assert.equal(container.querySelectorAll('[data-stet-card-id]').length, 3)
+  assert.match(byId('mc_accept').textContent, /The cut removed a useful contrast/)
+
+  await act(async () => { click(button(byId('mc_accept'), 'Accept')) })
+  await waitFor(() => callsOf('acceptMarginCard', 'mc_accept').length === 1)
+  await waitFor(() => byId('mc_accept') === null)
+  assert.deepEqual(callsOf('acceptMarginCard', 'mc_accept')[0].params, { card_id: 'mc_accept' })
+  assert.equal(host.state.posts.find((post) => post.post_id === 'p_root').nodes[0].text, 'Root body restored')
+  assert.equal(host.state.cards.find((card) => card.card_id === 'mc_accept').status, 'accepted')
+
+  const modifyCard = byId('mc_modify')
+  await act(async () => { click(button(modifyCard, 'Modify')) })
+  const textarea = modifyCard.querySelector('textarea')
+  assert.ok(textarea, 'Modify opens a textarea')
+  await act(async () => {
+    textarea.value = 'Open child, revised by a person'
+    textarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+  })
+  await act(async () => { click(button(modifyCard, 'Apply modification')) })
+  await waitFor(() => callsOf('acceptMarginCard', 'mc_modify').length === 1)
+  await waitFor(() => byId('mc_modify') === null)
+  assert.deepEqual(callsOf('acceptMarginCard', 'mc_modify')[0].params, {
+    card_id: 'mc_modify', text: 'Open child, revised by a person',
+  })
+  assert.equal(host.state.cards.find((card) => card.card_id === 'mc_modify').status, 'modified')
+  assert.equal(host.state.posts.find((post) => post.post_id === 'p_open').nodes[0].text,
+    'Open child, revised by a person')
+
+  const comment = byId('mc_comment')
+  assert.equal(button(comment, 'Accept'), undefined, 'a comment card has no text apply action')
+  assert.equal(button(comment, 'Modify'), undefined)
+  await act(async () => { click(button(comment, 'Dismiss')) })
+  await waitFor(() => callsOf('dismissMarginCard', 'mc_comment').length === 1)
+  await waitFor(() => byId('mc_comment') === null)
+  assert.deepEqual(callsOf('dismissMarginCard', 'mc_comment')[0].params, { card_id: 'mc_comment' })
+  assert.equal(host.state.cards.find((card) => card.card_id === 'mc_comment').status, 'dismissed')
+  assert.equal(container.querySelectorAll('[data-stet-card-id]').length, 0)
 })

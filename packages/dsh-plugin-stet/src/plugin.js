@@ -83,6 +83,8 @@ export function createPlugin(React) {
         posts: asArray(value.posts).filter((post) => post && typeof post === 'object' && typeof post.post_id === 'string'),
         edges: asArray(value.edges).filter((edge) => edge && typeof edge === 'object'),
         bursts: asArray(value.bursts).filter((burst) => burst && typeof burst === 'object'),
+        cards: asArray(value.cards).filter((card) =>
+          card && typeof card === 'object' && typeof card.card_id === 'string' && typeof card.post_id === 'string'),
       }
     }
 
@@ -498,6 +500,7 @@ export function createPlugin(React) {
       const vaultOnly = post.vault_only === true || post.vault_only === 1
       const created = formatCreatedAt(post.created_at)
       const flairs = collectFlairs(ctx.edgesByPost.get(postId), postId)
+      const cards = ctx.cardsByPost ? (ctx.cardsByPost.get(postId) || EMPTY) : EMPTY
       const composerHere = !ctx.readerMode && ctx.composerTarget === postId
       const busy = ctx.pending !== null
       const pendingKind = busy && ctx.pending.postId === postId ? ctx.pending.kind : null
@@ -545,6 +548,9 @@ export function createPlugin(React) {
                   flair.status === 'canon'
                     ? null
                     : h('span', { className: 'stet-flairStatus' }, flair.status)))))
+            : null,
+          !ctx.readerMode && cards.length > 0
+            ? h(MarginCardList, { cards: cards })
             : null,
           !ctx.readerMode
             ? h('div', { className: 'stet-actions' },
@@ -594,6 +600,107 @@ export function createPlugin(React) {
             ? h('ol', { className: 'stet-children', role: 'list' },
               children.map((child) => h(PostNode, { key: child.post_id, post: child, depth: childDepth, path: nextTrail })))
             : null))
+    }
+
+    function MarginCardList({ cards }) {
+      if (!cards || cards.length === 0) return null
+      return h('section', {
+        className: 'stet-marginCards',
+        'aria-label': 'Suggested margin cards',
+        'data-stet-margin-cards': cards.length,
+      },
+        h('div', { className: 'stet-marginCardsTitle' }, 'Margin cards'),
+        h('ul', { className: 'stet-cardList' },
+          cards.map((card) => h(MarginCardItem, { key: card.card_id, card: card }))))
+    }
+
+    function MarginCardItem({ card }) {
+      const ctx = useContext(StetContext)
+      const [editing, setEditing] = useState(false)
+      const [modified, setModified] = useState('')
+      const diff = card.diff && typeof card.diff === 'object' ? card.diff : null
+      const inline = card.kind === 'inline_edit' && diff &&
+        typeof diff.from === 'string' && typeof diff.to === 'string'
+      const busy = ctx.pending !== null
+      const pendingHere = busy && ctx.pending && ctx.pending.cardId === card.card_id
+      const recipe = String(card.recipe || 'suggestion').replace(/_/g, ' ')
+      const kind = card.kind === 'inline_edit' ? 'inline edit' : String(card.kind || 'comment').replace(/_/g, ' ')
+
+      const openModify = () => {
+        setModified(inline ? diff.to : '')
+        setEditing(true)
+      }
+      const applyModify = async () => {
+        const accepted = await ctx.acceptCard(card.card_id, modified)
+        if (accepted) setEditing(false)
+      }
+
+      return h('li', {
+        className: 'stet-card',
+        'data-stet-card-id': card.card_id,
+        'data-stet-card-status': card.status || 'proposed',
+      },
+        h('div', { className: 'stet-cardHead' },
+          h('span', { className: 'stet-cardRecipe' }, recipe),
+          h('span', { className: 'stet-cardKind' }, kind)),
+        h('p', { className: 'stet-cardBody' }, card.body || ''),
+        card.rationale
+          ? h('p', { className: 'stet-cardRationale' }, card.rationale)
+          : null,
+        inline && !editing
+          ? h('div', { className: 'stet-cardDiff' },
+            h('span', { className: 'stet-cardDiffLabel' }, 'Current: '),
+            h('q', null, diff.from),
+            h('span', { className: 'stet-cardDiffArrow' }, ' \u2192 '),
+            h('q', null, diff.to))
+          : null,
+        editing
+          ? h('div', { className: 'stet-cardModify' },
+            h('label', { className: 'stet-cardModifyLabel' },
+              'Your text for this node'),
+            h('textarea', {
+              className: 'stet-cardTextarea',
+              'aria-label': 'Your text for this node',
+              rows: 4,
+              value: modified,
+              onInput: (event) => setModified(event.target.value),
+            }),
+            h('div', { className: 'stet-cardActions' },
+              h('button', {
+                type: 'button',
+                className: 'stet-btn stet-btnPrimary',
+                disabled: busy || modified === diff.from,
+                onClick: () => { void applyModify() },
+              }, pendingHere ? 'Applying\u2026' : 'Apply modification'),
+              h('button', {
+                type: 'button',
+                className: 'stet-btn stet-btnQuiet',
+                disabled: busy,
+                onClick: () => setEditing(false),
+              }, 'Cancel')))
+          : h('div', { className: 'stet-cardActions' },
+            inline
+              ? h('button', {
+                type: 'button',
+                className: 'stet-btn stet-btnPrimary',
+                disabled: busy,
+                onClick: () => { void ctx.acceptCard(card.card_id) },
+              }, pendingHere ? 'Accepting\u2026' : 'Accept')
+              : null,
+            inline
+              ? h('button', {
+                type: 'button',
+                className: 'stet-btn stet-btnQuiet',
+                disabled: busy,
+                onClick: openModify,
+              }, 'Modify')
+              : null,
+            h('button', {
+              type: 'button',
+              className: 'stet-btn stet-btnQuiet',
+              disabled: busy,
+              onClick: () => { void ctx.dismissCard(card.card_id) },
+            }, pendingHere ? 'Dismissing\u2026' : 'Dismiss')))
     }
 
     /** Read-only lens over the associative `post_edges` graph. */
@@ -1018,13 +1125,61 @@ export function createPlugin(React) {
         }
       }, [pending, loadState])
 
+      const acceptCard = useCallback(async (cardId, text) => {
+        if (pending) return false
+        setPending({ kind: 'card-accept', cardId: cardId })
+        setActionError(null)
+        setNotice(null)
+        try {
+          const params = text === undefined ? { card_id: cardId } : { card_id: cardId, text: text }
+          const result = await callHost('acceptMarginCard', params)
+          await loadState(true)
+          setNotice(result && result.status === 'modified' ? 'Margin card modified.' : 'Margin card accepted.')
+          return true
+        } catch (err) {
+          setActionError('Could not apply this margin card: ' + errorMessage(err))
+          return false
+        } finally {
+          setPending(null)
+        }
+      }, [pending, loadState])
+
+      const dismissCard = useCallback(async (cardId) => {
+        if (pending) return false
+        setPending({ kind: 'card-dismiss', cardId: cardId })
+        setActionError(null)
+        setNotice(null)
+        try {
+          await callHost('dismissMarginCard', { card_id: cardId })
+          await loadState(true)
+          setNotice('Margin card dismissed.')
+          return true
+        } catch (err) {
+          setActionError('Could not dismiss this margin card: ' + errorMessage(err))
+          return false
+        } finally {
+          setPending(null)
+        }
+      }, [pending, loadState])
+
       const handlePulseIngested = useCallback(() => { void loadState(true) }, [loadState])
 
       const posts = state ? state.posts : EMPTY
       const edges = state ? state.edges : EMPTY
       const bursts = state ? state.bursts : EMPTY
+      const cards = state ? state.cards : EMPTY
       const forest = useMemo(() => buildForest(posts), [posts])
       const edgesByPost = useMemo(() => groupEdges(edges), [edges])
+      const cardsByPost = useMemo(() => {
+        const grouped = new Map()
+        for (const card of cards) {
+          if (!card || card.status !== 'proposed') continue
+          const list = grouped.get(card.post_id)
+          if (list) list.push(card)
+          else grouped.set(card.post_id, [card])
+        }
+        return grouped
+      }, [cards])
       const last = useMemo(() => lastBurst(bursts), [bursts])
       const composerKey = composerTarget === undefined ? null : composerTarget === null ? ROOT_KEY : composerTarget
 
@@ -1046,6 +1201,7 @@ export function createPlugin(React) {
         revealId: revealId,
         forest: forest,
         edgesByPost: edgesByPost,
+        cardsByPost: cardsByPost,
         registerPostRef: registerPostRef,
         openComposer: openComposer,
         closeComposer: closeComposer,
@@ -1053,6 +1209,8 @@ export function createPlugin(React) {
         finishPosting: finishPosting,
         prunePost: prunePost,
         cueTurn: cueTurn,
+        acceptCard: acceptCard,
+        dismissCard: dismissCard,
         onPulseIngested: handlePulseIngested,
         openDoc: openDoc,
         editTarget: editTarget,
@@ -1420,6 +1578,24 @@ export function createPlugin(React) {
 .stet-injectChoiceTitle { min-width: 0; overflow-wrap: anywhere; }
 .stet-injectActions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
 .stet-injectEmpty { margin: 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+.stet-marginCards { margin: 10px 0 2px; }
+.stet-marginCardsTitle { margin: 0 0 5px; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; font-weight: 600; letter-spacing: .1em; line-height: 15px; text-transform: uppercase; }
+.stet-cardList { list-style: none; display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; }
+.stet-card { padding: 8px 10px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-1); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l1); }
+.stet-cardHead { display: flex; align-items: baseline; gap: 7px; margin-bottom: 3px; }
+.stet-cardRecipe { color: var(--dsw-alias-label-primary); font-size: 11px; font-weight: 600; line-height: 17px; letter-spacing: .04em; text-transform: uppercase; }
+.stet-cardKind { color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 17px; }
+.stet-cardBody { margin: 0; color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+.stet-cardRationale { margin: 2px 0 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
+.stet-cardDiff { margin-top: 5px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
+.stet-cardDiffLabel { font-weight: 600; }
+.stet-cardDiff q { color: var(--dsw-alias-label-secondary); quotes: none; }
+.stet-cardDiffArrow { color: var(--dsw-alias-state-business-primary); }
+.stet-cardActions { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; margin: 5px 0 0 -8px; }
+.stet-cardModify { margin-top: 7px; }
+.stet-cardModifyLabel { display: block; margin: 0 0 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; }
+.stet-cardTextarea { box-sizing: border-box; width: 100%; min-height: 70px; padding: 6px 8px; border: 0; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2); font: inherit; font-size: 13px; line-height: 20px; resize: vertical; }
+.stet-cardTextarea:focus { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -1px; }
 .stet-children { list-style: none; margin: 4px 0 0 1px; padding: 0 0 0 18px; border-left: .5px solid var(--dsw-alias-border-l1); }
 .stet-empty { margin-top: 26px; padding: 26px 22px; border-radius: var(--dsw-radius-lg, 12px); background: var(--dsw-alias-bg-layer-1); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l1); text-align: center; }
 .stet-emptyTitle { margin: 0 0 4px; color: var(--dsw-alias-label-primary); font-size: 15px; font-weight: 600; line-height: 22px; }

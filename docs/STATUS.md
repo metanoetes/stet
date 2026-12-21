@@ -4,8 +4,8 @@
 Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4's deterministic/headless test
 floor is green: taste, semantic lineage, the Active Mode recipe/guardrail runner, manual sweep,
 persistent margin cards, the runner↔card bridge, the scripted end-to-end gate, and the deterministic
-reanalysis due policy are implemented. Live model dispatch, card UI/human resolution workflow,
-manual-summon UI wiring, automatic proposal persistence, and the host reanalysis timer remain.**
+reanalysis due policy are implemented. Live model dispatch, manual-summon UI wiring, automatic
+proposal persistence, and the host reanalysis timer remain.**
 
 The active plan is the DSH-first core rebuild: `@stet/pulse` → `stet-vault` → `dsh-plugin-stet`.
 Hermes and `stet-mcp` are deferred and have no active workspace package. The old implementation under
@@ -16,8 +16,9 @@ Hermes and `stet-mcp` are deferred and have no active workspace package. The old
 The deterministic positive-voice half of the Author Taste Profile, the semantic-lineage
 classification record/parser/storage, the in-memory recipe/guardrail runner, persistent margin
 cards, and the scripted end-to-end gate are implemented. The **headless ACTIVE_MODE §6 test floor is
-green**. Live model dispatch, the card UI/human resolution workflow, manual-summon UI wiring, the
-host reanalysis timer, and automatic proposal persistence remain product integration work.
+green**. The host card API and DSH Accept/Modify/Dismiss UI are implemented. Live model dispatch,
+manual-summon UI wiring, the host reanalysis timer, and automatic proposal persistence remain product
+integration work.
 
 ### Added
 
@@ -83,8 +84,12 @@ host reanalysis timer, and automatic proposal persistence remain product integra
   inline diff or human Modify text) and `dismissMarginCard`. Accept validates current `diff.from`,
   appends a human-authored change while preserving all nodes, resolves the card, and records
   positive taste evidence; dismiss records negative evidence. Both are in the browser method allowlist.
+- `packages/dsh-plugin-stet/src/plugin.js` — proposed margin cards render under their target post. Inline
+  cards show their from→to diff plus Accept, Modify (editable replacement text) and Dismiss; comment
+  cards offer Dismiss only. Actions call the host, reload `state`, and Reader Mode hides the cards.
+  The rebuilt client bundle includes this UI, covered by the new jsdom action test.
 - `docs/CORE_SCHEMA.md` §4.3 — exact v4 `margin_cards` DDL; `docs/RUNNER.md` notes the persistence
-  bridge/UI remains unbuilt.
+  bridge and host/UI review path, with automatic proposal persistence still unbuilt.
 - `crates/stet-vault/tests/wp4_gate.rs` — scripted end-to-end gate: a real synthetic L2 big-delete
   burst is stored, a parsed `abandoned_branch` lineage row is stored, `undo_fork` wins, gate→draft
   produces one card, a gate-in-flight tx change is dropped with zero draft calls, the card is
@@ -114,7 +119,7 @@ host reanalysis timer, and automatic proposal persistence remain product integra
 | `cargo test -p stet-vault --test margin_card_store` | 3 passed |
 | `cargo test -p stet-vault --test store_floor` | 17 passed |
 | `cargo test --workspace` | exit 0 — 31 lib tests + 26 burst + 9 sidecar + 17 store + 5 taste + 3 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
-| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 36 passed |
+| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 37 passed |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
 
@@ -125,10 +130,9 @@ taste or lineage rows.
 
 1. wire the lineage parser/storage into a model-called worker on high-friction bursts (the scripted
    `LineageModel` boundary exists; no live transport or automatic dispatch exists yet);
-2. add automatic proposal persistence through `Vault::add_margin_card` and build the card UI over the
-   new host `state.cards` / accept / dismiss API (host actions exist; no UI and no automatic
-   proposed-card write exists yet). Accept currently appends the human change and then resolves the
-   card in two writer calls, not one atomic transaction;
+2. add automatic proposal persistence through `Vault::add_margin_card`; the host `state.cards` API and
+   DSH Accept/Modify/Dismiss UI exist. Accept currently appends the human change and then resolves
+   the card in two writer calls, not one atomic transaction;
 3. wire the manual sweep engine to an explicit manual-summon UI action and node-context builder;
 4. wire `reanalyze_taste_if_due` into the DSH host startup/interval and a manual **Reanalyze my
    voice** action; the deterministic policy and Vault helper exist, the timer/UI call site does not.
