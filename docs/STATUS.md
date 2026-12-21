@@ -214,7 +214,8 @@ There is deliberately no agent-facing canonize/prune tool. The plugin also toler
 records an out/in clickthrough. The Arrows lens has Upvote/Downvote, shows score and walks, and its
 source/target endpoints record a walk then reveal that post in Thread view. DSH gains the read-only
 `stet_posts` and `stet_arrows` tools (query/filter/limit); `stet_link` remains the only agent writer.
-Current tests: 73 plugin tests (including read-tool and UI vote/walk cases) and the full
+The **Threads** view follows canonical `starts` → `next` chains and offers a starts/next builder.
+Current tests: 74 plugin tests (including read-tool and UI vote/walk/thread cases) and the full
 `cargo test -p stet-vault` suite are green.
 
 ### Files added / changed

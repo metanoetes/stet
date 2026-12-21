@@ -134,6 +134,8 @@ direction, status and rationale); its small form creates `tag`, `next` or `start
 `proposed`) and **Prune** actions through `setEdgeStatus`, a vote tally with **Upvote**/**Downvote**
 buttons, walk totals, and clickable source/target endpoints. Following an endpoint calls
 `recordEdgeWalk` (`in` to source, `out` to target), switches to Thread view, and reveals that post.
+The **Threads** view follows canonical `starts` → `next` arrows into ordered chains, and lets the
+human start a thread (thread post + first post) or append a `next` after a chain's last post.
 Proposed margin cards from `state.cards`
 render under their post: inline cards show their from→to diff with **Accept**, **Modify** (an editable
 replacement) and **Dismiss**; comment cards offer **Dismiss** only. Each action calls the host and

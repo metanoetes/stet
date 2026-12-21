@@ -950,6 +950,206 @@ export function createPlugin(React) {
         arrowForm)
     }
 
+    /**
+     * Follow canonical `starts` and `next` arrows into ordered thread chains.
+     * Edges cannot be trusted to be well formed: stop on a repeated post and mark it invalid.
+     */
+    function buildThreadChains(posts, edges) {
+      const byId = new Map()
+      for (const post of asArray(posts)) {
+        if (post && typeof post.post_id === 'string') byId.set(post.post_id, post)
+      }
+      const nextBySource = new Map()
+      for (const edge of asArray(edges)) {
+        if (!edge || edge.status !== 'canon' || edge.edge_type !== 'next') continue
+        if (typeof edge.source_post_id !== 'string' || typeof edge.target_post_id !== 'string') continue
+        if (!nextBySource.has(edge.source_post_id)) nextBySource.set(edge.source_post_id, edge.target_post_id)
+      }
+      const chains = []
+      for (const edge of asArray(edges)) {
+        if (!edge || edge.status !== 'canon' || edge.edge_type !== 'starts') continue
+        if (typeof edge.source_post_id !== 'string' || typeof edge.target_post_id !== 'string') continue
+        const ids = []
+        const seen = new Set()
+        let cursor = edge.target_post_id
+        let valid = true
+        while (cursor && !seen.has(cursor)) {
+          seen.add(cursor)
+          ids.push(cursor)
+          const next = nextBySource.get(cursor)
+          if (!next) break
+          if (seen.has(next)) {
+            valid = false
+            break
+          }
+          cursor = next
+        }
+        chains.push({
+          key: edge.edge_id,
+          head: edge.source_post_id,
+          ids: ids,
+          valid: valid,
+          createdAt: Number(edge.created_at) || 0,
+        })
+      }
+      chains.sort((left, right) => left.createdAt - right.createdAt ||
+        left.key.localeCompare(right.key))
+      return chains
+    }
+
+    function ThreadChain({ chain, postById, postOptions, onCreateEdge, pending }) {
+      const [nextId, setNextId] = useState('')
+      const chainIds = chain.ids
+      const lastId = chainIds.length > 0 ? chainIds[chainIds.length - 1] : ''
+      const labelFor = (postId) => {
+        const post = postById.get(postId)
+        return post ? docTitle(post) : shortKey(postId)
+      }
+      const headPost = postById.get(chain.head)
+      const canAppend = lastId !== '' && nextId !== '' && nextId !== lastId
+
+      async function append() {
+        if (pending || !canAppend) return
+        const created = await onCreateEdge({
+          source_post_id: lastId,
+          target_post_id: nextId,
+          edge_type: 'next',
+          rationale: 'thread continuation',
+        })
+        if (created) setNextId('')
+      }
+
+      return h('article', {
+        className: 'stet-threadChain',
+        'data-stet-thread-head': chain.head,
+        'data-stet-thread-chain': chainIds.join(' '),
+      },
+        h('div', { className: 'stet-threadChainHead' },
+          h('h3', { className: 'stet-threadChainTitle' }, headPost ? docTitle(headPost) : shortKey(chain.head)),
+          h('span', { className: 'stet-threadChainCount' },
+            chainIds.length + ' ' + (chainIds.length === 1 ? 'post' : 'posts') +
+            (chain.valid ? '' : ' \u00b7 cycle break'))),
+        chainIds.length > 0
+          ? h('ol', { className: 'stet-threadChainList' },
+            chainIds.map((postId, index) => h('li', {
+              key: postId + ':' + index,
+              className: 'stet-threadChainItem',
+              'data-stet-thread-post': postId,
+            },
+              h('span', { className: 'stet-threadChainIndex' }, String(index + 1)),
+              h('span', { className: 'stet-threadChainLabel' }, labelFor(postId)))))
+          : h('p', { className: 'stet-emptyText' }, 'This thread has no canonical starts target.'),
+        h('div', { className: 'stet-threadAppend' },
+          h('label', { className: 'stet-arrowField' },
+            h('span', { className: 'stet-arrowFieldLabel' }, 'Append after the last post'),
+            h('select', {
+              className: 'stet-arrowSelect',
+              'data-stet-thread-next': chain.head,
+              value: nextId,
+              disabled: Boolean(pending) || lastId === '',
+              onChange: (event) => setNextId(event.target.value),
+            },
+              h('option', { value: '' }, 'Choose a post'),
+              postOptions.map((option) => h('option', { key: option.id, value: option.id }, option.label)))),
+          h('button', {
+            type: 'button',
+            className: 'stet-btn stet-btnQuiet',
+            'data-stet-thread-append': chain.head,
+            disabled: Boolean(pending) || !canAppend,
+            onClick: () => { void append() },
+          }, 'Add next')))
+    }
+
+    function ThreadsLens({ posts, edges, onCreateEdge, pending }) {
+      const byId = useMemo(() => {
+        const map = new Map()
+        for (const post of asArray(posts)) {
+          if (post && typeof post.post_id === 'string') map.set(post.post_id, post)
+        }
+        return map
+      }, [posts])
+      const chains = useMemo(() => buildThreadChains(posts, edges), [posts, edges])
+      const postOptions = useMemo(() => asArray(posts)
+        .filter((post) => post && typeof post.post_id === 'string' && post.visibility !== 'pruned')
+        .slice()
+        .sort(compareByCreation)
+        .map((post) => ({ id: post.post_id, label: docTitle(post) })), [posts])
+      const [headId, setHeadId] = useState('')
+      const [firstId, setFirstId] = useState('')
+      const startValid = headId !== '' && firstId !== '' && headId !== firstId
+
+      async function startThread() {
+        if (pending || !startValid) return
+        const created = await onCreateEdge({
+          source_post_id: headId,
+          target_post_id: firstId,
+          edge_type: 'starts',
+          rationale: 'thread start',
+        })
+        if (created) {
+          setHeadId('')
+          setFirstId('')
+        }
+      }
+
+      return h('section', {
+        className: 'stet-threadsLens',
+        'data-stet-threads-lens': '',
+        'aria-label': 'Threads',
+      },
+        h('div', { className: 'stet-arrowsHeading' },
+          h('p', { className: 'stet-eyebrow' }, 'Reading order'),
+          h('h2', { className: 'stet-arrowsTitle' }, 'Threads')),
+        chains.length > 0
+          ? h('div', { className: 'stet-threadChains' },
+            chains.map((chain) => h(ThreadChain, {
+              key: chain.key,
+              chain: chain,
+              postById: byId,
+              postOptions: postOptions,
+              onCreateEdge: onCreateEdge,
+              pending: pending,
+            })))
+          : h('div', { className: 'stet-arrowsEmpty' },
+            h('p', { className: 'stet-emptyTitle' }, 'No threads yet'),
+            h('p', { className: 'stet-emptyText' },
+              'A thread is a post with a starts arrow to its first post; next arrows continue the chain.')),
+        h('div', { className: 'stet-arrowForm', 'data-stet-thread-start-form': '' },
+          h('p', { className: 'stet-arrowsFormTitle' }, 'Start a thread'),
+          postOptions.length < 2
+            ? h('p', { className: 'stet-emptyText' },
+              'Create another post first: a thread needs a head post and a first post.')
+            : h('div', { className: 'stet-arrowFields' },
+              h('label', { className: 'stet-arrowField' },
+                h('span', { className: 'stet-arrowFieldLabel' }, 'Thread post'),
+                h('select', {
+                  className: 'stet-arrowSelect',
+                  'data-stet-thread-head': '',
+                  value: headId,
+                  onChange: (event) => setHeadId(event.target.value),
+                },
+                  h('option', { value: '' }, 'Choose a post'),
+                  postOptions.map((option) => h('option', { key: option.id, value: option.id }, option.label)))),
+              h('label', { className: 'stet-arrowField' },
+                h('span', { className: 'stet-arrowFieldLabel' }, 'First post'),
+                h('select', {
+                  className: 'stet-arrowSelect',
+                  'data-stet-thread-first': '',
+                  value: firstId,
+                  onChange: (event) => setFirstId(event.target.value),
+                },
+                  h('option', { value: '' }, 'Choose a post'),
+                  postOptions.map((option) => h('option', { key: option.id, value: option.id }, option.label)))),
+              h('div', { className: 'stet-arrowFormActions' },
+                h('button', {
+                  type: 'button',
+                  className: 'stet-btn stet-btnPrimary',
+                  'data-stet-thread-start': '',
+                  disabled: Boolean(pending) || !startValid,
+                  onClick: () => { void startThread() },
+                }, 'Start thread')))))
+    }
+
     /* ------------------------------------------------------------------- page */
 
     function StetPage() {
@@ -1375,6 +1575,13 @@ export function createPlugin(React) {
           onFollowEdge: followEdge,
           pending: pending,
         })
+      } else if (view === 'threads') {
+        content = h(ThreadsLens, {
+          posts: posts,
+          edges: edges,
+          onCreateEdge: createEdge,
+          pending: pending,
+        })
       } else if (posts.length === 0) {
         content = h('div', { className: 'stet-empty' },
           h('p', { className: 'stet-emptyTitle' }, 'No posts yet'),
@@ -1514,11 +1721,18 @@ export function createPlugin(React) {
                 h('button', {
                   type: 'button',
                   className: 'stet-btn',
+                  'aria-pressed': view === 'threads',
+                  onClick: () => setView((current) => current === 'threads' ? 'thread' : 'threads'),
+                  title: 'Follow starts/next Arrows as ordered thread chains',
+                }, 'Threads'),
+                h('button', {
+                  type: 'button',
+                  className: 'stet-btn',
                   'aria-pressed': readerMode,
                   onClick: toggleReader,
                   title: 'Hide editing controls and center a comfortable reading column',
                 }, 'Reader mode'),
-                readerMode || view === 'arrows'
+                readerMode || view !== 'thread'
                   ? null
                   : h('button', {
                     type: 'button',
@@ -1665,6 +1879,18 @@ export function createPlugin(React) {
 .stet-arrowSelect:focus-visible, .stet-arrowInput:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
 .stet-arrowFormActions { display: flex; justify-content: flex-end; grid-column: 1 / -1; }
 .stet-arrowFieldHint { grid-column: 1 / -1; margin: 0; color: var(--dsw-alias-state-error-primary); font-size: 12px; line-height: 18px; }
+.stet-threadsLens { margin-top: 18px; }
+.stet-threadChains { display: flex; flex-direction: column; gap: 12px; margin-top: 14px; }
+.stet-threadChain { padding: 14px 16px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-1); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l1); }
+.stet-threadChainHead { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.stet-threadChainTitle { margin: 0; font-size: 16px; line-height: 23px; font-weight: 600; }
+.stet-threadChainCount { color: var(--dsw-alias-label-tertiary); font-size: 11px; white-space: nowrap; }
+.stet-threadChainList { list-style: none; margin: 10px 0 0; padding: 0; }
+.stet-threadChainItem { display: flex; align-items: baseline; gap: 8px; padding: 4px 0; border-top: .5px solid var(--dsw-alias-border-l1); }
+.stet-threadChainIndex { width: 20px; flex: none; color: var(--dsw-alias-label-tertiary); font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11px; }
+.stet-threadChainLabel { min-width: 0; font-size: 13.5px; line-height: 20px; overflow-wrap: anywhere; }
+.stet-threadAppend { display: flex; align-items: flex-end; gap: 8px; margin-top: 10px; }
+.stet-threadAppend .stet-arrowField { flex: 1 1 auto; }
 .stet-postItem { list-style: none; min-width: 0; }
 .stet-thread > .stet-postItem + .stet-postItem { border-top: .5px solid var(--dsw-alias-border-l1); margin-top: 4px; }
 .stet-post { padding: 16px 0 4px; border-radius: var(--dsw-radius-md, 8px); }

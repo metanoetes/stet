@@ -514,6 +514,55 @@ test('the Arrows lens votes on an Arrow and records a clickthrough walk', async 
   assert.equal(container.querySelector('[data-stet-arrows-lens]'), null, 'following returns to Thread view')
 })
 
+test('the Threads lens starts a thread and appends a next Arrow to the chain', async (t) => {
+  const app = await createApp()
+  t.after(() => app.cleanup())
+  const { container, dom, host, click, button, flush, waitFor } = app
+  const setSelect = async (selector, value) => {
+    const node = container.querySelector(selector)
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set.call(node, value)
+      node.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    })
+  }
+
+  await act(async () => { click(button(container, 'Threads')) })
+  await flush()
+  assert.ok(container.querySelector('[data-stet-threads-lens]'), 'the Threads lens is visible')
+  assert.match(container.textContent, /No threads yet/)
+
+  await setSelect('[data-stet-thread-head]', 'p_root')
+  await setSelect('[data-stet-thread-first]', 'p_open')
+  await act(async () => { click(container.querySelector('[data-stet-thread-start]')) })
+  await waitFor(() => host.state.edges.some((edge) =>
+    edge.edge_type === 'starts' && edge.source_post_id === 'p_root' && edge.target_post_id === 'p_open'))
+  await flush(40)
+  const startsCall = host.calls.find((call) => call.method === 'createEdge' &&
+    call.params.edge_type === 'starts')
+  assert.deepEqual(startsCall.params, {
+    source_post_id: 'p_root', target_post_id: 'p_open', edge_type: 'starts', rationale: 'thread start',
+  })
+  await waitFor(() => container.querySelector('[data-stet-thread-head="p_root"]') !== null)
+  let chain = container.querySelector('[data-stet-thread-head="p_root"]')
+  assert.deepEqual(
+    [...chain.querySelectorAll('[data-stet-thread-post]')].map((node) => node.getAttribute('data-stet-thread-post')),
+    ['p_open'])
+
+  await setSelect('[data-stet-thread-next="p_root"]', 'p_grand')
+  await act(async () => { click(container.querySelector('[data-stet-thread-append="p_root"]')) })
+  await waitFor(() => host.state.edges.some((edge) =>
+    edge.edge_type === 'next' && edge.source_post_id === 'p_open' && edge.target_post_id === 'p_grand'))
+  await flush(40)
+  assert.deepEqual(
+    host.calls.find((call) => call.method === 'createEdge' &&
+      call.params.edge_type === 'next').params,
+    { source_post_id: 'p_open', target_post_id: 'p_grand', edge_type: 'next', rationale: 'thread continuation' })
+  chain = container.querySelector('[data-stet-thread-head="p_root"]')
+  assert.deepEqual(
+    [...chain.querySelectorAll('[data-stet-thread-post]')].map((node) => node.getAttribute('data-stet-thread-post')),
+    ['p_open', 'p_grand'])
+})
+
 test('thread renders, the live composer posts a pulse batch, then cues, prunes and toggles Reader Mode', async (t) => {
   const app = await createApp()
   t.after(() => app.cleanup())
