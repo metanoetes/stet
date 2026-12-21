@@ -187,6 +187,13 @@ async function createApp(options = {}) {
       card.status = 'dismissed'
       return { card_id: card.card_id, status: 'dismissed' }
     },
+    reanalyzeTaste(params) {
+      return {
+        checked: 3,
+        manual: params.manual === true,
+        snapshots: [{ scope: 'global' }, { scope: 'project' }, { scope: 'document' }],
+      }
+    },
     cueTurn(params) {
       const id = 'p_cue' + host.nextId
       host.nextId += 1
@@ -1140,4 +1147,17 @@ test('margin cards render and Accept, Modify and Dismiss call the host and refre
   assert.deepEqual(callsOf('dismissMarginCard', 'mc_comment')[0].params, { card_id: 'mc_comment' })
   assert.equal(host.state.cards.find((card) => card.card_id === 'mc_comment').status, 'dismissed')
   assert.equal(container.querySelectorAll('[data-stet-card-id]').length, 0)
+})
+
+test('Reanalyze my voice calls the manual host method and reports the scope count', async (t) => {
+  const app = await createApp()
+  t.after(() => app.cleanup())
+  const { container, click, button, waitFor, host } = app
+  const control = button(container, 'Reanalyze my voice')
+  assert.ok(control, 'the manual reanalysis control is present')
+  await act(async () => { click(control) })
+  await waitFor(() => host.calls.some((row) => row.method === 'reanalyzeTaste'))
+  const call = host.calls.find((row) => row.method === 'reanalyzeTaste')
+  assert.deepEqual(call.params, { manual: true })
+  await waitFor(() => /Voice rechecked across 3 scopes/.test(container.textContent))
 })

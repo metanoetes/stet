@@ -76,8 +76,9 @@ schema/algorithm-version change is immediately due; `manual = true` selects the 
 `Vault::reanalyze_taste_if_due` computes the current watermark, applies the policy, runs the
 full-corpus analyzer, stores a due snapshot, and returns `None` when not due. Because snapshots are
 immutable by content identity, an unchanged daily/manual re-check returns the existing snapshot
-instead of inserting a duplicate. The DSH host interval/startup call and **Reanalyze my voice**
-button are not wired yet.
+instead of inserting a duplicate. The DSH host calls `reanalyzeTaste` shortly after startup and
+every five minutes (unref'd timers, overlap-suppressed, disposed with the plugin effect). The
+**Reanalyze my voice** header button calls the same method with `manual: true`.
 
 ## 4. Storage (schema v2–v4)
 

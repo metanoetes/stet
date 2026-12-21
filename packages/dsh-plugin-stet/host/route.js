@@ -22,6 +22,7 @@ export const STET_METHODS = Object.freeze([
   'updatePost',
   'acceptMarginCard',
   'dismissMarginCard',
+  'reanalyzeTaste',
   'cueTurn',
   'prunePost',
   'ingestPulse',

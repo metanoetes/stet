@@ -237,6 +237,7 @@ test('sidecar errors and unknown methods become ok:false envelopes, not exceptio
   assert.equal(STET_METHODS.includes('setEdgeStatus'), true)
   assert.equal(STET_METHODS.includes('acceptMarginCard'), true)
   assert.equal(STET_METHODS.includes('dismissMarginCard'), true)
+  assert.equal(STET_METHODS.includes('reanalyzeTaste'), true)
 
   const invalidParams = await route.call('state', [])
   assert.equal(invalidParams.ok, false)
@@ -389,7 +390,7 @@ test('apply registers the route and stet_link tool, and its effects dispose both
   assert.equal(webServer.registrations.length, 1)
   assert.equal(webServer.registrations[0].path, '/api/stet')
   assert.equal(webServer.registrations[0].auth, 'required')
-  assert.equal(effects.length, 2)
+  assert.equal(effects.length, 3)
   assert.equal(typeof effects[0].cleanup, 'function')
   assert.deepEqual(toolDefs.map((tool) => tool.name), ['stet_link'])
   assert.equal(toolDefs[0].host, 'independent')
@@ -398,8 +399,32 @@ test('apply registers the route and stet_link tool, and its effects dispose both
   assert.equal(webServer.active, null)
   await effects[1].cleanup()
   assert.equal(toolDefs.length, 0, 'the tool is unregistered with the plugin')
+  await effects[2].cleanup()
 
   // Without the optional webServer service the Host half still loads cleanly.
   const noWeb = { get: () => undefined, effect: () => assert.fail('no effect expected') }
   plugin.apply(noWeb, {})
+})
+
+test('the routine reanalysis loop runs at startup and interval, suppresses overlap, and stops', async () => {
+  let calls = 0
+  let release
+  const loop = plugin.createTasteReanalysisLoop(async (method, params) => {
+    assert.equal(method, 'reanalyzeTaste')
+    assert.deepEqual(params, {})
+    calls += 1
+    if (calls === 1) {
+      await new Promise((resolve) => { release = resolve })
+    }
+    return { ok: true, value: { checked: 0, snapshots: [] } }
+  }, { startDelayMs: 1, intervalMs: 10 })
+  await new Promise((resolve) => setTimeout(resolve, 45))
+  assert.equal(calls, 1, 'an in-flight full-corpus pass prevents overlapping calls')
+  release()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.ok(calls >= 2, 'the interval runs after the first pass settles')
+  loop.stop()
+  const seen = calls
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(calls, seen, 'stop clears the interval')
 })

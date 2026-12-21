@@ -56,6 +56,15 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
 - `dismissMarginCard` — params `{ card_id }` for a proposed card. Marks it `dismissed` without a
   body change, returns `{ card_id, status: "dismissed" }`, and records a negative `rejection`
   taste-evidence row.
+- `reanalyzeTaste` — params `{ scope?: "global" | "project" | "document", scope_ref?: string,
+  manual?: boolean }`. With no scope it checks global, every project board, and every document;
+  with a scope it checks that one (non-global scopes need `scope_ref`). Each check applies the
+  deterministic 5-minute debounce / 24-hour re-check policy, runs the full-corpus analyzer only when
+  due, saves immutable snapshots, and returns `{ checked, manual, snapshots: [...] }` with the
+  resulting snapshot identities. `manual: true` bypasses the elapsed gate; unchanged content still
+  returns the existing snapshot. The Host runs it about one second after startup and every five
+  minutes (overlap-suppressed, cleaned up with the plugin effect); the **Reanalyze my voice** header
+  button calls it with `manual: true`.
 - `cueTurn` — params `{ post_id }`. Creates an empty child post under that parent and returns
   `{ post_id, tx_id }`. This is the Cue Turn action.
 - `prunePost` — params `{ post_id }`. Sets visibility to `pruned` without changing its parent,

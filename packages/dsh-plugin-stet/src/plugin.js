@@ -1162,6 +1162,27 @@ export function createPlugin(React) {
         }
       }, [pending, loadState])
 
+      const reanalyzeVoice = useCallback(async () => {
+        if (pending) return false
+        setPending({ kind: 'taste' })
+        setActionError(null)
+        setNotice(null)
+        try {
+          const result = await callHost('reanalyzeTaste', { manual: true })
+          const count = result && Array.isArray(result.snapshots) ? result.snapshots.length : 0
+          await loadState(true)
+          setNotice(count > 0
+            ? 'Voice rechecked across ' + count + (count === 1 ? ' scope.' : ' scopes.')
+            : 'Voice profile is current.')
+          return true
+        } catch (err) {
+          setActionError('Could not reanalyze your voice: ' + errorMessage(err))
+          return false
+        } finally {
+          setPending(null)
+        }
+      }, [pending, loadState])
+
       const handlePulseIngested = useCallback(() => { void loadState(true) }, [loadState])
 
       const posts = state ? state.posts : EMPTY
@@ -1356,6 +1377,14 @@ export function createPlugin(React) {
                 h('p', { className: 'stet-eyebrow' }, 'Local writing thread'),
                 h('h1', { className: 'stet-title' }, 'Stet')),
               h('div', { className: 'stet-headerActions' },
+                h('button', {
+                  type: 'button',
+                  className: 'stet-btn',
+                  disabled: pending !== null,
+                  onClick: () => { void reanalyzeVoice() },
+                  title: 'Run a full-corpus Author Taste Profile reanalysis',
+                  'data-stet-reanalyze': '',
+                }, pending && pending.kind === 'taste' ? 'Reanalyzing\u2026' : 'Reanalyze my voice'),
                 h('button', {
                   type: 'button',
                   className: 'stet-btn',

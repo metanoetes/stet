@@ -4,7 +4,7 @@
 deterministic recipe predicates, model-output validation, and in-memory G1–G4 guardrail state
 machine with scripted transports. The headless ACTIVE_MODE §6 test floor is covered (including the
 scripted end-to-end gate), and margin cards now have a host API plus DSH Accept/Modify/Dismiss UI;
-there is no live model transport or host-scheduled timer yet. The
+there is no live model transport yet. The
 persistent `margin_cards` store exists as schema v4 (see `docs/CORE_SCHEMA.md` §4.3) and the runner
 has a seed/resolution bridge to it. Automatic proposal persistence is not wired yet.
 
@@ -100,8 +100,8 @@ for every recipe. `lineage::active` covers the output shape and context validati
   proposal persistence into `Vault::add_margin_card` is not wired yet; the host route and card UI
   exist.
 - No live model transport is wired. Tests use scripted transports only.
-- The deterministic reanalysis policy + Vault helper exist; the host startup/interval timer and
-  **Reanalyze my voice** UI control are not wired.
+- Reanalysis is wired through the Host startup/five-minute loop and the **Reanalyze my voice**
+  control (policy-gated; unchanged content returns the existing immutable snapshot).
 - Drafting adds the `high_friction` protected-flow gate; the binding doc does not give separate numeric
   "stricter" thresholds, so no invented values were added.
 - `cut_check` uses a conservative aggregate proxy (`chars_deleted > big_delete_chars` and

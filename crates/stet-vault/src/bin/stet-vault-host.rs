@@ -16,7 +16,7 @@
 //! `post_nodes` projection. Drafts whose anchor is not live or that have no transaction stay
 //! drafts; no burst row is written for them.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -30,6 +30,7 @@ use stet_vault::burst::{
     analyze, BurstEvent, BurstThresholds, CloseReason as BurstCloseReason, L0Event,
 };
 use stet_vault::lineage::taste::NewTasteEvidence;
+use stet_vault::lineage::ReanalysisPolicy;
 use stet_vault::store::{
     ActorKind, BurstRow, CloseReason, EdgeStatus, Key, MarginCard, MarginCardStatus, NewActor,
     NewBurst, NewChange, NewEdge, NewPost, NewPulseBatch, NodeInput, NodeKind, Post, PostEdge,
@@ -250,6 +251,7 @@ fn dispatch(
         "cueTurn" => cue_turn(vault, actor, actor_hex, object),
         "prunePost" => prune_post(vault, actor, object),
         "ingestPulse" => ingest_pulse(vault, object),
+        "reanalyzeTaste" => reanalyze_taste(vault, object),
         "shutdown" => Ok(json!({"shutdown": true})),
         other => Err(HostError::new(
             "unknown_method",
@@ -347,6 +349,73 @@ fn ensure_local_bot_actor(vault: &Vault, parent: &[u8; 32]) -> Result<[u8; 32], 
         created_at: now_ms(),
     })?;
     Ok(pubkey)
+}
+
+/// Run the deterministic full-corpus taste pass where the schedule policy says due.
+///
+/// With no `scope`, checks global, every project board, and every document. With `scope`, also pass
+/// `scope_ref` (global needs an empty ref, project a board, document a post id). `manual: true`
+/// re-checks the same scopes immediately (an unchanged profile returns its existing immutable
+/// snapshot). This method never calls a model.
+fn reanalyze_taste(vault: &Vault, params: &Map<String, Value>) -> Result<Value, HostError> {
+    let manual = match params.get("manual") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(HostError::invalid("params.manual must be a boolean")),
+    };
+    let chosen_scope = match params.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(_) => return Err(HostError::invalid("params.scope must be a string")),
+    };
+    let scopes: Vec<(String, String)> = if let Some(scope) = chosen_scope {
+        let scope_ref = match params.get("scope_ref") {
+            None | Some(Value::Null) if scope == "global" => String::new(),
+            Some(Value::String(value)) => value.clone(),
+            None | Some(Value::Null) => {
+                return Err(HostError::invalid(
+                    "params.scope_ref is required for non-global scopes",
+                ))
+            }
+            Some(_) => return Err(HostError::invalid("params.scope_ref must be a string")),
+        };
+        vec![(scope.to_string(), scope_ref)]
+    } else {
+        let posts = vault.list_posts()?;
+        let mut scopes = vec![("global".to_string(), String::new())];
+        let boards: BTreeSet<String> = posts.iter().map(|post| post.board.clone()).collect();
+        for board in boards {
+            scopes.push(("project".to_string(), board));
+        }
+        for post in posts {
+            scopes.push(("document".to_string(), post.post_id));
+        }
+        scopes
+    };
+
+    let now = now_ms();
+    let policy = ReanalysisPolicy::default();
+    let mut snapshots = Vec::new();
+    for (index, (scope, scope_ref)) in scopes.iter().enumerate() {
+        let prefix = if manual { "manual" } else { "routine" };
+        let snapshot_id = format!("taste-{prefix}-{now}-{index}");
+        if let Some(snapshot) =
+            vault.reanalyze_taste_if_due(scope, scope_ref, now, &snapshot_id, &policy, manual)?
+        {
+            snapshots.push(json!({
+                "scope": snapshot.scope,
+                "scope_ref": snapshot.scope_ref,
+                "snapshot_id": snapshot.snapshot_id,
+                "corpus_watermark": snapshot.corpus_watermark,
+                "created_at": snapshot.created_at
+            }));
+        }
+    }
+    Ok(json!({
+        "checked": scopes.len(),
+        "manual": manual,
+        "snapshots": snapshots
+    }))
 }
 
 // ---- state -------------------------------------------------------------------------------------

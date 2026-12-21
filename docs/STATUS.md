@@ -4,8 +4,8 @@
 Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4's deterministic/headless test
 floor is green: taste, semantic lineage, the Active Mode recipe/guardrail runner, manual sweep,
 persistent margin cards, the runner↔card bridge, the scripted end-to-end gate, and the deterministic
-reanalysis due policy are implemented. Live model dispatch, manual-summon UI wiring, automatic
-proposal persistence, and the host reanalysis timer remain.**
+reanalysis due policy, the host startup/interval timer, and the manual reanalysis button are
+implemented. Live model dispatch, manual-summon UI wiring, and automatic proposal persistence remain.**
 
 The active plan is the DSH-first core rebuild: `@stet/pulse` → `stet-vault` → `dsh-plugin-stet`.
 Hermes and `stet-mcp` are deferred and have no active workspace package. The old implementation under
@@ -16,9 +16,9 @@ Hermes and `stet-mcp` are deferred and have no active workspace package. The old
 The deterministic positive-voice half of the Author Taste Profile, the semantic-lineage
 classification record/parser/storage, the in-memory recipe/guardrail runner, persistent margin
 cards, and the scripted end-to-end gate are implemented. The **headless ACTIVE_MODE §6 test floor is
-green**. The host card API and DSH Accept/Modify/Dismiss UI are implemented. Live model dispatch,
-manual-summon UI wiring, the host reanalysis timer, and automatic proposal persistence remain product
-integration work.
+green**. The host card API and DSH Accept/Modify/Dismiss UI are implemented. Reanalysis now runs at
+host startup and every five minutes, with a manual **Reanalyze my voice** control. Live model
+dispatch, manual-summon UI wiring, and automatic proposal persistence remain product integration work.
 
 ### Added
 
@@ -101,6 +101,11 @@ integration work.
   new snapshot, and returns the existing immutable snapshot on unchanged content.
 - `crates/stet-vault/tests/reanalysis_schedule.rs` — first pass, changed-corpus debounce, new
   watermark snapshot, daily re-check, and manual no-duplicate behavior.
+- `crates/stet-vault/src/bin/stet-vault-host.rs` — `reanalyzeTaste` runs the policy-gated reanalysis
+  for global/project/document scopes, or a requested single scope; `manual` re-checks immediately.
+- `packages/dsh-plugin-stet/index.js` — startup reanalysis after 1s and a five-minute interval with
+  overlap suppression and cleanup through `ctx.effect`; `packages/dsh-plugin-stet/src/plugin.js` adds
+  the **Reanalyze my voice** header action and post-action notice.
 
 ### Measured gates
 
@@ -114,16 +119,16 @@ integration work.
 | `cargo test -p stet-vault --lib lineage::reanalysis` | 4 passed |
 | `cargo test -p stet-vault --test wp4_gate` | 1 passed |
 | `cargo test -p stet-vault --test reanalysis_schedule` | 1 passed |
-| `cargo test -p stet-vault --test sidecar_protocol` | 9 passed |
+| `cargo test -p stet-vault --test sidecar_protocol` | 10 passed |
 | `cargo test -p stet-vault --test taste_store` | 5 passed |
 | `cargo test -p stet-vault --test margin_card_store` | 3 passed |
 | `cargo test -p stet-vault --test store_floor` | 17 passed |
-| `cargo test --workspace` | exit 0 — 31 lib tests + 26 burst + 9 sidecar + 17 store + 5 taste + 3 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
-| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 37 passed |
+| `cargo test --workspace` | exit 0 — 31 lib tests + 26 burst + 10 sidecar + 17 store + 5 taste + 3 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
+| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 39 passed |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
 
-The 9 sidecar tests include the committed `stet_link`/`proposeEdge` slice (`0275fb6`), not the WP4
+The 10 sidecar tests include the committed `stet_link`/`proposeEdge` slice (`0275fb6`), not the WP4
 taste or lineage rows.
 
 ### Still required for the live/product WP4 integration
@@ -134,8 +139,6 @@ taste or lineage rows.
    DSH Accept/Modify/Dismiss UI exist. Accept currently appends the human change and then resolves
    the card in two writer calls, not one atomic transaction;
 3. wire the manual sweep engine to an explicit manual-summon UI action and node-context builder;
-4. wire `reanalyze_taste_if_due` into the DSH host startup/interval and a manual **Reanalyze my
-   voice** action; the deterministic policy and Vault helper exist, the timer/UI call site does not.
 
 ## 1. WP3 result (historical)
 

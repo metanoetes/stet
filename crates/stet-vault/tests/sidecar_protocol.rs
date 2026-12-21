@@ -671,6 +671,72 @@ fn sidecar_accept_modify_dismiss_margin_cards_and_records_taste_evidence() {
 }
 
 #[test]
+fn sidecar_reanalyze_taste_respects_the_policy_and_manual_refresh_adds_a_changed_document_snapshot()
+{
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("reanalysis.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0xAA));
+
+    let created = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "The first voice sentence."}),
+    );
+    let post_id = created["post_id"].as_str().unwrap().to_string();
+    let first = sidecar.value("reanalyzeTaste", json!({}));
+    assert_eq!(first["checked"], json!(3));
+    assert_eq!(first["manual"], json!(false));
+    let snapshots = first["snapshots"].as_array().unwrap();
+    assert_eq!(snapshots.len(), 3);
+    let scopes: Vec<&str> = snapshots
+        .iter()
+        .map(|snapshot| snapshot["scope"].as_str().unwrap())
+        .collect();
+    assert_eq!(scopes, vec!["global", "project", "document"]);
+    assert_eq!(snapshots[2]["scope_ref"], json!(post_id));
+
+    // Immediate non-manual pass: unchanged content inside the 5-minute debounce.
+    let second = sidecar.value("reanalyzeTaste", json!({}));
+    assert_eq!(second["snapshots"].as_array().unwrap().len(), 0);
+
+    // Manual unchanged pass returns existing immutable snapshots; no duplicates are written.
+    let manual = sidecar.value("reanalyzeTaste", json!({"manual": true}));
+    assert_eq!(manual["manual"], json!(true));
+    assert_eq!(manual["snapshots"].as_array().unwrap().len(), 3);
+
+    let updated = sidecar.value(
+        "updatePost",
+        json!({
+            "post_id": post_id,
+            "base_tx_id": created["tx_id"],
+            "text": "A clearer second voice sentence with new diction."
+        }),
+    );
+    assert!(updated["tx_id"].is_i64());
+
+    // Still inside the debounce, so an ordinary scheduled pass skips the edited document.
+    let debounced = sidecar.value(
+        "reanalyzeTaste",
+        json!({"scope": "document", "scope_ref": post_id}),
+    );
+    assert_eq!(debounced["checked"], json!(1));
+    assert_eq!(debounced["snapshots"].as_array().unwrap().len(), 0);
+
+    let refreshed = sidecar.value(
+        "reanalyzeTaste",
+        json!({"scope": "document", "scope_ref": post_id, "manual": true}),
+    );
+    assert_eq!(refreshed["snapshots"].as_array().unwrap().len(), 1);
+    assert_eq!(refreshed["snapshots"][0]["scope"], json!("document"));
+    assert_eq!(refreshed["snapshots"][0]["scope_ref"], json!(post_id));
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+    let vault = Vault::open(&db, Key::from_bytes([0xAA; 32])).unwrap();
+    assert_eq!(vault.list_taste_snapshots().unwrap().len(), 4);
+    vault.close().unwrap();
+}
+
+#[test]
 fn sidecar_ingest_pulse_closes_a_trailing_burst_at_the_idle_batch_flush() {
     let directory = tempfile::tempdir().expect("tempdir");
     let db = directory.path().join("vault.sqlite");
