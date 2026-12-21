@@ -10,6 +10,7 @@ export const DEFAULT_GATE_TIMEOUT_MS = 15_000
 export const DEFAULT_DRAFT_TIMEOUT_MS = 30_000
 export const DEFAULT_GATE_MAX_TOKENS = 800
 export const DEFAULT_DRAFT_MAX_TOKENS = 1200
+export const STALL_RECHECK_MS = 20_000
 
 const MAX_TARGET_TEXT_CHARS = 8_000
 const MAX_FIELD_CHARS = 1_000
@@ -261,6 +262,7 @@ export function createActiveOrchestrator({
   draftTimeoutMs = DEFAULT_DRAFT_TIMEOUT_MS,
   gateMaxTokens = DEFAULT_GATE_MAX_TOKENS,
   draftMaxTokens = DEFAULT_DRAFT_MAX_TOKENS,
+  stallRecheckMs = 0,
 } = {}) {
   if (typeof hostCall !== 'function') {
     throw new TypeError('createActiveOrchestrator requires a hostCall function')
@@ -270,11 +272,14 @@ export function createActiveOrchestrator({
   const effectiveDraftTimeoutMs = positiveFinite(draftTimeoutMs, DEFAULT_DRAFT_TIMEOUT_MS)
   const effectiveGateMaxTokens = positiveSafeInt(gateMaxTokens, DEFAULT_GATE_MAX_TOKENS)
   const effectiveDraftMaxTokens = positiveSafeInt(draftMaxTokens, DEFAULT_DRAFT_MAX_TOKENS)
+  const effectiveStallRecheckMs = positiveFinite(stallRecheckMs, 0)
 
   /** @type {Map<string, { controller: AbortController, promise: Promise<void> }>} */
   const inFlight = new Map()
   /** @type {Set<{ controller: AbortController, promise: Promise<void> }>} */
   const pendingEntries = new Set()
+  /** @type {Map<string, ReturnType<typeof setTimeout>>} */
+  const stallTimers = new Map()
   let disposed = false
 
   async function safeHostCall(method, params) {
@@ -411,7 +416,25 @@ export function createActiveOrchestrator({
     }
   }
 
-  function enqueueBursts(postId, burstIds) {
+  function clearStallTimer(postId) {
+    const timer = stallTimers.get(postId)
+    if (timer === undefined) return
+    clearTimeout(timer)
+    stallTimers.delete(postId)
+  }
+
+  function scheduleStallRecheck(postId, burstIds) {
+    clearStallTimer(postId)
+    if (disposed || effectiveStallRecheckMs <= 0) return
+    const timer = setTimeout(() => {
+      if (stallTimers.get(postId) === timer) stallTimers.delete(postId)
+      if (!disposed) startBursts(postId, burstIds, false)
+    }, effectiveStallRecheckMs)
+    if (typeof timer.unref === 'function') timer.unref()
+    stallTimers.set(postId, timer)
+  }
+
+  function startBursts(postId, burstIds, armStallRecheck) {
     if (disposed) return false
     if (typeof postId !== 'string' || postId.trim().length === 0) return false
     if (!Array.isArray(burstIds) || burstIds.length === 0) return false
@@ -433,6 +456,7 @@ export function createActiveOrchestrator({
       return false
     }
 
+    clearStallTimer(postId)
     const controller = new AbortController()
     const entry = { controller, promise: null }
     inFlight.set(postId, entry)
@@ -448,14 +472,20 @@ export function createActiveOrchestrator({
           inFlight.delete(postId)
         }
         pendingEntries.delete(entry)
+        if (armStallRecheck) scheduleStallRecheck(postId, validBursts)
       }
     })()
 
     return true
   }
 
+  function enqueueBursts(postId, burstIds) {
+    return startBursts(postId, burstIds, true)
+  }
+
   function cancelPost(postId, reason = 'user_edited') {
     if (typeof postId !== 'string' || postId.length === 0) return false
+    clearStallTimer(postId)
     const entry = inFlight.get(postId)
     if (!entry || entry.controller.signal.aborted) return false
     entry.controller.abort(reason)
@@ -470,6 +500,8 @@ export function createActiveOrchestrator({
 
   function dispose() {
     disposed = true
+    for (const timer of stallTimers.values()) clearTimeout(timer)
+    stallTimers.clear()
     for (const entry of inFlight.values()) {
       if (!entry.controller.signal.aborted) {
         entry.controller.abort('disposed')

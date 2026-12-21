@@ -670,3 +670,33 @@ test('prompt builders are deterministic, bounded, include exact target text, sch
   assert.ok(boundedGate.user.length < 15_000, `expected bounded prompt, got ${boundedGate.user.length} chars`)
   assert.equal(boundedGate.user.includes('l_499'), false)
 })
+
+test('a post-ingest pause gets one delayed stall recheck and never a polling loop', async () => {
+  let prepares = 0
+  let modelCalls = 0
+  const route = { provider: 'test', model: 'test-model' }
+  const orchestrator = createActiveOrchestrator({
+    hostCall: async (method) => {
+      if (method === 'activePrepare') {
+        prepares += 1
+        return { ok: true, value: { claimed: false, outcome: { outcome: 'no_candidate' } } }
+      }
+      throw new Error('unexpected host method: ' + method)
+    },
+    llm: {},
+    agentDefaultModel: {},
+    resolveRoute: () => route,
+    callModel: async () => { modelCalls += 1; return { ok: true, text: '{}' } },
+    stallRecheckMs: 15,
+  })
+  assert.equal(orchestrator.enqueueBursts('p_1', [17]), true)
+  await orchestrator.drain()
+  assert.equal(prepares, 1, 'the first prepare ran immediately')
+  assert.equal(modelCalls, 0)
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(prepares, 2, 'one delayed stall recheck ran after the interval')
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(prepares, 2, 'the timer-triggered recheck does not schedule another timer')
+  assert.equal(modelCalls, 0)
+  await orchestrator.dispose()
+})

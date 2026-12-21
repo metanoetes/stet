@@ -10,7 +10,9 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{json, Value};
-use stet_vault::burst::{analyze, BurstEvent, BurstThresholds, L1Edit, StructuralSignals};
+use stet_vault::burst::{
+    analyze, BurstEvent, BurstThresholds, DiffSnapshot, L1Edit, StructuralSignals,
+};
 use stet_vault::store::{
     ActorKind, CloseReason as StoreCloseReason, Key, NewActor, NewBurst, NewEdge, NewMarginCard,
     NewPost, StoreError, Vault, Visibility,
@@ -736,6 +738,132 @@ fn sidecar_reanalyze_taste_respects_the_policy_and_manual_refresh_adds_a_changed
     let vault = Vault::open(&db, Key::from_bytes([0xAA; 32])).unwrap();
     assert_eq!(vault.list_taste_snapshots().unwrap().len(), 4);
     vault.close().unwrap();
+}
+
+#[test]
+fn sidecar_active_prepare_uses_elapsed_time_for_stall_bridge_after_a_pause_burst() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("stall.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x66));
+    let created = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "First paragraph."}),
+    );
+    let post_id = created["post_id"].as_str().unwrap().to_string();
+    let first_node = {
+        let state = sidecar.value("state", json!({}));
+        find_post(&state, &post_id)["nodes"][0]["node_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let updated = sidecar.value(
+        "updatePost",
+        json!({
+            "post_id": post_id,
+            "base_tx_id": created["tx_id"],
+            "text": "First paragraph.\n\nSecond paragraph.",
+            "nodes": [
+                {
+                    "node_id": first_node,
+                    "ordinal": 0,
+                    "kind": "paragraph",
+                    "text": "First paragraph.",
+                    "attribution_json": "[]"
+                },
+                {
+                    "node_id": "n_second_stall",
+                    "ordinal": 1,
+                    "kind": "paragraph",
+                    "text": "Second paragraph.",
+                    "attribution_json": "[]"
+                }
+            ]
+        }),
+    );
+    let tx_id = updated["tx_id"].as_i64().unwrap();
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+
+    let vault = Vault::open(&db, Key::from_bytes([0x66; 32])).unwrap();
+    let snapshot: DiffSnapshot = serde_json::from_value(json!({
+        "schema": "stet.burst.v1",
+        "post_id": post_id,
+        "node_id": first_node,
+        "tx_first": tx_id,
+        "tx_last": tx_id,
+        "t_start_hw_us": 1_000_000,
+        "t_end_hw_us": 2_000_000,
+        "close_reason": "pause",
+        "chars_inserted": 0,
+        "chars_deleted": 0,
+        "del_ins_ratio": null,
+        "rewrite_count": 0,
+        "undo_count": 0,
+        "redo_count": 0,
+        "undo_redo_oscillations": 0,
+        "dwell": {"n": 0, "min_us": null, "p50_us": null, "p95_us": null, "max_us": null},
+        "flight": {"n": 0, "min_us": null, "p50_us": null, "p95_us": null, "max_us": null},
+        "rollover_count": 0,
+        "rollover_rate": null,
+        "rhythm_breaks": 0,
+        "stall_gaps": 0,
+        "max_gap_us": 0,
+        "high_friction": false,
+        "thresholds": {
+            "pause_us": 4000000,
+            "big_delete_chars": 20,
+            "rewrite_window_us": 600000000,
+            "stall_gap_us": 1500000,
+            "rhythm_break_floor_us": 500000,
+            "rhythm_break_factor": 2,
+            "high_friction_min_chars_inserted": 40,
+            "high_friction_del_ins_ratio": 0.5,
+            "high_friction_rewrite_count": 3,
+            "high_friction_oscillations": 2,
+            "high_friction_rhythm_breaks": 3,
+            "high_friction_stall_gaps": 2
+        }
+    }))
+    .unwrap();
+    vault
+        .insert_burst(NewBurst {
+            post_id: post_id.clone(),
+            node_id: first_node.clone(),
+            tx_first: tx_id,
+            tx_last: tx_id,
+            t_start_hw_us: snapshot.t_start_hw_us as i64,
+            t_end_hw_us: snapshot.t_end_hw_us as i64,
+            close_reason: StoreCloseReason::Pause,
+            high_friction: false,
+            snapshot_json: serde_json::to_string(&snapshot).unwrap(),
+            created_at: 1_000,
+        })
+        .unwrap();
+    let burst_id = vault.list_bursts(&post_id).unwrap()[0].burst_id;
+    vault.close().unwrap();
+
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x66));
+    sidecar.value("setActiveProfile", json!({"profile": "revising"}));
+    let prepared = sidecar.value(
+        "activePrepare",
+        json!({"post_id": post_id, "burst_id": burst_id}),
+    );
+    assert_eq!(
+        prepared["claimed"],
+        json!(true),
+        "stall prepare: {prepared}"
+    );
+    assert_eq!(prepared["claim"]["recipe"], json!("stall_bridge"));
+    let token = prepared["claim_token"].as_str().unwrap();
+    let aborted = sidecar.value(
+        "activeAbort",
+        json!({"claim_token": token, "post_id": post_id}),
+    );
+    assert_eq!(aborted["aborted"], json!(true));
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
 }
 
 #[test]

@@ -553,9 +553,11 @@ fn card_draft_json(draft: &CardDraft) -> Value {
 /// Build the deterministic runner input from the stored burst and current post projection.
 ///
 /// The exporter gate runs before any body text is read. Facts not yet produced by a live worker
-/// stay conservative: no synthetic length history, pinned-trait, or cut-restoration claims. There
-/// is no shared hardware clock with the browser, so silence is measured from the burst end (zero
-/// elapsed), which keeps `stall_bridge` silent until a host-owned timer supplies that fact.
+/// stay conservative: no synthetic length history, pinned-trait, or cut-restoration claims. The
+/// browser hardware clock has no shared origin with the host, so silence is conservatively measured
+/// from the burst's persisted `created_at` (which is no earlier than its true end): the host adds
+/// only elapsed wall time since storage. A post-ingest recheck after 20 s can therefore satisfy the
+/// stall threshold without ever claiming more silence than actually occurred.
 fn active_recipe_context(
     vault: &Vault,
     post_id: &str,
@@ -593,7 +595,10 @@ fn active_recipe_context(
     context.current_tx_id = latest_tx;
     context.lineage = vault.list_lineage_nodes(post_id)?;
     context.now_ms = now_wall_ms;
-    context.now_hw_us = snapshot.t_end_hw_us;
+    let elapsed_ms = now_wall_ms.saturating_sub(row.created_at).max(0) as u64;
+    context.now_hw_us = snapshot
+        .t_end_hw_us
+        .saturating_add(elapsed_ms.saturating_mul(1_000));
     context.is_last_burst_on_node = bursts
         .iter()
         .filter(|burst| burst.node_id == row.node_id)

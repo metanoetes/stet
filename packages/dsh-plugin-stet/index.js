@@ -6,7 +6,7 @@
 
 import { createStetRoute } from './host/route.js'
 import { createStetArrowTools } from './host/arrow-tools.js'
-import { createActiveOrchestrator } from './host/active-orchestrator.js'
+import { STALL_RECHECK_MS, createActiveOrchestrator } from './host/active-orchestrator.js'
 
 export const TASTE_REANALYSIS_INTERVAL_MS = 5 * 60 * 1000
 export const TASTE_REANALYSIS_START_DELAY_MS = 1000
@@ -84,6 +84,7 @@ export function apply(ctx, config = {}) {
     llm: ctx.get('llm'),
     agentDefaultModel: ctx.get('agentDefaultModel'),
     config: config ?? {},
+    stallRecheckMs: STALL_RECHECK_MS,
   })
 
   ctx.effect(() => () => {
