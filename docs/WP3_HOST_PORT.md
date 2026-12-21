@@ -78,6 +78,13 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
   `activeAbort { claim_token, post_id }` (clears in-flight while keeping the consumed burst claim).
   These routes rehydrate unresolved/cooldown state from stored cards on sidecar startup and sync
   Accept/Dismiss decisions back to the in-memory runner.
+- Host-only semantic-lineage RPCs (also excluded from `STET_METHODS`): `lineagePrepare { post_id,
+  burst_id }` checks the export gate, requires a high-friction burst not already classified, reads
+  matching before/after text from `change_bytes.lineage_edits`, and returns `{ eligible:true, token,
+  request }` or `{ eligible:false, reason }`. `lineageCommit { token, raw_reply? | transport_error? }`
+  parses exactly one lineage/NO_OP reply, inserts at most one immutable `lineage_nodes` row, and
+  returns `{ stored, outcome }`. `lineageAbort { token }` clears a pending request. The Host lineage
+  orchestrator runs this for post-ingest high-friction bursts and cancels on `updatePost`.
 - `cueTurn` — params `{ post_id }`. Creates an empty child post under that parent and returns
   `{ post_id, tx_id }`. This is the Cue Turn action.
 - `prunePost` — params `{ post_id }`. Sets visibility to `pruned` without changing its parent,

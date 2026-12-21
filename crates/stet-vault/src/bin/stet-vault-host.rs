@@ -31,13 +31,13 @@ use stet_vault::burst::{
 };
 use stet_vault::lineage::taste::NewTasteEvidence;
 use stet_vault::lineage::{
-    ActiveClaim, ActiveModeRunner, ActiveProfile, CardDraft, ReanalysisPolicy, RecipeContext,
-    RunOutcome,
+    lineage_node_from_reply, parse_lineage_reply, ActiveClaim, ActiveModeRunner, ActiveProfile,
+    CardDraft, LineageRequest, ReanalysisPolicy, RecipeContext, RunOutcome,
 };
 use stet_vault::store::{
     ActorKind, ApplyMarginCard, BurstRow, CloseReason, EdgeStatus, Key, MarginCard,
     MarginCardStatus, NewActor, NewBurst, NewChange, NewEdge, NewMarginCard, NewPost,
-    NewPulseBatch, NodeInput, NodeKind, Post, PostEdge, StoreError, Vault, Visibility,
+    NewPulseBatch, NodeInput, NodeKind, Post, PostEdge, PostNode, StoreError, Vault, Visibility,
 };
 
 const LOCAL_ACTOR_LABEL: &str = "Stet local author";
@@ -48,6 +48,7 @@ const HOST_CHANGE_SCHEMA: &str = "stet.host.change.v1";
 struct ActiveModeState {
     runner: ActiveModeRunner,
     pending: HashMap<String, ActiveClaim>,
+    lineage_pending: HashMap<String, LineageRequest>,
 }
 
 fn hydrate_active_mode(vault: &Vault) -> Result<ActiveModeState, StoreError> {
@@ -71,6 +72,7 @@ fn hydrate_active_mode(vault: &Vault) -> Result<ActiveModeState, StoreError> {
     Ok(ActiveModeState {
         runner,
         pending: HashMap::new(),
+        lineage_pending: HashMap::new(),
     })
 }
 
@@ -302,6 +304,9 @@ fn dispatch(
         "activeAdvanceGate" => active_advance_gate(vault, active, object),
         "activeCommitDraft" => active_commit_draft(vault, actor, active, object),
         "activeAbort" => active_abort(active, object),
+        "lineagePrepare" => lineage_prepare(vault, active, object),
+        "lineageCommit" => lineage_commit(vault, active, object),
+        "lineageAbort" => lineage_abort(active, object),
         "cueTurn" => cue_turn(vault, actor, actor_hex, object),
         "prunePost" => prune_post(vault, actor, object),
         "ingestPulse" => ingest_pulse(vault, object),
@@ -823,6 +828,141 @@ fn active_abort(
     Ok(json!({"aborted": active.runner.abort_claim(&claim)}))
 }
 
+fn lineage_prepare(
+    vault: &Vault,
+    active: &mut ActiveModeState,
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let post_id = required_string(params, "post_id")?;
+    let burst_id = required_i64(params, "burst_id")?;
+    vault.get_post_for_export(post_id)?;
+    let bursts = vault.list_bursts(post_id)?;
+    let row = bursts
+        .iter()
+        .find(|burst| burst.burst_id == burst_id)
+        .ok_or_else(|| {
+            HostError::new(
+                "burst_not_found",
+                format!("burst {burst_id} not found on post {post_id}"),
+            )
+        })?;
+    if !row.high_friction {
+        return Ok(json!({"eligible": false, "reason": "not_high_friction"}));
+    }
+    if vault
+        .list_lineage_nodes(post_id)?
+        .iter()
+        .any(|row| row.burst_id == burst_id)
+    {
+        return Ok(json!({"eligible": false, "reason": "already_classified"}));
+    }
+    let mut before: Option<String> = None;
+    let mut after: Option<String> = None;
+    for change in vault.list_changes(post_id, None)? {
+        if change.tx_id < row.tx_first || change.tx_id > row.tx_last {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&change.change_bytes) else {
+            continue;
+        };
+        let Some(edits) = value.get("lineage_edits").and_then(Value::as_array) else {
+            continue;
+        };
+        for edit in edits {
+            if edit.get("node_id").and_then(Value::as_str) != Some(row.node_id.as_str()) {
+                continue;
+            }
+            let (Some(edit_before), Some(edit_after)) = (
+                edit.get("before_text").and_then(Value::as_str),
+                edit.get("after_text").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            if before.is_none() {
+                before = Some(edit_before.to_string());
+            }
+            after = Some(edit_after.to_string());
+        }
+    }
+    let (Some(before_text), Some(after_text)) = (before, after) else {
+        return Ok(json!({"eligible": false, "reason": "no_edit_text"}));
+    };
+    if before_text == after_text {
+        return Ok(json!({"eligible": false, "reason": "unchanged_text"}));
+    }
+    let request = LineageRequest {
+        post_id: post_id.to_string(),
+        node_id: row.node_id.clone(),
+        burst_id,
+        tx_id: row.tx_last,
+        before_text,
+        after_text,
+        burst_json: row.snapshot_json.clone(),
+    };
+    let token = mint_id("lc");
+    active
+        .lineage_pending
+        .insert(token.clone(), request.clone());
+    Ok(json!({
+        "eligible": true,
+        "token": token,
+        "request": request
+    }))
+}
+
+fn lineage_commit(
+    vault: &Vault,
+    active: &mut ActiveModeState,
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let token = required_string(params, "token")?;
+    let Some(request) = active.lineage_pending.remove(token) else {
+        return Ok(json!({"stored": false, "outcome": "unknown_claim"}));
+    };
+    let reply = active_phase_reply(params)?;
+    let raw = match reply {
+        Ok(raw) => raw,
+        Err(reason) => {
+            return Ok(json!({
+                "stored": false,
+                "outcome": "transport_error",
+                "reason": reason
+            }))
+        }
+    };
+    let judgement = match parse_lineage_reply(&raw) {
+        Ok(Some(judgement)) => judgement,
+        Ok(None) => return Ok(json!({"stored": false, "outcome": "no_op"})),
+        Err(error) => {
+            return Ok(json!({
+                "stored": false,
+                "outcome": "rejected",
+                "reason": error.to_string()
+            }))
+        }
+    };
+    let lineage_id = mint_id("l");
+    let Some(node) =
+        lineage_node_from_reply(&request, Some(judgement), lineage_id.clone(), now_ms())
+    else {
+        return Ok(json!({"stored": false, "outcome": "no_op"}));
+    };
+    vault.add_lineage_node(node)?;
+    Ok(json!({
+        "stored": true,
+        "outcome": "stored",
+        "lineage_id": lineage_id
+    }))
+}
+
+fn lineage_abort(
+    active: &mut ActiveModeState,
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let token = required_string(params, "token")?;
+    Ok(json!({"aborted": active.lineage_pending.remove(token).is_some()}))
+}
+
 // ---- state -------------------------------------------------------------------------------------
 
 fn state(vault: &Vault, actor_hex: &str, profile: ActiveProfile) -> Result<Value, HostError> {
@@ -1192,6 +1332,42 @@ fn cue_turn(
     create_post_inner(vault, actor, actor_hex, Some(&parent), "", "cueTurn")
 }
 
+/// Per-node before/after text for a human edit. This is stored inside the opaque change JSON so a
+/// later high-friction burst can be classified without reconstructing a historical node projection.
+fn lineage_edits_from_nodes(before: &[PostNode], after: &[NodeInput]) -> Vec<Value> {
+    let old_by_id: HashMap<&str, &PostNode> = before
+        .iter()
+        .map(|node| (node.node_id.as_str(), node))
+        .collect();
+    let new_ids: HashSet<&str> = after.iter().map(|node| node.node_id.as_str()).collect();
+    let mut edits = Vec::new();
+    for node in after {
+        match old_by_id.get(node.node_id.as_str()) {
+            Some(old) if old.text != node.text => edits.push(json!({
+                "node_id": node.node_id,
+                "before_text": old.text,
+                "after_text": node.text
+            })),
+            None => edits.push(json!({
+                "node_id": node.node_id,
+                "before_text": "",
+                "after_text": node.text
+            })),
+            Some(_) => {}
+        }
+    }
+    for old in before {
+        if !new_ids.contains(old.node_id.as_str()) {
+            edits.push(json!({
+                "node_id": old.node_id,
+                "before_text": old.text,
+                "after_text": ""
+            }));
+        }
+    }
+    edits
+}
+
 fn update_post(
     vault: &Vault,
     actor: &[u8; 32],
@@ -1218,6 +1394,8 @@ fn update_post(
         Some(Value::Array(items)) => parse_nodes(items)?,
         Some(_) => return Err(HostError::invalid("params.nodes must be an array")),
     };
+    let before_nodes = vault.list_nodes(post_id)?;
+    let lineage_edits = lineage_edits_from_nodes(&before_nodes, &nodes);
     let now = now_ms();
     let change_bytes = serde_json::to_vec(&json!({
         "schema": HOST_CHANGE_SCHEMA,
@@ -1226,6 +1404,7 @@ fn update_post(
         "author_pubkey": actor_hex,
         "base_tx_id": base_tx_id,
         "text": text,
+        "lineage_edits": lineage_edits,
         "created_at": now
     }))
     .map_err(|error| {
@@ -1387,6 +1566,11 @@ fn accept_margin_card(
         "post_id": card.post_id,
         "author_pubkey": hex::encode(actor),
         "text": replacement,
+        "lineage_edits": [{
+            "node_id": card.target_node_id,
+            "before_text": from,
+            "after_text": replacement
+        }],
         "created_at": now
     }))
     .map_err(|error| {

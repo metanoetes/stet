@@ -7,19 +7,23 @@
 import { createStetRoute } from './host/route.js'
 import { createStetArrowTools } from './host/arrow-tools.js'
 import { STALL_RECHECK_MS, createActiveOrchestrator } from './host/active-orchestrator.js'
+import { createLineageOrchestrator } from './host/lineage-orchestrator.js'
 
 export const TASTE_REANALYSIS_INTERVAL_MS = 5 * 60 * 1000
 export const TASTE_REANALYSIS_START_DELAY_MS = 1000
 
 /** Map a successful browser route call to active-mode orchestration. */
-export function createActiveModeAfterCall(getOrchestrator) {
+export function createActiveModeAfterCall(getOrchestrator, getLineageOrchestrator) {
   return (method, params, value) => {
     const orchestrator = typeof getOrchestrator === 'function' ? getOrchestrator() : null
-    if (!orchestrator) return
+    const lineage = typeof getLineageOrchestrator === 'function' ? getLineageOrchestrator() : null
+    if (!orchestrator && !lineage) return
     if (method === 'ingestPulse' && Array.isArray(value?.burst_ids) && value.burst_ids.length > 0) {
-      orchestrator.enqueueBursts(params?.post_id, value.burst_ids)
+      if (orchestrator) orchestrator.enqueueBursts(params?.post_id, value.burst_ids)
+      if (lineage) lineage.enqueueBursts(params?.post_id, value.burst_ids)
     } else if (method === 'updatePost' && typeof params?.post_id === 'string') {
-      orchestrator.cancelPost(params.post_id, 'user_edited')
+      if (orchestrator) orchestrator.cancelPost(params.post_id, 'user_edited')
+      if (lineage) lineage.cancelPost(params.post_id)
     }
   }
 }
@@ -72,12 +76,13 @@ export function apply(ctx, config = {}) {
   const profile = ctx.get('profileContext')
   const profileDir = typeof profile?.dir === 'string' && profile.dir.length > 0 ? profile.dir : undefined
   let orchestrator = null
+  let lineageOrchestrator = null
   const route = createStetRoute({
     webServer,
     config: config ?? {},
     env: process.env,
     profileDir,
-    onAfterCall: createActiveModeAfterCall(() => orchestrator),
+    onAfterCall: createActiveModeAfterCall(() => orchestrator, () => lineageOrchestrator),
   })
   orchestrator = createActiveOrchestrator({
     hostCall: route.hostCall,
@@ -86,12 +91,19 @@ export function apply(ctx, config = {}) {
     config: config ?? {},
     stallRecheckMs: STALL_RECHECK_MS,
   })
+  lineageOrchestrator = createLineageOrchestrator({
+    hostCall: route.hostCall,
+    llm: ctx.get('llm'),
+    agentDefaultModel: ctx.get('agentDefaultModel'),
+    config: config ?? {},
+  })
 
   ctx.effect(() => () => {
-    const stopped = orchestrator ? orchestrator.dispose() : Promise.resolve()
-    return Promise.resolve(stopped)
-      .catch(() => {})
-      .finally(() => route.dispose())
+    const stopped = Promise.allSettled([
+      orchestrator ? orchestrator.dispose() : Promise.resolve(),
+      lineageOrchestrator ? lineageOrchestrator.dispose() : Promise.resolve(),
+    ])
+    return stopped.finally(() => route.dispose())
   }, 'stet: HTTP route')
 
   const tools = ctx.get('tools')

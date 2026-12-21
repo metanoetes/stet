@@ -5,8 +5,8 @@ Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4's determinist
 floor is green: taste, semantic lineage, the Active Mode recipe/guardrail runner, manual sweep,
 persistent margin cards, the runner↔card bridge, the scripted end-to-end gate, and the deterministic
 reanalysis due policy, the host startup/interval timer, the manual reanalysis button, and the host
-DSH-llm Active Mode orchestrator are implemented. A live-provider smoke test, L1/lineage trigger
-facts, and manual-summon UI wiring remain.**
+DSH-llm Active Mode orchestrator, and the semantic-lineage classifier are implemented. A
+live-provider smoke test, L1 burst facts, and manual-summon UI wiring remain.**
 
 The active plan is the DSH-first core rebuild: `@stet/pulse` → `stet-vault` → `dsh-plugin-stet`.
 Hermes and `stet-mcp` are deferred and have no active workspace package. The old implementation under
@@ -19,8 +19,9 @@ classification record/parser/storage, the in-memory recipe/guardrail runner, per
 cards, and the scripted end-to-end gate are implemented. The **headless ACTIVE_MODE §6 test floor is
 green**. The host card API and DSH Accept/Modify/Dismiss UI are implemented. Reanalysis now runs at
 host startup and every five minutes, with a manual **Reanalyze my voice** control. The host now wires
-the DSH `llm` route through the sidecar phase RPCs after `ingestPulse`. A live-provider smoke test,
-L1/lineage trigger facts, and manual-summon UI wiring remain product integration work.
+the DSH `llm` route through the sidecar active phase RPCs after `ingestPulse` and classifies
+high-friction bursts through the lineage RPCs. A live-provider smoke test, L1 burst facts, and
+manual-summon UI wiring remain product integration work.
 
 ### Added
 
@@ -84,6 +85,13 @@ L1/lineage trigger facts, and manual-summon UI wiring remain product integration
   `agentDefaultModel`, enqueues returned bursts after `ingestPulse`, and cancels on `updatePost`;
   `route.hostCall` bypasses the browser allowlist for host-only phase methods and `onAfterCall` is
   the non-blocking success hook.
+- `packages/dsh-plugin-stet/host/lineage-orchestrator.js` + sidecar `lineagePrepare` /
+  `lineageCommit` / `lineageAbort` — host-only semantic-lineage pipeline over the same DSH `llm`
+  service. It accepts only high-friction bursts, takes before/after text from new
+  `change_bytes.lineage_edits` metadata written by `updatePost` / accepted inline cards, uses the
+  strict `parse_lineage_reply` boundary, and stores one immutable `lineage_nodes` row. Ineligible
+  bursts and transport/parse failures fail closed with no retry. `index.js` enqueues the same
+  post-ingest burst ids for lineage and cancels on `updatePost`.
 - Stall trigger path: `active_recipe_context` now adds host-wall elapsed time since the burst's
   persisted `created_at` to its `t_end_hw_us` (conservative because storage is not earlier than the
   true end). The orchestrator does one unref'd recheck after `STALL_RECHECK_MS = 20_000` following an
@@ -154,26 +162,26 @@ L1/lineage trigger facts, and manual-summon UI wiring remain product integration
 | `cargo test -p stet-vault --lib lineage::reanalysis` | 4 passed |
 | `cargo test -p stet-vault --test wp4_gate` | 1 passed |
 | `cargo test -p stet-vault --test reanalysis_schedule` | 1 passed |
-| `cargo test -p stet-vault --test sidecar_protocol` | 12 passed |
+| `cargo test -p stet-vault --test sidecar_protocol` | 13 passed |
 | `cargo test -p stet-vault --test taste_store` | 5 passed |
 | `cargo test -p stet-vault --test margin_card_store` | 5 passed |
 | `cargo test -p stet-vault --test store_floor` | 17 passed |
-| `cargo test --workspace` | exit 0 — 37 lib tests + 26 burst + 12 sidecar + 17 store + 5 taste + 5 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
-| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 64 passed |
+| `cargo test --workspace` | exit 0 — 37 lib tests + 26 burst + 13 sidecar + 17 store + 5 taste + 5 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
+| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 70 passed |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
 
-The 12 sidecar tests include the committed `stet_link`/`proposeEdge` slice (`0275fb6`), not the WP4
+The 13 sidecar tests include the committed `stet_link`/`proposeEdge` slice (`0275fb6`), not the WP4
 taste or lineage rows.
 
 ### Still required for the live/product WP4 integration
 
 1. run a real-provider smoke test of the wired gate/draft orchestrator; no non-scripted DSH `llm`
    call has been exercised yet;
-2. supply the remaining live trigger facts: host burst derivation is L0-only (no L1 edit stream)
-   and live lineage classification is not wired, so composer pulses cannot yet make a
-   cut/loop/undo/voice candidate automatic. `stall_bridge` now has a real host post-ingest recheck
-   path (non-final node, Revising profile, 20 s after storage);
+2. supply the remaining L1 burst facts: host burst derivation is L0-only, so `cut_check` and
+   `loop_breaker` cannot yet arise from composer pulses. Live lineage classification is wired for
+   high-friction bursts that carry the new before/after metadata; `stall_bridge` has a real
+   post-ingest recheck path (non-final node, Revising profile, 20 s after storage);
 3. wire the manual sweep engine to an explicit manual-summon UI action and node-context builder.
 
 ## 1. WP3 result (historical)

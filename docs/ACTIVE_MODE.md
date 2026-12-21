@@ -15,8 +15,9 @@ in-memory G1–G4 guardrail runner are implemented in `crates/stet-vault/src/lin
 `crates/stet-vault/src/lineage/manual_sweep.rs`. The DSH host `llm` wrapper and orchestrator are
 wired to sidecar phase RPCs after `ingestPulse`; the margin-card UI and human resolution workflow
 exist, and the header exposes the Summoned / Drafting / Revising profile selector. The host stall
-recheck path is implemented; a live-provider smoke test, live lineage/L1 trigger facts, and
-manual-summon wiring remain. This note does not relax any rule below.
+recheck path is implemented, and the host lineage orchestrator classifies high-friction bursts. A
+live-provider smoke test, L1 burst facts, and manual-summon wiring remain. This note does not relax
+any rule below.
 
 ## 1. Invariants
 

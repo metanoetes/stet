@@ -1,7 +1,10 @@
 # LINEAGE — semantic classification contract
 
-**Status:** WP4 slice implemented in `crates/stet-vault/src/lineage/node.rs` + v3 storage. The
-deterministic runner/guardrails that decide when to call a model are the next WP4 slice.
+**Status:** WP4 implemented in `crates/stet-vault/src/lineage/node.rs` + v3 storage, with host RPCs
+(`lineagePrepare` / `lineageCommit` / `lineageAbort`) and `host/lineage-orchestrator.js` using the
+installed DSH `llm` service. Classification is eligible only for high-friction bursts and uses
+per-node before/after metadata from new human edits. The rest of WP4 integration (L1 burst facts,
+manual-summon UI, live-provider smoke) remains open.
 
 Semantic lineage is evidence about a high-friction burst. It is not post text, not a card, and never
 a write path for prose. The five closed kinds are the ones in `docs/ACTIVE_MODE.md`:
@@ -67,6 +70,8 @@ before_text, after_text, summary, detail_json, created_at
 recursive `vault_only` closure. `Vault::list_lineage_nodes(post_id)` also applies the privacy gate.
 Rows never update or delete (`lineage_nodes_no_update` / `lineage_nodes_no_delete` triggers).
 
-`LineageModel` is the transport trait; tests use a scripted implementation. There is no live model
-transport, runner, arbitration, card, or taste feedback loop in this slice yet. Those are measured by
-the WP4 gate in `docs/ACTIVE_MODE.md` and remain open.
+`LineageModel` remains the scripted/testable boundary. The host live path calls `lineagePrepare`,
+then the DSH `llm` service through `active-llm`, then `lineageCommit`; `lineageAbort` cleanups are
+idempotent. New human edits include per-node `lineage_edits` before/after metadata in
+`change_bytes`, which the sidecar uses for the request. Only the strict parser can store a row. A
+real-provider smoke test is not yet recorded.

@@ -243,6 +243,9 @@ test('sidecar errors and unknown methods become ok:false envelopes, not exceptio
   assert.equal(STET_METHODS.includes('activeAdvanceGate'), false)
   assert.equal(STET_METHODS.includes('activeCommitDraft'), false)
   assert.equal(STET_METHODS.includes('activeAbort'), false)
+  assert.equal(STET_METHODS.includes('lineagePrepare'), false)
+  assert.equal(STET_METHODS.includes('lineageCommit'), false)
+  assert.equal(STET_METHODS.includes('lineageAbort'), false)
 
   const invalidParams = await route.call('state', [])
   assert.equal(invalidParams.ok, false)
@@ -473,11 +476,16 @@ test('hostCall reaches host-only phase methods while browser call stays allowlis
 
 test('active-mode after-call wiring enqueues new bursts and cancels work on updatePost', () => {
   const calls = []
+  const lineageCalls = []
   const target = {
     enqueueBursts(postId, burstIds) { calls.push(['enqueue', postId, burstIds]) },
     cancelPost(postId, reason) { calls.push(['cancel', postId, reason]) },
   }
-  const after = plugin.createActiveModeAfterCall(() => target)
+  const lineageTarget = {
+    enqueueBursts(postId, burstIds) { lineageCalls.push(['enqueue', postId, burstIds]) },
+    cancelPost(postId) { lineageCalls.push(['cancel', postId]) },
+  }
+  const after = plugin.createActiveModeAfterCall(() => target, () => lineageTarget)
   after('ingestPulse', { post_id: 'p_1' }, { burst_ids: [7, 8] })
   after('ingestPulse', { post_id: 'p_1' }, { burst_ids: [] })
   after('state', {}, { active_profile: 'revising' })
@@ -485,6 +493,10 @@ test('active-mode after-call wiring enqueues new bursts and cancels work on upda
   assert.deepEqual(calls, [
     ['enqueue', 'p_1', [7, 8]],
     ['cancel', 'p_1', 'user_edited'],
+  ])
+  assert.deepEqual(lineageCalls, [
+    ['enqueue', 'p_1', [7, 8]],
+    ['cancel', 'p_1'],
   ])
   assert.doesNotThrow(() => plugin.createActiveModeAfterCall(() => null)('state', {}, {}))
 })

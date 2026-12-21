@@ -6,7 +6,8 @@ machine with scripted transports. The headless ACTIVE_MODE §6 test floor is cov
 scripted end-to-end gate), and margin cards now have a host API plus DSH Accept/Modify/Dismiss UI;
 the host `llm` wrapper and single-flight orchestrator are wired to sidecar phase RPCs after
 `ingestPulse`; a post-ingest stall recheck uses conservative host elapsed time. There is no
-live-provider smoke test or live L1/lineage trigger facts yet. The
+live-provider smoke test or L1 burst facts yet; semantic lineage classification is also wired for
+high-friction bursts that now carry before/after edit metadata. The
 persistent `margin_cards` store exists as schema v4 (see `docs/CORE_SCHEMA.md` §4.3) and the runner
 has a seed/resolution bridge to it; `activeCommitDraft` persists validated proposals.
 
@@ -107,9 +108,9 @@ for every recipe. `lineage::active` covers the output shape and context validati
 - The runner's claim/card ledger remains in memory with a seed/sync bridge to stored rows. Automatic
   proposal persistence and the host `llm` wrapper/orchestrator are wired through the sidecar phase
   RPCs and post-`ingestPulse` trigger; no live-provider smoke test exists yet.
-- Host burst derivation is L0-only and live lineage classification is not wired, so cut/loop/undo/
-  voice candidates are not reachable from composer pulses yet. A stalled non-final node can now be
-  rechecked once 20 s after storage; other trigger facts remain conservative.
+- Host burst derivation is L0-only, so cut/loop trigger facts are not reachable from composer pulses
+  yet. A stalled non-final node can now be rechecked once 20 s after storage. Live lineage
+  classification is wired for high-friction bursts with the new before/after metadata.
 - Reanalysis is wired through the Host startup/five-minute loop and the **Reanalyze my voice**
   control (policy-gated; unchanged content returns the existing immutable snapshot).
 - Drafting adds the `high_friction` protected-flow gate; the binding doc does not give separate numeric

@@ -741,6 +741,164 @@ fn sidecar_reanalyze_taste_respects_the_policy_and_manual_refresh_adds_a_changed
 }
 
 #[test]
+fn sidecar_lineage_prepare_and_commit_store_one_strict_classification() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("lineage.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x77));
+    let created = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "Old phrase about courage."}),
+    );
+    let post_id = created["post_id"].as_str().unwrap().to_string();
+    let node_id = {
+        let state = sidecar.value("state", json!({}));
+        find_post(&state, &post_id)["nodes"][0]["node_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let updated = sidecar.value(
+        "updatePost",
+        json!({
+            "post_id": post_id,
+            "base_tx_id": created["tx_id"],
+            "text": "New phrase about restraint.",
+            "nodes": [{
+                "node_id": node_id,
+                "ordinal": 0,
+                "kind": "paragraph",
+                "text": "New phrase about restraint.",
+                "attribution_json": "[]"
+            }]
+        }),
+    );
+    let tx_id = updated["tx_id"].as_i64().unwrap();
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+
+    let vault = Vault::open(&db, Key::from_bytes([0x77; 32])).unwrap();
+    let changes = vault.list_changes(&post_id, None).unwrap();
+    let change: Value = serde_json::from_slice(&changes[1].change_bytes).unwrap();
+    assert_eq!(change["lineage_edits"][0]["node_id"], json!(node_id));
+    assert_eq!(
+        change["lineage_edits"][0]["before_text"],
+        json!("Old phrase about courage.")
+    );
+    assert_eq!(
+        change["lineage_edits"][0]["after_text"],
+        json!("New phrase about restraint.")
+    );
+    let snapshot: DiffSnapshot = serde_json::from_value(json!({
+        "schema": "stet.burst.v1",
+        "post_id": post_id,
+        "node_id": node_id,
+        "tx_first": tx_id,
+        "tx_last": tx_id,
+        "t_start_hw_us": 1_000_000,
+        "t_end_hw_us": 2_000_000,
+        "close_reason": "big_delete",
+        "chars_inserted": 0,
+        "chars_deleted": 21,
+        "del_ins_ratio": null,
+        "rewrite_count": 0,
+        "undo_count": 0,
+        "redo_count": 0,
+        "undo_redo_oscillations": 0,
+        "dwell": {"n": 0, "min_us": null, "p50_us": null, "p95_us": null, "max_us": null},
+        "flight": {"n": 0, "min_us": null, "p50_us": null, "p95_us": null, "max_us": null},
+        "rollover_count": 0,
+        "rollover_rate": null,
+        "rhythm_breaks": 0,
+        "stall_gaps": 0,
+        "max_gap_us": 0,
+        "high_friction": true,
+        "thresholds": {
+            "pause_us": 4000000,
+            "big_delete_chars": 20,
+            "rewrite_window_us": 600000000,
+            "stall_gap_us": 1500000,
+            "rhythm_break_floor_us": 500000,
+            "rhythm_break_factor": 2,
+            "high_friction_min_chars_inserted": 40,
+            "high_friction_del_ins_ratio": 0.5,
+            "high_friction_rewrite_count": 3,
+            "high_friction_oscillations": 2,
+            "high_friction_rhythm_breaks": 3,
+            "high_friction_stall_gaps": 2
+        }
+    }))
+    .unwrap();
+    vault
+        .insert_burst(NewBurst {
+            post_id: post_id.clone(),
+            node_id: node_id.clone(),
+            tx_first: tx_id,
+            tx_last: tx_id,
+            t_start_hw_us: snapshot.t_start_hw_us as i64,
+            t_end_hw_us: snapshot.t_end_hw_us as i64,
+            close_reason: StoreCloseReason::BigDelete,
+            high_friction: true,
+            snapshot_json: serde_json::to_string(&snapshot).unwrap(),
+            created_at: 1_000,
+        })
+        .unwrap();
+    let burst_id = vault.list_bursts(&post_id).unwrap()[0].burst_id;
+    vault.close().unwrap();
+
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x77));
+    let prepared = sidecar.value(
+        "lineagePrepare",
+        json!({"post_id": post_id, "burst_id": burst_id}),
+    );
+    assert_eq!(
+        prepared["eligible"],
+        json!(true),
+        "lineage prepare: {prepared}"
+    );
+    assert_eq!(prepared["request"]["node_id"], json!(node_id));
+    assert_eq!(
+        prepared["request"]["before_text"],
+        json!("Old phrase about courage.")
+    );
+    assert_eq!(
+        prepared["request"]["after_text"],
+        json!("New phrase about restraint.")
+    );
+    let token = prepared["token"].as_str().unwrap().to_string();
+    let reply = json!({
+        "action": "lineage",
+        "kind": "refinement",
+        "summary": "The revision tightened the sentence.",
+        "detail": {"test": true}
+    })
+    .to_string();
+    let committed = sidecar.value("lineageCommit", json!({"token": token, "raw_reply": reply}));
+    assert_eq!(
+        committed["stored"],
+        json!(true),
+        "lineage commit: {committed}"
+    );
+    assert_eq!(committed["outcome"], json!("stored"));
+
+    let again = sidecar.value(
+        "lineagePrepare",
+        json!({"post_id": post_id, "burst_id": burst_id}),
+    );
+    assert_eq!(again["eligible"], json!(false));
+    assert_eq!(again["reason"], json!("already_classified"));
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+    let vault = Vault::open(&db, Key::from_bytes([0x77; 32])).unwrap();
+    let rows = vault.list_lineage_nodes(&post_id).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].burst_id, burst_id);
+    assert_eq!(rows[0].before_text, "Old phrase about courage.");
+    assert_eq!(rows[0].after_text, "New phrase about restraint.");
+    vault.close().unwrap();
+}
+
+#[test]
 fn sidecar_active_prepare_uses_elapsed_time_for_stall_bridge_after_a_pause_burst() {
     let directory = tempfile::tempdir().expect("tempdir");
     let db = directory.path().join("stall.sqlite");
