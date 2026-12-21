@@ -8,6 +8,11 @@ stuck, looping, cutting, or drifting. It never writes a post body. Every model r
 `NO_OP` or one margin card; the DSH plugin presents cards and only a human Accept/Modify can enter text
 into the post.
 
+**Implementation status (partial WP4):** the deterministic recipe predicates, §5 reply validation, and
+in-memory G1–G4 guardrail runner are implemented in `crates/stet-vault/src/lineage/{recipe,active,runner}.rs`
+(`docs/RUNNER.md`). Live model transport, persisted cards/UI, manual sweep/manual summon, and the E2E
+gate remain. This note does not relax any rule below.
+
 ## 1. Invariants
 
 1. **Margin only.** A card is a comment or an inline-edit proposal anchored to `target_node_id`. There

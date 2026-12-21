@@ -1,9 +1,10 @@
 # STATUS — DSH-first disk handoff
 
 **Revised 2026-12-20. Read this before any other doc for what is actually on disk.**
-Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4 is in progress: the deterministic
-taste foundation plus the semantic-lineage record/parser/storage are implemented; runner guardrails,
-model dispatch, margin cards, and the reanalysis scheduler remain.**
+Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4 is in progress: deterministic
+taste, semantic lineage, and the in-memory Active Mode recipe/guardrail runner are implemented.
+Live model dispatch, manual sweep/manual summon, margin-card persistence/UI, and the routine
+reanalysis scheduler remain.**
 
 The active plan is the DSH-first core rebuild: `@stet/pulse` → `stet-vault` → `dsh-plugin-stet`.
 Hermes and `stet-mcp` are deferred and have no active workspace package. The old implementation under
@@ -11,9 +12,10 @@ Hermes and `stet-mcp` are deferred and have no active workspace package. The old
 
 ## WP4 progress — current (partial WP4)
 
-The deterministic positive-voice half of the Author Taste Profile and the semantic-lineage
-classification record/parser/storage are implemented. The full WP4 gate is **not** closed yet: the
-model dispatcher, the four Active Mode guardrails, margin cards, and the end-to-end card gate remain.
+The deterministic positive-voice half of the Author Taste Profile, the semantic-lineage
+classification record/parser/storage, and the in-memory recipe/guardrail runner are implemented.
+The full WP4 gate is **not** closed yet: live model dispatch, persisted cards/UI, manual sweep, the
+scheduler, and the end-to-end card gate remain.
 
 ### Added
 
@@ -22,7 +24,7 @@ model dispatcher, the four Active Mode guardrails, margin cards, and the end-to-
   examples, sentence/rhythm and punctuation style measurements, lexical diversity, evidence summary,
   active explicit rules verbatim, and a stable `sha256:` corpus watermark. No model/network/clock/
   randomness.
-- `crates/stet-vault/src/lineage/mod.rs` — exposes the `taste` and `node` modules.
+- `crates/stet-vault/src/lineage/mod.rs` — exposes the `taste`, `node`, `recipe`, `active`, and `runner` modules.
 - `crates/stet-vault/src/store/schema.rs` — schema v3 (`SCHEMA_VERSION = 3`) adds v2 `taste_rules`,
   `taste_evidence`, `taste_snapshots` and v3 `lineage_nodes`, their indexes, and immutability
   triggers. `setup_schema` runs ordered `v1 → v2 → v3` / `v2 → v3` migrations in one transaction,
@@ -52,6 +54,15 @@ model dispatcher, the four Active Mode guardrails, margin cards, and the end-to-
   v2→v3 migration + raw-SQL immutability check (store_floor now 17 tests).
 - `docs/LINEAGE.md` — semantic-lineage request/reply contract and v3 storage rules.
 - `docs/CORE_SCHEMA.md` §4.2 — exact v3 `lineage_nodes` DDL.
+- `crates/stet-vault/src/lineage/recipe.rs` — profile table (Summoned/Drafting/Revising), exact
+  five-recipe precedence, `select_recipe`, and `RecipeContext` predicates for all five recipes.
+- `crates/stet-vault/src/lineage/active.rs` — strict Active Mode reply parser + context validation:
+  `NO_OP`/one `CARD`, two-sentence limit, exact target/text checks, blank-line rejection, and
+  evidence-id attachment validation.
+- `crates/stet-vault/src/lineage/runner.rs` — `ActiveModeRunner` / `ActiveModelTransport` with
+  in-memory claims, one in-flight arbitration per post, consumed-burst suppression, G1 gate/no-draft
+  behavior, G3 tx/text stale drops, G4 3-card budget/90 s cooldown/post mute, and an outcome history.
+- `docs/RUNNER.md` — runner contract, implemented guardrails, scripted test coverage, and gaps.
 
 ### Measured gates
 
@@ -59,9 +70,12 @@ model dispatcher, the four Active Mode guardrails, margin cards, and the end-to-
 |---|---|
 | `cargo test -p stet-vault --lib lineage::taste` | 6 passed |
 | `cargo test -p stet-vault --lib lineage::node` | 4 passed |
+| `cargo test -p stet-vault --lib lineage::recipe` | 3 passed |
+| `cargo test -p stet-vault --lib lineage::active` | 4 passed |
+| `cargo test -p stet-vault --lib lineage::runner` | 6 passed |
 | `cargo test -p stet-vault --test taste_store` | 5 passed |
 | `cargo test -p stet-vault --test store_floor` | 17 passed |
-| `cargo test --workspace` | exit 0 — 10 lib tests + 26 burst + 8 sidecar + 17 store + 5 taste + 1 WP2 gate + 2 doctests |
+| `cargo test --workspace` | exit 0 — 23 lib tests + 26 burst + 8 sidecar + 17 store + 5 taste + 1 WP2 gate + 2 doctests |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
 
@@ -72,8 +86,10 @@ taste or lineage rows.
 
 1. wire the lineage parser/storage into a model-called worker on high-friction bursts (the scripted
    `LineageModel` boundary exists; no live transport or automatic dispatch exists yet);
-2. `voice_drift` and the four deterministic Active Mode runner guardrails + recipe precedence;
-3. margin-card rows and the human Accept/Modify path;
+2. persist margin-card rows + the human Accept/Modify/Dismiss path and its UI; wire the in-memory
+   RunnerCard ledger to that store;
+3. implement the manual `whole_work_upgrade` sweep (one card per node, 5-card cap, mid-sweep
+   cancel) and explicit manual summon bypass of the session mute;
 4. E2E scripted test: typing → L2 → L3 → taste → gated card, with stale-tx drop;
 5. routine reanalysis scheduling that compares the current corpus watermark with the latest snapshot
    (the snapshot identity and analyzer exist; the scheduler does not).

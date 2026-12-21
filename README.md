@@ -16,9 +16,10 @@ the database. Hermes and the MCP bridge are deferred and are not part of this bu
 
 ## Status (2026-12-20)
 
-**WP0, WP1, WP2, and WP3 are complete. WP4 is in progress — its deterministic taste foundation and
-semantic-lineage record/parser/storage are landed; model dispatch, Active Mode guardrails, and margin
-cards are next.** The `@stet/dsh-plugin-stet` bundle is installed
+**WP0, WP1, WP2, and WP3 are complete. WP4 is in progress — its deterministic taste foundation,
+semantic-lineage record/parser/storage, and in-memory Active Mode guardrail runner are landed; live
+model dispatch, margin-card persistence/UI, manual sweep, and scheduling are next.** The
+`@stet/dsh-plugin-stet` bundle is installed
 and its `stet` main panel and sidebar launcher are active. The host owns a Rust vault sidecar and the
 `POST /api/stet` route; the installed head renders nested posts, pruned stubs, Reply/Prune/Cue Turn,
 flair pills and Reader Mode. Its single active composer is the real CodeMirror 6 + Automerge 3.5.0 +
@@ -69,6 +70,7 @@ The root package is the pnpm workspace root (`packages/pulse`, `packages/dsh-plu
 | [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md) | locked SQL schema: posts tree, post_edges, Automerge changes, pulse/burst rows, v2 taste ledger |
 | [`docs/TASTE.md`](docs/TASTE.md) | WP4 Author Taste Profile: positive diction/style evidence, explicit pinned rules, full-corpus reanalysis |
 | [`docs/LINEAGE.md`](docs/LINEAGE.md) | WP4 semantic-lineage record and model reply contract; v3 immutable lineage storage |
+| [`docs/RUNNER.md`](docs/RUNNER.md) | deterministic Active Mode recipes, reply validation, and G1–G4 guardrail runner |
 | [`docs/ACTIVE_MODE.md`](docs/ACTIVE_MODE.md) | priority-ordered recipes, profiles, four runner guardrails; replaces lowercase file |
 | [`docs/WP3_HOST_PORT.md`](docs/WP3_HOST_PORT.md) | WP3 sidecar, HTTP host-port methods, and browser-ui boundary |
 | [`docs/STATUS.md`](docs/STATUS.md) | the only disk-truth handoff: files, tests, and next step |

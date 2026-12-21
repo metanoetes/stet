@@ -1,0 +1,75 @@
+# RUNNER — deterministic Active Mode recipes and guardrails
+
+**Status:** partial WP4. `crates/stet-vault/src/lineage/{recipe,active,runner}.rs` implement the
+deterministic recipe predicates, model-output validation, and in-memory G1–G4 guardrail state
+machine with scripted transports. This is not the full WP4 gate: there is no live model transport,
+card table/UI, manual sweep, or end-to-end acceptance path yet.
+
+`docs/ACTIVE_MODE.md` remains the binding contract.
+
+## Implemented
+
+### Recipe gates (`lineage/recipe.rs`)
+
+- `ActiveProfile`: `summoned` (no automatic recipes), `drafting` (protected flow: only
+  `loop_breaker`/`stall_bridge`, and only for `high_friction` bursts), `revising` (all five).
+- `Recipe::PRECEDENCE` is exactly `undo_fork > cut_check > loop_breaker > voice_drift > stall_bridge`.
+- `RecipeContext` packages the burst snapshot, current node text/tx, lineage, and explicit local
+  facts (stall-at-end, edit since burst, dismissed previous card, etc.).
+- `select_recipe(context, profile)` returns at most one recipe, the first eligible in precedence.
+
+### Model reply validation (`lineage/active.rs`)
+
+`parse_active_reply` accepts only the two §5 wire shapes (`NO_OP` or one `CARD`). It rejects unknown
+actions/fields, missing reasons, empty body/rationale, more than two sentences, missing diff for an
+inline edit, a diff on a comment, an unchanged `to`, blank lines in `to`, and non-array evidence.
+`validate_active_card` also checks that the target is the arbitrated node, `diff.from` is the exact
+current text, and every evidence lineage/burst id is attached to the post.
+
+### Guardrail runner (`lineage/runner.rs`)
+
+`ActiveModeRunner` holds claims, in-flight claims, cards and post mutes for the session. It exposes:
+
+- `claim_automatic(context)` — G2 selection plus G4 budget/cooldown/mute checks before any model call;
+  one winner per burst, one in-flight claim per post, and a consumed claim is never retried even after
+  `NO_OP`/failure.
+- `execute_claim(claim, transport, current)` — G1 gate, validation, optional draft, G3 rechecks, then
+  in-memory proposed card.
+- `run_automatic(context, transport, current)` — the normal convenience path; outcome is appended to
+  `runner.history`.
+- `ActiveModelTransport` — scripted boundary with separate `gate` and `draft` calls.
+
+G1: gate `NO_OP`, transport error, malformed reply, or invalid card ends the attempt; the draft
+transport is never called.
+G2: winner selection uses the recipe precedence; `InFlight` and `AlreadyClaimed` outcomes cover the
+single in-flight/consumed claim rules.
+G3: `(tx_id, target_text)` is compared before the gate, after a gate CARD, and before recording a
+draft card. A mismatch is `StaleTx` and records no card.
+G4: 3 unresolved cards, 90,000 ms cooldown from card creation, and a session post-wide mute after a
+human dismissal; profile changes do not clear the mute.
+
+## Scripted test coverage
+
+`cargo test -p stet-vault --lib lineage::runner` covers gate-no-draft on NO_OP/error/malformed replies,
+single-winner consumption/no retry, stale tx and text changes during gate/draft, budget/cooldown/mute
+including a profile switch, and a 200-context lively Drafting run with no high-friction bursts producing
+zero cards. `lineage::recipe` covers the profile table, all-five precedence and a fire/no-fire case
+for every recipe. `lineage::active` covers the output shape and context validation.
+
+## Known gaps before the WP4 gate
+
+- Manual `whole_work_upgrade` sweep (one card per node, 5-card cap, mid-sweep cancel) and explicit
+  manual summon are not implemented.
+- Card state is in memory only; there is no persisted margin-card table, Accept/Modify/Dismiss write
+  path, or margin UI.
+- No live model transport is wired. Tests use scripted transports only.
+- No routine taste-reanalysis scheduler is wired.
+- Drafting adds the `high_friction` protected-flow gate; the binding doc does not give separate numeric
+  "stricter" thresholds, so no invented values were added.
+- `cut_check` uses a conservative aggregate proxy (`chars_deleted > big_delete_chars` and
+  `chars_inserted == 0`) because the L2 snapshot does not retain per-delete ordering; "restored from
+  cut" is an explicit context fact.
+- `loop_breaker` convergence is a deterministic latest-length heuristic supplied by the caller; the
+  full rewrite history is not reconstructed here.
+- The voice_drift muted-trait predicate needs at least three lineage nodes, matching the "must NO_OP
+  when fewer than three" clause.
