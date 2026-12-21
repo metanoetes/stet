@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use stet_vault::lineage::{LineageKind, NewLineageNode};
 use stet_vault::store::*;
-use tempfile::TempDir;
+use tempfile::{tempdir, TempDir};
 
 const KEY_BYTES: [u8; 32] = [0xa5; 32];
 const WRONG_KEY_BYTES: [u8; 32] = [0x5a; 32];
@@ -20,7 +21,7 @@ const HUMAN: [u8; 32] = [0x11; 32];
 const BOT: [u8; 32] = [0x21; 32];
 const BOT2: [u8; 32] = [0x22; 32];
 
-const REQUIRED_TABLES: [&str; 11] = [
+const REQUIRED_TABLES: [&str; 12] = [
     "actors",
     "posts",
     "post_edges",
@@ -32,9 +33,10 @@ const REQUIRED_TABLES: [&str; 11] = [
     "taste_rules",
     "taste_evidence",
     "taste_snapshots",
+    "lineage_nodes",
 ];
 
-const REQUIRED_INDEXES: [&str; 11] = [
+const REQUIRED_INDEXES: [&str; 13] = [
     "posts_parent",
     "posts_board_visibility",
     "posts_author",
@@ -46,9 +48,11 @@ const REQUIRED_INDEXES: [&str; 11] = [
     "taste_rules_scope",
     "taste_evidence_kind",
     "taste_snapshots_latest",
+    "lineage_nodes_post",
+    "lineage_nodes_burst",
 ];
 
-const REQUIRED_TRIGGERS: [&str; 10] = [
+const REQUIRED_TRIGGERS: [&str; 12] = [
     "posts_no_cycle_on_insert",
     "posts_no_cycle_on_parent_update",
     "post_changes_no_update",
@@ -59,6 +63,8 @@ const REQUIRED_TRIGGERS: [&str; 10] = [
     "taste_evidence_no_delete",
     "taste_snapshots_no_update",
     "taste_snapshots_no_delete",
+    "lineage_nodes_no_update",
+    "lineage_nodes_no_delete",
 ];
 
 fn key() -> Key {
@@ -1828,4 +1834,202 @@ fn durable_ack_is_returned_only_after_the_transaction_commits() {
     assert!(vault.get_post("p_queued").unwrap().is_some());
     drop(raw);
     vault.close().unwrap();
+}
+
+#[test]
+fn lineage_nodes_bind_to_a_real_burst_tx_post_and_respect_vault_only() {
+    let vault = Vault::open_in_memory(key()).unwrap();
+    vault.create_actor(human_actor()).unwrap();
+    vault.create_post(post("p_lineage", None, false)).unwrap();
+    let tx = vault
+        .append_change(change(
+            "p_lineage",
+            91,
+            None,
+            Some(vec![node(
+                "n_lineage",
+                0,
+                NodeKind::Paragraph,
+                "After text",
+                "[]",
+            )]),
+        ))
+        .unwrap()
+        .tx_id()
+        .unwrap();
+    vault
+        .insert_burst(new_burst(
+            "p_lineage",
+            "n_lineage",
+            tx,
+            tx,
+            CloseReason::Pause,
+            true,
+        ))
+        .unwrap();
+    let burst_id = vault.list_bursts("p_lineage").unwrap()[0].burst_id;
+
+    let new_row = |id: &str| NewLineageNode {
+        lineage_id: id.into(),
+        post_id: "p_lineage".into(),
+        node_id: "n_lineage".into(),
+        burst_id,
+        tx_id: tx,
+        kind: LineageKind::Refinement,
+        before_text: "Before text".into(),
+        after_text: "After text".into(),
+        summary: "Kept the meaning, tightened the sentence.".into(),
+        detail_json: r#"{"reason":"shorter"}"#.into(),
+        created_at: 700,
+    };
+    vault.add_lineage_node(new_row("l_one")).unwrap();
+    let rows = vault.list_lineage_nodes("p_lineage").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, LineageKind::Refinement);
+    assert_eq!(rows[0].before_text, "Before text");
+    assert_eq!(rows[0].after_text, "After text");
+    assert_eq!(rows[0].burst_id, burst_id);
+    assert_eq!(rows[0].tx_id, tx);
+
+    let mut missing_burst = new_row("l_bad_burst");
+    missing_burst.burst_id = 9999;
+    assert!(matches!(
+        vault.add_lineage_node(missing_burst),
+        Err(StoreError::InvalidInput(_))
+    ));
+    let mut missing_tx = new_row("l_bad_tx");
+    missing_tx.tx_id = tx + 50;
+    assert!(matches!(
+        vault.add_lineage_node(missing_tx),
+        Err(StoreError::ChangeNotFound(_))
+    ));
+    let mut bad_json = new_row("l_bad_json");
+    bad_json.detail_json = "{".into();
+    assert!(matches!(
+        vault.add_lineage_node(bad_json),
+        Err(StoreError::InvalidInput(_))
+    ));
+
+    vault
+        .create_post(post("p_lineage_private", None, true))
+        .unwrap();
+    let private_tx = vault
+        .append_change(change(
+            "p_lineage_private",
+            92,
+            None,
+            Some(vec![node(
+                "n_private",
+                0,
+                NodeKind::Paragraph,
+                "Private",
+                "[]",
+            )]),
+        ))
+        .unwrap()
+        .tx_id()
+        .unwrap();
+    vault
+        .insert_burst(new_burst(
+            "p_lineage_private",
+            "n_private",
+            private_tx,
+            private_tx,
+            CloseReason::Pause,
+            true,
+        ))
+        .unwrap();
+    let private_burst = vault.list_bursts("p_lineage_private").unwrap()[0].burst_id;
+    let mut private_row = new_row("l_private");
+    private_row.post_id = "p_lineage_private".into();
+    private_row.node_id = "n_private".into();
+    private_row.burst_id = private_burst;
+    private_row.tx_id = private_tx;
+    assert!(matches!(
+        vault.add_lineage_node(private_row),
+        Err(StoreError::VaultOnly(_))
+    ));
+    assert!(matches!(
+        vault.list_lineage_nodes("p_lineage_private"),
+        Err(StoreError::VaultOnly(_))
+    ));
+    vault.close().unwrap();
+}
+
+#[test]
+fn v2_vault_migrates_to_v3_and_lineage_rows_are_immutable() {
+    let dir = tempdir().unwrap();
+    let path = vault_path(&dir);
+    let vault = Vault::open(&path, key()).unwrap();
+    vault.create_actor(human_actor()).unwrap();
+    vault.create_post(post("p_migrate", None, false)).unwrap();
+    let tx = vault
+        .append_change(change(
+            "p_migrate",
+            93,
+            None,
+            Some(vec![node(
+                "n_migrate",
+                0,
+                NodeKind::Paragraph,
+                "After",
+                "[]",
+            )]),
+        ))
+        .unwrap()
+        .tx_id()
+        .unwrap();
+    vault
+        .insert_burst(new_burst(
+            "p_migrate",
+            "n_migrate",
+            tx,
+            tx,
+            CloseReason::Pause,
+            true,
+        ))
+        .unwrap();
+    let burst_id = vault.list_bursts("p_migrate").unwrap()[0].burst_id;
+    vault.close().unwrap();
+
+    let raw = raw_conn(&path);
+    raw.execute_batch("DROP TABLE lineage_nodes; PRAGMA user_version = 2;")
+        .unwrap();
+    drop(raw);
+
+    let vault = Vault::open(&path, key()).unwrap();
+    assert_eq!(SCHEMA_VERSION, 3);
+    assert_eq!(vault.schema_version().unwrap(), 3);
+    assert_eq!(vault.list_lineage_nodes("p_migrate").unwrap(), Vec::new());
+    vault
+        .add_lineage_node(NewLineageNode {
+            lineage_id: "l_after_migrate".into(),
+            post_id: "p_migrate".into(),
+            node_id: "n_migrate".into(),
+            burst_id,
+            tx_id: tx,
+            kind: LineageKind::StructuralCut,
+            before_text: "Before".into(),
+            after_text: "After".into(),
+            summary: "Came through the migration.".into(),
+            detail_json: "{}".into(),
+            created_at: 800,
+        })
+        .unwrap();
+    assert_eq!(vault.list_lineage_nodes("p_migrate").unwrap().len(), 1);
+    vault.close().unwrap();
+
+    let raw = raw_conn(&path);
+    assert!(raw
+        .execute(
+            "UPDATE lineage_nodes SET summary = 'changed' WHERE lineage_id = 'l_after_migrate'",
+            [],
+        )
+        .is_err());
+    assert!(raw
+        .execute(
+            "DELETE FROM lineage_nodes WHERE lineage_id = 'l_after_migrate'",
+            [],
+        )
+        .is_err());
 }

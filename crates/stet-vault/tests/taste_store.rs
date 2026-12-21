@@ -127,7 +127,7 @@ fn evidence(post_id: Option<&str>, node_id: Option<&str>, tx_id: Option<i64>) ->
 }
 
 #[test]
-fn v1_vault_migrates_to_v2_and_keeps_authored_data() {
+fn v1_vault_migrates_to_v3_and_keeps_authored_data() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("v1.sqlite");
     let vault = Vault::open(&path, key()).unwrap();
@@ -150,6 +150,7 @@ fn v1_vault_migrates_to_v2_and_keeps_authored_data() {
     let raw = raw_conn(&path);
     raw.execute_batch(
         "DROP TABLE taste_evidence; DROP TABLE taste_snapshots; DROP TABLE taste_rules; \
+         DROP TABLE lineage_nodes; \
          PRAGMA user_version = 1;",
     )
     .unwrap();
@@ -157,12 +158,13 @@ fn v1_vault_migrates_to_v2_and_keeps_authored_data() {
 
     let vault = Vault::open(&path, key()).unwrap();
     assert_eq!(vault.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(SCHEMA_VERSION, 3);
     assert_eq!(vault.get_post("p_keep").unwrap().unwrap().post_id, "p_keep");
     assert_eq!(vault.list_nodes("p_keep").unwrap().len(), 1);
     assert_eq!(vault.list_taste_rules().unwrap(), Vec::new());
     assert_eq!(vault.list_taste_evidence().unwrap(), Vec::new());
     assert_eq!(vault.list_taste_snapshots().unwrap().len(), 0);
+    assert_eq!(vault.list_lineage_nodes("p_keep").unwrap(), Vec::new());
     vault.close().unwrap();
 
     // The migration is idempotent: reopening the same v2 file verifies rather than re-creates.

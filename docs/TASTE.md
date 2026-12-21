@@ -88,9 +88,11 @@ taste invariants are covered by `crates/stet-vault/tests/taste_store.rs`.
 
 ## 5. WP4 gate requirements still to come
 
-This document specifies the taste input half. Still required for the full WP4 gate:
+This document specifies the taste input half. The semantic-lineage record/parser/storage slice is
+specified in `docs/LINEAGE.md`. Still required for the full WP4 gate:
 
-- semantic lineage classification and its model transport;
+- semantic lineage model dispatch on high-friction bursts (the scripted `LineageModel` boundary and
+  immutable storage exist; no automatic worker is wired yet);
 - `voice_drift` comparison against effective scoped rules/tendencies;
 - the four Active Mode runner guardrails and the recipe precedence;
 - margin-card rows and the human Accept/Modify path;

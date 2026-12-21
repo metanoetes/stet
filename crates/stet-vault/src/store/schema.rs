@@ -15,9 +15,9 @@ use super::key::Key;
 
 /// The schema version written to `PRAGMA user_version`.
 ///
-/// v1 is the WP2 core. v2 appends the WP4 taste ledger: explicit rules, append-only evidence and
-/// immutable versioned profile snapshots.
-pub const SCHEMA_VERSION: i64 = 2;
+/// v1 is the WP2 core. v2 appends the WP4 taste ledger. v3 appends immutable semantic lineage
+/// nodes produced from high-friction bursts.
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// The user-visible tables the locked schema must contain.
 pub(crate) const REQUIRED_TABLES: &[&str] = &[
@@ -32,6 +32,7 @@ pub(crate) const REQUIRED_TABLES: &[&str] = &[
     "taste_rules",
     "taste_evidence",
     "taste_snapshots",
+    "lineage_nodes",
 ];
 
 /// The named indexes the locked schema must contain.
@@ -47,6 +48,8 @@ pub(crate) const REQUIRED_INDEXES: &[&str] = &[
     "taste_rules_scope",
     "taste_evidence_kind",
     "taste_snapshots_latest",
+    "lineage_nodes_post",
+    "lineage_nodes_burst",
 ];
 
 /// Every trigger the store expects after setup.
@@ -61,6 +64,8 @@ pub(crate) const REQUIRED_TRIGGERS: &[&str] = &[
     "taste_evidence_no_delete",
     "taste_snapshots_no_update",
     "taste_snapshots_no_delete",
+    "lineage_nodes_no_update",
+    "lineage_nodes_no_delete",
 ];
 
 /// The complete locked schema. `execute_batch` runs this inside one transaction on a fresh vault.
@@ -309,6 +314,39 @@ BEGIN
 END;
 "#;
 
+/// WP4 v3 additions: immutable semantic classifications of high-friction bursts.
+const LINEAGE_DDL: &str = r#"
+CREATE TABLE lineage_nodes (
+  lineage_id  TEXT PRIMARY KEY CHECK (length(lineage_id) > 0),
+  post_id     TEXT NOT NULL REFERENCES posts(post_id) ON DELETE RESTRICT,
+  node_id     TEXT NOT NULL CHECK (length(node_id) > 0),
+  burst_id    INTEGER NOT NULL REFERENCES bursts(burst_id) ON DELETE RESTRICT,
+  tx_id       INTEGER NOT NULL REFERENCES post_changes(tx_id) ON DELETE RESTRICT,
+  kind        TEXT NOT NULL CHECK (kind IN
+                ('tone_shift','abandoned_branch','ai_rejection','structural_cut','refinement')),
+  before_text TEXT NOT NULL,
+  after_text  TEXT NOT NULL,
+  summary     TEXT NOT NULL CHECK (length(trim(summary)) > 0),
+  detail_json TEXT NOT NULL CHECK (json_valid(detail_json)),
+  created_at  INTEGER NOT NULL CHECK (created_at >= 0)
+) STRICT;
+
+CREATE INDEX lineage_nodes_post ON lineage_nodes(post_id, created_at, lineage_id);
+CREATE INDEX lineage_nodes_burst ON lineage_nodes(burst_id);
+
+CREATE TRIGGER lineage_nodes_no_update
+BEFORE UPDATE ON lineage_nodes
+BEGIN
+  SELECT RAISE(ABORT, 'lineage_nodes are immutable');
+END;
+
+CREATE TRIGGER lineage_nodes_no_delete
+BEFORE DELETE ON lineage_nodes
+BEGIN
+  SELECT RAISE(ABORT, 'lineage_nodes are immutable');
+END;
+"#;
+
 /// `PRAGMA key`, the SQLCipher presence check, and the first real read that fails closed on a
 /// wrong key. Returns [`StoreError::WrongKey`] when the file cannot be decrypted with `key`.
 pub(crate) fn unlock(conn: &Connection, key: &Key) -> Result<(), StoreError> {
@@ -386,12 +424,15 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
     if version == SCHEMA_VERSION {
         return verify_schema(conn);
     }
-    if version == 1 {
-        // WP2 vault -> v2: append the taste ledger in one transaction. The core tables are not
-        // touched. verify_schema still runs before commit, so a version-1 file that lost a core
-        // object fails closed and rolls the migration back.
+    if version == 1 || version == 2 {
+        // Ordered additive migrations: v1 -> v2 (taste ledger), then v3 (semantic lineage). The
+        // existing core tables and rows are never touched. verify_schema still runs before commit,
+        // so an incomplete old vault fails closed and rolls the migration back.
         let tx = conn.transaction()?;
-        tx.execute_batch(TASTE_DDL)?;
+        if version == 1 {
+            tx.execute_batch(TASTE_DDL)?;
+        }
+        tx.execute_batch(LINEAGE_DDL)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         verify_schema(&tx)?;
         tx.commit()?;
@@ -419,6 +460,7 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
     let tx = conn.transaction()?;
     tx.execute_batch(SCHEMA_DDL)?;
     tx.execute_batch(TASTE_DDL)?;
+    tx.execute_batch(LINEAGE_DDL)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
 

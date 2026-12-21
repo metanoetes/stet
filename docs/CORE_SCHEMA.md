@@ -1,6 +1,6 @@
 # CORE_SCHEMA — locked vault schema for the DSH-first build
 
-**Status:** binding for WP2 and the v2 WP4 taste ledger. These tables replace the pre-core-first
+**Status:** binding for WP2 and the v2/v3 WP4 taste + lineage ledgers. These tables replace the pre-core-first
 `docs`, nodes, and thread tables.
 They are SQLite `STRICT` tables in the SQLCipher database. Connections set `PRAGMA foreign_keys=ON`;
 the store uses WAL, one writer queue, and `synchronous=FULL`. All `created_at`/`received_at` values are
@@ -315,6 +315,40 @@ citations; all three are present together and the store verifies their ownership
 `vault_only` ancestor applies. `taste_snapshots` is immutable; its schema, algorithm version and
 corpus watermark must agree with the parsed `profile_json`. The concrete deterministic scanner and
 the full-corpus filtering contract are in `docs/TASTE.md`.
+
+## 4.2 WP4 semantic lineage — schema v3
+
+Schema **v3** appends immutable semantic lineage rows. The ordered migration path is
+v1 → v2 (taste) → v3 (lineage); the v3 step adds only this table/index/trigger set.
+
+```sql
+CREATE TABLE lineage_nodes (
+  lineage_id  TEXT PRIMARY KEY CHECK (length(lineage_id) > 0),
+  post_id     TEXT NOT NULL REFERENCES posts(post_id) ON DELETE RESTRICT,
+  node_id     TEXT NOT NULL CHECK (length(node_id) > 0),
+  burst_id    INTEGER NOT NULL REFERENCES bursts(burst_id) ON DELETE RESTRICT,
+  tx_id       INTEGER NOT NULL REFERENCES post_changes(tx_id) ON DELETE RESTRICT,
+  kind        TEXT NOT NULL CHECK (kind IN
+                ('tone_shift','abandoned_branch','ai_rejection','structural_cut','refinement')),
+  before_text TEXT NOT NULL,
+  after_text  TEXT NOT NULL,
+  summary     TEXT NOT NULL CHECK (length(trim(summary)) > 0),
+  detail_json TEXT NOT NULL CHECK (json_valid(detail_json)),
+  created_at  INTEGER NOT NULL CHECK (created_at >= 0)
+) STRICT;
+
+CREATE INDEX lineage_nodes_post ON lineage_nodes(post_id, created_at, lineage_id);
+CREATE INDEX lineage_nodes_burst ON lineage_nodes(burst_id);
+
+CREATE TRIGGER lineage_nodes_no_update BEFORE UPDATE ON lineage_nodes
+BEGIN SELECT RAISE(ABORT, 'lineage_nodes are immutable'); END;
+CREATE TRIGGER lineage_nodes_no_delete BEFORE DELETE ON lineage_nodes
+BEGIN SELECT RAISE(ABORT, 'lineage_nodes are immutable'); END;
+```
+
+The store verifies that post, burst, and transaction exist and belong to the same post, refuses the
+recursive `vault_only` closure on both writes and reads, and never changes a post body or node
+projection. The model reply shape and fail-closed parser are in `docs/LINEAGE.md`.
 
 Margin-card tables must preserve these two rules: (1) a card is a reviewable row, not a body change;
 (2) every card/lineage read checks the recursive `vault_only` closure before reading text. WP0 does

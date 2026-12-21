@@ -21,6 +21,7 @@ use crate::lineage::taste::{
     valid_rule_polarity, validate_scope, NewTasteEvidence, NewTasteRule, NewTasteSnapshot,
     TasteDocument, TasteEvidence, TasteProfile, TasteRule, TasteSnapshot, TASTE_PROFILE_SCHEMA,
 };
+use crate::lineage::{LineageKind, LineageNode, NewLineageNode};
 
 const VAULT_ONLY_CLOSURE_SQL: &str = "
 WITH RECURSIVE ancestors(post_id) AS (
@@ -1199,6 +1200,157 @@ impl Vault {
             })
             .collect();
         Ok(analyze_taste(&documents, &rules, &evidence))
+    }
+
+    /// Persist one validated semantic lineage node for a high-friction burst.
+    ///
+    /// The record references an existing post, burst, and transaction that must share the same post;
+    /// the post (and therefore its ancestry) must not be `vault_only`. This method never touches a
+    /// post body, node projection, taste rule, or evidence row.
+    pub fn add_lineage_node(&self, node: NewLineageNode) -> Result<DurableAck, StoreError> {
+        let NewLineageNode {
+            lineage_id,
+            post_id,
+            node_id,
+            burst_id,
+            tx_id,
+            kind,
+            before_text,
+            after_text,
+            summary,
+            detail_json,
+            created_at,
+        } = node;
+        if lineage_id.trim().is_empty() || node_id.trim().is_empty() || summary.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "lineage id, node_id and summary must be non-empty".into(),
+            ));
+        }
+        serde_json::from_str::<serde_json::Value>(&detail_json).map_err(|error| {
+            StoreError::InvalidInput(format!("lineage detail_json is not valid JSON: {error}"))
+        })?;
+        self.writer.write(move |tx| {
+            if has_vault_only_ancestor(tx, &post_id)? {
+                return Err(StoreError::VaultOnly(post_id.clone()));
+            }
+            if !queries::post_exists(tx, &post_id)? {
+                return Err(StoreError::PostNotFound(post_id.clone()));
+            }
+            match queries::change_post_id(tx, tx_id)? {
+                None => return Err(StoreError::ChangeNotFound(tx_id)),
+                Some(owner) if owner != post_id => {
+                    return Err(StoreError::TxPostMismatch {
+                        object: "lineage_node",
+                        post_id: post_id.clone(),
+                        tx_id,
+                    })
+                }
+                Some(_) => {}
+            }
+            let burst_post: Option<String> = tx
+                .query_row(
+                    "SELECT post_id FROM bursts WHERE burst_id = ?1",
+                    params![burst_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match burst_post {
+                None => {
+                    return Err(StoreError::InvalidInput(format!(
+                        "lineage burst not found: {burst_id}"
+                    )))
+                }
+                Some(owner) if owner != post_id => {
+                    return Err(StoreError::InvalidInput(format!(
+                        "lineage burst {burst_id} belongs to post {owner}, not {post_id}"
+                    )))
+                }
+                Some(_) => {}
+            }
+            tx.execute(
+                "INSERT INTO lineage_nodes \
+                 (lineage_id, post_id, node_id, burst_id, tx_id, kind, before_text, after_text, \
+                  summary, detail_json, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    lineage_id,
+                    post_id,
+                    node_id,
+                    burst_id,
+                    tx_id,
+                    kind.as_str(),
+                    before_text,
+                    after_text,
+                    summary,
+                    detail_json,
+                    created_at
+                ],
+            )?;
+            Ok(None)
+        })
+    }
+
+    /// List immutable semantic lineage nodes for one post, oldest first.
+    pub fn list_lineage_nodes(&self, post_id: &str) -> Result<Vec<LineageNode>, StoreError> {
+        let post_id = post_id.to_string();
+        self.writer.read(move |conn| {
+            if has_vault_only_ancestor(conn, &post_id)? {
+                return Err(StoreError::VaultOnly(post_id.clone()));
+            }
+            let mut statement = conn.prepare(
+                "SELECT lineage_id, post_id, node_id, burst_id, tx_id, kind, before_text, \
+                        after_text, summary, detail_json, created_at \
+                 FROM lineage_nodes WHERE post_id = ?1 ORDER BY created_at, lineage_id",
+            )?;
+            let rows = statement.query_map(params![post_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, i64>(10)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (
+                    lineage_id,
+                    post_id,
+                    node_id,
+                    burst_id,
+                    tx_id,
+                    kind_text,
+                    before_text,
+                    after_text,
+                    summary,
+                    detail_json,
+                    created_at,
+                ) = row?;
+                let kind = LineageKind::parse(&kind_text).ok_or_else(|| {
+                    StoreError::InvalidStoredValue(format!("lineage kind {kind_text:?}"))
+                })?;
+                out.push(LineageNode {
+                    lineage_id,
+                    post_id,
+                    node_id,
+                    burst_id,
+                    tx_id,
+                    kind,
+                    before_text,
+                    after_text,
+                    summary,
+                    detail_json,
+                    created_at,
+                });
+            }
+            Ok(out)
+        })
     }
 }
 

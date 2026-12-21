@@ -2,17 +2,18 @@
 
 **Revised 2026-12-20. Read this before any other doc for what is actually on disk.**
 Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4 is in progress: the deterministic
-taste foundation is implemented; semantic lineage, Active Mode guardrails, and margin cards remain.**
+taste foundation plus the semantic-lineage record/parser/storage are implemented; runner guardrails,
+model dispatch, margin cards, and the reanalysis scheduler remain.**
 
 The active plan is the DSH-first core rebuild: `@stet/pulse` → `stet-vault` → `dsh-plugin-stet`.
 Hermes and `stet-mcp` are deferred and have no active workspace package. The old implementation under
 `src/` and `src-tauri/` is migration material, not an implementation of the new contracts.
 
-## WP4 taste foundation — current (partial WP4)
+## WP4 progress — current (partial WP4)
 
-The deterministic positive-voice half of the Author Taste Profile is implemented. The full WP4 gate is
-**not** closed yet: `stet-vault::lineage` semantic classification, the four Active Mode guardrails,
-margin cards, and the end-to-end card gate remain.
+The deterministic positive-voice half of the Author Taste Profile and the semantic-lineage
+classification record/parser/storage are implemented. The full WP4 gate is **not** closed yet: the
+model dispatcher, the four Active Mode guardrails, margin cards, and the end-to-end card gate remain.
 
 ### Added
 
@@ -21,17 +22,18 @@ margin cards, and the end-to-end card gate remain.
   examples, sentence/rhythm and punctuation style measurements, lexical diversity, evidence summary,
   active explicit rules verbatim, and a stable `sha256:` corpus watermark. No model/network/clock/
   randomness.
-- `crates/stet-vault/src/lineage/mod.rs` — exposes the `taste` module.
-- `crates/stet-vault/src/store/schema.rs` — schema v2 (`SCHEMA_VERSION = 2`) adds `taste_rules`,
-  `taste_evidence`, `taste_snapshots`, their indexes, and immutability triggers. `setup_schema` migrates
-  a real v1 vault in one transaction, then verifies the full schema.
+- `crates/stet-vault/src/lineage/mod.rs` — exposes the `taste` and `node` modules.
+- `crates/stet-vault/src/store/schema.rs` — schema v3 (`SCHEMA_VERSION = 3`) adds v2 `taste_rules`,
+  `taste_evidence`, `taste_snapshots` and v3 `lineage_nodes`, their indexes, and immutability
+  triggers. `setup_schema` runs ordered `v1 → v2 → v3` / `v2 → v3` migrations in one transaction,
+  then verifies the full schema.
 - `crates/stet-vault/src/store/vault.rs` — taste APIs: `add_taste_rule`, `list_taste_rules`,
   `set_taste_rule_active`, `add_taste_evidence`, `list_taste_evidence`, `save_taste_snapshot`,
   `latest_taste_snapshot`, `list_taste_snapshots`, `load_taste_corpus`, and
   `analyze_taste_corpus`. Evidence requires post/node/tx together, validates ownership and the
   recursive vault-only gate; snapshots must agree with parsed `profile_json`; corpus loading excludes
   pruned posts and every `vault_only` descendant, and supports global/project/document scopes.
-- `crates/stet-vault/tests/taste_store.rs` — 5 integration tests: v1→v2 data-preserving migration,
+- `crates/stet-vault/tests/taste_store.rs` — 5 integration tests: v1→v3 data-preserving migration,
   explicit rule/human/scoping/active behavior, append-only evidence checks, snapshot coherence and
   latest selection, and full-corpus privacy/scope filtering + scoped rule inheritance.
 - `docs/TASTE.md` — binding positive-voice contract: explicit rules, raw diction, style choices,
@@ -39,24 +41,37 @@ margin cards, and the end-to-end card gate remain.
 - `docs/CORE_SCHEMA.md` §4.1 — exact v2 taste DDL and migration note.
 - `SPEC.md` §4 L3 and `docs/ACTIVE_MODE.md` invariant 4 — positive voice and full-corpus reanalysis are
   now first-class binding requirements.
+- `crates/stet-vault/src/lineage/node.rs` — `LineageKind` (five closed kinds), immutable `LineageNode`,
+  scripted `LineageModel` trait, bounded `LineageRequest`, fail-closed `parse_lineage_reply`, and
+  `lineage_node_from_reply`. Accepted wire shapes: `{"action":"lineage","kind":...,"summary":...,
+  "detail":...}` and `{"action":"NO_OP","reason":"..."}`.
+- `crates/stet-vault/src/store/vault.rs` — `add_lineage_node` / `list_lineage_nodes`: verifies post,
+  burst, and transaction ownership, refuses the recursive `vault_only` closure, and never touches a
+  body or node projection.
+- `crates/stet-vault/tests/store_floor.rs` — two new tests: lineage ownership/privacy/lifecycle and a
+  v2→v3 migration + raw-SQL immutability check (store_floor now 17 tests).
+- `docs/LINEAGE.md` — semantic-lineage request/reply contract and v3 storage rules.
+- `docs/CORE_SCHEMA.md` §4.2 — exact v3 `lineage_nodes` DDL.
 
 ### Measured gates
 
 | command | result |
 |---|---|
 | `cargo test -p stet-vault --lib lineage::taste` | 6 passed |
+| `cargo test -p stet-vault --lib lineage::node` | 4 passed |
 | `cargo test -p stet-vault --test taste_store` | 5 passed |
-| `cargo test --workspace` | exit 0 — 6 lib taste tests + 26 burst + 8 sidecar + 15 store + 5 taste + 1 WP2 gate + 2 doctests |
+| `cargo test -p stet-vault --test store_floor` | 17 passed |
+| `cargo test --workspace` | exit 0 — 10 lib tests + 26 burst + 8 sidecar + 17 store + 5 taste + 1 WP2 gate + 2 doctests |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
 
-The 8th sidecar test and other uncommitted host/plugin changes are a concurrent `proposeEdge` /
-`stet_link` slice that is not part of this WP4 foundation commit; do not attribute it to the taste
-ledger.
+The 8 sidecar tests include the committed `stet_link`/`proposeEdge` slice (`0275fb6`), not the WP4
+taste or lineage rows.
 
 ### Still required for the WP4 gate
 
-1. semantic lineage classification + model transport on high-friction bursts;
+1. wire the lineage parser/storage into a model-called worker on high-friction bursts (the scripted
+   `LineageModel` boundary exists; no live transport or automatic dispatch exists yet);
 2. `voice_drift` and the four deterministic Active Mode runner guardrails + recipe precedence;
 3. margin-card rows and the human Accept/Modify path;
 4. E2E scripted test: typing → L2 → L3 → taste → gated card, with stale-tx drop;
@@ -335,7 +350,7 @@ real Automerge slim WASM for anchor and merge persistence.
 |---|---|
 | WP0 docs | complete: `SPEC.md`, `docs/PULSE_SCHEMA.md`, `docs/CORE_SCHEMA.md`, `docs/ACTIVE_MODE.md`, this file |
 | `packages/pulse` | **WP1 complete** — L0 sensor, CM6/Automerge boundary, 84 tests |
-| `crates/stet-vault` | **WP2 complete + WP4 taste foundation** — SQLCipher store, burst analyzer, schema v2 taste ledger + deterministic full-corpus analyzer; 6 lib taste + 26 burst + 8 sidecar + 15 store + 5 taste + 1 WP2 gate + 2 doctests |
+| `crates/stet-vault` | **WP2 complete + WP4 taste/lineage foundation** — SQLCipher store, burst analyzer, schema v3 taste + lineage ledgers, deterministic full-corpus analyzer, scripted lineage parser/storage; 10 lib + 26 burst + 8 sidecar + 17 store + 5 taste + 1 WP2 gate + 2 doctests |
 | `packages/dsh-plugin-stet` | **WP3 complete** — installed DSH head, real CM6+Automerge+pulse composer, document tabs + one-step doc injection, host route/sidecar, 31 tests |
 | legacy `src/` + `src-tauri/` | preserved old phase implementation; migration source only, not WP1–WP4 acceptance |
 | Hermes / `stet-mcp` | **deferred, not active**; old code in `src-tauri/src/{bridge,mcp}.rs` is legacy and excluded from the new workspace |

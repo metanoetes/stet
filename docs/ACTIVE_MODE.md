@@ -150,6 +150,7 @@ evidence ids that do not exist or are not attached to this post; or a second car
 
 The strict authorship boundary is unchanged after validation: a card is a row with status `proposed`.
 Only the human's Accept or Modify produces the new human-authored Automerge change and provenance.
+The separate semantic-lineage classification reply contract is in `docs/LINEAGE.md`.
 
 ## 6. WP3/WP4 test floor
 
