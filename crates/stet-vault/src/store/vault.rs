@@ -10,7 +10,7 @@ use super::key::Key;
 use super::model::{
     Actor, ActorKind, BurstRow, EdgeStatus, LoadedPost, NewActor, NewBurst, NewChange, NewEdge,
     NewPost, NewPulseBatch, NewSnapshot, Post, PostChange, PostEdge, PostNode, PostSnapshot,
-    PulseBatchRow,
+    PulseBatchRow, Visibility,
 };
 use super::queries;
 use super::schema::{self, PragmaState, SCHEMA_VERSION};
@@ -190,6 +190,35 @@ impl Vault {
             tx.execute(
                 "UPDATE posts SET parent_post_id = ?1 WHERE post_id = ?2",
                 params![new_parent, post_id],
+            )?;
+            Ok(None)
+        })
+    }
+
+    /// Set one post's visibility. Only a stored human actor may do this. The mutation touches only
+    /// `posts.visibility`: the parent, children, author, `vault_only` flag, body changes, node
+    /// projection, and associative edges are all left exactly as they were. Pruning is therefore
+    /// reversible presentation state, not a delete.
+    pub fn set_post_visibility(
+        &self,
+        post_id: &str,
+        actor_pubkey: &[u8; 32],
+        visibility: Visibility,
+    ) -> Result<DurableAck, StoreError> {
+        let post_id = post_id.to_string();
+        let actor_pubkey = *actor_pubkey;
+        self.writer.write(move |tx| {
+            match queries::actor_kind(tx, &actor_pubkey)? {
+                None => return Err(actor_not_found(&actor_pubkey)),
+                Some(ActorKind::Bot) => return Err(StoreError::VisibilityRequiresHuman),
+                Some(ActorKind::Human) => {}
+            }
+            if !queries::post_exists(tx, &post_id)? {
+                return Err(StoreError::PostNotFound(post_id.clone()));
+            }
+            tx.execute(
+                "UPDATE posts SET visibility = ?1 WHERE post_id = ?2",
+                params![visibility.as_str(), post_id],
             )?;
             Ok(None)
         })

@@ -1,0 +1,296 @@
+// Contract tests for the WP3 browser client bundle.
+//
+// The real client is a browser-only `window.__ModuleLoader__` factory with no ESM exports, so we
+// load its exact source inside a vm with a mocked module loader, run the returned plugin with a
+// mocked slots context, and render a few pure pieces with the repository's real React.
+
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
+import vm from 'node:vm'
+
+const require = createRequire(import.meta.url)
+const React = require('react')
+const { renderToStaticMarkup } = require('react-dom/server')
+
+const clientPath = fileURLToPath(new URL('../client.js', import.meta.url))
+const source = readFileSync(clientPath, 'utf8')
+
+function loadPlugin() {
+  let entry = null
+  const registrations = []
+  const injects = []
+  const slots = {
+    inject(name, callback) {
+      injects.push(name)
+      return callback()
+    },
+    register(meta, component) {
+      registrations.push({ meta, component })
+      return () => {}
+    },
+  }
+
+  const windowObject = {
+    __ModuleLoader__: {
+      load(value) { entry = value },
+    },
+    __DSH_STET_TEST__: true,
+  }
+
+  const fetchState = {
+    impl: async () => { throw new Error('network is off in this contract test') },
+    calls: [],
+  }
+  const sandbox = {
+    window: windowObject,
+    performance,
+    crypto,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    fetch: (...args) => {
+      fetchState.calls.push(args)
+      return fetchState.impl(...args)
+    },
+  }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(source, sandbox, { filename: clientPath })
+
+  assert.ok(entry, 'client never called window.__ModuleLoader__.load')
+  assert.equal(typeof entry.factory, 'function')
+
+  const requested = []
+  const plugin = entry.factory((name) => {
+    requested.push(name)
+    assert.equal(name, 'react', `only the baseline react module may be required, got ${name}`)
+    return React
+  })
+  assert.deepEqual(requested, ['react'])
+  assert.equal(typeof plugin.apply, 'function')
+
+  plugin.apply({ slots })
+  return {
+    entry,
+    plugin,
+    registrations,
+    injects,
+    fetchState,
+    setFetch(impl) { fetchState.impl = impl },
+  }
+}
+
+test('registers a root main panel and its sidebar launcher through ctx.slots.inject', () => {
+  const { entry, registrations, injects } = loadPlugin()
+
+  assert.equal(entry.id, '@stet/dsh-plugin-stet')
+  assert.deepEqual(injects.slice().sort(), ['main', 'sidebar.panellist'])
+
+  const main = registrations.find((row) => row.meta.name === 'main')
+  assert.ok(main, 'missing main registration')
+  assert.equal(main.meta.key, 'stet')
+  assert.equal(typeof main.component, 'function')
+
+  const sidebar = registrations.find((row) => row.meta.name === 'sidebar.panellist')
+  assert.ok(sidebar, 'missing sidebar.panellist registration')
+  assert.equal(sidebar.meta.id, 'stet')
+  assert.equal(sidebar.meta.order, 60)
+  assert.equal(sidebar.meta.label, 'Stet')
+  assert.equal(typeof sidebar.component, 'function')
+
+  // The launcher and the page must not be the same component.
+  assert.notEqual(main.component, sidebar.component)
+})
+
+test('client is a syntax-valid module-loader bundle that only requires react', () => {
+  assert.doesNotThrow(() => new vm.Script(source, { filename: clientPath }))
+  assert.match(source, /window\.__ModuleLoader__\.load\(/)
+  assert.match(source, /factory\(require\)/)
+
+  const bareRequires = [...source.matchAll(/\brequire\(\s*['"]([^'"]+)['"]\s*\)/g)].map((match) => match[1])
+  assert.deepEqual([...new Set(bareRequires)], ['react'])
+  // No DSH primitive package (or any other host client package) may be imported.
+  assert.doesNotMatch(source, /@deepseek-ai\//)
+  assert.doesNotMatch(source, /import\s+/)
+})
+
+test('sidebar icon renders at the requested size in currentColor', () => {
+  const { registrations } = loadPlugin()
+  const icon = registrations.find((row) => row.meta.name === 'sidebar.panellist').component
+  const html = renderToStaticMarkup(React.createElement(icon, { size: 20, active: true }))
+
+  assert.match(html, /<svg[^>]*width="20"/)
+  assert.match(html, /<svg[^>]*height="20"/)
+  assert.match(html, /currentColor/)
+  assert.match(html, /aria-hidden="true"/)
+  assert.match(html, /viewBox="0 0 24 24"/)
+})
+
+test('main panel renders its loading shell under server rendering without browser globals', () => {
+  const { registrations } = loadPlugin()
+  const page = registrations.find((row) => row.meta.name === 'main').component
+  const html = renderToStaticMarkup(React.createElement(page))
+
+  assert.match(html, /data-stet-page/)
+  assert.match(html, /class="stet-page"/)
+  assert.match(html, /Loading thread/)
+  assert.match(html, /data-stet-loading=""/)
+  assert.match(html, /Reader mode/)
+})
+
+test('Markdown renders headings, lists, code and escapes raw HTML', () => {
+  const { plugin } = loadPlugin()
+  assert.ok(plugin.__test && typeof plugin.__test.Markdown === 'function')
+  const text = [
+    '# Title',
+    '',
+    'A **bold** word, *emphasis* and `inline code`.',
+    '',
+    '- one',
+    '- two',
+    '',
+    '1. first',
+    '2. second',
+    '',
+    '```js',
+    'const x = 1 < 2',
+    '```',
+    '',
+    '<script>alert(1)</script>',
+    '',
+    '[bad](javascript:alert(1)) and [good](https://example.com/a)',
+  ].join('\n')
+  const html = renderToStaticMarkup(React.createElement(plugin.__test.Markdown, { text }))
+
+  assert.match(html, /<h1[^>]*>Title<\/h1>/)
+  assert.match(html, /<strong>bold<\/strong>/)
+  assert.match(html, /<em>emphasis<\/em>/)
+  assert.match(html, /<code[^>]*>inline code<\/code>/)
+  assert.match(html, /<ul[^>]*>.*<li>one<\/li>.*<li>two<\/li>/s)
+  assert.match(html, /<ol[^>]*>.*<li>first<\/li>/s)
+  assert.match(html, /<pre[^>]*><code[^>]*>const x = 1 &lt; 2<\/code><\/pre>/)
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/)
+  assert.doesNotMatch(html, /<script>/)
+  assert.doesNotMatch(html, /href="javascript:/)
+  assert.match(html, /href="https:\/\/example\.com\/a"/)
+  assert.match(html, /target="_blank"/)
+  assert.match(html, /rel="noopener noreferrer"/)
+})
+
+test('buildForest nests by parent_post_id and orders roots by creation time', () => {
+  const { plugin } = loadPlugin()
+  const forest = plugin.__test.buildForest([
+    { post_id: 'c', parent_post_id: 'a', created_at: 30 },
+    { post_id: 'b', parent_post_id: null, created_at: 20 },
+    { post_id: 'a', parent_post_id: null, created_at: 10 },
+    { post_id: 'd', parent_post_id: 'a', created_at: 5 },
+    { post_id: 'orphan', parent_post_id: 'missing', created_at: 1 },
+  ])
+
+  assert.deepEqual(Array.from(forest.roots, (post) => post.post_id), ['orphan', 'a', 'b'])
+  assert.deepEqual(Array.from(forest.childrenById.get('a'), (post) => post.post_id), ['d', 'c'])
+  assert.equal(forest.childrenById.get('b'), undefined)
+})
+
+test('malformed cycles stay finite instead of recursing forever', () => {
+  const { plugin } = loadPlugin()
+  const forest = plugin.__test.buildForest([
+    { post_id: 'a', parent_post_id: 'b', created_at: 1 },
+    { post_id: 'b', parent_post_id: 'a', created_at: 2 },
+  ])
+
+  assert.deepEqual(Array.from(forest.roots, (post) => post.post_id), ['a', 'b'])
+  assert.deepEqual(Array.from(forest.childrenById.get('a'), (post) => post.post_id), ['b'])
+  assert.deepEqual(Array.from(forest.childrenById.get('b'), (post) => post.post_id), ['a'])
+})
+
+test('postMarkdown joins sorted nodes and renders heading nodes as Markdown headings', () => {
+  const { plugin } = loadPlugin()
+  const markdown = plugin.__test.postMarkdown({
+    post_id: 'p1',
+    nodes: [
+      { node_id: 'n2', ordinal: 1, kind: 'paragraph', text: 'Second paragraph' },
+      { node_id: 'n1', ordinal: 0, kind: 'heading', text: 'A heading' },
+    ],
+  })
+
+  assert.equal(markdown, '### A heading\n\nSecond paragraph')
+  assert.equal(plugin.__test.firstNodeId({ nodes: [{ node_id: 'n2', ordinal: 1 }, { node_id: 'n1', ordinal: 0 }] }), 'n1')
+  assert.equal(plugin.__test.firstNodeId({}), null)
+})
+
+test('edge flairs are collected for both endpoints and labelled when not canon', () => {
+  const { plugin } = loadPlugin()
+  const edges = [
+    { edge_id: 'e1', source_post_id: 'a', target_post_id: 'b', edge_type: 'supports', status: 'canon' },
+    { edge_id: 'e2', source_post_id: 'c', target_post_id: 'a', edge_type: 'echoes', status: 'proposed' },
+    { edge_id: 'e3', source_post_id: 'a', target_post_id: 'z', edge_type: 'tag', status: 'pruned' },
+  ]
+  const about = plugin.__test.groupEdges(edges).get('a')
+  const flairs = plugin.__test.collectFlairs(about, 'a')
+
+  assert.deepEqual(JSON.parse(JSON.stringify(flairs.map((flair) => [flair.type, flair.status, flair.glyph]))), [
+    ['supports', 'canon', '\u2192'],
+    ['echoes', 'proposed', '\u2190'],
+    ['tag', 'pruned', '\u2192'],
+  ])
+  assert.equal(plugin.__test.groupEdges(edges).has('b'), true)
+  assert.equal(plugin.__test.groupEdges(edges).has('c'), true)
+})
+
+test('normalizeState tolerates missing collections and rejects junk', () => {
+  const { plugin } = loadPlugin()
+  const normalized = plugin.__test.normalizeState({ author_pubkey: 'k', posts: [{ post_id: 'p' }, null, {}] })
+  assert.equal(normalized.posts.length, 1)
+  assert.equal(normalized.edges.length, 0)
+  assert.equal(normalized.bursts.length, 0)
+  assert.throws(() => plugin.__test.normalizeState(null), /unexpected state/i)
+  assert.throws(() => plugin.__test.normalizeState([]), /unexpected state/i)
+})
+
+test('safeHref accepts only http(s), mailto, root-relative and fragment links', () => {
+  const { plugin } = loadPlugin()
+  assert.equal(plugin.__test.safeHref('https://example.com'), 'https://example.com')
+  assert.equal(plugin.__test.safeHref('mailto:a@b.c'), 'mailto:a@b.c')
+  assert.equal(plugin.__test.safeHref('/x'), '/x')
+  assert.equal(plugin.__test.safeHref('#x'), '#x')
+  assert.equal(plugin.__test.safeHref('javascript:alert(1)'), null)
+  assert.equal(plugin.__test.safeHref('data:text/html,x'), null)
+  assert.equal(plugin.__test.safeHref('//evil.example'), null)
+})
+
+test('callHost posts the contract envelope to /api/stet and surfaces host errors', async () => {
+  const { plugin, setFetch, fetchState } = loadPlugin()
+  setFetch(async (url, init) => {
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, value: { posts: [], edges: [], bursts: [] } }),
+    }
+  })
+  const value = await plugin.__test.callHost('state', { extra: 1 })
+  assert.equal(fetchState.calls.length, 1)
+  const [url, init] = fetchState.calls[0]
+  assert.equal(url, '/api/stet')
+  assert.equal(init.method, 'POST')
+  assert.equal(init.credentials, 'same-origin')
+  assert.deepEqual(JSON.parse(init.body), { method: 'state', params: { extra: 1 } })
+  assert.deepEqual(JSON.parse(JSON.stringify(value)), { posts: [], edges: [], bursts: [] })
+
+  setFetch(async () => ({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({ ok: false, error: { code: 'post_not_found', message: 'post not found: p_x' } }),
+  }))
+  await assert.rejects(() => plugin.__test.callHost('prunePost', { post_id: 'p_x' }), /post not found: p_x/)
+
+  setFetch(async () => ({ ok: false, status: 404, text: async () => '<html>not found</html>' }))
+  await assert.rejects(() => plugin.__test.callHost('state', {}), /HTTP 404/)
+
+  setFetch(async () => { throw new TypeError('Failed to fetch') })
+  await assert.rejects(() => plugin.__test.callHost('state', {}), /host route is unavailable/i)
+})

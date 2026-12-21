@@ -16,11 +16,13 @@ the database. Hermes and the MCP bridge are deferred and are not part of this bu
 
 ## Status (2026-12-20)
 
-**WP0, WP1, and WP2 are complete. WP3 has not started.** WP1 implements the zero-dependency L0 sensor
-and the CM6 ↔ Automerge anchor boundary in `packages/pulse/`. WP2 implements the SQLCipher vault and
-deterministic burst analyzer in `crates/stet-vault/`: encrypted reload, tree/edge constraints, a single
-writer queue with `DurableAck`, append-only Automerge history, pulse ingestion and L2 `DiffSnapshot`
-persistence. The DSH plugin is still a WP3 manifest.
+**WP0, WP1, and WP2 are complete. WP3 has an installed DSH head slice, but the full WP3 gate is not
+closed.** The `@stet/dsh-plugin-stet` bundle is installed and its `stet` main panel and sidebar
+launcher are active; the host owns a Rust vault sidecar and the `POST /api/stet` route, with a
+thread view, Reply/Prune/Cue Turn, flair pills, Reader Mode, and pulse batching. The remaining WP3
+gap is the live composer stack: it currently uses a textarea and a compact pulse recorder, not the
+full CodeMirror 6 + Automerge + `@stet/pulse` mount. The actual authenticated browser route has also
+not been exercised yet; host/client tests use the real sidecar and a mocked route. WP4 stays locked.
 
 The complete prior implementation remains in `src/` and `src-tauri/` as **migration material** from
 the pre-core-first model. Its 401 tests still pass, but they encode the old document/thread model and
@@ -31,8 +33,9 @@ that tree as the new structure. `docs/STATUS.md` has the measured commands and t
 
 ```sh
 pnpm test                                             # 42 files, 485 tests: 401 legacy + 84 WP1
+pnpm -r test                                          # pulse 84 + DSH plugin 23 tests
 pnpm exec tsc --noEmit                               # TypeScript 7.0.2 / Vite 8
-cargo test --workspace                               # WP2 gate: 42 test functions + 2 doctests
+cargo test --workspace                               # 47 functions + 2 doctests (WP2 + sidecar)
 cargo test --manifest-path src-tauri/Cargo.toml      # preserved legacy engine: 315 + 1 + 1 tests
 pnpm install --lockfile-only --frozen-lockfile --ignore-scripts --offline
 ```
@@ -63,6 +66,7 @@ The root package is the pnpm workspace root (`packages/pulse`, `packages/dsh-plu
 | [`docs/PULSE_SCHEMA.md`](docs/PULSE_SCHEMA.md) | exact L0 envelope, timing, ring buffer, DiffSnapshot and biometric metrics |
 | [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md) | locked SQL schema: posts tree, post_edges, Automerge changes, pulse/burst rows |
 | [`docs/ACTIVE_MODE.md`](docs/ACTIVE_MODE.md) | priority-ordered recipes, profiles, four runner guardrails; replaces lowercase file |
+| [`docs/WP3_HOST_PORT.md`](docs/WP3_HOST_PORT.md) | WP3 sidecar, HTTP host-port methods, and browser-ui boundary |
 | [`docs/STATUS.md`](docs/STATUS.md) | the only disk-truth handoff: files, tests, and next step |
 | [`docs/PROPOSAL.md`](docs/PROPOSAL.md) | approved pre-core-first compatibility findings and schema history; do not re-verify versions |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | historical rulings with a top-level supersession note |
@@ -73,8 +77,8 @@ The root package is the pnpm workspace root (`packages/pulse`, `packages/dsh-plu
 - Pure logic stays pure: new core behavior takes no DOM/network/wall clock in its deterministic paths.
 - Do not redo npm/Cargo registry research already recorded in `docs/PROPOSAL.md`; Vite 8.4.1 and
   TypeScript 7.0.2 are pinned and pass the current checks.
-- Commit and update `docs/STATUS.md` after every work package. Do not unlock WP2 until WP1's Vitest
-  gate is green; do not unlock WP3 until WP2's `cargo test` gate is green and committed.
+- Commit and update `docs/STATUS.md` after every work package. The WP2 and WP3 gates are in
+  `STATUS.md`; WP4 remains locked until the WP3 head's live-composer gap is closed.
 - Delegation order: `claude sonnet-5-5` → `agy --model gemini-4-carbon-medium` → `delegate_task` on
   `zai/glm-5.4`; workers must write files/tests in the first 25% of their budget and leave the
   required disk handoff in `docs/STATUS.md`.

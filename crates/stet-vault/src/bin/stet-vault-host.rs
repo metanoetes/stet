@@ -1,0 +1,772 @@
+//! `stet-vault-host` — the Stet WP3 JSON-lines sidecar.
+//!
+//! The DSH Host plugin owns the vault key and one sidecar process. This binary owns exactly one
+//! [`Vault`] (and therefore one SQLCipher connection / writer thread). Startup takes the database
+//! path from `STET_VAULT_DB` and the 32-byte key as 64 hex characters from `STET_VAULT_KEY_HEX`;
+//! the key is never accepted in argv.
+//!
+//! Protocol: each stdin line is `{ "id": n, "method": string, "params": {} }`. Each stdout line is
+//! `{ "id": n, "ok": true, "value": ... }` or
+//! `{ "id": n, "ok": false, "error": { "code": string, "message": string } }`. stdout is protocol
+//! only; diagnostics and startup failures go to stderr. `shutdown` closes the vault and exits.
+//!
+//! The host mints ids and supplies the stored local human actor. `ingestPulse` stores the canonical
+//! L0 batch and then deterministically derives closed Layer 2 bursts from the events the vault
+//! holds, attaching the post's latest change transaction and an anchor that is live in the current
+//! `post_nodes` projection. Drafts whose anchor is not live or that have no transaction stay
+//! drafts; no burst row is written for them.
+
+use std::collections::HashSet;
+use std::env;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use stet_vault::burst::{
+    analyze, BurstEvent, BurstThresholds, CloseReason as BurstCloseReason, L0Event,
+};
+use stet_vault::store::{
+    ActorKind, BurstRow, CloseReason, Key, NewActor, NewBurst, NewChange, NewPost, NewPulseBatch,
+    NodeInput, NodeKind, Post, PostEdge, StoreError, Vault, Visibility,
+};
+
+const LOCAL_ACTOR_LABEL: &str = "Stet local author";
+const DEFAULT_BOARD: &str = "stet";
+const HOST_CHANGE_SCHEMA: &str = "stet.host.change.v1";
+
+static FALLBACK_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A protocol-visible failure: a stable machine code plus a message that never contains the key.
+#[derive(Debug)]
+struct HostError {
+    code: &'static str,
+    message: String,
+}
+
+impl HostError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        HostError {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        HostError::new("invalid_params", message)
+    }
+}
+
+impl From<StoreError> for HostError {
+    fn from(error: StoreError) -> Self {
+        let code = match &error {
+            StoreError::PostNotFound(_) => "post_not_found",
+            StoreError::ActorNotFound(_) => "actor_not_found",
+            StoreError::EdgeNotFound(_) => "edge_not_found",
+            StoreError::ChangeNotFound(_) => "change_not_found",
+            StoreError::InvalidPulse(_) => "invalid_pulse",
+            StoreError::PulseSequenceOutOfOrder { .. } => "pulse_sequence",
+            StoreError::PulseSessionPostMismatch { .. } => "pulse_session_mismatch",
+            StoreError::InvalidInput(_) => "invalid_input",
+            StoreError::StaleBase { .. } => "stale_base",
+            StoreError::DuplicateChange { .. } => "duplicate_change",
+            StoreError::VaultOnly(_) => "vault_only",
+            StoreError::ReparentRequiresHuman
+            | StoreError::VisibilityRequiresHuman
+            | StoreError::BotCannotAuthorChange
+            | StoreError::BotEdgeStatusForbidden { .. }
+            | StoreError::BotCannotChangeEdgeStatus => "forbidden",
+            StoreError::WrongKey
+            | StoreError::NotSqlcipher
+            | StoreError::KeyLength
+            | StoreError::InvalidKeyHex
+            | StoreError::SchemaVersion { .. }
+            | StoreError::UnversionedSchema
+            | StoreError::SchemaIncomplete(_)
+            | StoreError::Pragma { .. } => "vault_error",
+            StoreError::QueueClosed | StoreError::WriterPanicked => "vault_closed",
+            StoreError::TxPostMismatch { .. } | StoreError::BurstSnapshotMismatch { .. } => {
+                "store_error"
+            }
+            StoreError::Sqlite(_) | StoreError::Internal(_) | StoreError::InvalidStoredValue(_) => {
+                "store_error"
+            }
+        };
+        HostError::new(code, error.to_string())
+    }
+}
+
+fn main() {
+    if let Err(message) = run() {
+        // Diagnostics only: never write anything but protocol frames to stdout.
+        eprintln!("stet-vault-host: {message}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let db_path = env::var("STET_VAULT_DB").map_err(|_| "STET_VAULT_DB is required".to_string())?;
+    if db_path.trim().is_empty() {
+        return Err("STET_VAULT_DB must be a non-empty path".to_string());
+    }
+    let key_hex =
+        env::var("STET_VAULT_KEY_HEX").map_err(|_| "STET_VAULT_KEY_HEX is required".to_string())?;
+    let key = Key::from_hex(key_hex.trim())
+        .map_err(|error| format!("invalid STET_VAULT_KEY_HEX: {error}"))?;
+
+    let vault =
+        Vault::open(&db_path, key).map_err(|error| format!("cannot open vault: {error}"))?;
+    let actor = ensure_local_actor(&vault, &key_hex)
+        .map_err(|error| format!("cannot ensure the local human actor: {}", error.message))?;
+    let actor_hex = hex::encode(actor);
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = io::BufWriter::new(stdout.lock());
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| format!("reading stdin failed: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        let (response, shutdown) = handle_request_line(&line, &vault, &actor, &actor_hex);
+        let text = serde_json::to_string(&response)
+            .map_err(|error| format!("serializing a response failed: {error}"))?;
+        if writeln!(writer, "{text}").is_err() || writer.flush().is_err() {
+            // The host went away; nothing left to answer.
+            break;
+        }
+        if shutdown {
+            break;
+        }
+    }
+
+    vault
+        .close()
+        .map_err(|error| format!("closing the vault failed: {error}"))?;
+    Ok(())
+}
+
+fn handle_request_line(
+    line: &str,
+    vault: &Vault,
+    actor: &[u8; 32],
+    actor_hex: &str,
+) -> (Value, bool) {
+    let request: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(error) => {
+            return (
+                error_envelope(
+                    Value::Null,
+                    "invalid_json",
+                    &format!("invalid JSON: {error}"),
+                ),
+                false,
+            )
+        }
+    };
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let Some(object) = request.as_object() else {
+        return (
+            error_envelope(
+                id,
+                "invalid_request",
+                "a request must be a JSON object with method and params",
+            ),
+            false,
+        );
+    };
+    let Some(method) = object.get("method").and_then(Value::as_str) else {
+        return (
+            error_envelope(id, "invalid_request", "request.method must be a string"),
+            false,
+        );
+    };
+    let params = match object.get("params") {
+        None | Some(Value::Null) => Value::Object(Map::new()),
+        Some(value) => value.clone(),
+    };
+
+    match dispatch(method, &params, vault, actor, actor_hex) {
+        Ok(value) => {
+            let shutdown = method == "shutdown";
+            (json!({"id": id, "ok": true, "value": value}), shutdown)
+        }
+        Err(error) => (
+            json!({
+                "id": id,
+                "ok": false,
+                "error": {"code": error.code, "message": error.message}
+            }),
+            false,
+        ),
+    }
+}
+
+fn error_envelope(id: Value, code: &str, message: &str) -> Value {
+    json!({
+        "id": id,
+        "ok": false,
+        "error": {"code": code, "message": message}
+    })
+}
+
+fn dispatch(
+    method: &str,
+    params: &Value,
+    vault: &Vault,
+    actor: &[u8; 32],
+    actor_hex: &str,
+) -> Result<Value, HostError> {
+    let object = params
+        .as_object()
+        .ok_or_else(|| HostError::invalid("params must be a JSON object"))?;
+    match method {
+        "ping" => Ok(json!({"pong": true})),
+        "state" => state(vault, actor_hex),
+        "createPost" => create_post(vault, actor, actor_hex, object),
+        "cueTurn" => cue_turn(vault, actor, actor_hex, object),
+        "prunePost" => prune_post(vault, actor, object),
+        "ingestPulse" => ingest_pulse(vault, object),
+        "shutdown" => Ok(json!({"shutdown": true})),
+        other => Err(HostError::new(
+            "unknown_method",
+            format!("unknown method: {other}"),
+        )),
+    }
+}
+
+// ---- local human actor -------------------------------------------------------------------------
+
+/// Return the stored local human author, creating one on a fresh vault.
+///
+/// The pubkey is stable because it is a row in `actors`; this function only derives a candidate
+/// when no human exists yet. The MVP has no secp256k1 dependency here, so the candidate is a
+/// domain-separated 32-byte identity derived from the vault key, not a curve-verified pubkey.
+fn ensure_local_actor(vault: &Vault, key_hex: &str) -> Result<[u8; 32], HostError> {
+    let actors = vault.list_actors()?;
+    if let Some(actor) = actors
+        .iter()
+        .find(|actor| actor.kind == ActorKind::Human && actor.label == LOCAL_ACTOR_LABEL)
+    {
+        return Ok(actor.pubkey);
+    }
+    if let Some(actor) = actors.iter().find(|actor| actor.kind == ActorKind::Human) {
+        return Ok(actor.pubkey);
+    }
+
+    let mut pubkey: Option<[u8; 32]> = None;
+    for attempt in 0..64_u32 {
+        let mut hasher = Sha256::new();
+        hasher.update(b"stet.local-human.actor.v1");
+        hasher.update(key_hex.trim().as_bytes());
+        hasher.update(attempt.to_be_bytes());
+        let candidate: [u8; 32] = hasher.finalize().into();
+        if vault.get_actor(&candidate)?.is_none() {
+            pubkey = Some(candidate);
+            break;
+        }
+    }
+    let pubkey = pubkey.ok_or_else(|| {
+        HostError::new(
+            "actor_unavailable",
+            "could not derive an unused local human actor pubkey",
+        )
+    })?;
+
+    vault.create_actor(NewActor {
+        pubkey,
+        kind: ActorKind::Human,
+        label: LOCAL_ACTOR_LABEL.to_string(),
+        parent_pubkey: None,
+        created_at: now_ms(),
+    })?;
+    Ok(pubkey)
+}
+
+// ---- state -------------------------------------------------------------------------------------
+
+fn state(vault: &Vault, actor_hex: &str) -> Result<Value, HostError> {
+    let mut posts = Vec::new();
+    let mut bursts: Vec<BurstRow> = Vec::new();
+    for post in vault.list_posts()? {
+        posts.push(post_json(vault, &post)?);
+        bursts.extend(vault.list_bursts(&post.post_id)?);
+    }
+    bursts.sort_by_key(|burst| burst.burst_id);
+
+    let edges: Vec<Value> = vault.list_edges()?.iter().map(edge_json).collect();
+    let bursts: Vec<Value> = bursts.iter().map(burst_json).collect();
+
+    Ok(json!({
+        "author_pubkey": actor_hex,
+        "posts": posts,
+        "edges": edges,
+        "bursts": bursts
+    }))
+}
+
+fn post_json(vault: &Vault, post: &Post) -> Result<Value, HostError> {
+    let changes = vault.list_changes(&post.post_id, None)?;
+    let tx_id = changes.last().map(|change| change.tx_id);
+    let nodes: Vec<Value> = vault
+        .list_nodes(&post.post_id)?
+        .iter()
+        .map(|node| {
+            json!({
+                "node_id": node.node_id,
+                "ordinal": node.ordinal,
+                "kind": node.kind.as_str(),
+                "text": node.text,
+                "attribution_json": node.attribution_json,
+                "tx_id": node.tx_id
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "post_id": post.post_id,
+        "parent_post_id": post.parent_post_id,
+        "board": post.board,
+        "visibility": post.visibility.as_str(),
+        "vault_only": post.vault_only,
+        "created_at": post.created_at,
+        "author_pubkey": hex::encode(post.author_pubkey),
+        "tx_id": tx_id,
+        "nodes": nodes
+    }))
+}
+
+fn edge_json(edge: &PostEdge) -> Value {
+    json!({
+        "edge_id": edge.edge_id,
+        "source_post_id": edge.source_post_id,
+        "target_post_id": edge.target_post_id,
+        "edge_type": edge.edge_type,
+        "author_pubkey": hex::encode(edge.author_pubkey),
+        "rationale": edge.rationale,
+        "status": edge.status.as_str(),
+        "created_at": edge.created_at
+    })
+}
+
+fn burst_json(burst: &BurstRow) -> Value {
+    json!({
+        "burst_id": burst.burst_id,
+        "post_id": burst.post_id,
+        "node_id": burst.node_id,
+        "tx_first": burst.tx_first,
+        "tx_last": burst.tx_last,
+        "t_start_hw_us": burst.t_start_hw_us,
+        "t_end_hw_us": burst.t_end_hw_us,
+        "close_reason": burst.close_reason.as_str(),
+        "high_friction": burst.high_friction,
+        "snapshot_json": burst.snapshot_json,
+        "created_at": burst.created_at
+    })
+}
+
+// ---- mutations ---------------------------------------------------------------------------------
+
+fn required_string<'a>(object: &'a Map<String, Value>, key: &str) -> Result<&'a str, HostError> {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| HostError::invalid(format!("params.{key} must be a string")))
+}
+
+fn create_post(
+    vault: &Vault,
+    actor: &[u8; 32],
+    actor_hex: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let text = required_string(params, "text")?;
+    let parent = match params.get("parent_post_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(parent_id)) => Some(vault.get_post(parent_id)?.ok_or_else(|| {
+            HostError::new("post_not_found", format!("post not found: {parent_id}"))
+        })?),
+        Some(_) => {
+            return Err(HostError::invalid(
+                "params.parent_post_id must be a string or null",
+            ))
+        }
+    };
+    create_post_inner(vault, actor, actor_hex, parent.as_ref(), text, "createPost")
+}
+
+fn cue_turn(
+    vault: &Vault,
+    actor: &[u8; 32],
+    actor_hex: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let parent_id = required_string(params, "post_id")?;
+    let parent = vault
+        .get_post(parent_id)?
+        .ok_or_else(|| HostError::new("post_not_found", format!("post not found: {parent_id}")))?;
+    create_post_inner(vault, actor, actor_hex, Some(&parent), "", "cueTurn")
+}
+
+fn create_post_inner(
+    vault: &Vault,
+    actor: &[u8; 32],
+    actor_hex: &str,
+    parent: Option<&Post>,
+    text: &str,
+    operation: &str,
+) -> Result<Value, HostError> {
+    let now = now_ms();
+    let post_id = mint_id("p");
+    let node_id = mint_id("n");
+    let board = parent
+        .map(|parent| parent.board.clone())
+        .unwrap_or_else(|| DEFAULT_BOARD.to_string());
+
+    vault.create_post(NewPost {
+        post_id: post_id.clone(),
+        parent_post_id: parent.map(|parent| parent.post_id.clone()),
+        author_pubkey: *actor,
+        board,
+        visibility: Visibility::Canon,
+        vault_only: false,
+        created_at: now,
+    })?;
+
+    let nodes = if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![NodeInput {
+            node_id,
+            ordinal: 0,
+            kind: NodeKind::Paragraph,
+            text: text.to_string(),
+            attribution_json: "[]".to_string(),
+        }]
+    };
+
+    let change_bytes = serde_json::to_vec(&json!({
+        "schema": HOST_CHANGE_SCHEMA,
+        "op": operation,
+        "post_id": post_id,
+        "author_pubkey": actor_hex,
+        "text": text,
+        "created_at": now
+    }))
+    .map_err(|error| {
+        HostError::new(
+            "internal",
+            format!("serializing change bytes failed: {error}"),
+        )
+    })?;
+    let change_hash: [u8; 32] = Sha256::digest(&change_bytes).into();
+    let heads = vec![hex::encode(change_hash)];
+
+    let ack = vault.append_change(NewChange {
+        post_id: post_id.clone(),
+        author_pubkey: *actor,
+        change_hash,
+        heads,
+        change_bytes,
+        created_at: now,
+        base_tx_id: None,
+        nodes: Some(nodes),
+    })?;
+    let tx_id = ack.tx_id().ok_or_else(|| {
+        HostError::new(
+            "internal",
+            "append_change acknowledged without a committed tx_id",
+        )
+    })?;
+    Ok(json!({"post_id": post_id, "tx_id": tx_id}))
+}
+
+fn prune_post(
+    vault: &Vault,
+    actor: &[u8; 32],
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let post_id = required_string(params, "post_id")?;
+    if vault.get_post(post_id)?.is_none() {
+        return Err(HostError::new(
+            "post_not_found",
+            format!("post not found: {post_id}"),
+        ));
+    }
+    vault.set_post_visibility(post_id, actor, Visibility::Pruned)?;
+    Ok(json!({"post_id": post_id, "visibility": "pruned"}))
+}
+
+fn ingest_pulse(vault: &Vault, params: &Map<String, Value>) -> Result<Value, HostError> {
+    let post_id = required_string(params, "post_id")?;
+    let batch = params
+        .get("batch")
+        .ok_or_else(|| HostError::invalid("params.batch is required"))?;
+    if !batch.is_object() {
+        return Err(HostError::invalid("params.batch must be a JSON object"));
+    }
+    if vault.get_post(post_id)?.is_none() {
+        return Err(HostError::new(
+            "post_not_found",
+            format!("post not found: {post_id}"),
+        ));
+    }
+    let payload = serde_json::to_string(batch).map_err(|error| {
+        HostError::invalid(format!("params.batch is not serializable: {error}"))
+    })?;
+
+    vault.ingest_pulse_batch(NewPulseBatch {
+        post_id: post_id.to_string(),
+        payload,
+        received_at: now_ms(),
+    })?;
+
+    let burst_ids = derive_and_store_bursts(vault, post_id)?;
+    Ok(json!({"accepted": true, "burst_ids": burst_ids}))
+}
+
+/// Deterministically derive the closed bursts available for `post_id` and persist the ones the
+/// locked `bursts` table can accept.
+///
+/// - Events come from every stored pulse batch for the post, in insertion order and array order.
+/// - Every event is enclosed by the post's current (latest) change tx: `tx_first = tx_last`.
+/// - An event's anchor is used only when it exists in the current `post_nodes` projection. When a
+///   single node is live, an event with a null anchor is attached to that live node; with zero or
+///   several live nodes a null anchor stays null and that draft is not persisted.
+/// - A burst whose anchor is not live, or that has no tx, is skipped rather than fabricated.
+/// - Existing `(node_id, tx_first, tx_last, close_reason)` rows are skipped, making repeated
+///   derivation idempotent. The observer time is the latest event timestamp or stored batch
+///   `flushed_at_hw_us`, so bursts closed by an event boundary (pause, node jump, structural
+///   trigger) or by an idle flush are emitted; a trailing burst still inside the pause window
+///   remains open until a later event or flush closes it.
+fn derive_and_store_bursts(vault: &Vault, post_id: &str) -> Result<Vec<i64>, HostError> {
+    let nodes = vault.list_nodes(post_id)?;
+    let live_nodes: HashSet<String> = nodes.iter().map(|node| node.node_id.clone()).collect();
+    if live_nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let single_live_node = if nodes.len() == 1 {
+        Some(nodes[0].node_id.clone())
+    } else {
+        None
+    };
+
+    let changes = vault.list_changes(post_id, None)?;
+    let Some(latest_tx) = changes.last().map(|change| change.tx_id) else {
+        return Ok(Vec::new());
+    };
+
+    let mut events: Vec<BurstEvent> = Vec::new();
+    let mut observer_hw_us = 0_u64;
+    for batch in vault.list_pulse_batches(post_id)? {
+        let payload: Value = serde_json::from_str(&batch.payload).map_err(|error| {
+            HostError::new(
+                "invalid_pulse",
+                format!(
+                    "stored pulse batch {} is not valid JSON: {error}",
+                    batch.batch_id
+                ),
+            )
+        })?;
+        if let Some(flushed_at_hw_us) = payload.get("flushed_at_hw_us").and_then(Value::as_u64) {
+            observer_hw_us = observer_hw_us.max(flushed_at_hw_us);
+        }
+        let Some(stored_events) = payload.get("events").and_then(Value::as_array) else {
+            continue;
+        };
+        for event in stored_events {
+            let pulse: L0Event = serde_json::from_value(event.clone()).map_err(|error| {
+                HostError::new(
+                    "invalid_pulse",
+                    format!("stored pulse event cannot be analyzed: {error}"),
+                )
+            })?;
+            let anchor = match event.get("node_id").and_then(Value::as_str) {
+                Some(node_id) if live_nodes.contains(node_id) => Some(node_id.to_string()),
+                Some(_) => None,
+                None => single_live_node.clone(),
+            };
+            let hw_ts_us = event
+                .get("hw_ts_us")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    HostError::new(
+                        "invalid_pulse",
+                        "stored pulse event has no non-negative safe hw_ts_us",
+                    )
+                })?;
+            events.push(BurstEvent {
+                post_id: post_id.to_string(),
+                node_id: anchor,
+                tx_id: Some(latest_tx),
+                hw_ts_us,
+                pulse: Some(pulse),
+                edit: None,
+                signals: Default::default(),
+            });
+        }
+    }
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // The batch envelope's flushed_at_hw_us is on the session's L0 clock, so it is a legitimate
+    // deterministic observer time for closing a trailing burst that has been idle longer than
+    // pause_us. A burst still inside the pause window stays open until a later event closes it.
+    let last_event_hw_us = events
+        .iter()
+        .map(|event| event.hw_ts_us)
+        .max()
+        .unwrap_or_default();
+    let now_hw_us = observer_hw_us.max(last_event_hw_us);
+    let thresholds = BurstThresholds::default();
+    let drafts = analyze(&events, &thresholds, now_hw_us);
+
+    let mut seen: HashSet<(String, i64, i64, String)> = vault
+        .list_bursts(post_id)?
+        .into_iter()
+        .map(|burst| {
+            (
+                burst.node_id,
+                burst.tx_first,
+                burst.tx_last,
+                burst.close_reason.as_str().to_string(),
+            )
+        })
+        .collect();
+    let mut inserted_keys: Vec<(String, i64, i64, String)> = Vec::new();
+
+    for draft in drafts {
+        let Some(node_id) = draft.node_id.clone() else {
+            continue;
+        };
+        if !live_nodes.contains(&node_id) {
+            continue;
+        }
+        let (Some(tx_first), Some(tx_last)) = (draft.tx_first, draft.tx_last) else {
+            continue;
+        };
+        if tx_first > tx_last {
+            continue;
+        }
+        let close_reason = store_close_reason(draft.close_reason);
+        let key = (
+            node_id.clone(),
+            tx_first,
+            tx_last,
+            close_reason.as_str().to_string(),
+        );
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let snapshot_json = serde_json::to_string(&draft).map_err(|error| {
+            HostError::new(
+                "internal",
+                format!("serializing a burst snapshot failed: {error}"),
+            )
+        })?;
+        let t_start_hw_us = i64::try_from(draft.t_start_hw_us).map_err(|_| {
+            HostError::new("invalid_pulse", "burst t_start_hw_us does not fit an i64")
+        })?;
+        let t_end_hw_us = i64::try_from(draft.t_end_hw_us).map_err(|_| {
+            HostError::new("invalid_pulse", "burst t_end_hw_us does not fit an i64")
+        })?;
+
+        vault.insert_burst(NewBurst {
+            post_id: post_id.to_string(),
+            node_id,
+            tx_first,
+            tx_last,
+            t_start_hw_us,
+            t_end_hw_us,
+            close_reason,
+            high_friction: draft.high_friction,
+            snapshot_json,
+            created_at: now_ms(),
+        })?;
+        inserted_keys.push(key);
+    }
+
+    if inserted_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids: Vec<i64> = vault
+        .list_bursts(post_id)?
+        .into_iter()
+        .filter(|burst| {
+            inserted_keys.contains(&(
+                burst.node_id.clone(),
+                burst.tx_first,
+                burst.tx_last,
+                burst.close_reason.as_str().to_string(),
+            ))
+        })
+        .map(|burst| burst.burst_id)
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+fn store_close_reason(reason: BurstCloseReason) -> CloseReason {
+    match reason {
+        BurstCloseReason::Pause => CloseReason::Pause,
+        BurstCloseReason::NodeJump => CloseReason::NodeJump,
+        BurstCloseReason::Enter => CloseReason::Enter,
+        BurstCloseReason::Paste => CloseReason::Paste,
+        BurstCloseReason::BigDelete => CloseReason::BigDelete,
+        BurstCloseReason::Undo => CloseReason::Undo,
+        BurstCloseReason::AiResolution => CloseReason::AiResolution,
+    }
+}
+
+// ---- time and ids ------------------------------------------------------------------------------
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+/// Mint an opaque id (`p_…`, `n_…`). OS randomness is used when available; otherwise a hash of
+/// time, pid, and a process-local counter still gives unique ids without a `rand` dependency.
+fn mint_id(prefix: &str) -> String {
+    let bytes = random_16();
+    format!("{prefix}_{}", hex::encode(bytes))
+}
+
+fn random_16() -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    if let Ok(mut file) = File::open(Path::new("/dev/urandom")) {
+        if file.read_exact(&mut bytes).is_ok() {
+            return bytes;
+        }
+    }
+    let counter = FALLBACK_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(b"stet.host.id.v1");
+    hasher.update(nanos.to_be_bytes());
+    hasher.update(std::process::id().to_be_bytes());
+    hasher.update(counter.to_be_bytes());
+    let digest = hasher.finalize();
+    bytes.copy_from_slice(&digest[..16]);
+    bytes
+}

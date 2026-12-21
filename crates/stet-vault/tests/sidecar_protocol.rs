@@ -1,0 +1,672 @@
+//! WP3 sidecar protocol and the small store mutation it needs.
+//!
+//! These tests spawn the real `stet-vault-host` binary with a temporary SQLCipher database and a
+//! test key in the environment. They exercise the JSON-lines protocol end to end: actor
+//! bootstrap, createPost / cueTurn / prunePost, pulse ingestion with deterministic burst
+//! derivation, state reloads, bad keys, bad methods, and pipelined request ids.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use serde_json::{json, Value};
+use stet_vault::store::{
+    ActorKind, Key, NewActor, NewEdge, NewPost, StoreError, Vault, Visibility,
+};
+
+fn key_hex(byte: u8) -> String {
+    format!("{byte:02x}").repeat(32)
+}
+
+struct Sidecar {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Sidecar {
+    fn spawn(db: &Path, key: &str) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_stet-vault-host"))
+            .env("STET_VAULT_DB", db)
+            .env("STET_VAULT_KEY_HEX", key)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn stet-vault-host");
+        let stdout = child.stdout.take().expect("sidecar stdout");
+        let stdin = child.stdin.take().expect("sidecar stdin");
+        Sidecar {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            next_id: 1,
+        }
+    }
+
+    fn send(&mut self, id: u64, method: &str, params: Value) -> u64 {
+        writeln!(
+            self.stdin,
+            "{}",
+            json!({"id": id, "method": method, "params": params})
+        )
+        .expect("write request");
+        self.stdin.flush().expect("flush request");
+        id
+    }
+
+    fn send_next(&mut self, method: &str, params: Value) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(id, method, params)
+    }
+
+    fn read_response(&mut self) -> Value {
+        let mut line = String::new();
+        let read = self.stdout.read_line(&mut line).expect("read response");
+        assert!(read > 0, "sidecar closed stdout instead of answering");
+        serde_json::from_str(&line).unwrap_or_else(|error| panic!("invalid JSON response: {error}"))
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send_next(method, params);
+        let response = self.read_response();
+        assert_eq!(
+            response["id"],
+            json!(id),
+            "response id must match request id"
+        );
+        response
+    }
+
+    fn value(&mut self, method: &str, params: Value) -> Value {
+        let response = self.request(method, params);
+        assert_eq!(response["ok"], json!(true), "request failed: {response}");
+        response["value"].clone()
+    }
+
+    fn exit_status(&mut self) -> std::process::ExitStatus {
+        self.child.wait().expect("wait for sidecar")
+    }
+}
+
+impl Drop for Sidecar {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn find_post<'a>(state: &'a Value, post_id: &str) -> &'a Value {
+    state["posts"]
+        .as_array()
+        .expect("posts array")
+        .iter()
+        .find(|post| post["post_id"] == json!(post_id))
+        .unwrap_or_else(|| panic!("post {post_id} missing from state: {state}"))
+}
+
+fn key_event_payload(kind: &str) -> Value {
+    match kind {
+        "keydown" => json!({
+            "clock_source": "event_timeStamp",
+            "key": "a",
+            "code": "KeyA",
+            "repeat": false,
+            "is_composing": false,
+            "modifiers": {"alt": false, "ctrl": false, "meta": false, "shift": false},
+            "typing_key": true,
+            "flight_us": null,
+            "rollover": false
+        }),
+        "keyup" => json!({
+            "clock_source": "event_timeStamp",
+            "key": "a",
+            "code": "KeyA",
+            "is_composing": false,
+            "modifiers": {"alt": false, "ctrl": false, "meta": false, "shift": false},
+            "typing_key": true,
+            "dwell_us": 50_000
+        }),
+        _ => json!({"clock_source": "event_timeStamp"}),
+    }
+}
+
+fn pulse_event(
+    post_id: &str,
+    session_id: &str,
+    node_id: Option<&str>,
+    seq: i64,
+    hw_ts_us: i64,
+    kind: &str,
+    payload: Value,
+) -> Value {
+    json!({
+        "session_id": session_id,
+        "doc_id": post_id,
+        "node_id": node_id,
+        "seq": seq,
+        "hw_ts_us": hw_ts_us,
+        "kind": kind,
+        "payload": payload
+    })
+}
+
+fn pulse_batch(
+    post_id: &str,
+    session_id: &str,
+    batch_seq: i64,
+    flushed_at_hw_us: i64,
+    events: Vec<Value>,
+) -> Value {
+    json!({
+        "schema": "stet.pulse.batch.v1",
+        "session_id": session_id,
+        "doc_id": post_id,
+        "batch_seq": batch_seq,
+        "adapter": "dsh-slot",
+        "flushed_at_hw_us": flushed_at_hw_us,
+        "close_reason": "manual",
+        "events": events,
+        "dropped": []
+    })
+}
+
+#[test]
+fn sidecar_round_trip_create_cue_turn_prune_and_state() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("vault.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x11));
+
+    let ping = sidecar.request("ping", json!({}));
+    assert_eq!(ping["ok"], json!(true), "ping failed: {ping}");
+    assert_eq!(ping["value"]["pong"], json!(true));
+
+    let initial = sidecar.value("state", json!({}));
+    assert_eq!(initial["posts"], json!([]));
+    assert_eq!(initial["edges"], json!([]));
+    assert_eq!(initial["bursts"], json!([]));
+    let author = initial["author_pubkey"]
+        .as_str()
+        .expect("author_pubkey is a string")
+        .to_string();
+    assert_eq!(author.len(), 64);
+    assert!(author.chars().all(|ch| ch.is_ascii_hexdigit()));
+
+    let created = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "Hello from the host."}),
+    );
+    let post_id = created["post_id"].as_str().expect("post_id").to_string();
+    let tx_id = created["tx_id"].as_i64().expect("tx_id");
+    assert!(post_id.starts_with("p_"));
+    assert!(tx_id > 0);
+
+    let state = sidecar.value("state", json!({}));
+    assert_eq!(state["author_pubkey"], json!(author));
+    let post = find_post(&state, &post_id);
+    assert_eq!(post["parent_post_id"], Value::Null);
+    assert_eq!(post["board"], json!("stet"));
+    assert_eq!(post["visibility"], json!("canon"));
+    assert_eq!(post["vault_only"], json!(false));
+    assert_eq!(post["author_pubkey"], json!(author));
+    assert_eq!(post["tx_id"], json!(tx_id));
+    let nodes = post["nodes"].as_array().expect("nodes array");
+    let nodes_json = post["nodes"].clone();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["ordinal"], json!(0));
+    assert_eq!(nodes[0]["kind"], json!("paragraph"));
+    assert_eq!(nodes[0]["text"], json!("Hello from the host."));
+    assert_eq!(nodes[0]["attribution_json"], json!("[]"));
+    assert_eq!(nodes[0]["tx_id"], json!(tx_id));
+    let node_id = nodes[0]["node_id"].as_str().expect("node_id").to_string();
+    assert!(node_id.starts_with("n_"));
+
+    // An empty createPost has no nodes but still has a change tx.
+    let empty = sidecar.value("createPost", json!({"parent_post_id": null, "text": ""}));
+    let empty_id = empty["post_id"].as_str().expect("empty post id");
+    let state = sidecar.value("state", json!({}));
+    assert_eq!(find_post(&state, empty_id)["nodes"], json!([]));
+    assert!(find_post(&state, empty_id)["tx_id"].as_i64().is_some());
+
+    let turn = sidecar.value("cueTurn", json!({"post_id": post_id}));
+    let child_id = turn["post_id"].as_str().expect("child post id").to_string();
+    assert_ne!(child_id, post_id);
+    let child_tx = turn["tx_id"].as_i64().expect("child tx_id");
+    assert!(child_tx > tx_id);
+
+    let state = sidecar.value("state", json!({}));
+    let child = find_post(&state, &child_id);
+    assert_eq!(child["parent_post_id"], json!(post_id));
+    assert_eq!(child["nodes"], json!([]));
+    assert_eq!(child["board"], json!("stet"));
+    assert_eq!(child["visibility"], json!("canon"));
+
+    // Prune only flips visibility: the parent/child shape and the node projection survive.
+    let pruned = sidecar.value("prunePost", json!({"post_id": post_id}));
+    assert_eq!(pruned, json!({"post_id": post_id, "visibility": "pruned"}));
+    let state = sidecar.value("state", json!({}));
+    let parent = find_post(&state, &post_id);
+    assert_eq!(parent["visibility"], json!("pruned"));
+    assert_eq!(parent["parent_post_id"], Value::Null);
+    assert_eq!(parent["nodes"], nodes_json);
+    let child = find_post(&state, &child_id);
+    assert_eq!(child["parent_post_id"], json!(post_id));
+    assert_eq!(child["visibility"], json!("canon"));
+
+    let shutdown = sidecar.request("shutdown", json!({}));
+    assert_eq!(shutdown["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+}
+
+#[test]
+fn sidecar_ingest_pulse_derives_closed_bursts_with_live_anchor_and_latest_tx() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("vault.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x22));
+
+    let created = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "Pulse target."}),
+    );
+    let post_id = created["post_id"].as_str().expect("post_id").to_string();
+    let tx_id = created["tx_id"].as_i64().expect("tx_id");
+    let state = sidecar.value("state", json!({}));
+    let node_id = find_post(&state, &post_id)["nodes"][0]["node_id"]
+        .as_str()
+        .expect("node_id")
+        .to_string();
+
+    let session = "session-a";
+    let batch1 = pulse_batch(
+        &post_id,
+        session,
+        1,
+        7_100_000,
+        vec![
+            pulse_event(
+                &post_id,
+                session,
+                Some(&node_id),
+                1,
+                1_000_000,
+                "keydown",
+                key_event_payload("keydown"),
+            ),
+            pulse_event(
+                &post_id,
+                session,
+                Some(&node_id),
+                2,
+                1_050_000,
+                "keyup",
+                key_event_payload("keyup"),
+            ),
+            pulse_event(
+                &post_id,
+                session,
+                Some(&node_id),
+                3,
+                7_000_000,
+                "keydown",
+                key_event_payload("keydown"),
+            ),
+        ],
+    );
+    let ingested = sidecar.value("ingestPulse", json!({"post_id": post_id, "batch": batch1}));
+    assert_eq!(ingested["accepted"], json!(true));
+    let burst_ids = ingested["burst_ids"].as_array().expect("burst_ids array");
+    assert_eq!(burst_ids.len(), 1, "one burst closes at the > pause gap");
+
+    let state = sidecar.value("state", json!({}));
+    let bursts = state["bursts"].as_array().expect("bursts array");
+    assert_eq!(bursts.len(), 1);
+    let burst = &bursts[0];
+    assert_eq!(burst["burst_id"], burst_ids[0]);
+    assert_eq!(burst["post_id"], json!(post_id));
+    assert_eq!(burst["node_id"], json!(node_id));
+    assert_eq!(burst["tx_first"], json!(tx_id));
+    assert_eq!(burst["tx_last"], json!(tx_id));
+    assert_eq!(burst["close_reason"], json!("pause"));
+    assert_eq!(burst["high_friction"], json!(false));
+    assert_eq!(burst["t_start_hw_us"], json!(1_000_000));
+    assert_eq!(burst["t_end_hw_us"], json!(1_050_000));
+    let snapshot: Value =
+        serde_json::from_str(burst["snapshot_json"].as_str().expect("snapshot_json"))
+            .expect("snapshot_json parses");
+    assert_eq!(snapshot["schema"], json!("stet.burst.v1"));
+    assert_eq!(snapshot["burst_id"], burst_ids[0]);
+    assert_eq!(snapshot["post_id"], json!(post_id));
+    assert_eq!(snapshot["node_id"], json!(node_id));
+    assert_eq!(snapshot["tx_first"], json!(tx_id));
+    assert_eq!(snapshot["tx_last"], json!(tx_id));
+    assert_eq!(snapshot["close_reason"], json!("pause"));
+    assert_eq!(snapshot["dwell"]["n"], json!(1));
+    assert_eq!(snapshot["dwell"]["p50_us"], json!(50_000));
+    assert_eq!(snapshot["high_friction"], json!(false));
+    assert_eq!(snapshot["thresholds"]["pause_us"], json!(4_000_000));
+
+    // A stored batch cannot be replayed; the store fails closed and writes no partial burst.
+    let duplicate = sidecar.request("ingestPulse", json!({"post_id": post_id, "batch": batch1}));
+    assert_eq!(duplicate["ok"], json!(false));
+    assert_eq!(duplicate["error"]["code"], json!("pulse_sequence"));
+    assert_eq!(
+        sidecar.value("state", json!({}))["bursts"]
+            .as_array()
+            .expect("bursts array")
+            .len(),
+        1
+    );
+
+    // Second batch: the trailing open burst closes structurally on a block paste. The already
+    // persisted pause burst is not duplicated.
+    let batch2 = pulse_batch(
+        &post_id,
+        session,
+        2,
+        8_000_000,
+        vec![pulse_event(
+            &post_id,
+            session,
+            Some(&node_id),
+            4,
+            7_100_000,
+            "paste",
+            json!({
+                "clock_source": "event_timeStamp",
+                "range": null,
+                "byte_length": 12,
+                "line_count": 3
+            }),
+        )],
+    );
+    let ingested2 = sidecar.value("ingestPulse", json!({"post_id": post_id, "batch": batch2}));
+    assert_eq!(ingested2["accepted"], json!(true));
+    let new_ids = ingested2["burst_ids"].as_array().expect("burst_ids array");
+    assert_eq!(new_ids.len(), 1);
+    assert_ne!(new_ids[0], burst_ids[0]);
+    let state = sidecar.value("state", json!({}));
+    let bursts = state["bursts"].as_array().expect("bursts array");
+    assert_eq!(bursts.len(), 2);
+    let paste = bursts
+        .iter()
+        .find(|burst| burst["burst_id"] == new_ids[0])
+        .expect("paste burst present");
+    assert_eq!(paste["close_reason"], json!("paste"));
+    assert_eq!(paste["t_start_hw_us"], json!(7_000_000));
+    assert_eq!(paste["t_end_hw_us"], json!(7_100_000));
+
+    // A missing anchor is not fabricated: an empty post has no live node, so no burst is stored.
+    let empty = sidecar.value("createPost", json!({"parent_post_id": null, "text": ""}));
+    let empty_id = empty["post_id"].as_str().expect("empty post id");
+    let empty_batch = pulse_batch(
+        empty_id,
+        "session-empty",
+        1,
+        1_000_000,
+        vec![pulse_event(
+            empty_id,
+            "session-empty",
+            None,
+            1,
+            1_000_000,
+            "undo",
+            json!({"clock_source": "event_timeStamp", "cause": "command", "range": null}),
+        )],
+    );
+    let empty_ingested = sidecar.value(
+        "ingestPulse",
+        json!({"post_id": empty_id, "batch": empty_batch}),
+    );
+    assert_eq!(empty_ingested["accepted"], json!(true));
+    assert_eq!(empty_ingested["burst_ids"], json!([]));
+
+    assert!(sidecar.request("shutdown", json!({}))["ok"] == json!(true));
+    assert!(sidecar.exit_status().success());
+}
+
+#[test]
+fn sidecar_rejects_bad_keys_bad_methods_and_malformed_lines() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("vault.sqlite");
+
+    // Malformed key: fail before protocol, with a diagnostic on stderr and nothing on stdout.
+    let bad = Command::new(env!("CARGO_BIN_EXE_stet-vault-host"))
+        .env("STET_VAULT_DB", &db)
+        .env("STET_VAULT_KEY_HEX", "zz".repeat(32))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run sidecar with malformed key");
+    assert!(!bad.status.success());
+    assert!(bad.stdout.is_empty(), "stdout must stay protocol-only");
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("STET_VAULT_KEY_HEX"),
+        "diagnostic should name the variable: {stderr}"
+    );
+
+    // Missing key: also fail closed.
+    let missing = Command::new(env!("CARGO_BIN_EXE_stet-vault-host"))
+        .env("STET_VAULT_DB", &db)
+        .env_remove("STET_VAULT_KEY_HEX")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run sidecar without key");
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("STET_VAULT_KEY_HEX"));
+
+    // Create a real vault, close it, then reopen it with a different valid 32-byte key.
+    {
+        let mut sidecar = Sidecar::spawn(&db, &key_hex(0x33));
+        sidecar.value(
+            "createPost",
+            json!({"parent_post_id": null, "text": "secret body"}),
+        );
+        assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+        assert!(sidecar.exit_status().success());
+    }
+    let wrong = Command::new(env!("CARGO_BIN_EXE_stet-vault-host"))
+        .env("STET_VAULT_DB", &db)
+        .env("STET_VAULT_KEY_HEX", key_hex(0x44))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run sidecar with wrong key");
+    assert!(!wrong.status.success());
+    assert!(wrong.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&wrong.stderr);
+    assert!(
+        stderr.contains("cannot open vault") || stderr.contains("wrong vault key"),
+        "diagnostic should explain the open failure: {stderr}"
+    );
+
+    let db = directory.path().join("protocol.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x55));
+    let unknown = sidecar.request("notAMethod", json!({}));
+    assert_eq!(unknown["ok"], json!(false));
+    assert_eq!(unknown["error"]["code"], json!("unknown_method"));
+    let missing_params = sidecar.request("createPost", json!({}));
+    assert_eq!(missing_params["ok"], json!(false));
+    assert_eq!(missing_params["error"]["code"], json!("invalid_params"));
+
+    // Malformed JSON gets an error envelope with a null id and the server keeps running.
+    writeln!(sidecar.stdin, "{{ this is not JSON").expect("write malformed line");
+    sidecar.stdin.flush().expect("flush malformed line");
+    let malformed = sidecar.read_response();
+    assert_eq!(malformed["id"], Value::Null);
+    assert_eq!(malformed["ok"], json!(false));
+    assert_eq!(malformed["error"]["code"], json!("invalid_json"));
+
+    let ping = sidecar.request("ping", json!({}));
+    assert_eq!(ping["ok"], json!(true));
+
+    // Pipelined requests keep their own ids even when answers arrive in order.
+    let ids: Vec<u64> = (0..32)
+        .map(|_| sidecar.send_next("ping", json!({})))
+        .collect();
+    let mut answered = Vec::new();
+    for _ in 0..ids.len() {
+        let response = sidecar.read_response();
+        assert_eq!(response["ok"], json!(true));
+        answered.push(response["id"].as_u64().expect("numeric id"));
+    }
+    assert_eq!(answered, ids);
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+}
+
+#[test]
+fn sidecar_ingest_pulse_closes_a_trailing_burst_at_the_idle_batch_flush() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("vault.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x77));
+
+    let created = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "Idle flush target."}),
+    );
+    let post_id = created["post_id"].as_str().expect("post_id").to_string();
+    let state = sidecar.value("state", json!({}));
+    let node_id = find_post(&state, &post_id)["nodes"][0]["node_id"]
+        .as_str()
+        .expect("node_id")
+        .to_string();
+
+    let session = "session-idle";
+    let batch = pulse_batch(
+        &post_id,
+        session,
+        1,
+        5_000_001,
+        vec![pulse_event(
+            &post_id,
+            session,
+            Some(&node_id),
+            1,
+            1_000_000,
+            "keydown",
+            key_event_payload("keydown"),
+        )],
+    );
+    let ingested = sidecar.value("ingestPulse", json!({"post_id": post_id, "batch": batch}));
+    assert_eq!(ingested["accepted"], json!(true));
+    let ids = ingested["burst_ids"].as_array().expect("burst_ids array");
+    assert_eq!(ids.len(), 1, "the idle flush closes the trailing burst");
+
+    let state = sidecar.value("state", json!({}));
+    let bursts = state["bursts"].as_array().expect("bursts array");
+    assert_eq!(bursts.len(), 1);
+    assert_eq!(bursts[0]["close_reason"], json!("pause"));
+    assert_eq!(bursts[0]["t_start_hw_us"], json!(1_000_000));
+    assert_eq!(bursts[0]["t_end_hw_us"], json!(1_000_000));
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+}
+
+#[test]
+fn set_post_visibility_is_human_only_and_leaves_parent_children_and_edges_untouched() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let vault = Vault::open(
+        directory.path().join("visibility.sqlite"),
+        Key::from_bytes([0x66; 32]),
+    )
+    .expect("open vault");
+
+    let human = [0x01; 32];
+    let bot = [0x02; 32];
+    vault
+        .create_actor(NewActor {
+            pubkey: human,
+            kind: ActorKind::Human,
+            label: "human author".into(),
+            parent_pubkey: None,
+            created_at: 1,
+        })
+        .expect("create human");
+    vault
+        .create_actor(NewActor {
+            pubkey: bot,
+            kind: ActorKind::Bot,
+            label: "bot".into(),
+            parent_pubkey: Some(human),
+            created_at: 2,
+        })
+        .expect("create bot");
+
+    for (post_id, parent) in [
+        ("p_root", None),
+        ("p_child", Some("p_root")),
+        ("p_grandchild", Some("p_child")),
+        ("p_other", None),
+    ] {
+        vault
+            .create_post(NewPost {
+                post_id: post_id.into(),
+                parent_post_id: parent.map(str::to_string),
+                author_pubkey: human,
+                board: "board".into(),
+                visibility: Visibility::Open,
+                vault_only: false,
+                created_at: 10,
+            })
+            .expect("create post");
+    }
+    vault
+        .create_edge(NewEdge {
+            edge_id: "e_child_other".into(),
+            source_post_id: "p_child".into(),
+            target_post_id: "p_other".into(),
+            edge_type: "supports".into(),
+            author_pubkey: human,
+            rationale: "kept".into(),
+            status: None,
+            created_at: 20,
+        })
+        .expect("create edge");
+
+    let before_posts = vault.list_posts().expect("list posts");
+    let before_edges = vault.list_edges().expect("list edges");
+
+    let refused = vault.set_post_visibility("p_child", &bot, Visibility::Pruned);
+    assert!(matches!(refused, Err(StoreError::VisibilityRequiresHuman)));
+    let missing_actor = vault.set_post_visibility("p_child", &[0x99; 32], Visibility::Pruned);
+    assert!(matches!(missing_actor, Err(StoreError::ActorNotFound(_))));
+    let missing_post = vault.set_post_visibility("p_nope", &human, Visibility::Pruned);
+    assert!(matches!(missing_post, Err(StoreError::PostNotFound(_))));
+
+    vault
+        .set_post_visibility("p_child", &human, Visibility::Pruned)
+        .expect("human can change visibility");
+
+    let child = vault
+        .get_post("p_child")
+        .expect("read child")
+        .expect("child exists");
+    assert_eq!(child.visibility, Visibility::Pruned);
+    assert_eq!(child.parent_post_id.as_deref(), Some("p_root"));
+
+    // Every other post column and row is unchanged, including children, parents, and edges.
+    let after_posts = vault.list_posts().expect("list posts");
+    assert_eq!(after_posts.len(), before_posts.len());
+    for (before, after) in before_posts.iter().zip(after_posts.iter()) {
+        let mut expected = before.clone();
+        if before.post_id == "p_child" {
+            expected.visibility = Visibility::Pruned;
+        }
+        assert_eq!(
+            &expected, after,
+            "unexpected post change for {}",
+            before.post_id
+        );
+    }
+    assert_eq!(vault.list_edges().expect("list edges"), before_edges);
+
+    let grandchild = vault
+        .get_post("p_grandchild")
+        .expect("read grandchild")
+        .expect("grandchild exists");
+    assert_eq!(grandchild.parent_post_id.as_deref(), Some("p_child"));
+}

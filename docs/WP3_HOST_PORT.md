@@ -1,0 +1,45 @@
+# WP3 host port — implementation contract
+
+Status: WP3. The DSH Host plugin owns the vault key and one sidecar process. The browser never opens
+SQLCipher and never receives the key. `POST /api/stet` accepts `{ "method": string, "params": {} }`
+and returns `{ "ok": true, "value": ... }` or `{ "ok": false, "error": { "code", "message" } }`.
+
+## Sidecar
+
+`crates/stet-vault/src/bin/stet-vault-host.rs` is a JSON-lines executable. Startup takes
+`STET_VAULT_DB` and `STET_VAULT_KEY_HEX` from the environment (the key is never put in argv).
+Each stdin line is `{ "id": n, "method": string, "params": {} }`; each stdout line is
+`{ "id": n, "ok": true, "value": ... }` or `{ "id": n, "ok": false, "error": ... }`.
+Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault and exits.
+
+## DSH HTTP methods
+
+- `state` — `{ author_pubkey, posts, edges, bursts }` where each post carries
+  `post_id, parent_post_id, board, visibility, vault_only, created_at, author_pubkey, tx_id, nodes`
+  and each node is `{ node_id, ordinal, kind, text, attribution_json, tx_id }`. Only the latest
+  `post_nodes` projection per post is sent. Edges carry their locked fields; bursts carry the locked
+  `bursts` columns plus `snapshot_json`.
+- `createPost` — params `{ parent_post_id: string | null, text: string }`. Creates the post and a
+  human-authored initial change, projects its node (or no nodes for empty text), returns
+  `{ post_id, tx_id }`. The host mints ids and supplies the stored human actor; the browser never
+  chooses an author.
+- `cueTurn` — params `{ post_id }`. Creates an empty child post under that parent and returns
+  `{ post_id, tx_id }`. This is the Cue Turn action.
+- `prunePost` — params `{ post_id }`. Sets visibility to `pruned` without changing its parent,
+  children, or edges; returns `{ post_id, visibility: "pruned" }`.
+- `ingestPulse` — params `{ post_id, batch }`, where `batch` is the canonical `stet.pulse.batch.v1`
+  object from `@stet/pulse`. The host validates and stores the batch, then deterministically
+  derives any closed `DiffSnapshot` from the available batch via `stet_vault::burst` and stores it
+  through `Vault::insert_burst` (with the enclosing change tx and a live node anchor). Returns
+  `{ accepted: true, burst_ids: number[] }`. It must not require a browser key and must fail closed
+  without writing a partial burst.
+- `state` is also the refresh call after every mutation.
+
+## Browser UI
+
+Registers a root `main` panel with key `stet` and a `sidebar.panellist` entry with id/order/label.
+It renders the causal tree from `parent_post_id` (no use of edges for nesting), settled post bodies
+from node text as Markdown (pruned posts show a collapsed stub while children stay visible), canonical
+edge flairs, Reply, Prune, Cue Turn, a Reader Mode toggle, and a single active composer. A live
+composer sends at least one canonical pulse batch through `ingestPulse` before it posts; posting uses
+`createPost`. Only the active composer owns editor/sensor resources.

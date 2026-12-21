@@ -96,6 +96,10 @@ pub enum StoreError {
     #[error("only a human actor may reparent a post")]
     ReparentRequiresHuman,
 
+    /// Only a human actor may change a post's visibility.
+    #[error("only a human actor may change the visibility of a post")]
+    VisibilityRequiresHuman,
+
     /// A bot may create an edge only as `proposed`.
     #[error("a bot may create an edge only as proposed (requested {requested})")]
     BotEdgeStatusForbidden {
