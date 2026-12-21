@@ -9,6 +9,7 @@ export function createPlugin(React) {
     const PANEL_ID = 'stet'
     const API_URL = '/api/stet'
     const ROOT_KEY = '\u0000new-thread'
+    const EDIT_KEY_PREFIX = '\u0000edit:'
     const EMPTY = []
     const EMPTY_SET = new Set()
 
@@ -110,6 +111,20 @@ export function createPlugin(React) {
         }
         return raw
       }).filter((part) => part.trim() !== '').join('\n\n')
+    }
+
+    /** A short accessible label for a document tab, derived from the post's rendered text. */
+    function docTitle(post) {
+      const source = postMarkdown(post || {})
+      const firstLine = source.split('\n').map((line) => line.trim()).find((line) => line !== '') || ''
+      const plain = firstLine
+        .replace(/^#{1,6}\s*/, '')
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+        .replace(/[*_`~]/g, '')
+        .trim()
+      if (plain) return plain.length > 36 ? plain.slice(0, 35) + '\u2026' : plain
+      if (post && typeof post.post_id === 'string' && post.post_id) return 'Untitled ' + shortKey(post.post_id)
+      return 'Untitled document'
     }
 
     function shortKey(value) {
@@ -539,6 +554,13 @@ export function createPlugin(React) {
                 disabled: busy,
                 onClick: () => ctx.openComposer(postId),
               }, 'Reply'),
+              pruned ? null : h('button', {
+                type: 'button',
+                className: 'stet-btn stet-btnQuiet',
+                disabled: busy,
+                onClick: () => ctx.openDoc(postId),
+                title: 'Open this post in a document tab',
+              }, 'Open'),
               h('button', {
                 type: 'button',
                 className: 'stet-btn stet-btnQuiet',
@@ -565,6 +587,7 @@ export function createPlugin(React) {
               onCancel: () => ctx.closeComposer(postId),
               onPosted: (createdId, warning) => ctx.finishPosting(postId, createdId, warning),
               onPulseIngested: ctx.onPulseIngested,
+              docChoices: ctx.injectChoices,
             })
             : null,
           children.length > 0
@@ -585,6 +608,8 @@ export function createPlugin(React) {
       const [pending, setPending] = useState(null)
       const [readerMode, setReaderMode] = useState(false)
       const [composerTarget, setComposerTarget] = useState(undefined)
+      const [docTabs, setDocTabs] = useState([])
+      const [editTarget, setEditTarget] = useState(null)
       const [drafts, setDrafts] = useState({})
       const [focusNonce, setFocusNonce] = useState(0)
       const [revealId, setRevealId] = useState(null)
@@ -658,9 +683,53 @@ export function createPlugin(React) {
 
       const openComposer = useCallback((target) => {
         setComposerTarget(target)
+        setEditTarget(null)
         setFocusNonce((value) => value + 1)
         setActionError(null)
       }, [])
+
+      // Document tabs. The base tx id is captured once when the tab is first opened and is only
+      // replaced after a successful save; state refreshes never move it under the author.
+      const openDoc = (postId) => {
+        const post = state && state.posts ? state.posts.find((item) => item.post_id === postId) : null
+        if (!post || post.visibility === 'pruned') return
+        setDocTabs((previous) => previous.some((tab) => tab.postId === postId)
+          ? previous
+          : previous.concat([{ postId: postId, baseTxId: post.tx_id === undefined ? null : post.tx_id }]))
+        setEditTarget(postId)
+        setComposerTarget(undefined)
+        setFocusNonce((value) => value + 1)
+        setActionError(null)
+      }
+
+      const activateDoc = (postId) => {
+        if (!docTabs.some((tab) => tab.postId === postId)) return
+        setEditTarget(postId)
+        setComposerTarget(undefined)
+        setFocusNonce((value) => value + 1)
+        setActionError(null)
+      }
+
+      const closeDocTab = (postId) => {
+        setDocTabs((previous) => previous.filter((tab) => tab.postId !== postId))
+        setEditTarget((current) => (current === postId ? null : current))
+        setDrafts((previous) => {
+          const key = EDIT_KEY_PREFIX + postId
+          if (!(key in previous)) return previous
+          const next = { ...previous }
+          delete next[key]
+          return next
+        })
+      }
+
+      const leaveEdit = () => setEditTarget(null)
+
+      const finishSaving = useCallback(async (postId, txId) => {
+        if (typeof txId === 'number' || typeof txId === 'string') {
+          setDocTabs((previous) => previous.map((tab) => tab.postId === postId ? { ...tab, baseTxId: txId } : tab))
+        }
+        await loadState(true)
+      }, [loadState])
 
       const closeComposer = useCallback((key) => {
         setComposerTarget(undefined)
@@ -727,6 +796,15 @@ export function createPlugin(React) {
       const last = useMemo(() => lastBurst(bursts), [bursts])
       const composerKey = composerTarget === undefined ? null : composerTarget === null ? ROOT_KEY : composerTarget
 
+      // Inject document candidates: every other non-pruned post with text, in stable creation order.
+      const injectChoices = useMemo(() => {
+        if (!state) return EMPTY
+        return posts.slice().sort(compareByCreation)
+          .filter((post) => post.visibility !== 'pruned')
+          .map((post) => ({ post_id: post.post_id, title: docTitle(post), text: postMarkdown(post) }))
+          .filter((choice) => choice.text.trim() !== '')
+      }, [state, posts])
+
       const contextValue = {
         readerMode: readerMode,
         composerTarget: composerTarget,
@@ -744,6 +822,9 @@ export function createPlugin(React) {
         prunePost: prunePost,
         cueTurn: cueTurn,
         onPulseIngested: handlePulseIngested,
+        openDoc: openDoc,
+        editTarget: editTarget,
+        injectChoices: injectChoices,
       }
 
       let content
@@ -792,6 +873,62 @@ export function createPlugin(React) {
           onDraftChange: (value) => updateDraft(ROOT_KEY, value),
           onCancel: () => closeComposer(ROOT_KEY),
           onPosted: (createdId, warning) => finishPosting(ROOT_KEY, createdId, warning),
+          onPulseIngested: handlePulseIngested,
+          docChoices: injectChoices,
+        })
+        : null
+
+      // Document dock + the one edit composer (only while a tab is selected and Reader Mode is off).
+      const docDock = !readerMode && docTabs.length > 0
+        ? h('div', { className: 'stet-docDock', 'data-stet-doc-dock': '' },
+          h('div', { className: 'stet-docDockLabel', id: 'stet-docTabs-label' }, 'Open documents'),
+          h('div', { className: 'stet-docTabs', role: 'tablist', 'aria-labelledby': 'stet-docTabs-label' },
+            docTabs.map((tab) => {
+              const tabPost = state ? state.posts.find((post) => post.post_id === tab.postId) : null
+              const title = docTitle(tabPost || { post_id: tab.postId })
+              const selected = editTarget === tab.postId
+              return h('div', { key: tab.postId, className: 'stet-docTabShell' + (selected ? ' stet-docTabShell--active' : ''), role: 'presentation' },
+                h('button', {
+                  type: 'button',
+                  role: 'tab',
+                  'aria-selected': selected,
+                  tabIndex: selected ? 0 : -1,
+                  className: 'stet-docTab' + (selected ? ' stet-docTab--active' : ''),
+                  title: title,
+                  onClick: () => activateDoc(tab.postId),
+                }, title),
+                h('button', {
+                  type: 'button',
+                  className: 'stet-docTabClose',
+                  'aria-label': 'Close ' + title,
+                  title: 'Close ' + title,
+                  onClick: () => closeDocTab(tab.postId),
+                }, '\u00d7'))
+            })))
+        : null
+
+      const editTab = editTarget ? docTabs.find((tab) => tab.postId === editTarget) : null
+      const editPost = editTab && state ? state.posts.find((post) => post.post_id === editTab.postId) : null
+      const editDraftKey = editTarget ? EDIT_KEY_PREFIX + editTarget : null
+      const editComposer = !readerMode && editTab && editPost && editDraftKey
+        ? h(Composer, {
+          key: 'edit:' + editTarget,
+          mode: 'edit',
+          composerKey: editDraftKey,
+          postId: editTarget,
+          parentId: null,
+          docId: editTarget,
+          baseTxId: editTab.baseTxId,
+          nodeHints: postNodes(editPost).map((node) => ({
+            node_id: node.node_id, kind: node.kind, attribution_json: node.attribution_json,
+          })),
+          anchorIds: postNodes(editPost).map((node) => node.node_id).filter((id) => typeof id === 'string'),
+          draft: typeof drafts[editDraftKey] === 'string' ? drafts[editDraftKey] : postMarkdown(editPost),
+          focusNonce: focusNonce,
+          docChoices: injectChoices,
+          onDraftChange: (value) => updateDraft(editDraftKey, value),
+          onCancel: leaveEdit,
+          onSaved: (postId, txId) => finishSaving(postId, txId),
           onPulseIngested: handlePulseIngested,
         })
         : null
@@ -874,6 +1011,8 @@ export function createPlugin(React) {
                 h('span', { className: 'stet-alertText' }, actionError),
                 dismissButton(() => setActionError(null)))
               : null,
+            docDock,
+            editComposer,
             newThreadComposer,
             content))
       )
@@ -968,6 +1107,18 @@ export function createPlugin(React) {
 .stet-flairGlyph { color: var(--dsw-alias-label-tertiary); font-size: 10px; }
 .stet-flairStatus { color: var(--dsw-alias-label-tertiary); font-size: 10px; }
 .stet-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 0; margin: 5px 0 0 -8px; }
+.stet-docDock { margin: 16px 0 2px; padding: 8px 10px 7px; border-radius: var(--dsw-radius-lg, 12px); background: var(--dsw-alias-bg-layer-1); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l1); }
+.stet-docDockLabel { margin: 0 0 6px; color: var(--dsw-alias-label-tertiary); font-size: 10.5px; font-weight: 600; letter-spacing: .1em; line-height: 15px; text-transform: uppercase; }
+.stet-docTabs { display: flex; flex-wrap: wrap; align-items: stretch; gap: 4px; }
+.stet-docTabShell { display: inline-flex; align-items: center; max-width: 100%; min-width: 0; border-radius: var(--dsw-radius-md, 8px); background: transparent; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2); overflow: hidden; }
+.stet-docTabShell--active { background: var(--dsw-alias-bg-base); box-shadow: inset 0 0 0 .5px var(--dsw-alias-state-business-primary); }
+.stet-docTab { min-width: 0; max-width: 260px; height: 28px; padding: 0 2px 0 10px; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; line-height: 18px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.stet-docTab:hover { color: var(--dsw-alias-label-primary); }
+.stet-docTab--active { color: var(--dsw-alias-label-primary); font-weight: 600; }
+.stet-docTab:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; border-radius: var(--dsw-radius-md, 8px); }
+.stet-docTabClose { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 28px; flex: none; padding: 0; border: 0; background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 15px; line-height: 1; cursor: pointer; }
+.stet-docTabClose:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
+.stet-docTabClose:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
 .stet-composer { margin: 12px 0 6px; padding: 12px 14px; border-radius: var(--dsw-radius-lg, 12px); background: var(--dsw-alias-bg-layer-1); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l1); }
 .stet-composerLabel { display: block; margin: 0 0 2px; color: var(--dsw-alias-label-primary); font-size: 13px; font-weight: 600; line-height: 20px; }
 .stet-composerHint { margin: 0 0 8px; color: var(--dsw-alias-label-tertiary); font-size: 11.5px; line-height: 17px; }
@@ -987,6 +1138,14 @@ export function createPlugin(React) {
 .stet-pulseStat[data-stet-pulse-error="true"] { color: var(--dsw-alias-state-error-primary); }
 .stet-composerButtons { display: flex; align-items: center; gap: 6px; margin-left: auto; }
 .stet-composerError { margin: 8px 0 0; color: var(--dsw-alias-state-error-primary); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
+.stet-injectRow { margin-top: 8px; }
+.stet-injectPanel { margin-top: 6px; padding: 8px 10px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-base); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2); }
+.stet-injectList { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; max-height: 190px; overflow-y: auto; }
+.stet-injectChoice { display: flex; align-items: flex-start; gap: 7px; padding: 3px 2px; color: var(--dsw-alias-label-primary); font-size: 12.5px; line-height: 18px; cursor: pointer; }
+.stet-injectChoice input { margin: 2px 0 0; flex: none; accent-color: var(--dsw-alias-state-business-primary); }
+.stet-injectChoiceTitle { min-width: 0; overflow-wrap: anywhere; }
+.stet-injectActions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
+.stet-injectEmpty { margin: 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
 .stet-children { list-style: none; margin: 4px 0 0 1px; padding: 0 0 0 18px; border-left: .5px solid var(--dsw-alias-border-l1); }
 .stet-empty { margin-top: 26px; padding: 26px 22px; border-radius: var(--dsw-radius-lg, 12px); background: var(--dsw-alias-bg-layer-1); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l1); text-align: center; }
 .stet-emptyTitle { margin: 0 0 4px; color: var(--dsw-alias-label-primary); font-size: 15px; font-weight: 600; line-height: 22px; }

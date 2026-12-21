@@ -28,22 +28,22 @@ function initialState() {
     posts: [
       {
         post_id: 'p_root', parent_post_id: null, visibility: 'open', vault_only: false, board: 'local',
-        created_at: 1000, author_pubkey: 'a'.repeat(64),
+        created_at: 1000, author_pubkey: 'a'.repeat(64), tx_id: 1,
         nodes: [{ node_id: 'n_root', ordinal: 0, kind: 'paragraph', text: 'Root **body**' }],
       },
       {
         post_id: 'p_child', parent_post_id: 'p_root', visibility: 'pruned', vault_only: false,
-        created_at: 2000, author_pubkey: 'a'.repeat(64),
+        created_at: 2000, author_pubkey: 'a'.repeat(64), tx_id: 2,
         nodes: [{ node_id: 'n_child', ordinal: 0, kind: 'paragraph', text: 'Hidden pruned body' }],
       },
       {
         post_id: 'p_open', parent_post_id: 'p_root', visibility: 'open', vault_only: true,
-        created_at: 2500, author_pubkey: 'b'.repeat(8),
-        nodes: [{ node_id: 'n_open', ordinal: 0, kind: 'paragraph', text: 'Open child' }],
+        created_at: 2500, author_pubkey: 'b'.repeat(8), tx_id: 3,
+        nodes: [{ node_id: 'n_open', ordinal: 0, kind: 'paragraph', text: 'Open child', attribution_json: '[{"source":"human"}]' }],
       },
       {
         post_id: 'p_grand', parent_post_id: 'p_child', visibility: 'open', vault_only: false,
-        created_at: 3000, author_pubkey: 'a'.repeat(64),
+        created_at: 3000, author_pubkey: 'a'.repeat(64), tx_id: 4,
         nodes: [{ node_id: 'n_grand', ordinal: 0, kind: 'paragraph', text: 'Grandchild stays visible' }],
       },
     ],
@@ -85,7 +85,7 @@ async function createApp(options = {}) {
     nextId: 1,
     failState: options.failState === true,
     failNextCreatePost: false,
-    state: initialState(),
+    state: options.state ? JSON.parse(JSON.stringify(options.state)) : initialState(),
   }
   host.methods = {
     state: () => JSON.parse(JSON.stringify(host.state)),
@@ -100,16 +100,39 @@ async function createApp(options = {}) {
       host.state.posts.push({
         post_id: id, parent_post_id: params.parent_post_id ?? null, visibility: 'open', vault_only: false,
         created_at: 10000 + host.state.posts.length, author_pubkey: 'a'.repeat(64),
+        tx_id: host.nextId,
         nodes: params.text ? [{ node_id: nodeId, ordinal: 0, kind: 'paragraph', text: params.text }] : [],
       })
       return { post_id: id, tx_id: host.nextId }
+    },
+    updatePost(params) {
+      const post = host.state.posts.find((row) => row.post_id === params.post_id)
+      if (!post) throw new Error('post not found: ' + params.post_id)
+      if (post.tx_id !== params.base_tx_id) {
+        const error = new Error('base tx ' + params.base_tx_id + ' does not match ' + post.tx_id)
+        error.code = 'stale_base'
+        throw error
+      }
+      host.nextId += 1
+      const txId = host.nextId
+      post.tx_id = txId
+      post.nodes = (params.nodes || []).map((node, index) => ({
+        node_id: node.node_id,
+        ordinal: node.ordinal === undefined ? index : node.ordinal,
+        kind: node.kind,
+        text: node.text,
+        attribution_json: node.attribution_json || '[]',
+        tx_id: txId,
+      }))
+      return { post_id: params.post_id, tx_id: txId }
     },
     cueTurn(params) {
       const id = 'p_cue' + host.nextId
       host.nextId += 1
       host.state.posts.push({
         post_id: id, parent_post_id: params.post_id, visibility: 'open', vault_only: false,
-        created_at: 10000 + host.state.posts.length, author_pubkey: 'a'.repeat(64), nodes: [],
+        created_at: 10000 + host.state.posts.length, author_pubkey: 'a'.repeat(64),
+        tx_id: host.nextId, nodes: [],
       })
       return { post_id: id, tx_id: host.nextId }
     },
@@ -139,7 +162,7 @@ async function createApp(options = {}) {
       return {
         ok: true,
         status: 200,
-        text: async () => JSON.stringify({ ok: false, error: { code: 'test', message: String(error.message) } }),
+        text: async () => JSON.stringify({ ok: false, error: { code: error.code || 'test', message: String(error.message) } }),
       }
     }
   }
@@ -540,4 +563,347 @@ test('an unavailable host route renders a durable error state and Retry recovers
   await flush(20)
   assert.ok(button(container, 'Reader mode'), 'the thread UI replaced the error state after Retry')
   assert.ok(container.querySelectorAll('li[data-post-id]').length > 0)
+})
+
+test('document tabs: Open -> edit -> Save sends updatePost with base/nodes/text and preserves tabs and drafts', async (t) => {
+  const app = await createApp()
+  t.after(() => app.cleanup())
+  const { host, container, flush, waitFor, waitForComposer, plugin, click, button, setEditorText, pressKeys } = app
+  const article = (id) => container.querySelector('li[data-post-id="' + id + '"] > article')
+  const actions = (id) => article(id).querySelector(':scope > .stet-actions')
+  const tabs = () => [...container.querySelectorAll('[role="tab"]')]
+  const editComposer = (id) => container.querySelector('[data-stet-composer="edit:' + id + '"]')
+  const waitForEdit = async (id) => {
+    await waitFor(() => editComposer(id) && editComposer(id).querySelector('.cm-editor'))
+    return plugin.__test.getActiveComposer()
+  }
+
+  // Open a document tab from the post action row.
+  await act(async () => { click(button(actions('p_open'), 'Open')) })
+  assert.ok(container.querySelector('.stet-docDock'), 'the document dock appears')
+  assert.ok(container.querySelector('[role="tablist"]'))
+  assert.equal(tabs().length, 1)
+  assert.equal(tabs()[0].getAttribute('aria-selected'), 'true')
+  assert.match(tabs()[0].textContent, /Open child/)
+  assert.ok(tabs()[0].parentElement.querySelector('.stet-docTabClose[aria-label]'), 'each tab has an accessible close button')
+  let active = await waitForEdit('p_open')
+  assert.equal(container.querySelector('textarea'), null)
+  assert.equal(container.querySelectorAll('.cm-editor').length, 1, 'exactly one CM editor is active')
+  assert.equal(active.editor.view.state.doc.toString(), 'Open child')
+  assert.equal(active.attachment.session.adapter, 'codemirror6')
+  assert.equal(active.attachment.session.docId, 'p_open')
+  assert.ok(Object.keys(active.editor.doc.anchors).includes('n_open'), 'draft anchors are seeded from the existing nodes')
+
+  await setEditorText(active.editor, 'Edited child')
+  await pressKeys(active.attachment.session, [['e', 'KeyE']])
+
+  // Open a second post: switches the one editor and keeps the first tab's draft.
+  await act(async () => { click(button(actions('p_grand'), 'Open')) })
+  active = await waitForEdit('p_grand')
+  assert.equal(tabs().length, 2)
+  assert.deepEqual(tabs().map((tab) => tab.getAttribute('aria-selected')), ['false', 'true'])
+  assert.equal(container.querySelectorAll('.stet-composer').length, 1)
+  assert.equal(container.querySelectorAll('.cm-editor').length, 1)
+  assert.equal(editComposer('p_open'), null)
+  assert.equal(active.editor.view.state.doc.toString(), 'Grandchild stays visible')
+
+  // Switching back restores the unsaved per-document draft.
+  await act(async () => { click(tabs()[0]) })
+  active = await waitForEdit('p_open')
+  assert.equal(active.editor.view.state.doc.toString(), 'Edited child')
+  assert.equal(tabs()[0].getAttribute('aria-selected'), 'true')
+  assert.equal(tabs()[1].getAttribute('aria-selected'), 'false')
+
+  // Save: updatePost receives the frozen base, the editor text and node projections.
+  const callsBeforeSave = host.calls.length
+  await act(async () => { click(button(editComposer('p_open'), 'Save')) })
+  await waitFor(() => host.calls.slice(callsBeforeSave).some((row) => row.method === 'updatePost'))
+  await flush(30)
+  const saveCalls = host.calls.slice(callsBeforeSave)
+  const saveIndex = saveCalls.findIndex((row) => row.method === 'updatePost')
+  const pulseIndex = saveCalls.findIndex((row) => row.method === 'ingestPulse')
+  assert.ok(pulseIndex >= 0 && pulseIndex < saveIndex, 'pulse batches drain before updatePost')
+  const update = saveCalls[saveIndex].params
+  assert.equal(update.post_id, 'p_open')
+  assert.equal(update.base_tx_id, 3, 'the base tx captured when the tab was first opened')
+  assert.equal(update.text, 'Edited child')
+  assert.deepEqual(update.nodes, [
+    { node_id: 'n_open', ordinal: 0, kind: 'paragraph', text: 'Edited child', attribution_json: '[{"source":"human"}]' },
+  ])
+  const savedTx = host.state.posts.find((post) => post.post_id === 'p_open').tx_id
+  assert.notEqual(savedTx, 3)
+
+  // After success the tab and composer stay usable, and the refreshed state shows the new body.
+  await waitFor(() => article('p_open').querySelector('.stet-postBody')?.textContent.includes('Edited child'))
+  assert.equal(tabs().length, 2)
+  assert.equal(tabs()[0].getAttribute('aria-selected'), 'true', 'the tab remains selected after Save')
+  assert.ok(editComposer('p_open')?.querySelector('.cm-editor'), 'the editor remains mounted after Save')
+  assert.equal(active.editor.view.state.doc.toString(), 'Edited child')
+  assert.equal(container.querySelector('.stet-composerError'), null)
+  assert.ok(button(editComposer('p_open'), 'Save'), 'the Save label is used for an existing post')
+
+  // Saving again uses the returned tx id as its new base.
+  const callsBeforeSecondSave = host.calls.length
+  await act(async () => { click(button(editComposer('p_open'), 'Save')) })
+  await waitFor(() => host.calls.slice(callsBeforeSecondSave).some((row) => row.method === 'updatePost'))
+  const secondUpdate = host.calls.slice(callsBeforeSecondSave).find((row) => row.method === 'updatePost')
+  assert.equal(secondUpdate.params.base_tx_id, savedTx)
+
+  // Opening a reply clears the active document focus but leaves the tabs open.
+  await act(async () => { click(button(actions('p_root'), 'Reply')) })
+  assert.ok(container.querySelector('[data-stet-composer="p_root"]'))
+  assert.equal(container.querySelector('[data-stet-composer^="edit:"]'), null)
+  assert.equal(tabs().every((tab) => tab.getAttribute('aria-selected') === 'false'), true)
+
+  // Clicking a tab clears the reply composer and brings the edit composer back.
+  await act(async () => { click(tabs()[0]) })
+  active = await waitForEdit('p_open')
+  assert.equal(container.querySelector('[data-stet-composer="p_root"]'), null)
+  assert.equal(tabs()[0].getAttribute('aria-selected'), 'true')
+  assert.equal(active.editor.view.state.doc.toString(), 'Edited child')
+
+  // New thread also clears the active document focus (the tabs stay).
+  await act(async () => { click(button(container, 'New thread')) })
+  assert.ok(container.querySelector('[data-stet-composer="new-thread"]'))
+  assert.equal(container.querySelector('[data-stet-composer^="edit:"]'), null)
+  assert.equal(tabs().every((tab) => tab.getAttribute('aria-selected') === 'false'), true)
+  await act(async () => { click(tabs()[0]) })
+  await waitForEdit('p_open')
+
+  // Closing the active tab unmounts the editor and discards its draft; the other tab stays.
+  await act(async () => { click(tabs()[0].parentElement.querySelector('.stet-docTabClose')) })
+  assert.equal(tabs().length, 1)
+  assert.equal(container.querySelector('.cm-editor'), null)
+  assert.equal(container.querySelector('[data-stet-composer]'), null)
+  assert.ok(button(actions('p_open'), 'Open'))
+
+  // Re-opening starts from the saved text, not from the discarded draft.
+  await act(async () => { click(button(actions('p_open'), 'Open')) })
+  active = await waitForEdit('p_open')
+  assert.equal(active.editor.view.state.doc.toString(), 'Edited child')
+
+  // Reader Mode hides the dock and unmounts the composer; exiting restores both with the draft.
+  await act(async () => { click(button(container, 'Reader mode')) })
+  assert.equal(container.querySelector('.stet-docDock'), null)
+  assert.equal(container.querySelector('.stet-composer'), null)
+  assert.equal(container.querySelector('.cm-editor'), null)
+  await act(async () => { click(button(container, 'Reader mode')) })
+  active = await waitForEdit('p_open')
+  assert.equal(tabs().length, 2)
+  assert.equal(active.editor.view.state.doc.toString(), 'Edited child')
+
+  // Closing an inactive tab leaves the active editor alone; the last close removes the dock.
+  await act(async () => { click(tabs()[0].parentElement.querySelector('.stet-docTabClose')) })
+  assert.equal(tabs().length, 1)
+  assert.equal(tabs()[0].getAttribute('aria-selected'), 'true')
+  assert.ok(editComposer('p_open')?.querySelector('.cm-editor'))
+  await act(async () => { click(tabs()[0].parentElement.querySelector('.stet-docTabClose')) })
+  assert.equal(container.querySelector('.stet-docDock'), null)
+  assert.equal(container.querySelector('.stet-composer'), null)
+  assert.equal(container.querySelector('.cm-editor'), null)
+})
+
+test('stale_base keeps the editor and draft, does not overwrite, and reopening the tab recovers', async (t) => {
+  const app = await createApp()
+  t.after(() => app.cleanup())
+  const { host, container, flush, waitFor, waitForComposer, click, button, setEditorText } = app
+  const article = (id) => container.querySelector('li[data-post-id="' + id + '"] > article')
+  const actions = (id) => article(id).querySelector(':scope > .stet-actions')
+
+  await act(async () => { click(button(actions('p_open'), 'Open')) })
+  const active = await waitForComposer()
+  await setEditorText(active.editor, 'Local draft that must survive')
+  assert.equal(active.editor.view.state.doc.toString(), 'Local draft that must survive')
+
+  // Simulate an edit from elsewhere: the post moves to another revision and text.
+  const stored = host.state.posts.find((post) => post.post_id === 'p_open')
+  stored.tx_id = stored.tx_id + 100
+  stored.nodes[0].text = 'Changed elsewhere'
+  const externalTx = stored.tx_id
+
+  const callsBefore = host.calls.length
+  await act(async () => { click(button(container.querySelector('[data-stet-composer="edit:p_open"]'), 'Save')) })
+  await waitFor(() => host.calls.slice(callsBefore).some((row) => row.method === 'updatePost'))
+  await flush(30)
+
+  const attempt = host.calls.slice(callsBefore).find((row) => row.method === 'updatePost')
+  assert.equal(attempt.params.base_tx_id, 3, 'the frozen base is sent, not the live tx_id')
+  const alert = container.querySelector('.stet-composerError')
+  assert.ok(alert, 'a visible error is shown')
+  assert.match(alert.textContent, /changed elsewhere/i)
+  assert.match(alert.textContent, /not saved/i)
+  assert.equal(active.editor.view.state.doc.toString(), 'Local draft that must survive', 'the draft is kept on stale_base')
+  assert.ok(container.querySelector('[data-stet-composer="edit:p_open"] .cm-editor'), 'the editor stays mounted')
+  assert.equal(host.state.posts.find((post) => post.post_id === 'p_open').nodes[0].text, 'Changed elsewhere', 'no silent overwrite')
+  assert.equal(attempt.params.text, 'Local draft that must survive')
+
+  // Refresh, close and reopen the tab: it captures the new base and loads the latest text.
+  await act(async () => { click(button(container, 'Refresh')) })
+  await flush(30)
+  await act(async () => { click(container.querySelector('[role="tab"]').parentElement.querySelector('.stet-docTabClose')) })
+  assert.equal(container.querySelector('.stet-docDock'), null)
+  await act(async () => { click(button(actions('p_open'), 'Open')) })
+  const reopened = await waitForComposer()
+  assert.equal(reopened.editor.view.state.doc.toString(), 'Changed elsewhere', 'the reopened tab loads the latest snapshot')
+  assert.equal(container.querySelector('.stet-composerError'), null)
+
+  const callsBeforeRetry = host.calls.length
+  await act(async () => { click(button(container.querySelector('[data-stet-composer="edit:p_open"]'), 'Save')) })
+  await waitFor(() => host.calls.slice(callsBeforeRetry).some((row) => row.method === 'updatePost'))
+  await flush(20)
+  const retry = host.calls.slice(callsBeforeRetry).find((row) => row.method === 'updatePost')
+  assert.equal(retry.params.base_tx_id, externalTx)
+  assert.equal(retry.params.text, 'Changed elsewhere')
+  assert.equal(container.querySelector('.stet-composerError'), null, 'the reopened tab saves cleanly')
+})
+
+test('Inject document inserts selected snapshots at the cursor in one undoable transaction without creating a post', async (t) => {
+  const app = await createApp()
+  t.after(() => app.cleanup())
+  const { dom, host, container, flush, waitForComposer, plugin, click, button } = app
+  const article = (id) => container.querySelector('li[data-post-id="' + id + '"] > article')
+  const actions = (id) => article(id).querySelector(':scope > .stet-actions')
+
+  // An empty post is a candidate-suppression case as well as the pruned post and the current one.
+  host.state.posts.push({
+    post_id: 'p_empty', parent_post_id: null, visibility: 'open', vault_only: false,
+    created_at: 4000, author_pubkey: 'a'.repeat(64), tx_id: 9, nodes: [],
+  })
+  await act(async () => { click(button(container, 'Refresh')) })
+  await flush(30)
+
+  await act(async () => { click(button(actions('p_root'), 'Open')) })
+  const active = await waitForComposer()
+  const view = active.editor.view
+  assert.equal(view.state.doc.toString(), 'Root **body**')
+
+  // Put the cursor in the middle of the document.
+  await act(async () => { view.dispatch({ selection: { anchor: 4 } }) })
+  const before = view.state.doc.toString()
+  const transactionMark = active.transactions.length
+
+  await act(async () => { click(button(container.querySelector('[data-stet-composer="edit:p_root"]'), 'Inject document')) })
+  const labels = [...container.querySelectorAll('.stet-injectChoice')].map((node) => node.textContent.trim())
+  assert.ok(labels.some((label) => label.includes('Open child')))
+  assert.ok(labels.some((label) => label.includes('Grandchild stays visible')))
+  assert.ok(!labels.some((label) => label.includes('Root body')), 'the current document is excluded')
+  assert.ok(!labels.some((label) => label.includes('Hidden pruned body')), 'the pruned document is excluded')
+  assert.ok(!labels.some((label) => label.includes('Untitled')), 'the empty document is excluded')
+  assert.equal(labels.length, 2)
+
+  const checkboxes = [...container.querySelectorAll('.stet-injectChoice input[type="checkbox"]')]
+  await act(async () => { checkboxes[0].click(); checkboxes[1].click() })
+  await act(async () => { click(button(container.querySelector('.stet-injectPanel'), 'Insert')) })
+
+  const inserted = 'Open child\n\nGrandchild stays visible'
+  assert.equal(view.state.doc.toString(), before.slice(0, 4) + inserted + before.slice(4))
+  assert.equal(view.state.selection.main.anchor, 4 + inserted.length, 'the cursor lands after the inserted text')
+  assert.equal(container.querySelector('.stet-injectPanel'), null)
+  assert.equal(container.querySelector('.stet-injectChoice'), null)
+
+  // Exactly one transaction for the whole injection, marked as a paste.
+  const newTransactions = active.transactions.slice(transactionMark)
+  assert.equal(newTransactions.length, 1, 'the injection is one CodeMirror transaction')
+  assert.equal(newTransactions[0].paste, true)
+  assert.equal(newTransactions[0].docChanged, true)
+
+  // The normal update listener updated the draft state (visible after a tab round trip).
+  await act(async () => { view.dispatch({ selection: { anchor: 9 } }) })
+  const tab = container.querySelector('[role="tab"]')
+  await act(async () => { click(button(actions('p_open'), 'Open')) })
+  await flush(20)
+  await act(async () => { click(tab) })
+  await flush(30)
+  const restored = plugin.__test.getActiveComposer().editor.view.state.doc.toString()
+  assert.equal(restored, before.slice(0, 4) + inserted + before.slice(4), 'the draft was updated from the normal update listener')
+
+  // No document was created or updated by the injection.
+  assert.equal(host.calls.filter((row) => row.method === 'createPost' || row.method === 'updatePost').length, 0)
+
+  // One undo (Ctrl+z; jsdom is not a Mac) removes the whole injection.
+  await act(async () => {
+    active.editor.view.contentDOM.dispatchEvent(new dom.window.KeyboardEvent('keydown', {
+      key: 'z', code: 'KeyZ', keyCode: 90, which: 90, ctrlKey: true, bubbles: true, cancelable: true,
+    }))
+  })
+  assert.equal(active.editor.view.state.doc.toString(), before, 'one undo removes the whole injection')
+})
+
+test('Inject document reports that there are no other documents', async (t) => {
+  const state = {
+    author_pubkey: 'a'.repeat(64),
+    posts: [{
+      post_id: 'p_solo', parent_post_id: null, visibility: 'open', vault_only: false,
+      created_at: 1000, author_pubkey: 'a'.repeat(64), tx_id: 1,
+      nodes: [{ node_id: 'n_solo', ordinal: 0, kind: 'paragraph', text: 'Alone here' }],
+    }],
+    edges: [],
+    bursts: [],
+  }
+  const app = await createApp({ state })
+  t.after(() => app.cleanup())
+  const { container, waitForComposer, click, button } = app
+  const soloArticle = container.querySelector('li[data-post-id="p_solo"] > article')
+  await act(async () => { click(button(soloArticle.querySelector(':scope > .stet-actions'), 'Open')) })
+  await waitForComposer()
+  const composer = container.querySelector('[data-stet-composer="edit:p_solo"]')
+  await act(async () => { click(button(composer, 'Inject document')) })
+  const panel = container.querySelector('.stet-injectPanel')
+  assert.ok(panel)
+  assert.match(panel.textContent, /No other documents to inject\./)
+  assert.equal(panel.querySelectorAll('input[type="checkbox"]').length, 0)
+})
+
+
+test('an existing post can be saved with empty text (clearing)', async (t) => {
+  const app = await createApp()
+  t.after(() => app.cleanup())
+  const { host, container, flush, waitFor, waitForComposer, click, button, setEditorText } = app
+  const article = (id) => container.querySelector('li[data-post-id="' + id + '"] > article')
+  const actions = (id) => article(id).querySelector(':scope > .stet-actions')
+
+  await act(async () => { click(button(actions('p_open'), 'Open')) })
+  const active = await waitForComposer()
+  await setEditorText(active.editor, '')
+
+  const callsBeforeSave = host.calls.length
+  await act(async () => { click(button(container.querySelector('[data-stet-composer="edit:p_open"]'), 'Save')) })
+  await waitFor(() => host.calls.slice(callsBeforeSave).some((row) => row.method === 'updatePost'))
+  const update = host.calls.slice(callsBeforeSave).find((row) => row.method === 'updatePost')
+  assert.equal(update.params.text, '')
+  assert.deepEqual(update.params.nodes, [], 'an empty document clears the node projection')
+  await flush(30)
+  await waitFor(() => article('p_open').querySelector('.stet-emptyBody') !== null)
+  assert.ok(container.querySelector('[data-stet-composer="edit:p_open"] .cm-editor'), 'the editor stays usable after clearing')
+  assert.equal(container.querySelector('.stet-composerError'), null)
+})
+
+
+test('Save keeps existing node metadata and detects a heading for a fresh block', async (t) => {
+  const app = await createApp()
+  t.after(() => app.cleanup())
+  const { host, container, waitFor, waitForComposer, click, button, setEditorText } = app
+  const article = (id) => container.querySelector('li[data-post-id="' + id + '"] > article')
+  const actions = (id) => article(id).querySelector(':scope > .stet-actions')
+
+  await act(async () => { click(button(actions('p_open'), 'Open')) })
+  const active = await waitForComposer()
+  await setEditorText(active.editor, 'Open child\n\n# New heading')
+
+  const callsBefore = host.calls.length
+  await act(async () => { click(button(container.querySelector('[data-stet-composer="edit:p_open"]'), 'Save')) })
+  await waitFor(() => host.calls.slice(callsBefore).some((row) => row.method === 'updatePost'))
+  const nodes = host.calls.slice(callsBefore).find((row) => row.method === 'updatePost').params.nodes
+
+  assert.equal(nodes.length, 2)
+  assert.equal(nodes[0].node_id, 'n_open')
+  assert.equal(nodes[0].ordinal, 0)
+  assert.equal(nodes[0].kind, 'paragraph')
+  assert.equal(nodes[0].text, 'Open child')
+  assert.equal(nodes[0].attribution_json, '[{"source":"human"}]', 'existing attribution metadata is carried forward')
+  assert.notEqual(nodes[1].node_id, 'n_open')
+  assert.equal(nodes[1].ordinal, 1)
+  assert.equal(nodes[1].kind, 'heading', 'a fresh block beginning with # is a heading')
+  assert.equal(nodes[1].text, '# New heading')
+  assert.equal(nodes[1].attribution_json, '[]')
 })

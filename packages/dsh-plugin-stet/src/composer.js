@@ -22,6 +22,7 @@ const RETRY_DELAY_MS = 1500
 
 let activeComposer = null
 let composerIdSeed = 0
+const debugEnabled = typeof window !== 'undefined' && window.__DSH_STET_TEST__ === true
 
 function hexId(bytes) {
   const out = []
@@ -162,11 +163,31 @@ export function createComposer(React, helpers) {
   function Composer(props) {
     const composerKey = props.composerKey
     const parentId = props.parentId
+    const mode = props.mode === 'edit' || props.mode === 'root' || props.mode === 'reply'
+      ? props.mode
+      : parentId === null ? 'root' : 'reply'
+    const isEdit = mode === 'edit'
+    const isRoot = mode === 'root'
     const draft = typeof props.draft === 'string' ? props.draft : ''
     const focusNonce = props.focusNonce
     const onCancel = props.onCancel
     const onPosted = props.onPosted
-    const isRoot = parentId === null
+    const editPostId = isEdit
+      ? (typeof props.postId === 'string' && props.postId
+        ? props.postId
+        : typeof props.docId === 'string' && props.docId ? props.docId : null)
+      : null
+    const docChoices = Array.isArray(props.docChoices) ? props.docChoices : []
+    const injectCandidates = []
+    const seenInjectIds = new Set()
+    for (const choice of docChoices) {
+      if (!choice || typeof choice.post_id !== 'string' || typeof choice.text !== 'string') continue
+      if (choice.text.trim() === '') continue
+      if (isEdit && choice.post_id === editPostId) continue
+      if (seenInjectIds.has(choice.post_id)) continue
+      seenInjectIds.add(choice.post_id)
+      injectCandidates.push(choice)
+    }
 
     const [ready, setReady] = useState(false)
     const [busy, setBusy] = useState(false)
@@ -174,6 +195,8 @@ export function createComposer(React, helpers) {
     const [initError, setInitError] = useState(null)
     const [attempt, setAttempt] = useState(0)
     const [pulseInfo, setPulseInfo] = useState({ batches: 0, events: 0, sent: 0, pending: 0, error: null })
+    const [injectOpen, setInjectOpen] = useState(false)
+    const [injectSelected, setInjectSelected] = useState({})
 
     const hostRef = useRef(null)
     const editorRef = useRef(null)
@@ -258,20 +281,29 @@ export function createComposer(React, helpers) {
 
           const editable = new Compartment()
           editableRef.current = editable
+          const transactionLog = []
           const extensions = [
             stetExtensions({ mint: mint }),
             history(),
             markdown(),
             keymap.of([...defaultKeymap, ...historyKeymap]),
             EditorView.lineWrapping,
-            placeholder(isRoot ? 'Write the first post\u2026' : 'Write a reply\u2026'),
+            placeholder(mode === 'root' ? 'Write the first post\u2026' : mode === 'edit' ? 'Edit this post\u2026' : 'Write a reply\u2026'),
             editable.of(EditorView.editable.of(true)),
             EditorView.contentAttributes.of({
-              'aria-label': isRoot ? 'New thread text' : 'Reply text',
+              'aria-label': mode === 'root' ? 'New thread text' : mode === 'edit' ? 'Edit post text' : 'Reply text',
               'aria-describedby': hintId,
               spellcheck: 'true',
             }),
             EditorView.updateListener.of((update) => {
+              if (debugEnabled) {
+                for (const transaction of update.transactions) {
+                  transactionLog.push({
+                    docChanged: transaction.docChanged,
+                    paste: transaction.isUserEvent('input.paste'),
+                  })
+                }
+              }
               if (!update.docChanged) return
               if (typeof latest.current.onDraftChange === 'function') {
                 latest.current.onDraftChange(update.state.doc.toString())
@@ -296,7 +328,7 @@ export function createComposer(React, helpers) {
             captureClipboardText: false,
           })
           attachmentRef.current = attachment
-          activeComposer = { editor: editor, attachment: attachment, bridge: bridge }
+          activeComposer = { editor: editor, attachment: attachment, bridge: bridge, transactions: transactionLog }
 
           if (!cancelled) setReady(true)
         } catch (err) {
@@ -343,7 +375,7 @@ export function createComposer(React, helpers) {
         return
       }
       const text = editor.view.state.doc.toString()
-      if (text.trim() === '') {
+      if (!isEdit && text.trim() === '') {
         setError('Write something first.')
         return
       }
@@ -354,15 +386,51 @@ export function createComposer(React, helpers) {
         // canonical batch is formed by PulseSession itself (close_reason 'manual').
         attachment.session.flush('manual')
 
-        if (!isRoot) {
-          // A reply always sends its pulse batch before createPost. drain() awaits the HTTP call.
+        if (mode !== 'root') {
+          // A reply or an edit always sends its pulse batch before createPost / updatePost.
           const sent = await bridge.drain()
           if (!sent) {
             if (mountedRef.current) {
-              setError('Pulse data could not be saved, so this post was not sent. ' + (bridge.snapshot().error || 'Try again.'))
+              setError('Pulse data could not be saved, so this post was not ' + (isEdit ? 'updated' : 'sent') + '. ' + (bridge.snapshot().error || 'Try again.'))
             }
             return
           }
+        }
+
+        if (isEdit) {
+          const hints = Array.isArray(latest.current.nodeHints) ? latest.current.nodeHints : []
+          const hintsById = new Map()
+          for (const hint of hints) {
+            if (hint && typeof hint.node_id === 'string') hintsById.set(hint.node_id, hint)
+          }
+          const nodes = editor.paragraphs().map((entry, index) => {
+            const nodeText = editor.view.state.doc.sliceString(entry.start, entry.end)
+            const hint = hintsById.get(entry.id)
+            const kind = hint && (hint.kind === 'heading' || hint.kind === 'paragraph')
+              ? hint.kind
+              : (/^#{1,6}\s/.test(nodeText) ? 'heading' : 'paragraph')
+            return {
+              node_id: entry.id,
+              ordinal: index,
+              kind: kind,
+              text: nodeText,
+              attribution_json: hint && typeof hint.attribution_json === 'string' && hint.attribution_json
+                ? hint.attribution_json
+                : '[]',
+            }
+          })
+          const updated = await callHost('updatePost', {
+            post_id: editPostId,
+            base_tx_id: latest.current.baseTxId === undefined ? null : latest.current.baseTxId,
+            text: text,
+            nodes: nodes,
+          })
+          const newTxId = updated && (typeof updated.tx_id === 'number' || typeof updated.tx_id === 'string')
+            ? updated.tx_id
+            : null
+          if (newTxId === null) throw new Error('The Stet host did not return the new transaction id.')
+          if (typeof latest.current.onSaved === 'function') latest.current.onSaved(editPostId, newTxId)
+          return
         }
 
         const created = await callHost('createPost', {
@@ -385,11 +453,64 @@ export function createComposer(React, helpers) {
 
         onPosted(postId, warning)
       } catch (err) {
-        if (mountedRef.current) setError(errorMessage(err))
+        if (mountedRef.current) {
+          if (isEdit && err && err.code === 'stale_base') {
+            setError('This post changed elsewhere since you opened this tab. Your edit was not saved \u2014 refresh the thread and reopen this document tab to load the latest version.')
+          } else {
+            setError(errorMessage(err))
+          }
+        }
       } finally {
         if (mountedRef.current) setBusy(false)
       }
     }
+
+    const toggleInjectChoice = (postId) => {
+      setInjectSelected((previous) => {
+        if (previous[postId]) {
+          const next = { ...previous }
+          delete next[postId]
+          return next
+        }
+        return { ...previous, [postId]: true }
+      })
+    }
+
+    const insertInjected = () => {
+      const editor = editorRef.current
+      if (!editor) return
+      const chosen = injectCandidates.filter((choice) => injectSelected[choice.post_id])
+      if (chosen.length === 0) return
+      const insert = chosen.map((choice) => choice.text).join('\n\n')
+      const view = editor.view
+      const selection = view.state.selection && view.state.selection.main
+      const from = selection && Number.isFinite(selection.from) ? selection.from : view.state.doc.length
+      const to = selection && Number.isFinite(selection.to) ? selection.to : view.state.doc.length
+      try {
+        // One transaction for the whole injection: one undo entry, one update event.
+        view.dispatch({
+          changes: { from: from, to: to, insert: insert },
+          selection: { anchor: from + insert.length },
+          scrollIntoView: true,
+          userEvent: 'input.paste',
+        })
+      } catch (err) {
+        setError('Could not inject the selected documents: ' + errorMessage(err))
+        return
+      }
+      setInjectSelected({})
+      setInjectOpen(false)
+    }
+
+    const injectChosenCount = injectCandidates.reduce(
+      (count, choice) => count + (injectSelected[choice.post_id] ? 1 : 0), 0)
+    const submitLabel = isEdit ? (busy ? 'Saving\u2026' : 'Save') : (busy ? 'Posting\u2026' : 'Post')
+    const composerLabel = mode === 'root' ? 'New thread' : isEdit ? 'Edit document' : 'Reply to this post'
+    const composerHint = mode === 'root'
+      ? 'Live CodeMirror + Automerge. Your first pulse batch is attached to the new root once it exists.'
+      : isEdit
+        ? 'Live CodeMirror + Automerge. Save appends a new change against the revision this tab was opened at; pulse timing is stored with this post.'
+        : 'Live CodeMirror + Automerge. Keystroke timing is recorded only while this composer is open; it is stored with the post you are replying to.'
 
     const pulseStat = initError
       ? 'Live editor could not start: ' + initError
@@ -405,18 +526,47 @@ export function createComposer(React, helpers) {
 
     return h('form', {
       className: 'stet-composer',
-      'data-stet-composer': isRoot ? 'new-thread' : parentId,
+      'data-stet-composer': isEdit ? 'edit:' + editPostId : isRoot ? 'new-thread' : parentId,
+      'data-stet-composer-mode': mode,
       onSubmit: (event) => {
         event.preventDefault()
         void submit()
       },
     },
-      h('p', { className: 'stet-composerLabel' }, isRoot ? 'New thread' : 'Reply to this post'),
-      h('p', { className: 'stet-composerHint', id: hintId },
-        isRoot
-          ? 'Live CodeMirror + Automerge. Your first pulse batch is attached to the new root once it exists.'
-          : 'Live CodeMirror + Automerge. Keystroke timing is recorded only while this composer is open; it is stored with the post you are replying to.'),
+      h('p', { className: 'stet-composerLabel' }, composerLabel),
+      h('p', { className: 'stet-composerHint', id: hintId }, composerHint),
       h('div', { className: 'stet-cmHost', ref: hostRef, 'data-stet-editor-host': '' }),
+      h('div', { className: 'stet-injectRow' },
+        h('button', {
+          type: 'button',
+          className: 'stet-btn stet-btnQuiet',
+          'aria-expanded': injectOpen,
+          'aria-controls': hintId + '-inject',
+          disabled: busy || !ready,
+          onClick: () => setInjectOpen((value) => !value),
+        }, 'Inject document'),
+        injectOpen
+          ? h('div', { className: 'stet-injectPanel', id: hintId + '-inject', role: 'group', 'aria-label': 'Inject document' },
+            injectCandidates.length === 0
+              ? h('p', { className: 'stet-injectEmpty' }, 'No other documents to inject.')
+              : h(React.Fragment, null,
+                h('ul', { className: 'stet-injectList' },
+                  injectCandidates.map((choice) => h('li', { key: choice.post_id },
+                    h('label', { className: 'stet-injectChoice' },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: !!injectSelected[choice.post_id],
+                        onChange: () => toggleInjectChoice(choice.post_id),
+                      }),
+                      h('span', { className: 'stet-injectChoiceTitle' }, choice.title || choice.post_id))))),
+                h('div', { className: 'stet-injectActions' },
+                  h('button', {
+                    type: 'button',
+                    className: 'stet-btn stet-btnPrimary',
+                    disabled: injectChosenCount === 0,
+                    onClick: insertInjected,
+                  }, 'Insert'))))
+          : null),
       initError
         ? h('div', { className: 'stet-composerError', role: 'alert' },
           h('span', null, 'The live editor could not start: ' + initError),
@@ -443,8 +593,8 @@ export function createComposer(React, helpers) {
           h('button', {
             type: 'submit',
             className: 'stet-btn stet-btnPrimary',
-            disabled: busy || !ready || draft.trim() === '',
-          }, busy ? 'Posting\u2026' : 'Post'))),
+            disabled: busy || !ready || (!isEdit && draft.trim() === ''),
+          }, submitLabel))),
       error ? h('p', { className: 'stet-composerError', role: 'alert' }, error) : null)
   }
 

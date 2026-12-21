@@ -231,6 +231,7 @@ test('sidecar errors and unknown methods become ok:false envelopes, not exceptio
   assert.equal(unknown.ok, false)
   assert.equal(unknown.error.code, 'unknown_method')
   assert.equal(STET_METHODS.includes('shutdown'), false)
+  assert.equal(STET_METHODS.includes('updatePost'), true)
 
   const invalidParams = await route.call('state', [])
   assert.equal(invalidParams.ok, false)

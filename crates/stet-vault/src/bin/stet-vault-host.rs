@@ -238,6 +238,7 @@ fn dispatch(
         "ping" => Ok(json!({"pong": true})),
         "state" => state(vault, actor_hex),
         "createPost" => create_post(vault, actor, actor_hex, object),
+        "updatePost" => update_post(vault, actor, actor_hex, object),
         "cueTurn" => cue_turn(vault, actor, actor_hex, object),
         "prunePost" => prune_post(vault, actor, object),
         "ingestPulse" => ingest_pulse(vault, object),
@@ -422,6 +423,133 @@ fn cue_turn(
     create_post_inner(vault, actor, actor_hex, Some(&parent), "", "cueTurn")
 }
 
+fn update_post(
+    vault: &Vault,
+    actor: &[u8; 32],
+    actor_hex: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let post_id = required_string(params, "post_id")?;
+    if vault.get_post(post_id)?.is_none() {
+        return Err(HostError::new(
+            "post_not_found",
+            format!("post not found: {post_id}"),
+        ));
+    }
+    let text = required_string(params, "text")?;
+    let base_tx_id =
+        match params.get("base_tx_id") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_i64().ok_or_else(|| {
+                HostError::invalid("params.base_tx_id must be an integer or null")
+            })?),
+        };
+    let nodes = match params.get("nodes") {
+        None | Some(Value::Null) => default_nodes(text),
+        Some(Value::Array(items)) => parse_nodes(items)?,
+        Some(_) => return Err(HostError::invalid("params.nodes must be an array")),
+    };
+    let now = now_ms();
+    let change_bytes = serde_json::to_vec(&json!({
+        "schema": HOST_CHANGE_SCHEMA,
+        "op": "updatePost",
+        "post_id": post_id,
+        "author_pubkey": actor_hex,
+        "base_tx_id": base_tx_id,
+        "text": text,
+        "created_at": now
+    }))
+    .map_err(|error| {
+        HostError::new(
+            "internal",
+            format!("serializing change bytes failed: {error}"),
+        )
+    })?;
+    let change_hash: [u8; 32] = Sha256::digest(&change_bytes).into();
+    let heads = vec![hex::encode(change_hash)];
+    let ack = vault.append_change(NewChange {
+        post_id: post_id.to_string(),
+        author_pubkey: *actor,
+        change_hash,
+        heads,
+        change_bytes,
+        created_at: now,
+        base_tx_id,
+        nodes: Some(nodes),
+    })?;
+    let tx_id = ack.tx_id().ok_or_else(|| {
+        HostError::new(
+            "internal",
+            "append_change acknowledged without a committed tx_id",
+        )
+    })?;
+    Ok(json!({"post_id": post_id, "tx_id": tx_id}))
+}
+
+fn default_nodes(text: &str) -> Vec<NodeInput> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![NodeInput {
+            node_id: mint_id("n"),
+            ordinal: 0,
+            kind: NodeKind::Paragraph,
+            text: text.to_string(),
+            attribution_json: "[]".to_string(),
+        }]
+    }
+}
+
+fn parse_nodes(items: &[Value]) -> Result<Vec<NodeInput>, HostError> {
+    let mut nodes = Vec::with_capacity(items.len());
+    let mut seen_ids = HashSet::new();
+    let mut seen_ordinals = HashSet::new();
+    for item in items {
+        let object = item
+            .as_object()
+            .ok_or_else(|| HostError::invalid("each params.nodes entry must be an object"))?;
+        let node_id = required_string(object, "node_id")?.to_string();
+        if node_id.is_empty() {
+            return Err(HostError::invalid("node_id must be non-empty"));
+        }
+        if !seen_ids.insert(node_id.clone()) {
+            return Err(HostError::invalid(format!("duplicate node_id: {node_id}")));
+        }
+        let ordinal = object
+            .get("ordinal")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| HostError::invalid("node.ordinal must be an integer"))?;
+        if ordinal < 0 {
+            return Err(HostError::invalid("node.ordinal must be >= 0"));
+        }
+        if !seen_ordinals.insert(ordinal) {
+            return Err(HostError::invalid(format!(
+                "duplicate node ordinal: {ordinal}"
+            )));
+        }
+        let kind = match object.get("kind").and_then(Value::as_str) {
+            Some("paragraph") => NodeKind::Paragraph,
+            Some("heading") => NodeKind::Heading,
+            _ => return Err(HostError::invalid("node.kind must be paragraph or heading")),
+        };
+        let text = required_string(object, "text")?.to_string();
+        let attribution_json = match object.get("attribution_json") {
+            None | Some(Value::Null) => "[]".to_string(),
+            Some(Value::String(value)) => value.clone(),
+            Some(_) => return Err(HostError::invalid("node.attribution_json must be a string")),
+        };
+        nodes.push(NodeInput {
+            node_id,
+            ordinal,
+            kind,
+            text,
+            attribution_json,
+        });
+    }
+    nodes.sort_by_key(|node| node.ordinal);
+    Ok(nodes)
+}
+
 fn create_post_inner(
     vault: &Vault,
     actor: &[u8; 32],
@@ -432,7 +560,6 @@ fn create_post_inner(
 ) -> Result<Value, HostError> {
     let now = now_ms();
     let post_id = mint_id("p");
-    let node_id = mint_id("n");
     let board = parent
         .map(|parent| parent.board.clone())
         .unwrap_or_else(|| DEFAULT_BOARD.to_string());
@@ -447,17 +574,7 @@ fn create_post_inner(
         created_at: now,
     })?;
 
-    let nodes = if text.is_empty() {
-        Vec::new()
-    } else {
-        vec![NodeInput {
-            node_id,
-            ordinal: 0,
-            kind: NodeKind::Paragraph,
-            text: text.to_string(),
-            attribution_json: "[]".to_string(),
-        }]
-    };
+    let nodes = default_nodes(text);
 
     let change_bytes = serde_json::to_vec(&json!({
         "schema": HOST_CHANGE_SCHEMA,

@@ -23,6 +23,13 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
   human-authored initial change, projects its node (or no nodes for empty text), returns
   `{ post_id, tx_id }`. The host mints ids and supplies the stored human actor; the browser never
   chooses an author.
+- `updatePost` — params `{ post_id, base_tx_id, text, nodes? }` where `base_tx_id` is the tab's
+  captured latest `tx_id` and `nodes` is an optional ordered projection of
+  `{ node_id, ordinal, kind: "paragraph" | "heading", text, attribution_json? }`. Appends a new
+  human-authored change and returns `{ post_id, tx_id }`. A mismatched `base_tx_id` fails with
+  `stale_base` and does not change the post. Omitted `nodes` becomes one paragraph node (or none for
+  empty text); an explicit empty array clears the projection. This is how an opened document tab
+  saves without overwriting a newer revision.
 - `cueTurn` — params `{ post_id }`. Creates an empty child post under that parent and returns
   `{ post_id, tx_id }`. This is the Cue Turn action.
 - `prunePost` — params `{ post_id }`. Sets visibility to `pruned` without changing its parent,
@@ -42,4 +49,7 @@ It renders the causal tree from `parent_post_id` (no use of edges for nesting), 
 from node text as Markdown (pruned posts show a collapsed stub while children stay visible), canonical
 edge flairs, Reply, Prune, Cue Turn, a Reader Mode toggle, and a single active composer. A live
 composer sends at least one canonical pulse batch through `ingestPulse` before it posts; posting uses
-`createPost`. Only the active composer owns editor/sensor resources.
+`createPost`. Existing posts can be opened in a document tab and edited through `updatePost`, with
+per-tab draft state and the captured base transaction. `Inject document` inserts the text snapshot
+of one or more other Stet posts at the cursor in one CM6 transaction (so one undo removes the whole
+injection); it is paste, not a live graph link. Only the active composer owns editor/sensor resources.

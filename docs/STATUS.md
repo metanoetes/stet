@@ -12,13 +12,16 @@ Hermes and `stet-mcp` are deferred and have no active workspace package. The old
 `@stet/dsh-plugin-stet` is installed in the `web` profile and its `stet` main panel + sidebar launcher
 are active. The Host route is registered. The exact host-port contract is in `docs/WP3_HOST_PORT.md`.
 The active composer is a real CodeMirror 6 editor bound to an Automerge post document and
-`@stet/pulse`; settled posts remain lightweight Markdown.
+`@stet/pulse`; settled posts remain lightweight Markdown. Existing posts can be opened as document
+tabs, edited and saved (with stale-base detection), and other posts can be injected into the active
+post as a one-transaction text paste.
 
 ### Files added / changed
 
 - `crates/stet-vault/src/bin/stet-vault-host.rs` — JSON-lines vault sidecar: ping, state, createPost,
-  cueTurn, prunePost, ingestPulse, shutdown. Env `STET_VAULT_DB`/`STET_VAULT_KEY_HEX`; stdout protocol
-  only, stderr diagnostics.
+  updatePost, cueTurn, prunePost, ingestPulse, shutdown. Env `STET_VAULT_DB`/`STET_VAULT_KEY_HEX`;
+  stdout protocol only, stderr diagnostics. `updatePost` appends a human change with the caller's
+  `base_tx_id` and explicit node projection; stale bases fail with `stale_base`.
 - `crates/stet-vault/src/store/{vault,error}.rs` — added `Vault::set_post_visibility` (human-checked)
   for the Prune action; WP2 tests preserved.
 - `crates/stet-vault/tests/sidecar_protocol.rs` — 5 real-sidecar protocol/visibility/burst tests.
@@ -33,10 +36,12 @@ The active composer is a real CodeMirror 6 editor bound to an Automerge post doc
   `build-client.mjs` — editable client source and reproducible build; the composer mounts CM6 +
   Automerge 3.5.0 + `@stet/pulse` only while active, reading live anchors (`doc_id` + node ids) and
   attaching the pulse outbox with ordered retry. Unmount tears down the view, session, timers and DOM.
+  Existing-post document tabs, edit-mode Save, and the Inject document picker live here.
 - `packages/dsh-plugin-stet/tests/{client-contract,client-behavior,host-route,sidecar-host}.test.mjs` —
-  25 tests: module-loader registrations, Markdown escape, tree cycle safety, jsdom CM6 interaction
-  flow, real pulse batches, teardown/failed-draft retention/retry, route envelope, real sidecar
-  round-trip, live burst, key-file mode, auth/disposal.
+  31 tests: module-loader registrations, Markdown escape, tree cycle safety, jsdom CM6 interaction
+  flow, real pulse batches, document tabs/edit/save/stale-base recovery, one-transaction injection,
+  teardown/failed-draft retention/retry, route envelope, real sidecar round-trip, live burst,
+  key-file mode, auth/disposal.
 - `docs/WP3_HOST_PORT.md` — shared host-port method and wire contract.
 
 ### Installed-state evidence (2026-12-20)
@@ -55,10 +60,10 @@ The active composer is a real CodeMirror 6 editor bound to an Automerge post doc
 | command | result |
 |---|---|
 | `pnpm --filter @stet/dsh-plugin-stet build:client` | exit 0 — `client.js` rebuilt; repeat build hash-stable |
-| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | exit 0 — **25 passed** |
-| `pnpm --filter @stet/dsh-plugin-stet test` | exit 0 — 25 passed |
-| `pnpm -r test` | exit 0 — pulse 84 + dsh-plugin-stet 25 |
-| `cargo test --workspace` | exit 0 — 26 burst + 5 sidecar + 15 store + 1 WP2 gate + 2 doctests |
+| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | exit 0 — **31 passed** |
+| `pnpm --filter @stet/dsh-plugin-stet test` | exit 0 — 31 passed |
+| `pnpm -r test` | exit 0 — pulse 84 + dsh-plugin-stet 31 |
+| `cargo test --workspace` | exit 0 — 26 burst + 6 sidecar + 15 store + 1 WP2 gate + 2 doctests |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
 | `pnpm test` (legacy + WP1) | exit 0 — 42 files, 485 tests |
@@ -80,10 +85,17 @@ The active composer is a real CodeMirror 6 editor bound to an Automerge post doc
 - Real-sidecar host tests and jsdom tests cover the flow from CM6 edits → pulse batch → route →
   vault → burst state, plus one-active-composer lifecycle and failed-createPost draft retention.
   Host path/key overrides and wrong-key failure are tested.
+- Document tabs in the composer dock open existing non-pruned Stet posts; switching tabs preserves
+  per-document drafts. Edit mode loads the post with its existing anchors and saves through
+  `updatePost` using a frozen base tx and the current paragraph node projection. A stale base shows a
+  recovery message and leaves the editor/draft intact; closing and reopening loads the newer text.
+- **Inject document** lists other non-empty Stet posts; selected snapshots are inserted in order at
+  the CM cursor in a single `input.paste` transaction, so one undo removes the whole paste. It does
+  not create a post or a graph edge.
 
 ### WP3 gate result and remaining limits
 
-- **Gate evidence:** plugin loads (active `stet` main + sidebar entry), 25 host/client tests green,
+- **Gate evidence:** plugin loads (active `stet` main + sidebar entry), 31 host/client tests green,
   real-sidecar host route persists a live pulse batch as W3 burst rows, jsdom tests render nested
   posts/pruned stubs and cover Reply, Cue Turn creating a child, Prune, flairs and Reader Mode.
   The exact authenticated browser route and rendered DSH visuals remain unverified (no screen
@@ -97,6 +109,9 @@ The active composer is a real CodeMirror 6 editor bound to an Automerge post doc
 - Prune is immediate, edge flairs are display-only, all UI copy is English, and Reply pulse events
   are anchored to the parent's existing node range (not the newly created child). Reader Mode
   unmounts the composer and keeps only the text draft; re-opening starts a fresh Automerge doc/session.
+- Document-tab open captures the post's current `tx_id`; Refresh alone does not rebase a stale tab,
+  so the recovery is close-and-reopen (the error says so). Edit Cancel hides the tab's composer while
+  keeping its draft; the tab close button discards it.
 - The client bundle contains Automerge WASM base64 (~3.6 MB), making `client.js` 5.46 MB. The Vite
   build prints an `import.meta` warning from an unused Automerge browser-WASM branch; runtime uses
   the inlined base64 initializer.
@@ -250,7 +265,7 @@ real Automerge slim WASM for anchor and merge persistence.
 | WP0 docs | complete: `SPEC.md`, `docs/PULSE_SCHEMA.md`, `docs/CORE_SCHEMA.md`, `docs/ACTIVE_MODE.md`, this file |
 | `packages/pulse` | **WP1 complete** — L0 sensor, CM6/Automerge boundary, 84 tests |
 | `crates/stet-vault` | **WP2 complete** — SQLCipher store + deterministic burst analyzer + 42 test functions + 2 doctests |
-| `packages/dsh-plugin-stet` | **WP3 complete** — installed DSH head, real CM6+Automerge+pulse composer, host route/sidecar, 25 tests |
+| `packages/dsh-plugin-stet` | **WP3 complete** — installed DSH head, real CM6+Automerge+pulse composer, document tabs + one-step doc injection, host route/sidecar, 31 tests |
 | legacy `src/` + `src-tauri/` | preserved old phase implementation; migration source only, not WP1–WP4 acceptance |
 | Hermes / `stet-mcp` | **deferred, not active**; old code in `src-tauri/src/{bridge,mcp}.rs` is legacy and excluded from the new workspace |
 | `apps/desktop` | deferred placeholder only |

@@ -125,6 +125,9 @@ test('client is a self-contained, syntax-valid module-loader bundle without a se
   assert.match(source, /Automerge WASM failed to initialise from the inlined client bundle/)
   assert.match(source, /stet\.pulse\.batch\.v1/)
   assert.match(source, /codemirror6/)
+  // Later WP3 client additions ride in the same generated bundle.
+  assert.match(source, /updatePost/)
+  assert.match(source, /Inject document/)
 })
 
 test('sidebar icon renders at the requested size in currentColor', () => {

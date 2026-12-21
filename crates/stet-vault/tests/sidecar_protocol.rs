@@ -670,3 +670,111 @@ fn set_post_visibility_is_human_only_and_leaves_parent_children_and_edges_untouc
         .expect("grandchild exists");
     assert_eq!(grandchild.parent_post_id.as_deref(), Some("p_child"));
 }
+
+#[test]
+fn sidecar_update_post_saves_nodes_and_rejects_a_stale_base() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("vault.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x77));
+
+    let created = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "First version."}),
+    );
+    let post_id = created["post_id"].as_str().expect("post id").to_string();
+    let first_tx = created["tx_id"].as_i64().expect("first tx");
+    let state = sidecar.value("state", json!({}));
+    let first_node = find_post(&state, &post_id)["nodes"][0]["node_id"]
+        .as_str()
+        .expect("first node id")
+        .to_string();
+
+    let updated = sidecar.value(
+        "updatePost",
+        json!({
+            "post_id": post_id,
+            "base_tx_id": first_tx,
+            "text": "Heading\n\nSecond paragraph.",
+            "nodes": [
+                {
+                    "node_id": first_node,
+                    "ordinal": 0,
+                    "kind": "heading",
+                    "text": "Heading",
+                    "attribution_json": "[]"
+                },
+                {
+                    "node_id": "n_injected_second",
+                    "ordinal": 1,
+                    "kind": "paragraph",
+                    "text": "Second paragraph.",
+                    "attribution_json": "[]"
+                }
+            ]
+        }),
+    );
+    assert_eq!(updated["post_id"], json!(post_id));
+    let second_tx = updated["tx_id"].as_i64().expect("second tx");
+    assert!(second_tx > first_tx);
+
+    let state = sidecar.value("state", json!({}));
+    let post = find_post(&state, &post_id);
+    assert_eq!(post["tx_id"], json!(second_tx));
+    let nodes = post["nodes"].as_array().expect("nodes");
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0]["node_id"], json!(first_node));
+    assert_eq!(nodes[0]["kind"], json!("heading"));
+    assert_eq!(nodes[0]["text"], json!("Heading"));
+    assert_eq!(nodes[1]["node_id"], json!("n_injected_second"));
+    assert_eq!(nodes[1]["text"], json!("Second paragraph."));
+    assert_eq!(nodes[1]["tx_id"], json!(second_tx));
+
+    // A stale tab tries to save from the first revision: the store rejects it and leaves the
+    // second revision's text projection untouched.
+    let stale = sidecar.request(
+        "updatePost",
+        json!({"post_id": post_id, "base_tx_id": first_tx, "text": "stale overwrite"}),
+    );
+    assert_eq!(stale["ok"], json!(false), "stale save must fail: {stale}");
+    assert_eq!(stale["error"]["code"], json!("stale_base"));
+    let state = sidecar.value("state", json!({}));
+    assert_eq!(
+        find_post(&state, &post_id)["nodes"][0]["text"],
+        json!("Heading")
+    );
+    assert_eq!(find_post(&state, &post_id)["tx_id"], json!(second_tx));
+
+    // An empty projection is allowed: an edited post can be cleared.
+    let cleared = sidecar.value(
+        "updatePost",
+        json!({"post_id": post_id, "base_tx_id": second_tx, "text": "", "nodes": []}),
+    );
+    let third_tx = cleared["tx_id"].as_i64().expect("third tx");
+    assert!(third_tx > second_tx);
+    let state = sidecar.value("state", json!({}));
+    assert_eq!(find_post(&state, &post_id)["nodes"], json!([]));
+
+    let missing = sidecar.request(
+        "updatePost",
+        json!({"post_id": "p_missing", "base_tx_id": null, "text": "x"}),
+    );
+    assert_eq!(missing["error"]["code"], json!("post_not_found"));
+
+    let invalid = sidecar.request(
+        "updatePost",
+        json!({
+            "post_id": post_id,
+            "base_tx_id": third_tx,
+            "text": "duplicate",
+            "nodes": [
+                {"node_id": "n_dup", "ordinal": 0, "kind": "paragraph", "text": "a"},
+                {"node_id": "n_dup", "ordinal": 1, "kind": "paragraph", "text": "b"}
+            ]
+        }),
+    );
+    assert_eq!(invalid["ok"], json!(false));
+    assert_eq!(invalid["error"]["code"], json!("invalid_params"));
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+}

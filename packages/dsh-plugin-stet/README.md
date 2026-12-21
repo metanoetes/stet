@@ -13,6 +13,9 @@ authenticated `POST /api/stet` port; the Host spawns one `stet-vault-host` sidec
 - One active composer only: CodeMirror 6 with Markdown/history/line wrapping bound to an Automerge post
   document, with `@stet/pulse` attached for the live anchors and pulses. Settlement and posting use
   `createPost`; new-thread typing buffers its pulse batch until the created root supplies its id/node.
+- Existing posts open in a document-tab dock and save through `updatePost` with a captured
+  `base_tx_id`; stale-tab saves are rejected instead of overwriting newer text. **Inject document**
+  pastes other Stet posts' text snapshots at the cursor in one undoable CM6 transaction.
 - Live status keeps the burst count from the Host; a load failure shows a Retry state.
 
 ## Host port
@@ -58,6 +61,6 @@ about 5.46 MB. The build prints one `import.meta` warning from an unused Automer
 ## Tests
 
 ```sh
-node --test packages/dsh-plugin-stet/tests/*.test.mjs   # 25 tests
+node --test packages/dsh-plugin-stet/tests/*.test.mjs   # 31 tests
 cargo test --workspace                                 # includes the sidecar binary/protocol gate
 ```

@@ -21,7 +21,7 @@ and its `stet` main panel and sidebar launcher are active. The host owns a Rust 
 `POST /api/stet` route; the installed head renders nested posts, pruned stubs, Reply/Prune/Cue Turn,
 flair pills and Reader Mode. Its single active composer is the real CodeMirror 6 + Automerge 3.5.0 +
 `@stet/pulse` stack, with live anchors and batched pulse delivery. The browser layout and the
-authenticated route have not been visually exercised; 25 host/client tests and the real sidecar cover
+authenticated route have not been visually exercised; 31 host/client tests and the real sidecar cover
 the gate behavior. WP4 is now unlocked.
 
 The complete prior implementation remains in `src/` and `src-tauri/` as **migration material** from
@@ -33,7 +33,7 @@ that tree as the new structure. `docs/STATUS.md` has the measured commands and t
 
 ```sh
 pnpm test                                             # 42 files, 485 tests: 401 legacy + 84 WP1
-pnpm -r test                                          # pulse 84 + DSH plugin 23 tests
+pnpm -r test                                          # pulse 84 + DSH plugin 31 tests
 pnpm exec tsc --noEmit                               # TypeScript 7.0.2 / Vite 8
 cargo test --workspace                               # 47 functions + 2 doctests (WP2 + sidecar)
 cargo test --manifest-path src-tauri/Cargo.toml      # preserved legacy engine: 315 + 1 + 1 tests
