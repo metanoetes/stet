@@ -887,3 +887,119 @@ fn sidecar_create_edge_is_first_class_and_enforces_thread_shape() {
     assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
     assert!(sidecar.exit_status().success());
 }
+
+#[test]
+fn sidecar_propose_edge_is_proposed_and_human_sets_standing() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("vault.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x41));
+
+    let initial = sidecar.value("state", json!({}));
+    let human = initial["author_pubkey"]
+        .as_str()
+        .expect("human pubkey")
+        .to_string();
+    let a = sidecar.value("createPost", json!({"parent_post_id": null, "text": "A"}));
+    let b = sidecar.value("createPost", json!({"parent_post_id": null, "text": "B"}));
+    let c = sidecar.value("createPost", json!({"parent_post_id": null, "text": "C"}));
+    let tag = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "grace"}),
+    );
+    let a_id = a["post_id"].as_str().expect("a id");
+    let b_id = b["post_id"].as_str().expect("b id");
+    let c_id = c["post_id"].as_str().expect("c id");
+    let tag_id = tag["post_id"].as_str().expect("tag id");
+
+    let tag_arrow = sidecar.value(
+        "proposeEdge",
+        json!({"source_post_id": a_id, "target_post_id": tag_id, "edge_type": "tag", "rationale": "agent's reading"}),
+    );
+    assert_eq!(tag_arrow["status"], json!("proposed"));
+    assert_eq!(tag_arrow["rationale"], json!("agent's reading"));
+    assert_ne!(
+        tag_arrow["author_pubkey"],
+        json!(human),
+        "a proposal is bot-authored"
+    );
+    let bot = tag_arrow["author_pubkey"]
+        .as_str()
+        .expect("bot pubkey")
+        .to_string();
+
+    let canon = sidecar.value(
+        "setEdgeStatus",
+        json!({"edge_id": tag_arrow["edge_id"], "status": "canon"}),
+    );
+    assert_eq!(canon["status"], json!("canon"));
+
+    // A proposal does not consume the canonical next slot. Two can await the human;
+    // canonizing one makes the other conflict until the first is pruned.
+    let next_b = sidecar.value(
+        "proposeEdge",
+        json!({"source_post_id": a_id, "target_post_id": b_id, "edge_type": "next"}),
+    );
+    let next_c = sidecar.value(
+        "proposeEdge",
+        json!({"source_post_id": a_id, "target_post_id": c_id, "edge_type": "next"}),
+    );
+    assert_eq!(next_b["status"], json!("proposed"));
+    assert_eq!(next_c["status"], json!("proposed"));
+    assert_eq!(
+        next_b["author_pubkey"],
+        json!(bot),
+        "the local bot actor is stable"
+    );
+    assert_eq!(next_c["author_pubkey"], json!(bot));
+
+    let first = sidecar.value(
+        "setEdgeStatus",
+        json!({"edge_id": next_b["edge_id"], "status": "canon"}),
+    );
+    assert_eq!(first["status"], json!("canon"));
+    let conflict = sidecar.request(
+        "setEdgeStatus",
+        json!({"edge_id": next_c["edge_id"], "status": "canon"}),
+    );
+    assert_eq!(conflict["ok"], json!(false));
+    assert_eq!(conflict["error"]["code"], json!("edge_conflict"));
+    let state = sidecar.value("state", json!({}));
+    assert_eq!(
+        state["edges"]
+            .as_array()
+            .expect("edges array")
+            .iter()
+            .find(|edge| edge["edge_id"] == next_c["edge_id"])
+            .expect("next_c in state")["status"],
+        json!("proposed")
+    );
+
+    sidecar.value(
+        "setEdgeStatus",
+        json!({"edge_id": next_b["edge_id"], "status": "pruned"}),
+    );
+    let second = sidecar.value(
+        "setEdgeStatus",
+        json!({"edge_id": next_c["edge_id"], "status": "canon"}),
+    );
+    assert_eq!(
+        second["status"],
+        json!("canon"),
+        "pruning frees the next slot"
+    );
+
+    let invalid = sidecar.request(
+        "setEdgeStatus",
+        json!({"edge_id": next_c["edge_id"], "status": "approved"}),
+    );
+    assert_eq!(invalid["ok"], json!(false));
+    assert_eq!(invalid["error"]["code"], json!("invalid_params"));
+    let missing = sidecar.request(
+        "setEdgeStatus",
+        json!({"edge_id": "e_missing", "status": "canon"}),
+    );
+    assert_eq!(missing["error"]["code"], json!("edge_not_found"));
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+}

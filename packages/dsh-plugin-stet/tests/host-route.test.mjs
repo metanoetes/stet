@@ -233,6 +233,8 @@ test('sidecar errors and unknown methods become ok:false envelopes, not exceptio
   assert.equal(STET_METHODS.includes('shutdown'), false)
   assert.equal(STET_METHODS.includes('updatePost'), true)
   assert.equal(STET_METHODS.includes('createEdge'), true)
+  assert.equal(STET_METHODS.includes('proposeEdge'), true)
+  assert.equal(STET_METHODS.includes('setEdgeStatus'), true)
 
   const invalidParams = await route.call('state', [])
   assert.equal(invalidParams.ok, false)
@@ -331,7 +333,7 @@ test('sidecar candidate discovery prefers explicit config and includes repo targ
   assert.ok(candidates.includes(resolve(process.cwd(), 'target', 'debug', 'stet-vault-host')))
 })
 
-test('apply registers via ctx.get and its effect unregisters the route on dispose', async (t) => {
+test('apply registers the route and stet_link tool, and its effects dispose both', async (t) => {
   assert.equal('inject' in plugin, false, 'the Host plugin declares no inject slots')
   assert.equal(typeof plugin.apply, 'function')
 
@@ -358,10 +360,21 @@ test('apply registers via ctx.get and its effect unregisters the route on dispos
 
   const webServer = fakeWebServer()
   const effects = []
+  const toolDefs = []
+  const tools = {
+    register(tool) {
+      toolDefs.push(tool)
+      return () => {
+        const at = toolDefs.indexOf(tool)
+        if (at !== -1) toolDefs.splice(at, 1)
+      }
+    },
+  }
   const ctx = {
     get(name) {
       if (name === 'webServer') return webServer
       if (name === 'profileContext') return { dir: directory }
+      if (name === 'tools') return tools
       return undefined
     },
     effect(execute, label) {
@@ -374,11 +387,15 @@ test('apply registers via ctx.get and its effect unregisters the route on dispos
   assert.equal(webServer.registrations.length, 1)
   assert.equal(webServer.registrations[0].path, '/api/stet')
   assert.equal(webServer.registrations[0].auth, 'required')
-  assert.equal(effects.length, 1)
+  assert.equal(effects.length, 2)
   assert.equal(typeof effects[0].cleanup, 'function')
+  assert.deepEqual(toolDefs.map((tool) => tool.name), ['stet_link'])
+  assert.equal(toolDefs[0].host, 'independent')
 
   await effects[0].cleanup()
   assert.equal(webServer.active, null)
+  await effects[1].cleanup()
+  assert.equal(toolDefs.length, 0, 'the tool is unregistered with the plugin')
 
   // Without the optional webServer service the Host half still loads cleanly.
   const noWeb = { get: () => undefined, effect: () => assert.fail('no effect expected') }

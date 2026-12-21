@@ -597,7 +597,7 @@ export function createPlugin(React) {
     }
 
     /** Read-only lens over the associative `post_edges` graph. */
-    function ArrowsLens({ posts, edges, onCreateEdge, pending }) {
+    function ArrowsLens({ posts, edges, onCreateEdge, onSetEdgeStatus, pending }) {
       const postById = useMemo(() => {
         const map = new Map()
         for (const post of asArray(posts)) {
@@ -760,6 +760,25 @@ export function createPlugin(React) {
                 h('span', { className: 'stet-arrowEnd' }, postLabel(arrow.target))),
               arrow.rationale.trim()
                 ? h('p', { className: 'stet-arrowRationale' }, arrow.rationale)
+                : null,
+              arrow.status === 'proposed' || arrow.status === 'canon'
+                ? h('div', { className: 'stet-arrowActions' },
+                  arrow.status === 'proposed'
+                    ? h('button', {
+                      type: 'button',
+                      className: 'stet-btn stet-btnQuiet',
+                      'data-stet-edge-canonize': arrow.id,
+                      disabled: Boolean(pending),
+                      onClick: () => { void onSetEdgeStatus(arrow.id, 'canon') },
+                    }, 'Canonize')
+                    : null,
+                  h('button', {
+                    type: 'button',
+                    className: 'stet-btn stet-btnQuiet',
+                    'data-stet-edge-prune': arrow.id,
+                    disabled: Boolean(pending),
+                    onClick: () => { void onSetEdgeStatus(arrow.id, 'pruned') },
+                  }, 'Prune'))
                 : null))))
 
       return h('section', {
@@ -981,6 +1000,24 @@ export function createPlugin(React) {
         }
       }, [pending, loadState])
 
+      const setEdgeStatus = useCallback(async (edgeId, status) => {
+        if (pending) return false
+        setPending({ kind: 'edge-status', edgeId: edgeId })
+        setActionError(null)
+        setNotice(null)
+        try {
+          await callHost('setEdgeStatus', { edge_id: edgeId, status: status })
+          await loadState(true)
+          setNotice(status === 'canon' ? 'Arrow canonized.' : 'Arrow pruned.')
+          return true
+        } catch (err) {
+          setActionError('Could not change this arrow: ' + errorMessage(err))
+          return false
+        } finally {
+          setPending(null)
+        }
+      }, [pending, loadState])
+
       const handlePulseIngested = useCallback(() => { void loadState(true) }, [loadState])
 
       const posts = state ? state.posts : EMPTY
@@ -1040,7 +1077,13 @@ export function createPlugin(React) {
             }, refreshing ? 'Retrying\u2026' : 'Retry'))
         }
       } else if (view === 'arrows') {
-        content = h(ArrowsLens, { posts: posts, edges: edges, onCreateEdge: createEdge, pending: pending })
+        content = h(ArrowsLens, {
+          posts: posts,
+          edges: edges,
+          onCreateEdge: createEdge,
+          onSetEdgeStatus: setEdgeStatus,
+          pending: pending,
+        })
       } else if (posts.length === 0) {
         content = h('div', { className: 'stet-empty' },
           h('p', { className: 'stet-emptyTitle' }, 'No posts yet'),
@@ -1290,6 +1333,7 @@ export function createPlugin(React) {
 .stet-arrowEnds { margin: 6px 0 0; font-size: 14px; line-height: 20px; }
 .stet-arrowGlyph { color: var(--dsw-alias-label-tertiary); }
 .stet-arrowRationale { margin: 5px 0 0; color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 19px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.stet-arrowActions { display: flex; justify-content: flex-end; gap: 4px; margin-top: 4px; }
 .stet-arrowForm { margin-top: 22px; padding: 14px 16px 16px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-1); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l1); }
 .stet-arrowsFormTitle { margin: 0 0 10px; font-size: 13px; line-height: 19px; font-weight: 600; }
 .stet-arrowFields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }

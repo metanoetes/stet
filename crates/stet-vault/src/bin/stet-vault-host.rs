@@ -35,6 +35,7 @@ use stet_vault::store::{
 };
 
 const LOCAL_ACTOR_LABEL: &str = "Stet local author";
+const LOCAL_BOT_ACTOR_LABEL: &str = "Stet Arrow agent";
 const DEFAULT_BOARD: &str = "stet";
 const HOST_CHANGE_SCHEMA: &str = "stet.host.change.v1";
 
@@ -239,6 +240,8 @@ fn dispatch(
         "state" => state(vault, actor_hex),
         "createPost" => create_post(vault, actor, actor_hex, object),
         "createEdge" => create_edge(vault, actor, actor_hex, object),
+        "proposeEdge" => propose_edge(vault, actor, actor_hex, object),
+        "setEdgeStatus" => set_edge_status(vault, actor, object),
         "updatePost" => update_post(vault, actor, actor_hex, object),
         "cueTurn" => cue_turn(vault, actor, actor_hex, object),
         "prunePost" => prune_post(vault, actor, object),
@@ -294,6 +297,49 @@ fn ensure_local_actor(vault: &Vault, key_hex: &str) -> Result<[u8; 32], HostErro
         kind: ActorKind::Human,
         label: LOCAL_ACTOR_LABEL.to_string(),
         parent_pubkey: None,
+        created_at: now_ms(),
+    })?;
+    Ok(pubkey)
+}
+
+/// Return the local bot actor under the human author, creating it lazily.
+///
+/// `Vault::create_edge` uses the author's stored kind to decide standing: a bot-authored
+/// row can only be `proposed`. The DSH proposal tool therefore never borrows the human
+/// actor of the UI.
+fn ensure_local_bot_actor(vault: &Vault, parent: &[u8; 32]) -> Result<[u8; 32], HostError> {
+    if let Some(actor) = vault
+        .list_actors()?
+        .into_iter()
+        .find(|actor| actor.kind == ActorKind::Bot && actor.parent_pubkey == Some(*parent))
+    {
+        return Ok(actor.pubkey);
+    }
+
+    let mut pubkey: Option<[u8; 32]> = None;
+    for attempt in 0..64_u32 {
+        let mut hasher = Sha256::new();
+        hasher.update(b"stet.local-arrow-bot.actor.v1");
+        hasher.update(parent);
+        hasher.update(attempt.to_be_bytes());
+        let candidate: [u8; 32] = hasher.finalize().into();
+        if vault.get_actor(&candidate)?.is_none() {
+            pubkey = Some(candidate);
+            break;
+        }
+    }
+    let pubkey = pubkey.ok_or_else(|| {
+        HostError::new(
+            "actor_unavailable",
+            "could not derive an unused local bot actor pubkey",
+        )
+    })?;
+
+    vault.create_actor(NewActor {
+        pubkey,
+        kind: ActorKind::Bot,
+        label: LOCAL_BOT_ACTOR_LABEL.to_string(),
+        parent_pubkey: Some(*parent),
         created_at: now_ms(),
     })?;
     Ok(pubkey)
@@ -411,17 +457,15 @@ fn create_post(
     create_post_inner(vault, actor, actor_hex, parent.as_ref(), text, "createPost")
 }
 
-/// Create a first-class Arrow: a row in `post_edges` addressed by its own edge id.
-///
-/// `next` is the thread reading order: a canonical source can have only one outgoing
-/// `next`, and the new chain must not cycle. `starts` is the thread head pointer and is
-/// likewise unique per source. Other edge types (including `tag`) may be repeated.
-fn create_edge(
-    vault: &Vault,
-    actor: &[u8; 32],
-    _actor_hex: &str,
-    params: &Map<String, Value>,
-) -> Result<Value, HostError> {
+#[derive(Clone)]
+struct EdgeSpec {
+    source_post_id: String,
+    target_post_id: String,
+    edge_type: String,
+    rationale: String,
+}
+
+fn parse_edge_spec(vault: &Vault, params: &Map<String, Value>) -> Result<EdgeSpec, HostError> {
     let source_post_id = required_string(params, "source_post_id")?;
     let target_post_id = required_string(params, "target_post_id")?;
     let edge_type = required_string(params, "edge_type")?.trim();
@@ -452,14 +496,34 @@ fn create_edge(
             format!("post not found: {target_post_id}"),
         ));
     }
+    Ok(EdgeSpec {
+        source_post_id: source_post_id.to_string(),
+        target_post_id: target_post_id.to_string(),
+        edge_type: edge_type.to_string(),
+        rationale: rationale.to_string(),
+    })
+}
 
-    let edges = vault.list_edges()?;
-    let canon_edges = || edges.iter().filter(|edge| edge.status == EdgeStatus::Canon);
+/// Validate the canonical thread-shape constraints for one Arrow.
+///
+/// `excluding_edge_id` lets a human canonize a proposed row by testing the graph as if
+/// that row were the only canonical candidate, not counting its old status.
+fn validate_canonical_edge_shape(
+    edges: &[PostEdge],
+    source_post_id: &str,
+    target_post_id: &str,
+    edge_type: &str,
+    excluding_edge_id: Option<&str>,
+) -> Result<(), HostError> {
+    let is_other = |edge: &PostEdge| Some(edge.edge_id.as_str()) != excluding_edge_id;
+    let is_other_canon = |edge: &PostEdge| edge.status == EdgeStatus::Canon && is_other(edge);
     match edge_type {
         "next" => {
-            if canon_edges()
-                .any(|edge| edge.edge_type == "next" && edge.source_post_id == source_post_id)
-            {
+            if edges.iter().any(|edge| {
+                is_other_canon(edge)
+                    && edge.edge_type == "next"
+                    && edge.source_post_id == source_post_id
+            }) {
                 return Err(HostError::new(
                     "edge_conflict",
                     "source already has a canonical outgoing next arrow",
@@ -476,7 +540,7 @@ fn create_edge(
                     ));
                 }
                 match edges.iter().find(|edge| {
-                    edge.status == EdgeStatus::Canon
+                    is_other_canon(edge)
                         && edge.edge_type == "next"
                         && edge.source_post_id == cursor
                 }) {
@@ -486,9 +550,11 @@ fn create_edge(
             }
         }
         "starts" => {
-            if canon_edges()
-                .any(|edge| edge.edge_type == "starts" && edge.source_post_id == source_post_id)
-            {
+            if edges.iter().any(|edge| {
+                is_other_canon(edge)
+                    && edge.edge_type == "starts"
+                    && edge.source_post_id == source_post_id
+            }) {
                 return Err(HostError::new(
                     "edge_conflict",
                     "source already has a canonical starts arrow",
@@ -497,16 +563,19 @@ fn create_edge(
         }
         _ => {}
     }
+    Ok(())
+}
 
+fn insert_edge(vault: &Vault, actor: &[u8; 32], spec: &EdgeSpec) -> Result<PostEdge, HostError> {
     let edge_id = mint_id("e");
     let now = now_ms();
     vault.create_edge(NewEdge {
         edge_id: edge_id.clone(),
-        source_post_id: source_post_id.to_string(),
-        target_post_id: target_post_id.to_string(),
-        edge_type: edge_type.to_string(),
+        source_post_id: spec.source_post_id.clone(),
+        target_post_id: spec.target_post_id.clone(),
+        edge_type: spec.edge_type.clone(),
         author_pubkey: *actor,
-        rationale: rationale.to_string(),
+        rationale: spec.rationale.clone(),
         status: None,
         created_at: now,
     })?;
@@ -516,6 +585,79 @@ fn create_edge(
             "create_edge acknowledged without a readable edge",
         )
     })?;
+    Ok(edge)
+}
+
+/// Create a first-class human Arrow: a row in `post_edges` addressed by its own edge id.
+///
+/// `next` is the thread reading order: a canonical source can have only one outgoing
+/// `next`, and the new chain must not cycle. `starts` is the thread head pointer and is
+/// likewise unique per source. Other edge types (including `tag`) may be repeated.
+fn create_edge(
+    vault: &Vault,
+    actor: &[u8; 32],
+    _actor_hex: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let spec = parse_edge_spec(vault, params)?;
+    let edges = vault.list_edges()?;
+    validate_canonical_edge_shape(
+        &edges,
+        &spec.source_post_id,
+        &spec.target_post_id,
+        &spec.edge_type,
+        None,
+    )?;
+    let edge = insert_edge(vault, actor, &spec)?;
+    Ok(edge_json(&edge))
+}
+
+/// Create an Arrow as the local bot actor. The store therefore records it as `proposed`;
+/// only a human action in the Stet UI can canonize or prune it.
+fn propose_edge(
+    vault: &Vault,
+    actor: &[u8; 32],
+    _actor_hex: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let spec = parse_edge_spec(vault, params)?;
+    let bot = ensure_local_bot_actor(vault, actor)?;
+    let edge = insert_edge(vault, &bot, &spec)?;
+    Ok(edge_json(&edge))
+}
+
+fn set_edge_status(
+    vault: &Vault,
+    actor: &[u8; 32],
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let edge_id = required_string(params, "edge_id")?;
+    let status = match required_string(params, "status")? {
+        "canon" => EdgeStatus::Canon,
+        "pruned" => EdgeStatus::Pruned,
+        _ => {
+            return Err(HostError::invalid(
+                "params.status must be \"canon\" or \"pruned\"",
+            ))
+        }
+    };
+    let edge = vault
+        .get_edge(edge_id)?
+        .ok_or_else(|| HostError::new("edge_not_found", format!("edge not found: {edge_id}")))?;
+    if status == EdgeStatus::Canon {
+        let edges = vault.list_edges()?;
+        validate_canonical_edge_shape(
+            &edges,
+            &edge.source_post_id,
+            &edge.target_post_id,
+            &edge.edge_type,
+            Some(edge_id),
+        )?;
+    }
+    vault.set_edge_status(edge_id, actor, status)?;
+    let edge = vault
+        .get_edge(edge_id)?
+        .ok_or_else(|| HostError::new("edge_not_found", format!("edge not found: {edge_id}")))?;
     Ok(edge_json(&edge))
 }
 

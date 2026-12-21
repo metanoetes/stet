@@ -79,7 +79,7 @@ that mints the edge id, uses the authenticated human actor, and enforces one out
 `starts` per source plus `next`-chain acyclicity. Tests: 33 plugin tests (two new UI tests), 7
 sidecar tests (one new end-to-end `createEdge` case), full `cargo test -p stet-vault` green.
 
-**Uncommitted standing slice (2026-12-20).** `proposeEdge` creates an Arrow as a local bot actor
+**Standing slice (2026-12-20).** `proposeEdge` creates an Arrow as a local bot actor
 (child of the local human), so the store records it `proposed`; `setEdgeStatus` is the human's
 `canon` / `pruned` decision (it re-checks `next` / `starts` shape when canonizing). The Arrows lens
 shows **Canonize** and **Prune** on proposed arrows and **Prune** on canon ones. The Host plugin

@@ -5,6 +5,7 @@
 // POST /api/stet and never receives the vault key.
 
 import { createStetRoute } from './host/route.js'
+import { createStetArrowTools } from './host/arrow-tools.js'
 
 export function apply(ctx, config = {}) {
   const webServer = ctx.get('webServer')
@@ -20,4 +21,11 @@ export function apply(ctx, config = {}) {
   })
 
   ctx.effect(() => () => route.dispose(), 'stet: HTTP route')
+
+  const tools = ctx.get('tools')
+  if (tools !== undefined && tools !== null && typeof tools.register === 'function') {
+    for (const tool of createStetArrowTools(route.call)) {
+      ctx.effect(() => tools.register(tool), 'stet: tool ' + tool.name)
+    }
+  }
 }

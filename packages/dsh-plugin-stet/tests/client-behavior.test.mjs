@@ -121,6 +121,12 @@ async function createApp(options = {}) {
       host.state.edges.push(edge)
       return edge
     },
+    setEdgeStatus(params) {
+      const edge = host.state.edges.find((row) => row.edge_id === params.edge_id)
+      if (!edge) throw new Error('edge not found: ' + params.edge_id)
+      edge.status = params.status
+      return { ...edge }
+    },
     updatePost(params) {
       const post = host.state.posts.find((row) => row.post_id === params.post_id)
       if (!post) throw new Error('post not found: ' + params.post_id)
@@ -359,6 +365,39 @@ test('the Arrows lens creates a tag Arrow through createEdge and reloads state',
   assert.match(container.querySelector('[data-stet-arrows-lens]').textContent, /3 arrows/)
   assert.ok(container.querySelector('[data-edge-id="' + added.edge_id + '"]'), 'the new Arrow is rendered')
   assert.equal(container.querySelector('[data-stet-edge-source]').value, '', 'the form clears after success')
+})
+
+test('the Arrows lens canonizes and prunes an Arrow through setEdgeStatus', async (t) => {
+  const app = await createApp()
+  t.after(() => app.cleanup())
+  const { container, host, click, button, flush, waitFor } = app
+
+  await act(async () => { click(button(container, 'Arrows')) })
+  await flush()
+
+  assert.ok(container.querySelector('[data-stet-edge-canonize="e2"]'), 'proposed arrow can be canonized')
+  assert.equal(container.querySelector('[data-stet-edge-canonize="e1"]'), null, 'canon arrow has no canonize action')
+  assert.ok(container.querySelector('[data-stet-edge-prune="e1"]'), 'canon arrow can still be pruned')
+
+  await act(async () => { click(container.querySelector('[data-stet-edge-canonize="e2"]')) })
+  await waitFor(() => host.state.edges.find((edge) => edge.edge_id === 'e2').status === 'canon')
+  await flush(50)
+  assert.deepEqual(
+    host.calls.find((call) => call.method === 'setEdgeStatus').params,
+    { edge_id: 'e2', status: 'canon' })
+  assert.equal(container.querySelector('[data-edge-id="e2"]').getAttribute('data-edge-status'), 'canon')
+  assert.equal(container.querySelector('[data-stet-edge-canonize="e2"]'), null)
+
+  const prune = container.querySelector('[data-stet-edge-prune="e2"]')
+  assert.ok(prune, 'a canon arrow has a prune action')
+  await act(async () => { click(prune) })
+  await waitFor(() => host.state.edges.find((edge) => edge.edge_id === 'e2').status === 'pruned')
+  await flush(50)
+  assert.deepEqual(
+    host.calls.filter((call) => call.method === 'setEdgeStatus').at(-1).params,
+    { edge_id: 'e2', status: 'pruned' })
+  assert.equal(container.querySelector('[data-edge-id="e2"]').getAttribute('data-edge-status'), 'pruned')
+  assert.equal(container.querySelector('[data-stet-edge-prune="e2"]'), null)
 })
 
 test('thread renders, the live composer posts a pulse batch, then cues, prunes and toggles Reader Mode', async (t) => {

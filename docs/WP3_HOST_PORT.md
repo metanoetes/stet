@@ -29,6 +29,14 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
   `next` edge the host enforces one outgoing `next` per source and rejects a cycle; `starts` is
   likewise unique per source. Other edge types, including `tag`, may repeat and may point at a
   trivial tag post. The vault store still decides human/bot status defaults and provenance.
+- `proposeEdge` — the same params as `createEdge`, but uses the local bot actor (a child of the
+  human actor) as author. The store therefore inserts it as `proposed`; it never consumes the
+  canonical `next`/`starts` slot. This is what the agent-facing `stet_link` DSH tool calls.
+- `setEdgeStatus` — params `{ edge_id, status: "canon" | "pruned" }`. The human's standing
+  decision. Returns the full edge. `canon` re-validates one outgoing canonical `next`/`starts` per
+  source and `next`-chain acyclicity before updating; a proposed `next` can be rejected as
+  `edge_conflict` and remains proposed. `pruned` frees the slot. Invalid statuses fail
+  `invalid_params`; missing edges fail `edge_not_found`.
 - `updatePost` — params `{ post_id, base_tx_id, text, nodes? }` where `base_tx_id` is the tab's
   captured latest `tx_id` and `nodes` is an optional ordered projection of
   `{ node_id, ordinal, kind: "paragraph" | "heading", text, attribution_json? }`. Appends a new
@@ -56,7 +64,8 @@ from node text as Markdown (pruned posts show a collapsed stub while children st
 edge flairs, Reply, Prune, Cue Turn, a Reader Mode toggle, and a single active composer. An
 **Arrows** toggle switches to a read-only lens over `post_edges` (grouped by `edge_type`, with
 direction, status and rationale); its small form creates `tag`, `next` or `starts` edges through
-`createEdge`, then reloads state. A live
+`createEdge`, then reloads state. Each Arrow also has human-only **Canonize** (only while
+`proposed`) and **Prune** actions through `setEdgeStatus`. A live
 composer sends at least one canonical pulse batch through `ingestPulse` before it posts; posting uses
 `createPost`. Existing posts can be opened in a document tab and edited through `updatePost`, with
 per-tab draft state and the captured base transaction. `Inject document` inserts the text snapshot
