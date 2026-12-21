@@ -21,7 +21,7 @@ const HUMAN: [u8; 32] = [0x11; 32];
 const BOT: [u8; 32] = [0x21; 32];
 const BOT2: [u8; 32] = [0x22; 32];
 
-const REQUIRED_TABLES: [&str; 12] = [
+const REQUIRED_TABLES: [&str; 13] = [
     "actors",
     "posts",
     "post_edges",
@@ -34,9 +34,10 @@ const REQUIRED_TABLES: [&str; 12] = [
     "taste_evidence",
     "taste_snapshots",
     "lineage_nodes",
+    "margin_cards",
 ];
 
-const REQUIRED_INDEXES: [&str; 13] = [
+const REQUIRED_INDEXES: [&str; 14] = [
     "posts_parent",
     "posts_board_visibility",
     "posts_author",
@@ -50,9 +51,10 @@ const REQUIRED_INDEXES: [&str; 13] = [
     "taste_snapshots_latest",
     "lineage_nodes_post",
     "lineage_nodes_burst",
+    "margin_cards_post_status",
 ];
 
-const REQUIRED_TRIGGERS: [&str; 12] = [
+const REQUIRED_TRIGGERS: [&str; 14] = [
     "posts_no_cycle_on_insert",
     "posts_no_cycle_on_parent_update",
     "post_changes_no_update",
@@ -65,6 +67,8 @@ const REQUIRED_TRIGGERS: [&str; 12] = [
     "taste_snapshots_no_delete",
     "lineage_nodes_no_update",
     "lineage_nodes_no_delete",
+    "margin_cards_content_immutable",
+    "margin_cards_no_delete",
 ];
 
 fn key() -> Key {
@@ -1957,7 +1961,7 @@ fn lineage_nodes_bind_to_a_real_burst_tx_post_and_respect_vault_only() {
 }
 
 #[test]
-fn v2_vault_migrates_to_v3_and_lineage_rows_are_immutable() {
+fn v2_vault_migrates_to_v4_and_lineage_rows_are_immutable() {
     let dir = tempdir().unwrap();
     let path = vault_path(&dir);
     let vault = Vault::open(&path, key()).unwrap();
@@ -1993,13 +1997,15 @@ fn v2_vault_migrates_to_v3_and_lineage_rows_are_immutable() {
     vault.close().unwrap();
 
     let raw = raw_conn(&path);
-    raw.execute_batch("DROP TABLE lineage_nodes; PRAGMA user_version = 2;")
-        .unwrap();
+    raw.execute_batch(
+        "DROP TABLE lineage_nodes; DROP TABLE margin_cards; PRAGMA user_version = 2;",
+    )
+    .unwrap();
     drop(raw);
 
     let vault = Vault::open(&path, key()).unwrap();
-    assert_eq!(SCHEMA_VERSION, 3);
-    assert_eq!(vault.schema_version().unwrap(), 3);
+    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(vault.schema_version().unwrap(), 4);
     assert_eq!(vault.list_lineage_nodes("p_migrate").unwrap(), Vec::new());
     vault
         .add_lineage_node(NewLineageNode {

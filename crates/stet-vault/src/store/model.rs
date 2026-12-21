@@ -513,3 +513,108 @@ pub struct LoadedPost {
     /// Current node projection, ascending by ordinal.
     pub nodes: Vec<PostNode>,
 }
+
+/// Lifecycle of one Active Mode margin-card row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarginCardStatus {
+    /// A bot-authored proposal that has not been answered.
+    Proposed,
+    /// A human accepted the card and produced the linked post change.
+    Accepted,
+    /// A human accepted an edited version and produced the linked post change.
+    Modified,
+    /// A human dismissed the card; no text change was applied.
+    Dismissed,
+}
+
+impl MarginCardStatus {
+    /// The locked database value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MarginCardStatus::Proposed => "proposed",
+            MarginCardStatus::Accepted => "accepted",
+            MarginCardStatus::Modified => "modified",
+            MarginCardStatus::Dismissed => "dismissed",
+        }
+    }
+
+    /// Parse a valid status for a stored card.
+    pub fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "proposed" => Ok(MarginCardStatus::Proposed),
+            "accepted" => Ok(MarginCardStatus::Accepted),
+            "modified" => Ok(MarginCardStatus::Modified),
+            "dismissed" => Ok(MarginCardStatus::Dismissed),
+            other => Err(StoreError::InvalidStoredValue(format!(
+                "margin card status {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Input for `add_margin_card`. Cards never carry a body-change write; the store only records a
+/// reviewable proposal row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewMarginCard {
+    /// Stable card id.
+    pub card_id: String,
+    /// Post this card is about.
+    pub post_id: String,
+    /// The one node the card targets.
+    pub target_node_id: String,
+    /// Bot author pubkey; must be a stored bot actor.
+    pub author_pubkey: [u8; 32],
+    /// Winning recipe name (`undo_fork`, ..., `stall_bridge`).
+    pub recipe: String,
+    /// `comment` or `inline_edit`.
+    pub kind: String,
+    /// At most two sentences.
+    pub body: String,
+    /// Required for inline edits; forbidden for comments.
+    pub diff_from: Option<String>,
+    /// Required for inline edits; forbidden for comments.
+    pub diff_to: Option<String>,
+    /// One-line rationale.
+    pub rationale: String,
+    /// Valid JSON evidence object (lineage ids / burst ids).
+    pub evidence_json: String,
+    /// Unix epoch milliseconds.
+    pub created_at: i64,
+}
+
+/// A stored Active Mode margin card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarginCard {
+    /// Stable card id.
+    pub card_id: String,
+    /// Post this card is about.
+    pub post_id: String,
+    /// Target node id.
+    pub target_node_id: String,
+    /// Bot author pubkey.
+    pub author_pubkey: [u8; 32],
+    /// Winning recipe name.
+    pub recipe: String,
+    /// `comment` or `inline_edit`.
+    pub kind: String,
+    /// Card body.
+    pub body: String,
+    /// Proposed diff source for inline edits.
+    pub diff_from: Option<String>,
+    /// Proposed diff result for inline edits.
+    pub diff_to: Option<String>,
+    /// One-line rationale.
+    pub rationale: String,
+    /// Evidence object JSON.
+    pub evidence_json: String,
+    /// Lifecycle state.
+    pub status: MarginCardStatus,
+    /// Creation time.
+    pub created_at: i64,
+    /// Resolution time, if resolved.
+    pub resolved_at: Option<i64>,
+    /// Human resolver pubkey, if resolved.
+    pub resolved_by: Option<[u8; 32]>,
+    /// Resulting post change for accepted/modified cards.
+    pub resolution_tx_id: Option<i64>,
+}

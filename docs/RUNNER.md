@@ -3,7 +3,9 @@
 **Status:** partial WP4. `crates/stet-vault/src/lineage/{recipe,active,runner}.rs` implement the
 deterministic recipe predicates, model-output validation, and in-memory G1–G4 guardrail state
 machine with scripted transports. This is not the full WP4 gate: there is no live model transport,
-card table/UI, manual sweep, or end-to-end acceptance path yet.
+margin-card UI/Accept-Modify workflow, manual sweep, or end-to-end acceptance path yet. The
+persistent `margin_cards` store exists as schema v4 (see `docs/CORE_SCHEMA.md` §4.3) but the runner's
+live card ledger is not bridged to it yet.
 
 `docs/ACTIVE_MODE.md` remains the binding contract.
 
@@ -60,8 +62,9 @@ for every recipe. `lineage::active` covers the output shape and context validati
 
 - Manual `whole_work_upgrade` sweep (one card per node, 5-card cap, mid-sweep cancel) and explicit
   manual summon are not implemented.
-- Card state is in memory only; there is no persisted margin-card table, Accept/Modify/Dismiss write
-  path, or margin UI.
+- The runner's claim/card state is still in memory. `Vault::{add_margin_card,list_margin_cards,
+  count_unresolved_margin_cards,resolve_margin_card}` persist v4 proposal/resolution rows, but they are
+  not wired into the runner or a UI/Accept-Modify workflow yet.
 - No live model transport is wired. Tests use scripted transports only.
 - No routine taste-reanalysis scheduler is wired.
 - Drafting adds the `high_friction` protected-flow gate; the binding doc does not give separate numeric

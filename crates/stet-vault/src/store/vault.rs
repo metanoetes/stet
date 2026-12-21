@@ -8,9 +8,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::error::StoreError;
 use super::key::Key;
 use super::model::{
-    Actor, ActorKind, BurstRow, EdgeStatus, LoadedPost, NewActor, NewBurst, NewChange, NewEdge,
-    NewPost, NewPulseBatch, NewSnapshot, Post, PostChange, PostEdge, PostNode, PostSnapshot,
-    PulseBatchRow, Visibility,
+    Actor, ActorKind, BurstRow, EdgeStatus, LoadedPost, MarginCard, MarginCardStatus, NewActor,
+    NewBurst, NewChange, NewEdge, NewMarginCard, NewPost, NewPulseBatch, NewSnapshot, Post,
+    PostChange, PostEdge, PostNode, PostSnapshot, PulseBatchRow, Visibility,
 };
 use super::queries;
 use super::schema::{self, PragmaState, SCHEMA_VERSION};
@@ -21,7 +21,7 @@ use crate::lineage::taste::{
     valid_rule_polarity, validate_scope, NewTasteEvidence, NewTasteRule, NewTasteSnapshot,
     TasteDocument, TasteEvidence, TasteProfile, TasteRule, TasteSnapshot, TASTE_PROFILE_SCHEMA,
 };
-use crate::lineage::{LineageKind, LineageNode, NewLineageNode};
+use crate::lineage::{CardKind, LineageKind, LineageNode, NewLineageNode, Recipe};
 
 const VAULT_ONLY_CLOSURE_SQL: &str = "
 WITH RECURSIVE ancestors(post_id) AS (
@@ -1352,7 +1352,333 @@ impl Vault {
             Ok(out)
         })
     }
+
+    // ---- WP4 persistent margin cards --------------------------------------------------------
+
+    /// Insert a bot-authored Active Mode proposal. The card is a reviewable row only; it never
+    /// changes a post body or node projection. Reads/writes enforce the recursive vault-only gate.
+    /// At most [`MARGIN_CARD_BUDGET`] unresolved proposals may exist on a post.
+    pub fn add_margin_card(&self, card: NewMarginCard) -> Result<DurableAck, StoreError> {
+        let NewMarginCard {
+            card_id,
+            post_id,
+            target_node_id,
+            author_pubkey,
+            recipe,
+            kind,
+            body,
+            diff_from,
+            diff_to,
+            rationale,
+            evidence_json,
+            created_at,
+        } = card;
+        if card_id.trim().is_empty()
+            || target_node_id.trim().is_empty()
+            || body.trim().is_empty()
+            || rationale.trim().is_empty()
+        {
+            return Err(StoreError::InvalidInput(
+                "card id, target, body and rationale must be non-empty".into(),
+            ));
+        }
+        let recipe = Recipe::parse(&recipe).ok_or_else(|| {
+            StoreError::InvalidInput("margin card recipe is not one of the five recipes".into())
+        })?;
+        let kind = CardKind::parse(&kind).ok_or_else(|| {
+            StoreError::InvalidInput("margin card kind must be comment or inline_edit".into())
+        })?;
+        match kind {
+            CardKind::Comment => {
+                if diff_from.is_some() || diff_to.is_some() {
+                    return Err(StoreError::InvalidInput(
+                        "comment margin cards must not carry a diff".into(),
+                    ));
+                }
+            }
+            CardKind::InlineEdit => {
+                let from = diff_from.as_deref().ok_or_else(|| {
+                    StoreError::InvalidInput("inline_edit margin cards require diff_from".into())
+                })?;
+                let to = diff_to.as_deref().ok_or_else(|| {
+                    StoreError::InvalidInput("inline_edit margin cards require diff_to".into())
+                })?;
+                if from == to || to.contains("\n\n") || to.contains("\r\n\r\n") {
+                    return Err(StoreError::InvalidInput(
+                        "inline_edit diff_to must differ and must not contain a blank line".into(),
+                    ));
+                }
+            }
+        }
+        let evidence: serde_json::Value =
+            serde_json::from_str(&evidence_json).map_err(|error| {
+                StoreError::InvalidInput(format!("margin card evidence_json is invalid: {error}"))
+            })?;
+        if !evidence.is_object() {
+            return Err(StoreError::InvalidInput(
+                "margin card evidence_json must be an object".into(),
+            ));
+        }
+        self.writer.write(move |tx| {
+            if has_vault_only_ancestor(tx, &post_id)? {
+                return Err(StoreError::VaultOnly(post_id.clone()));
+            }
+            if !queries::post_exists(tx, &post_id)? {
+                return Err(StoreError::PostNotFound(post_id.clone()));
+            }
+            match queries::actor_kind(tx, &author_pubkey)? {
+                None => return Err(actor_not_found(&author_pubkey)),
+                Some(ActorKind::Human) => {
+                    return Err(StoreError::InvalidInput(
+                        "margin cards must be authored by a bot actor".into(),
+                    ))
+                }
+                Some(ActorKind::Bot) => {}
+            }
+            let node_exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM post_nodes WHERE post_id = ?1 AND node_id = ?2",
+                    params![post_id, target_node_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if node_exists.is_none() {
+                return Err(StoreError::InvalidInput(format!(
+                    "margin card target {target_node_id} is not a current node of {post_id}"
+                )));
+            }
+            let unresolved: i64 = tx.query_row(
+                "SELECT count(*) FROM margin_cards WHERE post_id = ?1 AND status = 'proposed'",
+                params![post_id],
+                |row| row.get(0),
+            )?;
+            if unresolved >= MARGIN_CARD_BUDGET as i64 {
+                return Err(StoreError::InvalidInput(
+                    "margin-card budget exceeded: 3 unresolved cards already exist".into(),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO margin_cards \
+                 (card_id, post_id, target_node_id, author_pubkey, recipe, kind, body, diff_from, \
+                  diff_to, rationale, evidence_json, status, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'proposed', ?12)",
+                params![
+                    card_id,
+                    post_id,
+                    target_node_id,
+                    author_pubkey.as_slice(),
+                    recipe.as_str(),
+                    kind.as_str(),
+                    body,
+                    diff_from,
+                    diff_to,
+                    rationale,
+                    evidence_json,
+                    created_at
+                ],
+            )?;
+            Ok(None)
+        })
+    }
+
+    /// List every margin card for a post, oldest first. The recursive vault-only gate is enforced.
+    pub fn list_margin_cards(&self, post_id: &str) -> Result<Vec<MarginCard>, StoreError> {
+        let post_id = post_id.to_string();
+        self.writer.read(move |conn| {
+            if has_vault_only_ancestor(conn, &post_id)? {
+                return Err(StoreError::VaultOnly(post_id.clone()));
+            }
+            let mut statement = conn.prepare(
+                "SELECT card_id, post_id, target_node_id, author_pubkey, recipe, kind, body, \
+                        diff_from, diff_to, rationale, evidence_json, status, created_at, \
+                        resolved_at, resolved_by, resolution_tx_id \
+                 FROM margin_cards WHERE post_id = ?1 ORDER BY created_at, card_id",
+            )?;
+            let rows = statement.query_map(params![post_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, i64>(12)?,
+                    row.get::<_, Option<i64>>(13)?,
+                    row.get::<_, Option<Vec<u8>>>(14)?,
+                    row.get::<_, Option<i64>>(15)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (
+                    card_id,
+                    post_id,
+                    target_node_id,
+                    author_bytes,
+                    recipe,
+                    kind,
+                    body,
+                    diff_from,
+                    diff_to,
+                    rationale,
+                    evidence_json,
+                    status_text,
+                    created_at,
+                    resolved_at,
+                    resolved_by_bytes,
+                    resolution_tx_id,
+                ) = row?;
+                let author_pubkey: [u8; 32] = author_bytes.try_into().map_err(|_| {
+                    StoreError::InvalidStoredValue(
+                        "margin card author_pubkey is not 32 bytes".into(),
+                    )
+                })?;
+                let resolved_by: Option<[u8; 32]> = resolved_by_bytes
+                    .map(|bytes| {
+                        bytes.try_into().map_err(|_| {
+                            StoreError::InvalidStoredValue(
+                                "margin card resolved_by is not 32 bytes".into(),
+                            )
+                        })
+                    })
+                    .transpose()?;
+                out.push(MarginCard {
+                    card_id,
+                    post_id,
+                    target_node_id,
+                    author_pubkey,
+                    recipe,
+                    kind,
+                    body,
+                    diff_from,
+                    diff_to,
+                    rationale,
+                    evidence_json,
+                    status: MarginCardStatus::parse(&status_text)?,
+                    created_at,
+                    resolved_at,
+                    resolved_by,
+                    resolution_tx_id,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Number of unresolved (`proposed`) cards on one post. Vault-only reads are refused.
+    pub fn count_unresolved_margin_cards(&self, post_id: &str) -> Result<usize, StoreError> {
+        let post_id = post_id.to_string();
+        self.writer.read(move |conn| {
+            if has_vault_only_ancestor(conn, &post_id)? {
+                return Err(StoreError::VaultOnly(post_id.clone()));
+            }
+            let count: i64 = conn.query_row(
+                "SELECT count(*) FROM margin_cards WHERE post_id = ?1 AND status = 'proposed'",
+                params![post_id],
+                |row| row.get(0),
+            )?;
+            Ok(count as usize)
+        })
+    }
+
+    /// Resolve a proposed card by a human decision.
+    ///
+    /// `accepted` / `modified` require a `resolution_tx_id` from the same post (the human-authored
+    /// change that applied the proposal); `dismissed` requires none. Nothing here writes a body.
+    pub fn resolve_margin_card(
+        &self,
+        card_id: &str,
+        actor_pubkey: &[u8; 32],
+        status: MarginCardStatus,
+        resolution_tx_id: Option<i64>,
+        resolved_at: i64,
+    ) -> Result<DurableAck, StoreError> {
+        if status == MarginCardStatus::Proposed {
+            return Err(StoreError::InvalidInput(
+                "cannot resolve a margin card to proposed".into(),
+            ));
+        }
+        let actor_pubkey = *actor_pubkey;
+        let card_id = card_id.to_string();
+        self.writer.write(move |tx| {
+            match queries::actor_kind(tx, &actor_pubkey)? {
+                None => return Err(actor_not_found(&actor_pubkey)),
+                Some(ActorKind::Bot) => {
+                    return Err(StoreError::InvalidInput(
+                        "only a human may resolve a margin card".into(),
+                    ))
+                }
+                Some(ActorKind::Human) => {}
+            }
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT post_id, status FROM margin_cards WHERE card_id = ?1",
+                    params![card_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((post_id, current_status)) = row else {
+                return Err(StoreError::InvalidInput(format!(
+                    "margin card not found: {card_id}"
+                )));
+            };
+            if current_status != "proposed" {
+                return Err(StoreError::InvalidInput(format!(
+                    "margin card {card_id} is already {current_status}"
+                )));
+            }
+            let accepted = matches!(
+                status,
+                MarginCardStatus::Accepted | MarginCardStatus::Modified
+            );
+            match (accepted, resolution_tx_id) {
+                (true, Some(tx_id)) => match queries::change_post_id(tx, tx_id)? {
+                    None => return Err(StoreError::ChangeNotFound(tx_id)),
+                    Some(owner) if owner != post_id => {
+                        return Err(StoreError::TxPostMismatch {
+                            object: "margin_card",
+                            post_id,
+                            tx_id,
+                        })
+                    }
+                    Some(_) => {}
+                },
+                (true, None) => {
+                    return Err(StoreError::InvalidInput(
+                        "accepted/modified cards require a resolution_tx_id".into(),
+                    ))
+                }
+                (false, Some(_)) => {
+                    return Err(StoreError::InvalidInput(
+                        "dismissed cards must not reference a post change".into(),
+                    ))
+                }
+                (false, None) => {}
+            }
+            tx.execute(
+                "UPDATE margin_cards SET status = ?1, resolved_at = ?2, resolved_by = ?3, \
+                  resolution_tx_id = ?4 WHERE card_id = ?5",
+                params![
+                    status.as_str(),
+                    resolved_at,
+                    actor_pubkey.as_slice(),
+                    resolution_tx_id,
+                    card_id
+                ],
+            )?;
+            Ok(None)
+        })
+    }
 }
+
+/// At most three unresolved margin cards per post (the storage-side copy of the runner budget).
+pub const MARGIN_CARD_BUDGET: usize = 3;
 
 fn scope_applies(
     input_scope: &str,

@@ -16,8 +16,8 @@ use super::key::Key;
 /// The schema version written to `PRAGMA user_version`.
 ///
 /// v1 is the WP2 core. v2 appends the WP4 taste ledger. v3 appends immutable semantic lineage
-/// nodes produced from high-friction bursts.
-pub const SCHEMA_VERSION: i64 = 3;
+/// nodes. v4 appends persistent Active Mode margin cards.
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// The user-visible tables the locked schema must contain.
 pub(crate) const REQUIRED_TABLES: &[&str] = &[
@@ -33,6 +33,7 @@ pub(crate) const REQUIRED_TABLES: &[&str] = &[
     "taste_evidence",
     "taste_snapshots",
     "lineage_nodes",
+    "margin_cards",
 ];
 
 /// The named indexes the locked schema must contain.
@@ -50,6 +51,7 @@ pub(crate) const REQUIRED_INDEXES: &[&str] = &[
     "taste_snapshots_latest",
     "lineage_nodes_post",
     "lineage_nodes_burst",
+    "margin_cards_post_status",
 ];
 
 /// Every trigger the store expects after setup.
@@ -66,6 +68,8 @@ pub(crate) const REQUIRED_TRIGGERS: &[&str] = &[
     "taste_snapshots_no_delete",
     "lineage_nodes_no_update",
     "lineage_nodes_no_delete",
+    "margin_cards_content_immutable",
+    "margin_cards_no_delete",
 ];
 
 /// The complete locked schema. `execute_batch` runs this inside one transaction on a fresh vault.
@@ -347,6 +351,54 @@ BEGIN
 END;
 "#;
 
+/// WP4 v4: persistent margin cards. A card is a reviewable row, never a body change.
+const MARGIN_DDL: &str = r#"
+CREATE TABLE margin_cards (
+  card_id         TEXT PRIMARY KEY CHECK (length(card_id) > 0),
+  post_id         TEXT NOT NULL REFERENCES posts(post_id) ON DELETE RESTRICT,
+  target_node_id  TEXT NOT NULL CHECK (length(target_node_id) > 0),
+  author_pubkey   BLOB NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  recipe          TEXT NOT NULL CHECK (recipe IN
+                    ('undo_fork','cut_check','loop_breaker','voice_drift','stall_bridge')),
+  kind            TEXT NOT NULL CHECK (kind IN ('comment','inline_edit')),
+  body            TEXT NOT NULL CHECK (length(trim(body)) > 0),
+  diff_from       TEXT,
+  diff_to         TEXT,
+  rationale       TEXT NOT NULL CHECK (length(trim(rationale)) > 0),
+  evidence_json   TEXT NOT NULL CHECK (json_valid(evidence_json)),
+  status          TEXT NOT NULL CHECK (status IN ('proposed','accepted','modified','dismissed')),
+  created_at      INTEGER NOT NULL CHECK (created_at >= 0),
+  resolved_at     INTEGER,
+  resolved_by     BLOB REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  resolution_tx_id INTEGER REFERENCES post_changes(tx_id) ON DELETE RESTRICT,
+  CHECK (
+    (kind = 'comment' AND diff_from IS NULL AND diff_to IS NULL) OR
+    (kind = 'inline_edit' AND diff_from IS NOT NULL AND diff_to IS NOT NULL AND diff_from <> diff_to)
+  ),
+  CHECK (
+    (status = 'proposed' AND resolved_at IS NULL AND resolved_by IS NULL AND resolution_tx_id IS NULL) OR
+    (status IN ('accepted','modified') AND resolved_at IS NOT NULL AND resolved_by IS NOT NULL AND resolution_tx_id IS NOT NULL) OR
+    (status = 'dismissed' AND resolved_at IS NOT NULL AND resolved_by IS NOT NULL AND resolution_tx_id IS NULL)
+  ),
+  CHECK (resolved_at IS NULL OR resolved_at >= created_at)
+) STRICT;
+
+CREATE INDEX margin_cards_post_status ON margin_cards(post_id, status, created_at);
+
+CREATE TRIGGER margin_cards_content_immutable
+BEFORE UPDATE OF card_id, post_id, target_node_id, author_pubkey, recipe, kind, body, diff_from,
+  diff_to, rationale, evidence_json, created_at ON margin_cards
+BEGIN
+  SELECT RAISE(ABORT, 'margin-card content is immutable');
+END;
+
+CREATE TRIGGER margin_cards_no_delete
+BEFORE DELETE ON margin_cards
+BEGIN
+  SELECT RAISE(ABORT, 'margin_cards are never deleted');
+END;
+"#;
+
 /// `PRAGMA key`, the SQLCipher presence check, and the first real read that fails closed on a
 /// wrong key. Returns [`StoreError::WrongKey`] when the file cannot be decrypted with `key`.
 pub(crate) fn unlock(conn: &Connection, key: &Key) -> Result<(), StoreError> {
@@ -424,15 +476,18 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
     if version == SCHEMA_VERSION {
         return verify_schema(conn);
     }
-    if version == 1 || version == 2 {
-        // Ordered additive migrations: v1 -> v2 (taste ledger), then v3 (semantic lineage). The
-        // existing core tables and rows are never touched. verify_schema still runs before commit,
-        // so an incomplete old vault fails closed and rolls the migration back.
+    if (1..SCHEMA_VERSION).contains(&version) {
+        // Ordered additive migrations: v1 -> v2 (taste ledger), v3 (semantic lineage), v4
+        // (persistent margin cards). The existing tables and rows are never touched. verify_schema
+        // still runs before commit, so an incomplete old vault fails closed and rolls back.
         let tx = conn.transaction()?;
         if version == 1 {
             tx.execute_batch(TASTE_DDL)?;
         }
-        tx.execute_batch(LINEAGE_DDL)?;
+        if version <= 2 {
+            tx.execute_batch(LINEAGE_DDL)?;
+        }
+        tx.execute_batch(MARGIN_DDL)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         verify_schema(&tx)?;
         tx.commit()?;
@@ -461,6 +516,7 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
     tx.execute_batch(SCHEMA_DDL)?;
     tx.execute_batch(TASTE_DDL)?;
     tx.execute_batch(LINEAGE_DDL)?;
+    tx.execute_batch(MARGIN_DDL)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
 

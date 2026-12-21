@@ -1,6 +1,6 @@
 # CORE_SCHEMA — locked vault schema for the DSH-first build
 
-**Status:** binding for WP2 and the v2/v3 WP4 taste + lineage ledgers. These tables replace the pre-core-first
+**Status:** binding for WP2 and the v2/v3/v4 WP4 taste, lineage and margin-card ledgers. These tables replace the pre-core-first
 `docs`, nodes, and thread tables.
 They are SQLite `STRICT` tables in the SQLCipher database. Connections set `PRAGMA foreign_keys=ON`;
 the store uses WAL, one writer queue, and `synchronous=FULL`. All `created_at`/`received_at` values are
@@ -350,9 +350,53 @@ The store verifies that post, burst, and transaction exist and belong to the sam
 recursive `vault_only` closure on both writes and reads, and never changes a post body or node
 projection. The model reply shape and fail-closed parser are in `docs/LINEAGE.md`.
 
-Margin-card tables must preserve these two rules: (1) a card is a reviewable row, not a body change;
-(2) every card/lineage read checks the recursive `vault_only` closure before reading text. WP0 does
-not introduce an active MCP or Hermes table surface.
+## 4.3 WP4 margin cards — schema v4
+
+Schema **v4** appends persistent margin cards. The ordered migration path is
+v1 → v2 (taste) → v3 (lineage) → v4 (cards). A card is a reviewable row, never a body change; every
+card read/write checks the recursive `vault_only` closure.
+
+```sql
+CREATE TABLE margin_cards (
+  card_id          TEXT PRIMARY KEY CHECK (length(card_id) > 0),
+  post_id          TEXT NOT NULL REFERENCES posts(post_id) ON DELETE RESTRICT,
+  target_node_id   TEXT NOT NULL CHECK (length(target_node_id) > 0),
+  author_pubkey    BLOB NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  recipe           TEXT NOT NULL CHECK (recipe IN
+                     ('undo_fork','cut_check','loop_breaker','voice_drift','stall_bridge')),
+  kind             TEXT NOT NULL CHECK (kind IN ('comment','inline_edit')),
+  body             TEXT NOT NULL CHECK (length(trim(body)) > 0),
+  diff_from        TEXT,
+  diff_to          TEXT,
+  rationale        TEXT NOT NULL CHECK (length(trim(rationale)) > 0),
+  evidence_json    TEXT NOT NULL CHECK (json_valid(evidence_json)),
+  status           TEXT NOT NULL CHECK (status IN ('proposed','accepted','modified','dismissed')),
+  created_at       INTEGER NOT NULL CHECK (created_at >= 0),
+  resolved_at      INTEGER,
+  resolved_by      BLOB REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  resolution_tx_id INTEGER REFERENCES post_changes(tx_id) ON DELETE RESTRICT,
+  CHECK (
+    (kind = 'comment' AND diff_from IS NULL AND diff_to IS NULL) OR
+    (kind = 'inline_edit' AND diff_from IS NOT NULL AND diff_to IS NOT NULL AND diff_from <> diff_to)
+  ),
+  CHECK (
+    (status = 'proposed' AND resolved_at IS NULL AND resolved_by IS NULL AND resolution_tx_id IS NULL) OR
+    (status IN ('accepted','modified') AND resolved_at IS NOT NULL AND resolved_by IS NOT NULL AND resolution_tx_id IS NOT NULL) OR
+    (status = 'dismissed' AND resolved_at IS NOT NULL AND resolved_by IS NOT NULL AND resolution_tx_id IS NULL)
+  ),
+  CHECK (resolved_at IS NULL OR resolved_at >= created_at)
+) STRICT;
+
+CREATE INDEX margin_cards_post_status ON margin_cards(post_id, status, created_at);
+```
+
+`margin_cards_content_immutable` blocks raw updates to the proposal content; `margin_cards_no_delete`
+blocks deletion. `Vault::add_margin_card` requires a stored bot author, a current target node, and a
+free 3-card unresolved budget. `Vault::resolve_margin_card` accepts only a stored human resolver,
+only from `proposed`, and requires a post-owned `resolution_tx_id` for accepted/modified cards;
+dismissed cards carry no tx. The caller performs the human-authored post change separately.
+
+No active MCP or Hermes table surface is introduced.
 
 ## 5. WP2 schema test floor
 
