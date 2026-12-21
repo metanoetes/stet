@@ -49,7 +49,7 @@ function errorEnvelope(code, message) {
 }
 
 /** Wrap a `(method, params) => value` request function in the stable protocol envelope. */
-export function createApiHandler({ request, logger = console }) {
+export function createApiHandler({ request, logger = console, onAfterCall }) {
   if (typeof request !== 'function') throw new TypeError('createApiHandler requires a request function')
 
   return async function call(method, params) {
@@ -65,6 +65,18 @@ export function createApiHandler({ request, logger = console }) {
     }
     try {
       const value = await request(method, normalized)
+      if (typeof onAfterCall === 'function') {
+        try {
+          const result = onAfterCall(method, normalized, value)
+          if (result && typeof result.then === 'function') {
+            result.catch((error) => {
+              logger?.warn?.('[stet] after-call hook failed:', error)
+            })
+          }
+        } catch (error) {
+          logger?.warn?.('[stet] after-call hook failed:', error)
+        }
+      }
       return { ok: true, value: value === undefined ? null : value }
     } catch (error) {
       if (error instanceof SidecarError || (isRecord(error) && typeof error.code === 'string' && typeof error.message === 'string')) {
@@ -178,6 +190,7 @@ export function createStetRoute({
   logger = console,
   request,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
+  onAfterCall,
 } = {}) {
   if (webServer === undefined || webServer === null || typeof webServer.register !== 'function') {
     throw new Error('createStetRoute requires a DSH webServer service')
@@ -201,7 +214,7 @@ export function createStetRoute({
     }
   }
 
-  const call = createApiHandler({ request: performRequest, logger })
+  const call = createApiHandler({ request: performRequest, logger, onAfterCall })
   const handler = createStetHandler({ call, maxBodyBytes, logger })
   const unregister = webServer.register({
     kind: 'exact',
@@ -212,6 +225,28 @@ export function createStetRoute({
 
   let disposed = false
   let disposing = null
+
+  // Host-only sidecar access. Unlike `call`, this deliberately bypasses METHOD_SET so the Host
+  // orchestrator can use phase methods that a browser request must not reach.
+  async function hostCall(method, params = {}) {
+    if (typeof method !== 'string' || method.length === 0) {
+      return errorEnvelope('invalid_request', 'A Stet method name is required.')
+    }
+    const normalized = params === undefined || params === null ? {} : params
+    if (!isRecord(normalized)) {
+      return errorEnvelope('invalid_request', 'params must be a JSON object.')
+    }
+    try {
+      const value = await performRequest(method, normalized)
+      return { ok: true, value: value === undefined ? null : value }
+    } catch (error) {
+      if (error instanceof SidecarError || (isRecord(error) && typeof error.code === 'string' && typeof error.message === 'string')) {
+        return errorEnvelope(error.code, error.message)
+      }
+      logger?.error?.('[stet] host call failed:', error)
+      return errorEnvelope('internal', 'The Stet host could not complete that request.')
+    }
+  }
   function dispose() {
     if (disposing !== null) return disposing
     disposed = true
@@ -229,6 +264,7 @@ export function createStetRoute({
   return {
     settings,
     call,
+    hostCall,
     handler,
     path: STET_API_PATH,
     registration: unregister,

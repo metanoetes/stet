@@ -433,3 +433,58 @@ test('the routine reanalysis loop runs at startup and interval, suppresses overl
   await new Promise((resolve) => setTimeout(resolve, 30))
   assert.equal(calls, seen, 'stop clears the interval')
 })
+
+test('hostCall reaches host-only phase methods while browser call stays allowlisted; onAfterCall follows success', async () => {
+  const webServer = fakeWebServer()
+  const after = []
+  const seen = []
+  const route = createStetRoute(baseOptions(webServer, async (method, params) => {
+    seen.push({ method, params })
+    if (method === 'activeAbort') throw new SidecarError('test_fail', 'host call failed')
+    return { method, params }
+  }, {
+    onAfterCall: (method, params, value) => { after.push({ method, params, value }) },
+  }))
+
+  assert.equal(typeof route.hostCall, 'function')
+  assert.equal((await route.call('state', { any: 1 })).ok, true)
+  assert.equal(after.length, 1)
+  assert.equal(after[0].method, 'state')
+
+  const host = await route.hostCall('activePrepare', { post_id: 'p', burst_id: 1 })
+  assert.deepEqual(host, {
+    ok: true,
+    value: { method: 'activePrepare', params: { post_id: 'p', burst_id: 1 } },
+  })
+  assert.deepEqual(seen.at(-1), {
+    method: 'activePrepare', params: { post_id: 'p', burst_id: 1 },
+  })
+
+  const blocked = await route.call('activePrepare', { post_id: 'p', burst_id: 1 })
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.error.code, 'unknown_method')
+  assert.equal(after.length, 1, 'the browser allowlist did not call the phase method')
+
+  const failed = await route.hostCall('activeAbort', { claim_token: 'ac_x', post_id: 'p' })
+  assert.equal(failed.ok, false)
+  assert.equal(failed.error.code, 'test_fail')
+  await route.dispose()
+})
+
+test('active-mode after-call wiring enqueues new bursts and cancels work on updatePost', () => {
+  const calls = []
+  const target = {
+    enqueueBursts(postId, burstIds) { calls.push(['enqueue', postId, burstIds]) },
+    cancelPost(postId, reason) { calls.push(['cancel', postId, reason]) },
+  }
+  const after = plugin.createActiveModeAfterCall(() => target)
+  after('ingestPulse', { post_id: 'p_1' }, { burst_ids: [7, 8] })
+  after('ingestPulse', { post_id: 'p_1' }, { burst_ids: [] })
+  after('state', {}, { active_profile: 'revising' })
+  after('updatePost', { post_id: 'p_1' }, { tx_id: 3 })
+  assert.deepEqual(calls, [
+    ['enqueue', 'p_1', [7, 8]],
+    ['cancel', 'p_1', 'user_edited'],
+  ])
+  assert.doesNotThrow(() => plugin.createActiveModeAfterCall(() => null)('state', {}, {}))
+})

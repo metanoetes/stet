@@ -18,8 +18,9 @@ the database. Hermes and the MCP bridge are deferred and are not part of this bu
 
 **WP0, WP1, WP2, and WP3 are complete. WP4 is in progress — its deterministic taste foundation,
 semantic-lineage record/parser/storage, in-memory Active Mode guardrail runner, and persistent
-margin-card store are landed; the manual whole-work sweep engine is implemented, while live model
-dispatch, manual-summon wiring, and automatic proposal persistence are next.
+margin-card store are landed; the manual whole-work sweep engine is implemented. The host DSH-`llm`
+gate/draft orchestrator is wired after `ingestPulse`; a live-provider smoke test, live
+lineage/L1 trigger facts, and manual-summon wiring are next.
 The margin-card host API + DSH Accept/Modify/Dismiss UI and deterministic reanalysis due policy are
 implemented, and reanalysis now runs at host startup/every five minutes plus a manual button; the
 scripted headless ACTIVE_MODE test floor is green.** The

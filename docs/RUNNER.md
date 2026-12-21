@@ -4,9 +4,10 @@
 deterministic recipe predicates, model-output validation, and in-memory G1–G4 guardrail state
 machine with scripted transports. The headless ACTIVE_MODE §6 test floor is covered (including the
 scripted end-to-end gate), and margin cards now have a host API plus DSH Accept/Modify/Dismiss UI;
-there is no live model transport yet. The
+the host `llm` wrapper and single-flight orchestrator are wired to sidecar phase RPCs after
+`ingestPulse`. There is no live-provider smoke test or live L1/lineage trigger facts yet. The
 persistent `margin_cards` store exists as schema v4 (see `docs/CORE_SCHEMA.md` §4.3) and the runner
-has a seed/resolution bridge to it. Automatic proposal persistence is not wired yet.
+has a seed/resolution bridge to it; `activeCommitDraft` persists validated proposals.
 
 `docs/ACTIVE_MODE.md` remains the binding contract.
 
@@ -103,10 +104,11 @@ for every recipe. `lineage::active` covers the output shape and context validati
 - The manual sweep engine is implemented; the user-facing manual-summon control (and association
   with a document/burst list) is not wired to the DSH UI yet.
 - The runner's claim/card ledger remains in memory with a seed/sync bridge to stored rows. Automatic
-  proposal persistence is available through sidecar `activeCommitDraft`, but the host orchestrator
-  and trigger are not wired yet; the host route and card UI exist.
-- A DSH `llm` single-call helper (`host/active-llm.js`) exists with fake-service tests, but it is
-  not yet connected to the sidecar phase RPCs, a trigger, or the runner's live path.
+  proposal persistence and the host `llm` wrapper/orchestrator are wired through the sidecar phase
+  RPCs and post-`ingestPulse` trigger; no live-provider smoke test exists yet.
+- Host burst derivation is L0-only, live lineage classification is not wired, and there is no 20 s
+  stall timer. Those missing trigger facts mean no automatic cut/loop/undo/voice/stall candidate is
+  reachable from composer pulses yet.
 - Reanalysis is wired through the Host startup/five-minute loop and the **Reanalyze my voice**
   control (policy-gated; unchanged content returns the existing immutable snapshot).
 - Drafting adds the `high_friction` protected-flow gate; the binding doc does not give separate numeric

@@ -6,9 +6,23 @@
 
 import { createStetRoute } from './host/route.js'
 import { createStetArrowTools } from './host/arrow-tools.js'
+import { createActiveOrchestrator } from './host/active-orchestrator.js'
 
 export const TASTE_REANALYSIS_INTERVAL_MS = 5 * 60 * 1000
 export const TASTE_REANALYSIS_START_DELAY_MS = 1000
+
+/** Map a successful browser route call to active-mode orchestration. */
+export function createActiveModeAfterCall(getOrchestrator) {
+  return (method, params, value) => {
+    const orchestrator = typeof getOrchestrator === 'function' ? getOrchestrator() : null
+    if (!orchestrator) return
+    if (method === 'ingestPulse' && Array.isArray(value?.burst_ids) && value.burst_ids.length > 0) {
+      orchestrator.enqueueBursts(params?.post_id, value.burst_ids)
+    } else if (method === 'updatePost' && typeof params?.post_id === 'string') {
+      orchestrator.cancelPost(params.post_id, 'user_edited')
+    }
+  }
+}
 
 /**
  * Drive the sidecar's policy-gated `reanalyzeTaste` method from the Host event loop.
@@ -57,14 +71,27 @@ export function apply(ctx, config = {}) {
 
   const profile = ctx.get('profileContext')
   const profileDir = typeof profile?.dir === 'string' && profile.dir.length > 0 ? profile.dir : undefined
+  let orchestrator = null
   const route = createStetRoute({
     webServer,
     config: config ?? {},
     env: process.env,
     profileDir,
+    onAfterCall: createActiveModeAfterCall(() => orchestrator),
+  })
+  orchestrator = createActiveOrchestrator({
+    hostCall: route.hostCall,
+    llm: ctx.get('llm'),
+    agentDefaultModel: ctx.get('agentDefaultModel'),
+    config: config ?? {},
   })
 
-  ctx.effect(() => () => route.dispose(), 'stet: HTTP route')
+  ctx.effect(() => () => {
+    const stopped = orchestrator ? orchestrator.dispose() : Promise.resolve()
+    return Promise.resolve(stopped)
+      .catch(() => {})
+      .finally(() => route.dispose())
+  }, 'stet: HTTP route')
 
   const tools = ctx.get('tools')
   if (tools !== undefined && tools !== null && typeof tools.register === 'function') {

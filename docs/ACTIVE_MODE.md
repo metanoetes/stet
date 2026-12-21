@@ -12,8 +12,10 @@ into the post.
 in-memory G1–G4 guardrail runner are implemented in `crates/stet-vault/src/lineage/{recipe,active,runner}.rs`
 (`docs/RUNNER.md`); schema v4 and `Vault::{add,list,count,resolve}_margin_card*` persist card rows
 (`docs/CORE_SCHEMA.md` §4.3). The resumable manual sweep engine is in
-`crates/stet-vault/src/lineage/manual_sweep.rs`. Live model transport, the card UI/human resolution
-workflow, manual-summon UI wiring, and the E2E gate remain. This note does not relax any rule below.
+`crates/stet-vault/src/lineage/manual_sweep.rs`. The DSH host `llm` wrapper and orchestrator are
+wired to sidecar phase RPCs after `ingestPulse`; the margin-card UI and human resolution workflow
+exist. A live-provider smoke test, live lineage/L1 trigger facts, stall timing, and manual-summon
+wiring remain. This note does not relax any rule below.
 
 ## 1. Invariants
 

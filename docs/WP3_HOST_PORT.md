@@ -90,6 +90,15 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
   without writing a partial burst.
 - `state` is also the refresh call after every mutation.
 
+The route also exposes a Host-only `hostCall` helper that bypasses the browser `STET_METHODS`
+allowlist for the phase RPCs and returns the same success/error envelope. Its optional
+`onAfterCall(method, params, value)` hook runs asynchronously after a successful browser call; the
+Host plugin enqueues returned `ingestPulse.burst_ids` into the Active Mode orchestrator and cancels
+that post's in-flight model work after `updatePost`. The orchestrator uses
+`host/active-llm.js` with the optional DSH `llm` and `agentDefaultModel` services (per-stage config
+override first), then drives `activePrepare → activeAdvanceGate → activeCommitDraft` with
+`activeAbort` cleanup. With no configured model route it stays silent and makes no phase calls.
+
 Accepting an inline card runs atomically in one `stet-vault` writer transaction via
 `Vault::apply_margin_card`: the store re-validates the human actor, card status/kind, target node,
 and unchanged `diff.from` text, appends the human-authored change with the updated `post_nodes`

@@ -4,8 +4,9 @@
 Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4's deterministic/headless test
 floor is green: taste, semantic lineage, the Active Mode recipe/guardrail runner, manual sweep,
 persistent margin cards, the runner↔card bridge, the scripted end-to-end gate, and the deterministic
-reanalysis due policy, the host startup/interval timer, and the manual reanalysis button are
-implemented. Live model dispatch, manual-summon UI wiring, and automatic proposal persistence remain.**
+reanalysis due policy, the host startup/interval timer, the manual reanalysis button, and the host
+DSH-llm Active Mode orchestrator are implemented. A live-provider smoke test, L1/lineage trigger
+facts, and manual-summon UI wiring remain.**
 
 The active plan is the DSH-first core rebuild: `@stet/pulse` → `stet-vault` → `dsh-plugin-stet`.
 Hermes and `stet-mcp` are deferred and have no active workspace package. The old implementation under
@@ -17,8 +18,9 @@ The deterministic positive-voice half of the Author Taste Profile, the semantic-
 classification record/parser/storage, the in-memory recipe/guardrail runner, persistent margin
 cards, and the scripted end-to-end gate are implemented. The **headless ACTIVE_MODE §6 test floor is
 green**. The host card API and DSH Accept/Modify/Dismiss UI are implemented. Reanalysis now runs at
-host startup and every five minutes, with a manual **Reanalyze my voice** control. Live model
-dispatch, manual-summon UI wiring, and automatic proposal persistence remain product integration work.
+host startup and every five minutes, with a manual **Reanalyze my voice** control. The host now wires
+the DSH `llm` route through the sidecar phase RPCs after `ingestPulse`. A live-provider smoke test,
+L1/lineage trigger facts, and manual-summon UI wiring remain product integration work.
 
 ### Added
 
@@ -74,7 +76,14 @@ dispatch, manual-summon UI wiring, and automatic proposal persistence remain pro
 - `packages/dsh-plugin-stet/host/active-llm.js` — Gemini-written DSH `llm` single-call helper:
   resolves a per-stage or `agentDefaultModel.currentSelection()` route, calls `prepareCall` then
   `llm.stream` once, accumulates text-delta only, and maps timeouts/aborts/finish errors to
-  fail-closed results. It is not wired to the sidecar or trigger yet.
+  fail-closed results.
+- `packages/dsh-plugin-stet/host/active-orchestrator.js` — Gemini-written single-flight pipeline:
+  `activePrepare` → gate model → `activeAdvanceGate` → draft model → `activeCommitDraft`, with
+  idempotent `activeAbort` cleanup, AbortSignal cancellation, no retries, and deterministic prompt
+  builders for strict §5 JSON. `index.js` now creates it from optional `llm` /
+  `agentDefaultModel`, enqueues returned bursts after `ingestPulse`, and cancels on `updatePost`;
+  `route.hostCall` bypasses the browser allowlist for host-only phase methods and `onAfterCall` is
+  the non-blocking success hook.
 - `crates/stet-vault/src/bin/stet-vault-host.rs` — sidecar active-mode state: hydration from stored
   cards, `activePrepare` / `activeAdvanceGate` / `activeCommitDraft` / `activeAbort` host-only phase
   RPCs, `setActiveProfile`, and `state.active_profile`. `activeCommitDraft` persists the validated
@@ -141,7 +150,7 @@ dispatch, manual-summon UI wiring, and automatic proposal persistence remain pro
 | `cargo test -p stet-vault --test margin_card_store` | 5 passed |
 | `cargo test -p stet-vault --test store_floor` | 17 passed |
 | `cargo test --workspace` | exit 0 — 37 lib tests + 26 burst + 11 sidecar + 17 store + 5 taste + 5 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
-| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 50 passed |
+| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 62 passed |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
 
@@ -150,12 +159,12 @@ taste or lineage rows.
 
 ### Still required for the live/product WP4 integration
 
-1. wire the DSH `llm` helper, host orchestration, and a trigger to the sidecar phase RPCs; the phase
-   RPCs exist but no live model call or automatic dispatch is wired yet;
-2. wire automatic proposal generation into that host orchestration/trigger (sidecar
-   `activeCommitDraft` can persist a validated card); the host `state.cards` API and DSH
-   Accept/Modify/Dismiss UI exist. Human Accept/Modify is atomic via `Vault::apply_margin_card`;
-3. wire the manual sweep engine to an explicit manual-summon UI action and node-context builder;
+1. run a real-provider smoke test of the wired gate/draft orchestrator; no non-scripted DSH `llm`
+   call has been exercised yet;
+2. supply live trigger facts: host burst derivation is L0-only (no L1 edit stream), live lineage
+   classification is not wired, and the 20 s stall timer is absent, so composer pulses cannot yet
+   make a cut/loop/undo/voice/stall candidate automatic;
+3. wire the manual sweep engine to an explicit manual-summon UI action and node-context builder.
 
 ## 1. WP3 result (historical)
 
