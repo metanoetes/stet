@@ -16,6 +16,11 @@ use super::queries;
 use super::schema::{self, PragmaState, SCHEMA_VERSION};
 use super::validate::{parse_pulse_batch, validate_burst_snapshot, PULSE_BATCH_SCHEMA};
 use super::writer::{DurableAck, Writer};
+use crate::lineage::taste::{
+    analyze_taste, valid_evidence_kind, valid_evidence_origin, valid_evidence_polarity,
+    valid_rule_polarity, validate_scope, NewTasteEvidence, NewTasteRule, NewTasteSnapshot,
+    TasteDocument, TasteEvidence, TasteProfile, TasteRule, TasteSnapshot, TASTE_PROFILE_SCHEMA,
+};
 
 const VAULT_ONLY_CLOSURE_SQL: &str = "
 WITH RECURSIVE ancestors(post_id) AS (
@@ -717,6 +722,505 @@ impl Vault {
         self.writer
             .read(move |conn| queries::list_bursts(conn, &post_id))
     }
+
+    // ---- WP4 taste foundation --------------------------------------------------------------
+
+    /// Validate and insert one explicit human-authored style direction. Rules are pinned evidence:
+    /// they are returned verbatim in every profile for their scope and never inferred or rewritten.
+    pub fn add_taste_rule(&self, rule: NewTasteRule) -> Result<DurableAck, StoreError> {
+        let NewTasteRule {
+            rule_id,
+            author_pubkey,
+            scope,
+            scope_ref,
+            polarity,
+            instruction,
+            created_at,
+        } = rule;
+        validate_scope(&scope, &scope_ref).map_err(StoreError::InvalidInput)?;
+        if !valid_rule_polarity(&polarity) {
+            return Err(StoreError::InvalidInput(format!(
+                "unknown taste-rule polarity: {polarity}"
+            )));
+        }
+        if rule_id.trim().is_empty() || instruction.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "taste rule id and instruction must be non-empty".into(),
+            ));
+        }
+        self.writer.write(move |tx| {
+            match queries::actor_kind(tx, &author_pubkey)? {
+                None => return Err(actor_not_found(&author_pubkey)),
+                Some(ActorKind::Bot) => {
+                    return Err(StoreError::InvalidInput(
+                        "explicit taste rules require a human author".into(),
+                    ))
+                }
+                Some(ActorKind::Human) => {}
+            }
+            tx.execute(
+                "INSERT INTO taste_rules \
+                 (rule_id, author_pubkey, scope, scope_ref, polarity, instruction, active, \
+                  created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+                params![
+                    rule_id,
+                    author_pubkey.as_slice(),
+                    scope,
+                    scope_ref,
+                    polarity,
+                    instruction,
+                    created_at
+                ],
+            )?;
+            Ok(None)
+        })
+    }
+
+    /// List every explicit taste rule (including inactive ones) by creation order and id.
+    pub fn list_taste_rules(&self) -> Result<Vec<TasteRule>, StoreError> {
+        self.writer.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT rule_id, author_pubkey, scope, scope_ref, polarity, instruction, active, \
+                        created_at, updated_at \
+                 FROM taste_rules ORDER BY created_at, rule_id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                let author: Vec<u8> = row.get(1)?;
+                Ok(TasteRule {
+                    rule_id: row.get(0)?,
+                    author_pubkey: hex::encode(author),
+                    scope: row.get(2)?,
+                    scope_ref: row.get(3)?,
+                    polarity: row.get(4)?,
+                    instruction: row.get(5)?,
+                    active: row.get::<_, i64>(6)? != 0,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Pin or unpin an explicit rule without deleting its history. A future edit path can also
+    /// update instruction text; this foundation needs only the enabled state.
+    pub fn set_taste_rule_active(
+        &self,
+        rule_id: &str,
+        active: bool,
+        updated_at: i64,
+    ) -> Result<DurableAck, StoreError> {
+        let rule_id = rule_id.to_string();
+        self.writer.write(move |tx| {
+            let changed = tx.execute(
+                "UPDATE taste_rules SET active = ?1, updated_at = ?2 WHERE rule_id = ?3",
+                params![if active { 1_i64 } else { 0_i64 }, updated_at, rule_id],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::InvalidInput(format!(
+                    "taste rule not found: {rule_id}"
+                )));
+            }
+            Ok(None)
+        })
+    }
+
+    /// Append one taste-evidence observation. Evidence is immutable; duplicates are rejected by the
+    /// primary key. When post/node/tx are supplied, all three must exist, belong together, and the
+    /// post must not be inside a `vault_only` subtree.
+    pub fn add_taste_evidence(&self, evidence: NewTasteEvidence) -> Result<DurableAck, StoreError> {
+        let NewTasteEvidence {
+            evidence_id,
+            kind,
+            polarity,
+            scope,
+            scope_ref,
+            subject,
+            detail_json,
+            post_id,
+            node_id,
+            tx_id,
+            origin,
+            observed_at,
+        } = evidence;
+        validate_scope(&scope, &scope_ref).map_err(StoreError::InvalidInput)?;
+        if !valid_evidence_kind(&kind) {
+            return Err(StoreError::InvalidInput(format!(
+                "unknown taste-evidence kind: {kind}"
+            )));
+        }
+        if !valid_evidence_polarity(&polarity) {
+            return Err(StoreError::InvalidInput(format!(
+                "unknown taste-evidence polarity: {polarity}"
+            )));
+        }
+        if !valid_evidence_origin(&origin) {
+            return Err(StoreError::InvalidInput(format!(
+                "unknown taste-evidence origin: {origin}"
+            )));
+        }
+        if evidence_id.trim().is_empty() || subject.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "taste evidence id and subject must be non-empty".into(),
+            ));
+        }
+        let complete_source = post_id.is_some() && node_id.is_some() && tx_id.is_some();
+        let absent_source = post_id.is_none() && node_id.is_none() && tx_id.is_none();
+        if !complete_source && !absent_source {
+            return Err(StoreError::InvalidInput(
+                "taste evidence post_id, node_id and tx_id must be all present or all absent"
+                    .into(),
+            ));
+        }
+        self.writer.write(move |tx| {
+            if let (Some(source_post), Some(source_node), Some(source_tx)) =
+                (post_id.as_ref(), node_id.as_ref(), tx_id)
+            {
+                if has_vault_only_ancestor(tx, source_post)? {
+                    return Err(StoreError::VaultOnly(source_post.clone()));
+                }
+                if !queries::post_exists(tx, source_post)? {
+                    return Err(StoreError::PostNotFound(source_post.clone()));
+                }
+                match queries::change_post_id(tx, source_tx)? {
+                    None => return Err(StoreError::ChangeNotFound(source_tx)),
+                    Some(owner) if owner != *source_post => {
+                        return Err(StoreError::TxPostMismatch {
+                            object: "taste_evidence",
+                            post_id: source_post.clone(),
+                            tx_id: source_tx,
+                        })
+                    }
+                    Some(_) => {}
+                }
+                let node_exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM post_nodes WHERE post_id = ?1 AND node_id = ?2",
+                        params![source_post, source_node],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if node_exists.is_none() {
+                    return Err(StoreError::InvalidInput(format!(
+                        "taste evidence node {source_node} is not a current node of {source_post}"
+                    )));
+                }
+            }
+            tx.execute(
+                "INSERT INTO taste_evidence \
+                 (evidence_id, kind, polarity, scope, scope_ref, subject, detail_json, post_id, \
+                  node_id, tx_id, origin, observed_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    evidence_id,
+                    kind,
+                    polarity,
+                    scope,
+                    scope_ref,
+                    subject,
+                    detail_json,
+                    post_id,
+                    node_id,
+                    tx_id,
+                    origin,
+                    observed_at
+                ],
+            )?;
+            Ok(None)
+        })
+    }
+
+    /// List the append-only evidence ledger in observation order.
+    pub fn list_taste_evidence(&self) -> Result<Vec<TasteEvidence>, StoreError> {
+        self.writer.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT evidence_id, kind, polarity, scope, scope_ref, subject, detail_json, \
+                        post_id, node_id, tx_id, origin, observed_at \
+                 FROM taste_evidence ORDER BY observed_at, evidence_id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok(TasteEvidence {
+                    evidence_id: row.get(0)?,
+                    kind: row.get(1)?,
+                    polarity: row.get(2)?,
+                    scope: row.get(3)?,
+                    scope_ref: row.get(4)?,
+                    subject: row.get(5)?,
+                    detail_json: row.get(6)?,
+                    post_id: row.get(7)?,
+                    node_id: row.get(8)?,
+                    tx_id: row.get(9)?,
+                    origin: row.get(10)?,
+                    observed_at: row.get(11)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Save one immutable, self-describing profile snapshot. The three redundant identity
+    /// columns must agree with the parsed profile JSON.
+    pub fn save_taste_snapshot(
+        &self,
+        snapshot: NewTasteSnapshot,
+    ) -> Result<DurableAck, StoreError> {
+        let NewTasteSnapshot {
+            snapshot_id,
+            scope,
+            scope_ref,
+            schema,
+            algorithm_version,
+            corpus_watermark,
+            profile_json,
+            created_at,
+        } = snapshot;
+        validate_scope(&scope, &scope_ref).map_err(StoreError::InvalidInput)?;
+        if schema != TASTE_PROFILE_SCHEMA {
+            return Err(StoreError::InvalidInput(format!(
+                "taste snapshot schema must be {TASTE_PROFILE_SCHEMA}"
+            )));
+        }
+        if snapshot_id.trim().is_empty()
+            || algorithm_version.trim().is_empty()
+            || corpus_watermark.trim().is_empty()
+        {
+            return Err(StoreError::InvalidInput(
+                "taste snapshot id, algorithm_version and corpus_watermark must be non-empty"
+                    .into(),
+            ));
+        }
+        let profile: TasteProfile = serde_json::from_str(&profile_json).map_err(|error| {
+            StoreError::InvalidInput(format!("taste profile_json is not a TasteProfile: {error}"))
+        })?;
+        if profile.schema != schema
+            || profile.algorithm_version != algorithm_version
+            || profile.corpus.corpus_watermark != corpus_watermark
+        {
+            return Err(StoreError::InvalidInput(
+                "taste snapshot columns disagree with profile_json".into(),
+            ));
+        }
+        self.writer.write(move |tx| {
+            tx.execute(
+                "INSERT INTO taste_snapshots \
+                 (snapshot_id, scope, scope_ref, schema, algorithm_version, corpus_watermark, \
+                  profile_json, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    snapshot_id,
+                    scope,
+                    scope_ref,
+                    schema,
+                    algorithm_version,
+                    corpus_watermark,
+                    profile_json,
+                    created_at
+                ],
+            )?;
+            Ok(None)
+        })
+    }
+
+    /// The newest profile snapshot for one scope, if any.
+    pub fn latest_taste_snapshot(
+        &self,
+        scope: &str,
+        scope_ref: &str,
+    ) -> Result<Option<TasteSnapshot>, StoreError> {
+        validate_scope(scope, scope_ref).map_err(StoreError::InvalidInput)?;
+        let scope = scope.to_string();
+        let scope_ref = scope_ref.to_string();
+        self.writer.read(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT snapshot_id, scope, scope_ref, schema, algorithm_version, \
+                            corpus_watermark, profile_json, created_at \
+                     FROM taste_snapshots WHERE scope = ?1 AND scope_ref = ?2 \
+                     ORDER BY created_at DESC, snapshot_id DESC LIMIT 1",
+                    params![scope, scope_ref],
+                    |row| {
+                        Ok(TasteSnapshot {
+                            snapshot_id: row.get(0)?,
+                            scope: row.get(1)?,
+                            scope_ref: row.get(2)?,
+                            schema: row.get(3)?,
+                            algorithm_version: row.get(4)?,
+                            corpus_watermark: row.get(5)?,
+                            profile_json: row.get(6)?,
+                            created_at: row.get(7)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
+    /// List every profile snapshot by record order.
+    pub fn list_taste_snapshots(&self) -> Result<Vec<TasteSnapshot>, StoreError> {
+        self.writer.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT snapshot_id, scope, scope_ref, schema, algorithm_version, corpus_watermark, \
+                        profile_json, created_at \
+                 FROM taste_snapshots ORDER BY created_at, snapshot_id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok(TasteSnapshot {
+                    snapshot_id: row.get(0)?,
+                    scope: row.get(1)?,
+                    scope_ref: row.get(2)?,
+                    schema: row.get(3)?,
+                    algorithm_version: row.get(4)?,
+                    corpus_watermark: row.get(5)?,
+                    profile_json: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Load the current node projection for a full-corpus taste pass.
+    ///
+    /// Every non-pruned post outside the recursive `vault_only` closure is eligible. `global`
+    /// includes every board; `project` matches `posts.board`; `document` matches one post id.
+    /// Ordering is stable (post id, ordinal, node id), so the analyzer's watermark is reproducible.
+    pub fn load_taste_corpus(
+        &self,
+        scope: &str,
+        scope_ref: &str,
+    ) -> Result<Vec<TasteDocument>, StoreError> {
+        validate_scope(scope, scope_ref).map_err(StoreError::InvalidInput)?;
+        let scope = scope.to_string();
+        let scope_ref = scope_ref.to_string();
+        self.writer.read(move |conn| {
+            let mut statement = conn.prepare(
+                "WITH RECURSIVE private_post(post_id) AS ( \
+                   SELECT post_id FROM posts WHERE vault_only = 1 \
+                   UNION \
+                   SELECT p.post_id FROM posts p JOIN private_post private \
+                     ON p.parent_post_id = private.post_id \
+                 ) \
+                 SELECT n.post_id, n.node_id, n.tx_id, n.kind, n.text, n.attribution_json, p.board \
+                 FROM post_nodes n JOIN posts p ON p.post_id = n.post_id \
+                 WHERE p.visibility <> 'pruned' \
+                   AND NOT EXISTS (SELECT 1 FROM private_post private \
+                                   WHERE private.post_id = p.post_id) \
+                 ORDER BY n.post_id, n.ordinal, n.node_id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                let document = TasteDocument {
+                    post_id: row.get(0)?,
+                    node_id: row.get(1)?,
+                    tx_id: row.get(2)?,
+                    kind: row.get(3)?,
+                    text: row.get(4)?,
+                    attribution_json: row.get(5)?,
+                };
+                let board: String = row.get(6)?;
+                Ok((document, board))
+            })?;
+            let mut documents = Vec::new();
+            for row in rows {
+                let (document, board) = row?;
+                let include = match scope.as_str() {
+                    "global" => true,
+                    "project" => board == scope_ref,
+                    "document" => document.post_id == scope_ref,
+                    _ => false,
+                };
+                if include {
+                    documents.push(document);
+                }
+            }
+            Ok(documents)
+        })
+    }
+
+    /// Run one deterministic full-corpus taste pass for `scope` and return the profile.
+    ///
+    /// This reads every eligible node (`load_taste_corpus`), applies the effective scoped rules and
+    /// evidence, and never calls a model. Callers persist the result with `save_taste_snapshot`; the
+    /// snapshot's unique watermark identity makes an unchanged repeat a no-op at that storage layer.
+    /// Inputs inherit by scope: global inputs apply everywhere; project inputs apply to that board
+    /// and its documents; document inputs apply only to that post.
+    pub fn analyze_taste_corpus(
+        &self,
+        scope: &str,
+        scope_ref: &str,
+    ) -> Result<TasteProfile, StoreError> {
+        validate_scope(scope, scope_ref).map_err(StoreError::InvalidInput)?;
+        let documents = self.load_taste_corpus(scope, scope_ref)?;
+        let project = if scope == "document" {
+            self.list_posts()?
+                .into_iter()
+                .find(|post| post.post_id == scope_ref)
+                .map(|post| post.board)
+        } else {
+            None
+        };
+        let rules: Vec<TasteRule> = self
+            .list_taste_rules()?
+            .into_iter()
+            .filter(|rule| {
+                scope_applies(
+                    &rule.scope,
+                    &rule.scope_ref,
+                    scope,
+                    scope_ref,
+                    project.as_deref(),
+                )
+            })
+            .collect();
+        let evidence: Vec<TasteEvidence> = self
+            .list_taste_evidence()?
+            .into_iter()
+            .filter(|row| {
+                scope_applies(
+                    &row.scope,
+                    &row.scope_ref,
+                    scope,
+                    scope_ref,
+                    project.as_deref(),
+                )
+            })
+            .collect();
+        Ok(analyze_taste(&documents, &rules, &evidence))
+    }
+}
+
+fn scope_applies(
+    input_scope: &str,
+    input_ref: &str,
+    target_scope: &str,
+    target_ref: &str,
+    project: Option<&str>,
+) -> bool {
+    if input_scope == "global" {
+        return true;
+    }
+    if target_scope == "global" {
+        return false;
+    }
+    if input_scope == target_scope {
+        return input_ref == target_ref;
+    }
+    target_scope == "document"
+        && input_scope == "project"
+        && project.is_some_and(|board| board == input_ref)
 }
 
 /// Common connection setup for file and in-memory vaults.

@@ -20,7 +20,7 @@ const HUMAN: [u8; 32] = [0x11; 32];
 const BOT: [u8; 32] = [0x21; 32];
 const BOT2: [u8; 32] = [0x22; 32];
 
-const REQUIRED_TABLES: [&str; 8] = [
+const REQUIRED_TABLES: [&str; 11] = [
     "actors",
     "posts",
     "post_edges",
@@ -29,9 +29,12 @@ const REQUIRED_TABLES: [&str; 8] = [
     "post_nodes",
     "pulse_batches",
     "bursts",
+    "taste_rules",
+    "taste_evidence",
+    "taste_snapshots",
 ];
 
-const REQUIRED_INDEXES: [&str; 8] = [
+const REQUIRED_INDEXES: [&str; 11] = [
     "posts_parent",
     "posts_board_visibility",
     "posts_author",
@@ -40,15 +43,22 @@ const REQUIRED_INDEXES: [&str; 8] = [
     "post_changes_post_tx",
     "pulse_batches_post_received",
     "bursts_post_high_friction",
+    "taste_rules_scope",
+    "taste_evidence_kind",
+    "taste_snapshots_latest",
 ];
 
-const REQUIRED_TRIGGERS: [&str; 6] = [
+const REQUIRED_TRIGGERS: [&str; 10] = [
     "posts_no_cycle_on_insert",
     "posts_no_cycle_on_parent_update",
     "post_changes_no_update",
     "post_changes_no_delete",
     "bursts_no_update",
     "bursts_no_delete",
+    "taste_evidence_no_update",
+    "taste_evidence_no_delete",
+    "taste_snapshots_no_update",
+    "taste_snapshots_no_delete",
 ];
 
 fn key() -> Key {
@@ -440,8 +450,10 @@ fn pragmas_schema_objects_and_user_version_are_locked_and_idempotent() {
 
     // A matching user_version is not enough if a required schema object disappeared.
     let raw = raw_conn(&path);
-    raw.execute_batch("PRAGMA user_version = 1; DROP TRIGGER post_changes_no_delete;")
-        .unwrap();
+    raw.execute_batch(&format!(
+        "PRAGMA user_version = {SCHEMA_VERSION}; DROP TRIGGER post_changes_no_delete;"
+    ))
+    .unwrap();
     drop(raw);
     assert!(
         matches!(

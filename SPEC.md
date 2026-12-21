@@ -158,13 +158,21 @@ Per burst it computes dwell/flight distributions, key-rollover rate, rhythm brea
 The same ordered inputs and stored thresholds must always reproduce the same `DiffSnapshot`, byte for
 byte. Metrics are defined normatively in `docs/PULSE_SCHEMA.md`.
 
-### Layer 3 — `stet-vault::lineage`: async semantic lineage and Author Taste Profile
+### Layer 3 — `stet-vault::lineage`: Author Taste Profile and semantic lineage
 
-An async worker calls a fast/local model (Ollama, Flash, Haiku) on high-friction bursts. It writes
+`stet-vault::lineage` has two inputs. The **deterministic taste foundation** scans the whole eligible
+authored corpus for raw diction, direct style choices and whole-corpus statistics, and carries
+explicit human style rules pinned alongside append-only revision/rejection/acceptance evidence
+(`docs/TASTE.md`). The profile is versioned and citation-backed; the full-corpus pass is routine and
+reproducible from its corpus watermark. It must include the author's positive voice, not only the
+negative space of cuts and rewrites.
+
+Later, the **async semantic worker** calls a fast/local model on high-friction bursts. It writes
 **Semantic Lineage Nodes** classified as `tone_shift`, `abandoned_branch`, `ai_rejection`,
-`structural_cut`, or `refinement`, and updates the rolling **Author Taste Profile**. Negative evidence —
-pruned posts, pruned bot edges, and human edits to AI turns — carries weight alongside authored prose.
-No worker may mutate an authored post body.
+`structural_cut`, or `refinement`, and feeds that evidence back into the rolling profile. Negative
+evidence — pruned posts, pruned bot edges, and human edits to AI turns — carries weight alongside
+authored prose. Explicit rules outrank statistical inference; inference never silently overrides a
+pinned rule. No worker may mutate an authored post body.
 
 ## 5. DSH plugin and Active Mode boundary
 

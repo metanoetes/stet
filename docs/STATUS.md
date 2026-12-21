@@ -1,13 +1,69 @@
 # STATUS — DSH-first disk handoff
 
 **Revised 2026-12-20. Read this before any other doc for what is actually on disk.**
-Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4 is next.**
+Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4 is in progress: the deterministic
+taste foundation is implemented; semantic lineage, Active Mode guardrails, and margin cards remain.**
 
 The active plan is the DSH-first core rebuild: `@stet/pulse` → `stet-vault` → `dsh-plugin-stet`.
 Hermes and `stet-mcp` are deferred and have no active workspace package. The old implementation under
 `src/` and `src-tauri/` is migration material, not an implementation of the new contracts.
 
-## 1. WP3 result (current)
+## WP4 taste foundation — current (partial WP4)
+
+The deterministic positive-voice half of the Author Taste Profile is implemented. The full WP4 gate is
+**not** closed yet: `stet-vault::lineage` semantic classification, the four Active Mode guardrails,
+margin cards, and the end-to-end card gate remain.
+
+### Added
+
+- `crates/stet-vault/src/lineage/taste.rs` — pure deterministic full-corpus analyzer
+  (`analyze_taste`, `corpus_watermark`): raw non-stopword diction + repeated bigrams with cited
+  examples, sentence/rhythm and punctuation style measurements, lexical diversity, evidence summary,
+  active explicit rules verbatim, and a stable `sha256:` corpus watermark. No model/network/clock/
+  randomness.
+- `crates/stet-vault/src/lineage/mod.rs` — exposes the `taste` module.
+- `crates/stet-vault/src/store/schema.rs` — schema v2 (`SCHEMA_VERSION = 2`) adds `taste_rules`,
+  `taste_evidence`, `taste_snapshots`, their indexes, and immutability triggers. `setup_schema` migrates
+  a real v1 vault in one transaction, then verifies the full schema.
+- `crates/stet-vault/src/store/vault.rs` — taste APIs: `add_taste_rule`, `list_taste_rules`,
+  `set_taste_rule_active`, `add_taste_evidence`, `list_taste_evidence`, `save_taste_snapshot`,
+  `latest_taste_snapshot`, `list_taste_snapshots`, `load_taste_corpus`, and
+  `analyze_taste_corpus`. Evidence requires post/node/tx together, validates ownership and the
+  recursive vault-only gate; snapshots must agree with parsed `profile_json`; corpus loading excludes
+  pruned posts and every `vault_only` descendant, and supports global/project/document scopes.
+- `crates/stet-vault/tests/taste_store.rs` — 5 integration tests: v1→v2 data-preserving migration,
+  explicit rule/human/scoping/active behavior, append-only evidence checks, snapshot coherence and
+  latest selection, and full-corpus privacy/scope filtering + scoped rule inheritance.
+- `docs/TASTE.md` — binding positive-voice contract: explicit rules, raw diction, style choices,
+  provenance/scope, routine whole-corpus reanalysis and versioned snapshots.
+- `docs/CORE_SCHEMA.md` §4.1 — exact v2 taste DDL and migration note.
+- `SPEC.md` §4 L3 and `docs/ACTIVE_MODE.md` invariant 4 — positive voice and full-corpus reanalysis are
+  now first-class binding requirements.
+
+### Measured gates
+
+| command | result |
+|---|---|
+| `cargo test -p stet-vault --lib lineage::taste` | 6 passed |
+| `cargo test -p stet-vault --test taste_store` | 5 passed |
+| `cargo test --workspace` | exit 0 — 6 lib taste tests + 26 burst + 8 sidecar + 15 store + 5 taste + 1 WP2 gate + 2 doctests |
+| `cargo fmt --all -- --check` | exit 0 |
+| `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
+
+The 8th sidecar test and other uncommitted host/plugin changes are a concurrent `proposeEdge` /
+`stet_link` slice that is not part of this WP4 foundation commit; do not attribute it to the taste
+ledger.
+
+### Still required for the WP4 gate
+
+1. semantic lineage classification + model transport on high-friction bursts;
+2. `voice_drift` and the four deterministic Active Mode runner guardrails + recipe precedence;
+3. margin-card rows and the human Accept/Modify path;
+4. E2E scripted test: typing → L2 → L3 → taste → gated card, with stale-tx drop;
+5. routine reanalysis scheduling that compares the current corpus watermark with the latest snapshot
+   (the snapshot identity and analyzer exist; the scheduler does not).
+
+## 1. WP3 result (historical)
 
 `@stet/dsh-plugin-stet` is installed in the `web` profile and its `stet` main panel + sidebar launcher
 are active. The Host route is registered. The exact host-port contract is in `docs/WP3_HOST_PORT.md`.
@@ -16,12 +72,20 @@ The active composer is a real CodeMirror 6 editor bound to an Automerge post doc
 tabs, edited and saved (with stale-base detection), and other posts can be injected into the active
 post as a one-transaction text paste.
 
-**Uncommitted addition (2026-12-20): the Arrows lens.** The Stet panel now has an **Arrows** toggle
+**Arrows lens (committed 02a3a88).** The Stet panel now has an **Arrows** toggle
 over `post_edges`: an `ArrowsLens` lists typed edges by direction, status and rationale and offers a
 small `createEdge` form for `tag`, `next` and `starts`. `stet-vault-host` has a `createEdge` method
 that mints the edge id, uses the authenticated human actor, and enforces one outgoing `next` and
 `starts` per source plus `next`-chain acyclicity. Tests: 33 plugin tests (two new UI tests), 7
 sidecar tests (one new end-to-end `createEdge` case), full `cargo test -p stet-vault` green.
+
+**Uncommitted standing slice (2026-12-20).** `proposeEdge` creates an Arrow as a local bot actor
+(child of the local human), so the store records it `proposed`; `setEdgeStatus` is the human's
+`canon` / `pruned` decision (it re-checks `next` / `starts` shape when canonizing). The Arrows lens
+shows **Canonize** and **Prune** on proposed arrows and **Prune** on canon ones. The Host plugin
+registers the agent-facing `stet_link` DSH tool through `ctx.tools`; it calls `proposeEdge` only.
+There is deliberately no agent-facing canonize/prune tool. The plugin also tolerates a missing
+`tools` service (the route still loads).
 
 ### Files added / changed
 
@@ -271,7 +335,7 @@ real Automerge slim WASM for anchor and merge persistence.
 |---|---|
 | WP0 docs | complete: `SPEC.md`, `docs/PULSE_SCHEMA.md`, `docs/CORE_SCHEMA.md`, `docs/ACTIVE_MODE.md`, this file |
 | `packages/pulse` | **WP1 complete** — L0 sensor, CM6/Automerge boundary, 84 tests |
-| `crates/stet-vault` | **WP2 complete** — SQLCipher store + deterministic burst analyzer + 42 test functions + 2 doctests |
+| `crates/stet-vault` | **WP2 complete + WP4 taste foundation** — SQLCipher store, burst analyzer, schema v2 taste ledger + deterministic full-corpus analyzer; 6 lib taste + 26 burst + 8 sidecar + 15 store + 5 taste + 1 WP2 gate + 2 doctests |
 | `packages/dsh-plugin-stet` | **WP3 complete** — installed DSH head, real CM6+Automerge+pulse composer, document tabs + one-step doc injection, host route/sidecar, 31 tests |
 | legacy `src/` + `src-tauri/` | preserved old phase implementation; migration source only, not WP1–WP4 acceptance |
 | Hermes / `stet-mcp` | **deferred, not active**; old code in `src-tauri/src/{bridge,mcp}.rs` is legacy and excluded from the new workspace |
@@ -280,16 +344,19 @@ real Automerge slim WASM for anchor and merge persistence.
 The old `integrations/dsh` directory is the prior trace-only DSH integration; it is not the new
 `packages/dsh-plugin-stet` and is not part of the active core-first path.
 
-## 5. Next step — WP4
+## 5. Next step — continue WP4
 
-WP3 is installed, tested and committed; **WP4 (lineage, guardrails, Ghost View / margin cards) is
-unlocked.** Its gate remains:
+The deterministic taste foundation (schema v2, rules, evidence, snapshots, full-corpus scanner) is
+implemented and tested. **WP4 (semantic lineage, guardrails, Ghost View / margin cards) is in
+progress.** Its remaining gate:
 
-1. Implement `stet-vault::lineage` and all four Active Mode guardrails from `docs/ACTIVE_MODE.md`.
+1. Implement semantic lineage classification and all four Active Mode guardrails from
+   `docs/ACTIVE_MODE.md`, using the now-existing taste evidence/rules.
 2. Add the E2E typing → L2 → L3 → taste → gated Active Mode card plus staleness-drop test.
-3. Close the remaining WP3 observations (authenticated browser flow, Host L1 diff stream) alongside
+3. Add routine reanalysis scheduling around the `taste_snapshots` watermark; expose Summon/margin UI.
+4. Close the remaining WP3 observations (authenticated browser flow, Host L1 diff stream) alongside
    or before WP4; do not treat tests as visual proof.
-4. Record exact commands/results here and commit the green WP4 gate.
+5. Record exact commands/results here and commit the green WP4 gate.
 
 Canonical WP details live in `SPEC.md` §7. The delegation fallback chain and disk-handoff rules remain
 in force; a future worker must leave commands/results here, not only in its message.

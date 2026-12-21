@@ -1,6 +1,7 @@
 # CORE_SCHEMA — locked vault schema for the DSH-first build
 
-**Status:** binding for WP2. These tables replace the pre-core-first `docs`, nodes, and thread tables.
+**Status:** binding for WP2 and the v2 WP4 taste ledger. These tables replace the pre-core-first
+`docs`, nodes, and thread tables.
 They are SQLite `STRICT` tables in the SQLCipher database. Connections set `PRAGMA foreign_keys=ON`;
 the store uses WAL, one writer queue, and `synchronous=FULL`. All `created_at`/`received_at` values are
 Unix epoch milliseconds; `hw_ts_us` values remain monotonic session microseconds from L0.
@@ -234,10 +235,90 @@ derived fields). The redundant columns are the query/index surface for the runne
 with the JSON in neither field nor value. L2 is a pure deterministic function of ordered L0 + L1
 inputs; no model, network, random source, or wall clock is in its path.
 
-L3 (`lineage_nodes`, taste profile) and margin-card tables are specified before WP4. They must preserve
-these two rules: (1) a card is a reviewable row, not a body change; (2) every card/lineage read checks
-the recursive `vault_only` closure before reading text. WP0 does not introduce an active MCP or
-Hermes table surface.
+L3 margin-card tables are still specified before their implementation. The WP4 deterministic taste
+ledger is schema **v2**: it appends the three tables below to the WP2 core. A v1 vault is migrated in
+one transaction by creating these tables and setting `user_version = 2`; no core table or row is
+changed. `docs/TASTE.md` owns the reanalysis semantics.
+
+## 4.1 WP4 taste ledger — schema v2
+
+```sql
+CREATE TABLE taste_rules (
+  rule_id         TEXT PRIMARY KEY CHECK (length(rule_id) > 0),
+  author_pubkey   BLOB NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  scope           TEXT NOT NULL CHECK (scope IN ('global','project','document')),
+  scope_ref       TEXT NOT NULL,
+  polarity        TEXT NOT NULL CHECK (polarity IN ('prefer','avoid')),
+  instruction     TEXT NOT NULL CHECK (length(trim(instruction)) > 0),
+  active          INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+  created_at      INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at      INTEGER NOT NULL CHECK (updated_at >= created_at),
+  CHECK ((scope = 'global' AND scope_ref = '') OR
+         (scope <> 'global' AND length(trim(scope_ref)) > 0))
+) STRICT;
+
+CREATE INDEX taste_rules_scope ON taste_rules(scope, scope_ref, active);
+
+CREATE TABLE taste_evidence (
+  evidence_id    TEXT PRIMARY KEY CHECK (length(evidence_id) > 0),
+  kind           TEXT NOT NULL CHECK (kind IN
+                    ('diction','style','revision','rejection','acceptance')),
+  polarity       TEXT NOT NULL CHECK (polarity IN ('positive','negative')),
+  scope          TEXT NOT NULL CHECK (scope IN ('global','project','document')),
+  scope_ref      TEXT NOT NULL,
+  subject        TEXT NOT NULL CHECK (length(trim(subject)) > 0),
+  detail_json    TEXT NOT NULL CHECK (json_valid(detail_json)),
+  post_id        TEXT REFERENCES posts(post_id) ON DELETE RESTRICT,
+  node_id        TEXT,
+  tx_id          INTEGER REFERENCES post_changes(tx_id) ON DELETE RESTRICT,
+  origin         TEXT NOT NULL CHECK (origin IN
+                    ('human','human_adopted','ai','quoted','imported')),
+  observed_at    INTEGER NOT NULL CHECK (observed_at >= 0),
+  CHECK ((scope = 'global' AND scope_ref = '') OR
+         (scope <> 'global' AND length(trim(scope_ref)) > 0)),
+  CHECK ((post_id IS NULL AND node_id IS NULL AND tx_id IS NULL) OR
+         (post_id IS NOT NULL AND node_id IS NOT NULL AND tx_id IS NOT NULL))
+) STRICT;
+
+CREATE INDEX taste_evidence_kind ON taste_evidence(kind, polarity, scope, scope_ref);
+
+CREATE TABLE taste_snapshots (
+  snapshot_id      TEXT PRIMARY KEY CHECK (length(snapshot_id) > 0),
+  scope            TEXT NOT NULL CHECK (scope IN ('global','project','document')),
+  scope_ref        TEXT NOT NULL,
+  schema           TEXT NOT NULL CHECK (schema = 'stet.taste.profile.v1'),
+  algorithm_version TEXT NOT NULL CHECK (length(trim(algorithm_version)) > 0),
+  corpus_watermark TEXT NOT NULL CHECK (length(trim(corpus_watermark)) > 0),
+  profile_json     TEXT NOT NULL CHECK (json_valid(profile_json)),
+  created_at       INTEGER NOT NULL CHECK (created_at >= 0),
+  CHECK ((scope = 'global' AND scope_ref = '') OR
+         (scope <> 'global' AND length(trim(scope_ref)) > 0)),
+  UNIQUE (scope, scope_ref, corpus_watermark, algorithm_version)
+) STRICT;
+
+CREATE INDEX taste_snapshots_latest
+  ON taste_snapshots(scope, scope_ref, created_at, snapshot_id);
+
+CREATE TRIGGER taste_evidence_no_update BEFORE UPDATE ON taste_evidence
+BEGIN SELECT RAISE(ABORT, 'taste_evidence is append-only'); END;
+CREATE TRIGGER taste_evidence_no_delete BEFORE DELETE ON taste_evidence
+BEGIN SELECT RAISE(ABORT, 'taste_evidence is append-only'); END;
+CREATE TRIGGER taste_snapshots_no_update BEFORE UPDATE ON taste_snapshots
+BEGIN SELECT RAISE(ABORT, 'taste snapshots are immutable'); END;
+CREATE TRIGGER taste_snapshots_no_delete BEFORE DELETE ON taste_snapshots
+BEGIN SELECT RAISE(ABORT, 'taste snapshots are immutable'); END;
+```
+
+`taste_rules` stores explicit author directions; the store requires a stored human author and
+validates scope/polarity. `taste_evidence` is an append-only ledger with optional post/node/tx
+citations; all three are present together and the store verifies their ownership and that no
+`vault_only` ancestor applies. `taste_snapshots` is immutable; its schema, algorithm version and
+corpus watermark must agree with the parsed `profile_json`. The concrete deterministic scanner and
+the full-corpus filtering contract are in `docs/TASTE.md`.
+
+Margin-card tables must preserve these two rules: (1) a card is a reviewable row, not a body change;
+(2) every card/lineage read checks the recursive `vault_only` closure before reading text. WP0 does
+not introduce an active MCP or Hermes table surface.
 
 ## 5. WP2 schema test floor
 
@@ -256,4 +337,6 @@ Hermes table surface.
 - `tx_id` strictly increases per committed change and a stale `base_tx_id` is detectable without a
   stored stale flag.
 
-No WP2 code exists yet. `crates/stet-vault/` is a compiling WP0 scaffold only.
+WP2 is implemented in `crates/stet-vault/`; the WP4 v2 taste-foundation tests are in
+`crates/stet-vault/tests/taste_store.rs`. Measured commands and remaining gates are in
+`docs/STATUS.md`.

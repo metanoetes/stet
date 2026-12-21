@@ -16,7 +16,8 @@ the database. Hermes and the MCP bridge are deferred and are not part of this bu
 
 ## Status (2026-12-20)
 
-**WP0, WP1, WP2, and WP3 are complete. WP4 is next.** The `@stet/dsh-plugin-stet` bundle is installed
+**WP0, WP1, WP2, and WP3 are complete. WP4 is in progress — its deterministic taste foundation is
+landed; semantic lineage, Active Mode guardrails, and margin cards are next.** The `@stet/dsh-plugin-stet` bundle is installed
 and its `stet` main panel and sidebar launcher are active. The host owns a Rust vault sidecar and the
 `POST /api/stet` route; the installed head renders nested posts, pruned stubs, Reply/Prune/Cue Turn,
 flair pills and Reader Mode. Its single active composer is the real CodeMirror 6 + Automerge 3.5.0 +
@@ -64,7 +65,8 @@ The root package is the pnpm workspace root (`packages/pulse`, `packages/dsh-plu
 |---|---|
 | [`SPEC.md`](SPEC.md) | binding DSH-first architecture, data model, layers, invariants, work packages |
 | [`docs/PULSE_SCHEMA.md`](docs/PULSE_SCHEMA.md) | exact L0 envelope, timing, ring buffer, DiffSnapshot and biometric metrics |
-| [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md) | locked SQL schema: posts tree, post_edges, Automerge changes, pulse/burst rows |
+| [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md) | locked SQL schema: posts tree, post_edges, Automerge changes, pulse/burst rows, v2 taste ledger |
+| [`docs/TASTE.md`](docs/TASTE.md) | WP4 Author Taste Profile: positive diction/style evidence, explicit pinned rules, full-corpus reanalysis |
 | [`docs/ACTIVE_MODE.md`](docs/ACTIVE_MODE.md) | priority-ordered recipes, profiles, four runner guardrails; replaces lowercase file |
 | [`docs/WP3_HOST_PORT.md`](docs/WP3_HOST_PORT.md) | WP3 sidecar, HTTP host-port methods, and browser-ui boundary |
 | [`docs/STATUS.md`](docs/STATUS.md) | the only disk-truth handoff: files, tests, and next step |
@@ -78,7 +80,7 @@ The root package is the pnpm workspace root (`packages/pulse`, `packages/dsh-plu
 - Do not redo npm/Cargo registry research already recorded in `docs/PROPOSAL.md`; Vite 8.4.1 and
   TypeScript 7.0.2 are pinned and pass the current checks.
 - Commit and update `docs/STATUS.md` after every work package. The WP2 and WP3 gates are in
-  `STATUS.md`; WP4 is next, with its gate still to be green.
+  `STATUS.md`; WP4 is in progress, with its full gate still to be green.
 - Delegation order: `claude sonnet-5-5` → `agy --model gemini-4-carbon-medium` → `delegate_task` on
   `zai/glm-5.4`; workers must write files/tests in the first 25% of their budget and leave the
   required disk handoff in `docs/STATUS.md`.

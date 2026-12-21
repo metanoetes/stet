@@ -16,7 +16,10 @@ into the post.
    adequate evidence, an unavailable cheap gate, malformed output, or uncertainty means `NO_OP`.
 3. **Read the negative space first.** Do not re-propose abandoned wording or patterns previously
    dismissed. `ai_rejection`, pruned posts, pruned bot edges, and human edits to AI turns are evidence.
-4. **Private local context.** A `vault_only` post or any of its causal descendants never enters an
+4. **Read the positive voice too.** Raw diction, direct style choices, and the author's explicit
+   style rules are first-class evidence. A full-corpus pass rebuilds the profile on a routine basis;
+   `docs/TASTE.md` is binding. Explicit rules are pinned and are never rewritten by inference.
+5. **Private local context.** A `vault_only` post or any of its causal descendants never enters an
    Active Mode model call, card, or taste extraction. The refusal happens in the vault before payload
    construction, not in the UI.
 

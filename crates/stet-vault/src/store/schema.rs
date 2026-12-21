@@ -14,7 +14,10 @@ use super::error::StoreError;
 use super::key::Key;
 
 /// The schema version written to `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 1;
+///
+/// v1 is the WP2 core. v2 appends the WP4 taste ledger: explicit rules, append-only evidence and
+/// immutable versioned profile snapshots.
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// The user-visible tables the locked schema must contain.
 pub(crate) const REQUIRED_TABLES: &[&str] = &[
@@ -26,6 +29,9 @@ pub(crate) const REQUIRED_TABLES: &[&str] = &[
     "post_nodes",
     "pulse_batches",
     "bursts",
+    "taste_rules",
+    "taste_evidence",
+    "taste_snapshots",
 ];
 
 /// The named indexes the locked schema must contain.
@@ -38,6 +44,9 @@ pub(crate) const REQUIRED_INDEXES: &[&str] = &[
     "post_changes_post_tx",
     "pulse_batches_post_received",
     "bursts_post_high_friction",
+    "taste_rules_scope",
+    "taste_evidence_kind",
+    "taste_snapshots_latest",
 ];
 
 /// Every trigger the store expects after setup.
@@ -48,6 +57,10 @@ pub(crate) const REQUIRED_TRIGGERS: &[&str] = &[
     "post_changes_no_delete",
     "bursts_no_update",
     "bursts_no_delete",
+    "taste_evidence_no_update",
+    "taste_evidence_no_delete",
+    "taste_snapshots_no_update",
+    "taste_snapshots_no_delete",
 ];
 
 /// The complete locked schema. `execute_batch` runs this inside one transaction on a fresh vault.
@@ -213,6 +226,89 @@ BEGIN
 END;
 "#;
 
+/// WP4 v2 additions: explicit author rules, append-only evidence, and immutable numbered snapshots.
+const TASTE_DDL: &str = r#"
+CREATE TABLE taste_rules (
+  rule_id         TEXT PRIMARY KEY CHECK (length(rule_id) > 0),
+  author_pubkey   BLOB NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  scope           TEXT NOT NULL CHECK (scope IN ('global','project','document')),
+  scope_ref       TEXT NOT NULL,
+  polarity        TEXT NOT NULL CHECK (polarity IN ('prefer','avoid')),
+  instruction     TEXT NOT NULL CHECK (length(trim(instruction)) > 0),
+  active          INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+  created_at      INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at      INTEGER NOT NULL CHECK (updated_at >= created_at),
+  CHECK ((scope = 'global' AND scope_ref = '') OR
+         (scope <> 'global' AND length(trim(scope_ref)) > 0))
+) STRICT;
+
+CREATE INDEX taste_rules_scope ON taste_rules(scope, scope_ref, active);
+
+CREATE TABLE taste_evidence (
+  evidence_id    TEXT PRIMARY KEY CHECK (length(evidence_id) > 0),
+  kind           TEXT NOT NULL CHECK (kind IN
+                    ('diction','style','revision','rejection','acceptance')),
+  polarity       TEXT NOT NULL CHECK (polarity IN ('positive','negative')),
+  scope          TEXT NOT NULL CHECK (scope IN ('global','project','document')),
+  scope_ref      TEXT NOT NULL,
+  subject        TEXT NOT NULL CHECK (length(trim(subject)) > 0),
+  detail_json    TEXT NOT NULL CHECK (json_valid(detail_json)),
+  post_id        TEXT REFERENCES posts(post_id) ON DELETE RESTRICT,
+  node_id        TEXT,
+  tx_id          INTEGER REFERENCES post_changes(tx_id) ON DELETE RESTRICT,
+  origin         TEXT NOT NULL CHECK (origin IN
+                    ('human','human_adopted','ai','quoted','imported')),
+  observed_at    INTEGER NOT NULL CHECK (observed_at >= 0),
+  CHECK ((scope = 'global' AND scope_ref = '') OR
+         (scope <> 'global' AND length(trim(scope_ref)) > 0)),
+  CHECK ((post_id IS NULL AND node_id IS NULL AND tx_id IS NULL) OR
+         (post_id IS NOT NULL AND node_id IS NOT NULL AND tx_id IS NOT NULL))
+) STRICT;
+
+CREATE INDEX taste_evidence_kind ON taste_evidence(kind, polarity, scope, scope_ref);
+
+CREATE TABLE taste_snapshots (
+  snapshot_id      TEXT PRIMARY KEY CHECK (length(snapshot_id) > 0),
+  scope            TEXT NOT NULL CHECK (scope IN ('global','project','document')),
+  scope_ref        TEXT NOT NULL,
+  schema           TEXT NOT NULL CHECK (schema = 'stet.taste.profile.v1'),
+  algorithm_version TEXT NOT NULL CHECK (length(trim(algorithm_version)) > 0),
+  corpus_watermark TEXT NOT NULL CHECK (length(trim(corpus_watermark)) > 0),
+  profile_json     TEXT NOT NULL CHECK (json_valid(profile_json)),
+  created_at       INTEGER NOT NULL CHECK (created_at >= 0),
+  CHECK ((scope = 'global' AND scope_ref = '') OR
+         (scope <> 'global' AND length(trim(scope_ref)) > 0)),
+  UNIQUE (scope, scope_ref, corpus_watermark, algorithm_version)
+) STRICT;
+
+CREATE INDEX taste_snapshots_latest
+  ON taste_snapshots(scope, scope_ref, created_at, snapshot_id);
+
+CREATE TRIGGER taste_evidence_no_update
+BEFORE UPDATE ON taste_evidence
+BEGIN
+  SELECT RAISE(ABORT, 'taste_evidence is append-only');
+END;
+
+CREATE TRIGGER taste_evidence_no_delete
+BEFORE DELETE ON taste_evidence
+BEGIN
+  SELECT RAISE(ABORT, 'taste_evidence is append-only');
+END;
+
+CREATE TRIGGER taste_snapshots_no_update
+BEFORE UPDATE ON taste_snapshots
+BEGIN
+  SELECT RAISE(ABORT, 'taste snapshots are immutable');
+END;
+
+CREATE TRIGGER taste_snapshots_no_delete
+BEFORE DELETE ON taste_snapshots
+BEGIN
+  SELECT RAISE(ABORT, 'taste snapshots are immutable');
+END;
+"#;
+
 /// `PRAGMA key`, the SQLCipher presence check, and the first real read that fails closed on a
 /// wrong key. Returns [`StoreError::WrongKey`] when the file cannot be decrypted with `key`.
 pub(crate) fn unlock(conn: &Connection, key: &Key) -> Result<(), StoreError> {
@@ -290,6 +386,17 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
     if version == SCHEMA_VERSION {
         return verify_schema(conn);
     }
+    if version == 1 {
+        // WP2 vault -> v2: append the taste ledger in one transaction. The core tables are not
+        // touched. verify_schema still runs before commit, so a version-1 file that lost a core
+        // object fails closed and rolls the migration back.
+        let tx = conn.transaction()?;
+        tx.execute_batch(TASTE_DDL)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        verify_schema(&tx)?;
+        tx.commit()?;
+        return Ok(());
+    }
     if version != 0 {
         return Err(StoreError::SchemaVersion {
             found: version,
@@ -311,6 +418,7 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
 
     let tx = conn.transaction()?;
     tx.execute_batch(SCHEMA_DDL)?;
+    tx.execute_batch(TASTE_DDL)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
 
