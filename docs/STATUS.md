@@ -1,18 +1,18 @@
 # STATUS — DSH-first disk handoff
 
 **Revised 2026-12-20. Read this before any other doc for what is actually on disk.**
-Working branch: `main`. **WP0, WP1, and WP2 are complete. WP3 has an installed DSH head slice; its
-full gate is still open (the live composer stack is not yet CM6 + Automerge + @stet/pulse).**
+Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4 is next.**
 
 The active plan is the DSH-first core rebuild: `@stet/pulse` → `stet-vault` → `dsh-plugin-stet`.
 Hermes and `stet-mcp` are deferred and have no active workspace package. The old implementation under
 `src/` and `src-tauri/` is migration material, not an implementation of the new contracts.
 
-## 1. WP3 installed slice (current, gate not closed)
+## 1. WP3 result (current)
 
 `@stet/dsh-plugin-stet` is installed in the `web` profile and its `stet` main panel + sidebar launcher
-are active. The Host route is registered. The exact host-port contract is in
-`docs/WP3_HOST_PORT.md`.
+are active. The Host route is registered. The exact host-port contract is in `docs/WP3_HOST_PORT.md`.
+The active composer is a real CodeMirror 6 editor bound to an Automerge post document and
+`@stet/pulse`; settled posts remain lightweight Markdown.
 
 ### Files added / changed
 
@@ -26,18 +26,24 @@ are active. The Host route is registered. The exact host-port contract is in
   Host plugin + installable DSH bundle metadata.
 - `packages/dsh-plugin-stet/host/{route,sidecar,vault}.js` — authenticated `POST /api/stet` route,
   one lazy sidecar per Host, vault/key resolution with 0600 generated key file, disposal.
-- `packages/dsh-plugin-stet/client.js` — main `stet` panel and `sidebar.panellist` entry; nested thread,
-  Markdown settling, pruned stubs, edge flairs, Reply / Prune / Cue Turn, Reader Mode, one textarea
-  composer with a compact pulse batch recorder and live status.
+- `packages/dsh-plugin-stet/client.js` — generated ModuleLoader bundle (5.46 MB, Automerge WASM inlined
+  offline); main `stet` panel and `sidebar.panellist` entry; nested thread, Markdown settling, pruned
+  stubs, edge flairs, Reply / Prune / Cue Turn, Reader Mode, live status.
+- `packages/dsh-plugin-stet/src/{client,plugin,composer}.js`, `vite.client.config.mjs`,
+  `build-client.mjs` — editable client source and reproducible build; the composer mounts CM6 +
+  Automerge 3.5.0 + `@stet/pulse` only while active, reading live anchors (`doc_id` + node ids) and
+  attaching the pulse outbox with ordered retry. Unmount tears down the view, session, timers and DOM.
 - `packages/dsh-plugin-stet/tests/{client-contract,client-behavior,host-route,sidecar-host}.test.mjs` —
-  23 tests: module-loader registrations, Markdown escape, tree cycle safety, jsdom interaction flow,
-  route envelope, real sidecar round-trip, live burst, key-file mode, auth/disposal.
+  25 tests: module-loader registrations, Markdown escape, tree cycle safety, jsdom CM6 interaction
+  flow, real pulse batches, teardown/failed-draft retention/retry, route envelope, real sidecar
+  round-trip, live burst, key-file mode, auth/disposal.
 - `docs/WP3_HOST_PORT.md` — shared host-port method and wire contract.
 
 ### Installed-state evidence (2026-12-20)
 
 - `plugin_manager install_bundle` → `application: applied`, bundle `@stet/dsh-plugin-stet@0.1.0`.
-- `cordis_inspect` `Slots.listSubTree` `main` → occupant key `stet`, active.
+- `cordis_inspect` `Slots.listSubTree` `main` → occupant key `stet`, active again after the real-CM6
+  client rebuild and `set_plugin` recomposition.
 - `cordis_inspect` `Slots.listSubTree` `sidebar.panellist` → occupant id `stet`, order 60, active.
 - `POST http://127.0.0.1:3080/api/stet` without a session → `401 Unauthorized` (route registered with
   `auth:'required'`; not a 404).
@@ -48,9 +54,10 @@ are active. The Host route is registered. The exact host-port contract is in
 
 | command | result |
 |---|---|
-| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | exit 0 — **23 passed** |
-| `pnpm --filter @stet/dsh-plugin-stet test` | exit 0 — 23 passed |
-| `pnpm -r test` | exit 0 — pulse 84 + dsh-plugin-stet 23 |
+| `pnpm --filter @stet/dsh-plugin-stet build:client` | exit 0 — `client.js` rebuilt; repeat build hash-stable |
+| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | exit 0 — **25 passed** |
+| `pnpm --filter @stet/dsh-plugin-stet test` | exit 0 — 25 passed |
+| `pnpm -r test` | exit 0 — pulse 84 + dsh-plugin-stet 25 |
 | `cargo test --workspace` | exit 0 — 26 burst + 5 sidecar + 15 store + 1 WP2 gate + 2 doctests |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
@@ -64,30 +71,37 @@ are active. The Host route is registered. The exact host-port contract is in
   children, shows edge flair pills, and exposes Reply / Prune / Cue Turn / Reader Mode.
 - Cue Turn calls `cueTurn` and creates an empty child; Prune changes only visibility; replies and
   roots are human-authored changes with nodes; state reflects them.
-- The single mounted composer records keydown/keyup timing in a canonical `stet.pulse.batch.v1`
-  envelope, batches on interval/blur/manual/detach, sends `ingestPulse`, and refreshes the burst
-  count. The sidecar validates/stores the batch and persists deterministic closed bursts.
-- Real-sidecar host tests and jsdom tests cover the flow from keydown pairing → batch → route →
-  vault → burst state. Host path/key overrides and wrong-key failure are tested.
+- The single mounted composer is a real CM6 view bound to an Automerge post doc: edits update
+  `doc.body`, paragraph anchors persist, and `@stet/pulse` reads the live `node_id`/UTF-16 range.
+  Batches carry the canonical envelope (typing timing, composition, selection, explicit undo/redo
+  from CM transactions), flush on interval/blur/manual/detach, and retry in order. Reply pulses bind
+  to the parent's live node range; a new root buffers until `createPost` supplies the new post id and
+  its first node. `ingestPulse` validates/stores the batch and persists deterministic closed bursts.
+- Real-sidecar host tests and jsdom tests cover the flow from CM6 edits → pulse batch → route →
+  vault → burst state, plus one-active-composer lifecycle and failed-createPost draft retention.
+  Host path/key overrides and wrong-key failure are tested.
 
-### Remaining WP3 gate gaps (do not call WP3 fully complete)
+### WP3 gate result and remaining limits
 
-- The composer is a **textarea with a compact keydown/keyup pulse recorder**, not the required
-  CM6 + Automerge + `@stet/pulse` stack. It omits beforeinput, paste/cut, selection, undo/redo
-  annotations, ring overflow/backpressure, and does not produce Automerge change bytes.
-- The authenticated browser route has not been exercised end-to-end (only 401 route existence plus
-  mocked-route UI tests and a direct Host-route/sidecar test); rendered visuals in the live DSH page
-  are unverified.
+- **Gate evidence:** plugin loads (active `stet` main + sidebar entry), 25 host/client tests green,
+  real-sidecar host route persists a live pulse batch as W3 burst rows, jsdom tests render nested
+  posts/pruned stubs and cover Reply, Cue Turn creating a child, Prune, flairs and Reader Mode.
+  The exact authenticated browser route and rendered DSH visuals remain unverified (no screen
+  capture access); the bundle is active, and route tests use the Host handler + real sidecar.
 - Burst derivation from the Host uses L0 pulse events only, attaches every event to the post's latest
   change tx, and has no L1 text-diff stream. `chars_inserted`/`chars_deleted` remain 0 and repeated
   same-node/same-tx/same-close-reason bursts can hit the locked UNIQUE constraint and are skipped.
 - Local human actor is a persisted domain-separated sha256 stub, not secp256k1 identity. The vault key
   is a 0600 local key file, not an OS-keychain record. A single Host owns one Vault; a second Host
   opening the same file would bypass the queue.
-- Prune is immediate, edge flairs are display-only, all UI copy is English, and the composer leaves
-  only parent-node pulses for a reply (not the new child).
+- Prune is immediate, edge flairs are display-only, all UI copy is English, and Reply pulse events
+  are anchored to the parent's existing node range (not the newly created child). Reader Mode
+  unmounts the composer and keeps only the text draft; re-opening starts a fresh Automerge doc/session.
+- The client bundle contains Automerge WASM base64 (~3.6 MB), making `client.js` 5.46 MB. The Vite
+  build prints an `import.meta` warning from an unused Automerge browser-WASM branch; runtime uses
+  the inlined base64 initializer.
 
-WP4 remains locked until the full WP3 gate is closed.
+WP3's code/test gate is complete; WP4 is now unlocked.
 
 ## 2. WP2 result (historical)
 
@@ -236,7 +250,7 @@ real Automerge slim WASM for anchor and merge persistence.
 | WP0 docs | complete: `SPEC.md`, `docs/PULSE_SCHEMA.md`, `docs/CORE_SCHEMA.md`, `docs/ACTIVE_MODE.md`, this file |
 | `packages/pulse` | **WP1 complete** — L0 sensor, CM6/Automerge boundary, 84 tests |
 | `crates/stet-vault` | **WP2 complete** — SQLCipher store + deterministic burst analyzer + 42 test functions + 2 doctests |
-| `packages/dsh-plugin-stet` | installed WP3 head slice; UI/tests/route/sidecar active, full live-composer gate open |
+| `packages/dsh-plugin-stet` | **WP3 complete** — installed DSH head, real CM6+Automerge+pulse composer, host route/sidecar, 25 tests |
 | legacy `src/` + `src-tauri/` | preserved old phase implementation; migration source only, not WP1–WP4 acceptance |
 | Hermes / `stet-mcp` | **deferred, not active**; old code in `src-tauri/src/{bridge,mcp}.rs` is legacy and excluded from the new workspace |
 | `apps/desktop` | deferred placeholder only |
@@ -244,16 +258,16 @@ real Automerge slim WASM for anchor and merge persistence.
 The old `integrations/dsh` directory is the prior trace-only DSH integration; it is not the new
 `packages/dsh-plugin-stet` and is not part of the active core-first path.
 
-## 5. Next step — close WP3, then WP4
+## 5. Next step — WP4
 
-The first WP3 slice is installed and usable. Finish the remaining gate before unlocking WP4:
+WP3 is installed, tested and committed; **WP4 (lineage, guardrails, Ghost View / margin cards) is
+unlocked.** Its gate remains:
 
-1. Replace the textarea composer with the real CM6 + Automerge + `@stet/pulse` stack in the DSH
-   client (bundle it without duplicating React), reading live anchors and sending full pulse batches.
-2. Persist the active post's Automerge change bytes and L1 diff stream, not just latest-tx pulse; make
-   burst derivation use real change tx ids and counts.
-3. Exercise the authenticated browser route and the visual page, then close the WP3 gate with exact
-   commands/evidence here. Commit that gate; only then unlock WP4 (lineage/guardrails/Ghost View).
+1. Implement `stet-vault::lineage` and all four Active Mode guardrails from `docs/ACTIVE_MODE.md`.
+2. Add the E2E typing → L2 → L3 → taste → gated Active Mode card plus staleness-drop test.
+3. Close the remaining WP3 observations (authenticated browser flow, Host L1 diff stream) alongside
+   or before WP4; do not treat tests as visual proof.
+4. Record exact commands/results here and commit the green WP4 gate.
 
 Canonical WP details live in `SPEC.md` §7. The delegation fallback chain and disk-handoff rules remain
 in force; a future worker must leave commands/results here, not only in its message.

@@ -18,6 +18,9 @@
   "files": [
     "index.js",
     "client.js",
+    "src",
+    "vite.client.config.mjs",
+    "build-client.mjs",
     "host",
     "cordis.patch.yml",
     "locale/*.json",
@@ -25,7 +28,9 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "build": "node ./build-client.mjs",
+    "build:client": "node ./build-client.mjs"
   },
   "dsh": {
     "bundle": {

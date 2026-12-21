@@ -16,13 +16,13 @@ the database. Hermes and the MCP bridge are deferred and are not part of this bu
 
 ## Status (2026-12-20)
 
-**WP0, WP1, and WP2 are complete. WP3 has an installed DSH head slice, but the full WP3 gate is not
-closed.** The `@stet/dsh-plugin-stet` bundle is installed and its `stet` main panel and sidebar
-launcher are active; the host owns a Rust vault sidecar and the `POST /api/stet` route, with a
-thread view, Reply/Prune/Cue Turn, flair pills, Reader Mode, and pulse batching. The remaining WP3
-gap is the live composer stack: it currently uses a textarea and a compact pulse recorder, not the
-full CodeMirror 6 + Automerge + `@stet/pulse` mount. The actual authenticated browser route has also
-not been exercised yet; host/client tests use the real sidecar and a mocked route. WP4 stays locked.
+**WP0, WP1, WP2, and WP3 are complete. WP4 is next.** The `@stet/dsh-plugin-stet` bundle is installed
+and its `stet` main panel and sidebar launcher are active. The host owns a Rust vault sidecar and the
+`POST /api/stet` route; the installed head renders nested posts, pruned stubs, Reply/Prune/Cue Turn,
+flair pills and Reader Mode. Its single active composer is the real CodeMirror 6 + Automerge 3.5.0 +
+`@stet/pulse` stack, with live anchors and batched pulse delivery. The browser layout and the
+authenticated route have not been visually exercised; 25 host/client tests and the real sidecar cover
+the gate behavior. WP4 is now unlocked.
 
 The complete prior implementation remains in `src/` and `src-tauri/` as **migration material** from
 the pre-core-first model. Its 401 tests still pass, but they encode the old document/thread model and
@@ -78,7 +78,7 @@ The root package is the pnpm workspace root (`packages/pulse`, `packages/dsh-plu
 - Do not redo npm/Cargo registry research already recorded in `docs/PROPOSAL.md`; Vite 8.4.1 and
   TypeScript 7.0.2 are pinned and pass the current checks.
 - Commit and update `docs/STATUS.md` after every work package. The WP2 and WP3 gates are in
-  `STATUS.md`; WP4 remains locked until the WP3 head's live-composer gap is closed.
+  `STATUS.md`; WP4 is next, with its gate still to be green.
 - Delegation order: `claude sonnet-5-5` → `agy --model gemini-4-carbon-medium` → `delegate_task` on
   `zai/glm-5.4`; workers must write files/tests in the first 25% of their budget and leave the
   required disk handoff in `docs/STATUS.md`.

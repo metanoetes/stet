@@ -10,9 +10,9 @@ authenticated `POST /api/stet` port; the Host spawns one `stet-vault-host` sidec
 - Nested posts rendered from `parent_post_id`; settled body text from node projections as Markdown.
 - Reply, Prune (collapsed stub with children preserved), Cue Turn (creates an empty child post), edge
   flair pills, and Reader Mode.
-- One active composer only. It sends canonical `stet.pulse.batch.v1` batches (a compact keydown/keyup
-  subset) through `ingestPulse`; posting uses `createPost`. New-thread typing buffers its batch and
-  binds it to the newly created root.
+- One active composer only: CodeMirror 6 with Markdown/history/line wrapping bound to an Automerge post
+  document, with `@stet/pulse` attached for the live anchors and pulses. Settlement and posting use
+  `createPost`; new-thread typing buffers its pulse batch until the created root supplies its id/node.
 - Live status keeps the burst count from the Host; a load failure shows a Retry state.
 
 ## Host port
@@ -30,11 +30,20 @@ By default the vault is `<profile>/stet/vault.db` and the key is a generated 32-
 `STET_VAULT_HOST_BIN`. The sidecar binary is built at `target/debug/stet-vault-host` for the workspace
 install (not committed); a packaged host should build or carry it.
 
-## Current WP3 constraints
+## Build
 
-- The composer is a textarea with a compact pulse capture, **not yet the full CM6 + Automerge +
-  `@stet/pulse` editor stack**. It omits beforeinput/paste/undo/selection pulse kinds and ring
-  backpressure. This is the main remaining WP3 gate gap.
+`client.js` is generated from `src/client.js` by:
+
+```sh
+pnpm --filter @stet/dsh-plugin-stet build:client
+```
+
+Vite bundles CM6, Automerge 3.5.0 and `@stet/pulse` into one ModuleLoader envelope while React stays
+the host's `require('react')`. Automerge's WASM is base64-inlined for offline use, so the bundle is
+about 5.46 MB. The build prints one `import.meta` warning from an unused Automerge browser-WASM branch.
+
+## Current limits
+
 - The host side derives bursts only from L0 pulse events (no L1 text-diff stream), so characters
   inserted/deleted stay zero and repeated same-node/same-tx/pause bursts can collide under the locked
   UNIQUE constraint. Real divergence will need L1 change events tied to pulse time.
@@ -43,11 +52,12 @@ install (not committed); a packaged host should build or carry it.
   end-to-end yet.
 - The local human actor is a domain-separated sha256 stub, not a secp256k1 identity. Keys live in a
   0600 local key file, not an OS keychain. Prune is immediate; edge flairs are display-only; all UI
-  copy is English.
+  copy is English. Reply pulses bind to the parent's existing node range, not the new child; Reader
+  Mode unmounts the composer and retains only the text draft.
 
 ## Tests
 
 ```sh
-node --test packages/dsh-plugin-stet/tests/*.test.mjs   # 23 tests
+node --test packages/dsh-plugin-stet/tests/*.test.mjs   # 25 tests
 cargo test --workspace                                 # includes the sidecar binary/protocol gate
 ```

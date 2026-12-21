@@ -53,6 +53,11 @@ function loadPlugin() {
     clearTimeout,
     setInterval,
     clearInterval,
+    TextEncoder,
+    TextDecoder,
+    atob,
+    btoa,
+    queueMicrotask,
     fetch: (...args) => {
       fetchState.calls.push(args)
       return fetchState.impl(...args)
@@ -106,16 +111,20 @@ test('registers a root main panel and its sidebar launcher through ctx.slots.inj
   assert.notEqual(main.component, sidebar.component)
 })
 
-test('client is a syntax-valid module-loader bundle that only requires react', () => {
+test('client is a self-contained, syntax-valid module-loader bundle without a second React', () => {
+  // vm.Script compiles the file as a classic script, so a stray import/export statement would fail.
   assert.doesNotThrow(() => new vm.Script(source, { filename: clientPath }))
   assert.match(source, /window\.__ModuleLoader__\.load\(/)
-  assert.match(source, /factory\(require\)/)
-
-  const bareRequires = [...source.matchAll(/\brequire\(\s*['"]([^'"]+)['"]\s*\)/g)].map((match) => match[1])
-  assert.deepEqual([...new Set(bareRequires)], ['react'])
-  // No DSH primitive package (or any other host client package) may be imported.
+  assert.match(source, /id:\s*[`'"]@stet\/dsh-plugin-stet[`'"]/)
+  assert.match(source, /factory\(/)
+  // loadPlugin() above runs the factory with a mocked require and asserts 'react' was the only
+  // module requested: React is the Host instance, never bundled here.
   assert.doesNotMatch(source, /@deepseek-ai\//)
-  assert.doesNotMatch(source, /import\s+/)
+  assert.doesNotMatch(source, /react\.production\.min\.js|react\.development\.js/)
+  // The bundle carries the WP1 pulse/CM6 code and Automerge's wasm for offline use.
+  assert.match(source, /Automerge WASM failed to initialise from the inlined client bundle/)
+  assert.match(source, /stet\.pulse\.batch\.v1/)
+  assert.match(source, /codemirror6/)
 })
 
 test('sidebar icon renders at the requested size in currentColor', () => {
