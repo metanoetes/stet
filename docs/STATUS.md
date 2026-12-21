@@ -1,11 +1,11 @@
 # STATUS — DSH-first disk handoff
 
 **Revised 2026-12-20. Read this before any other doc for what is actually on disk.**
-Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4 is in progress: deterministic
-taste, semantic lineage, the in-memory Active Mode recipe/guardrail runner, and persistent margin-card
-storage are implemented; the manual whole-work sweep engine and a runner↔stored-card guardrail
-bridge are implemented. Live model dispatch, card UI/human resolution workflow, manual-summon UI
-wiring, automatic proposal persistence, and the routine reanalysis scheduler remain.**
+Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4's deterministic/headless test
+floor is green: taste, semantic lineage, the Active Mode recipe/guardrail runner, manual sweep,
+persistent margin cards, the runner↔card bridge, and the scripted end-to-end gate are implemented.
+Live model dispatch, card UI/human resolution workflow, manual-summon UI wiring, automatic proposal
+persistence, and the routine reanalysis scheduler remain.**
 
 The active plan is the DSH-first core rebuild: `@stet/pulse` → `stet-vault` → `dsh-plugin-stet`.
 Hermes and `stet-mcp` are deferred and have no active workspace package. The old implementation under
@@ -14,9 +14,10 @@ Hermes and `stet-mcp` are deferred and have no active workspace package. The old
 ## WP4 progress — current (partial WP4)
 
 The deterministic positive-voice half of the Author Taste Profile, the semantic-lineage
-classification record/parser/storage, the in-memory recipe/guardrail runner, and persistent margin
-cards are implemented. The full WP4 gate is **not** closed yet: live model dispatch, card UI/human
-resolution workflow, manual-summon UI wiring, the scheduler, and the end-to-end card gate remain.
+classification record/parser/storage, the in-memory recipe/guardrail runner, persistent margin
+cards, and the scripted end-to-end gate are implemented. The **headless ACTIVE_MODE §6 test floor is
+green**. Live model dispatch, the card UI/human resolution workflow, manual-summon UI wiring, the
+scheduler, and automatic proposal persistence remain product integration work.
 
 ### Added
 
@@ -79,6 +80,11 @@ resolution workflow, manual-summon UI wiring, the scheduler, and the end-to-end 
   resolver, and requires a post-owned `resolution_tx_id` for accepted/modified cards.
 - `docs/CORE_SCHEMA.md` §4.3 — exact v4 `margin_cards` DDL; `docs/RUNNER.md` notes the persistence
   bridge/UI remains unbuilt.
+- `crates/stet-vault/tests/wp4_gate.rs` — scripted end-to-end gate: a real synthetic L2 big-delete
+  burst is stored, a parsed `abandoned_branch` lineage row is stored, `undo_fork` wins, gate→draft
+  produces one card, a gate-in-flight tx change is dropped with zero draft calls, the card is
+  persisted, the human accepts it with a real post change, acceptance taste evidence + a taste
+  snapshot are recorded, and all body-change rows are proven human-authored.
 
 ### Measured gates
 
@@ -88,18 +94,19 @@ resolution workflow, manual-summon UI wiring, the scheduler, and the end-to-end 
 | `cargo test -p stet-vault --lib lineage::node` | 4 passed |
 | `cargo test -p stet-vault --lib lineage::recipe` | 3 passed |
 | `cargo test -p stet-vault --lib lineage::active` | 4 passed |
-| `cargo test -p stet-vault --lib lineage::runner` | 9 passed (includes manual sweep + Vault-backed card bridge) |
+| `cargo test -p stet-vault --lib lineage::runner` | 10 passed (includes manual sweep, Vault-backed card bridge, Drafting routing) |
+| `cargo test -p stet-vault --test wp4_gate` | 1 passed |
 | `cargo test -p stet-vault --test taste_store` | 5 passed |
 | `cargo test -p stet-vault --test margin_card_store` | 3 passed |
 | `cargo test -p stet-vault --test store_floor` | 17 passed |
-| `cargo test --workspace` | exit 0 — 26 lib tests + 26 burst + 8 sidecar + 17 store + 5 taste + 3 margin-card + 1 WP2 gate + 2 doctests |
+| `cargo test --workspace` | exit 0 — 27 lib tests + 26 burst + 8 sidecar + 17 store + 5 taste + 3 margin-card + 1 WP4 gate + 1 WP2 gate + 2 doctests |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
 
 The 8 sidecar tests include the committed `stet_link`/`proposeEdge` slice (`0275fb6`), not the WP4
 taste or lineage rows.
 
-### Still required for the WP4 gate
+### Still required for the live/product WP4 integration
 
 1. wire the lineage parser/storage into a model-called worker on high-friction bursts (the scripted
    `LineageModel` boundary exists; no live transport or automatic dispatch exists yet);
@@ -107,8 +114,7 @@ taste or lineage rows.
    Accept/Modify/Dismiss workflow (the v4 store and runner seed/sync bridge exist; no host route/UI
    or automatic proposal write exists yet);
 3. wire the manual sweep engine to an explicit manual-summon UI action and node-context builder;
-4. E2E scripted test: typing → L2 → L3 → taste → gated card, with stale-tx drop;
-5. routine reanalysis scheduling that compares the current corpus watermark with the latest snapshot
+4. routine reanalysis scheduling that compares the current corpus watermark with the latest snapshot
    (the snapshot identity and analyzer exist; the scheduler does not).
 
 ## 1. WP3 result (historical)

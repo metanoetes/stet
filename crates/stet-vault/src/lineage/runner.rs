@@ -980,6 +980,39 @@ mod tests {
     }
 
     #[test]
+    fn drafting_profile_reaches_only_its_two_protected_flow_recipes_through_the_runner() {
+        // CutCheck is armed but Drafting is not allowed to reach a higher-precedence recipe.
+        let mut forbidden = context();
+        forbidden.burst.high_friction = true;
+        let mut runner = ActiveModeRunner::new(ActiveProfile::Drafting);
+        assert_eq!(
+            runner.claim_automatic(&forbidden),
+            ClaimOutcome::NoCandidate
+        );
+
+        let mut loop_context = forbidden.clone();
+        loop_context.burst.chars_deleted = 0;
+        loop_context.burst.rewrite_count = 3;
+        let mut runner = ActiveModeRunner::new(ActiveProfile::Drafting);
+        match runner.claim_automatic(&loop_context) {
+            ClaimOutcome::Claimed(claim) => assert_eq!(claim.recipe, Recipe::LoopBreaker),
+            other => panic!("expected loop_breaker, got {other:?}"),
+        }
+
+        let mut stall_context = context();
+        stall_context.burst.high_friction = true;
+        stall_context.burst.chars_deleted = 0;
+        stall_context.burst.close_reason = crate::burst::CloseReason::Pause;
+        stall_context.burst.t_end_hw_us = 1_000_000;
+        stall_context.now_hw_us = 30_000_000;
+        let mut runner = ActiveModeRunner::new(ActiveProfile::Drafting);
+        match runner.claim_automatic(&stall_context) {
+            ClaimOutcome::Claimed(claim) => assert_eq!(claim.recipe, Recipe::StallBridge),
+            other => panic!("expected stall_bridge, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn manual_sweep_pauses_at_budget_then_resumes_to_the_five_card_cap() {
         let contexts: Vec<_> = (0..6).map(sweep_context).collect();
         let mut runner = ActiveModeRunner::new(ActiveProfile::Summoned);

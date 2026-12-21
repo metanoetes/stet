@@ -2,8 +2,9 @@
 
 **Status:** partial WP4. `crates/stet-vault/src/lineage/{recipe,active,runner,manual_sweep}.rs` implement the
 deterministic recipe predicates, model-output validation, and in-memory G1–G4 guardrail state
-machine with scripted transports. This is not the full WP4 gate: there is no live model transport,
-margin-card UI/Accept-Modify workflow, scheduler, or end-to-end acceptance path yet. The
+machine with scripted transports. The headless ACTIVE_MODE §6 test floor is covered (including the
+scripted end-to-end gate); there is no live model transport, margin-card UI/Accept-Modify workflow,
+or scheduler yet. The
 persistent `margin_cards` store exists as schema v4 (see `docs/CORE_SCHEMA.md` §4.3) and the runner
 has a seed/resolution bridge to it; automatic proposal persistence, the host route and UI are not
 wired yet.
@@ -75,6 +76,10 @@ resumes from that index. `should_cancel` is checked before and after each node a
 The bridge is tested with a real in-memory `Vault`: 3 stored unresolved cards seed `OverBudget`;
 stored dismissal syncs mute; a fresh session gets cooldown but not the old mute. The runner still
 does not call `Vault::add_margin_card` automatically; that wiring belongs to the future host/UI.
+
+The scripted end-to-end gate (`crates/stet-vault/tests/wp4_gate.rs`) covers a stored synthetic L2
+burst → parsed `abandoned_branch` lineage → `undo_fork` selection → gate/draft → one stored card,
+plus a stale gate result dropped and a human-authored acceptance change with taste evidence.
 
 ## Scripted test coverage
 
