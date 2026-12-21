@@ -11,8 +11,9 @@ into the post.
 **Implementation status (partial WP4):** the deterministic recipe predicates, §5 reply validation, and
 in-memory G1–G4 guardrail runner are implemented in `crates/stet-vault/src/lineage/{recipe,active,runner}.rs`
 (`docs/RUNNER.md`); schema v4 and `Vault::{add,list,count,resolve}_margin_card*` persist card rows
-(`docs/CORE_SCHEMA.md` §4.3). Live model transport, the card UI/human resolution workflow, manual
-sweep/manual summon, and the E2E gate remain. This note does not relax any rule below.
+(`docs/CORE_SCHEMA.md` §4.3). The resumable manual sweep engine is in
+`crates/stet-vault/src/lineage/manual_sweep.rs`. Live model transport, the card UI/human resolution
+workflow, manual-summon UI wiring, and the E2E gate remain. This note does not relax any rule below.
 
 ## 1. Invariants
 

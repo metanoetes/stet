@@ -1,9 +1,9 @@
 //! Deterministic Active Mode runner guardrails (G1–G4) over scripted model transports.
 //!
 //! The runner keeps its live claim/card state in memory for this slice. It does not persist cards,
-//! mutate a post body, call a live model, or implement the manual whole-work sweep/scheduler; those
-//! remain WP4 work. The guardrail rules themselves are deterministic and fully exercised by the
-//! scripted tests here.
+//! mutate a post body, or call a live model. The explicit manual whole-work sweep lives in
+//! `manual_sweep.rs`; a live transport, persistence bridge and reanalysis scheduler remain WP4
+//! work. The guardrail rules themselves are deterministic and exercised by the scripted tests here.
 //!
 //! - G1: cheap `NO_OP` gate; zero draft calls on no-op/failure/invalid reply.
 //! - G2: one winner per burst, one in-flight claim per post, consumed claims never retry.
@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::active::{parse_active_reply, validate_active_card_against_ids, ActiveReply, CardDraft};
-use super::recipe::{select_recipe, ActiveProfile, Recipe, RecipeContext};
+use super::recipe::{select_recipe, select_recipe_manual, ActiveProfile, Recipe, RecipeContext};
 
 /// At most three unresolved bot cards per post.
 pub const CARD_BUDGET: usize = 3;
@@ -300,6 +300,17 @@ impl ActiveModeRunner {
 
     /// Try to acquire the single automatic claim for this context. This is the G2 arbitration gate.
     pub fn claim_automatic(&mut self, context: &RecipeContext) -> ClaimOutcome {
+        self.claim_internal(context, false)
+    }
+
+    /// Explicit manual claim: profile gating is skipped (all five predicates are eligible), and a
+    /// post-wide dismissal mute does not block the human-requested sweep. Claim, in-flight,
+    /// budget, cooldown and all pre-model checks still apply.
+    pub fn claim_manual(&mut self, context: &RecipeContext) -> ClaimOutcome {
+        self.claim_internal(context, true)
+    }
+
+    fn claim_internal(&mut self, context: &RecipeContext, manual: bool) -> ClaimOutcome {
         if self.in_flight.contains_key(&context.post_id) {
             return ClaimOutcome::InFlight;
         }
@@ -309,11 +320,15 @@ impl ActiveModeRunner {
         {
             return ClaimOutcome::AlreadyClaimed { recipe: *recipe };
         }
-        let recipe = match select_recipe(context, self.profile) {
+        let recipe = match if manual {
+            select_recipe_manual(context)
+        } else {
+            select_recipe(context, self.profile)
+        } {
             Some(recipe) => recipe,
             None => return ClaimOutcome::NoCandidate,
         };
-        if self.muted_posts.contains(&context.post_id) {
+        if !manual && self.muted_posts.contains(&context.post_id) {
             return ClaimOutcome::Muted;
         }
         if self.unresolved_card_count(&context.post_id) >= CARD_BUDGET {
@@ -510,20 +525,38 @@ impl ActiveModeRunner {
         self.history.push(outcome.clone());
         outcome
     }
+
+    /// Manual-sweep equivalent of `run_automatic`: ignores profile gating and the post mute, uses
+    /// all five recipes, and still enforces claim/in-flight/budget/cooldown/stale/reply guardrails.
+    pub fn run_manual_candidate(
+        &mut self,
+        context: &RecipeContext,
+        transport: &mut dyn ActiveModelTransport,
+        current: &mut dyn FnMut() -> (i64, Option<String>),
+    ) -> RunOutcome {
+        let outcome = match self.claim_manual(context) {
+            ClaimOutcome::Claimed(claim) => self.execute_claim(claim, transport, current),
+            ClaimOutcome::NoCandidate => RunOutcome::NoCandidate,
+            ClaimOutcome::InFlight => RunOutcome::InFlight,
+            ClaimOutcome::AlreadyClaimed { recipe } => RunOutcome::AlreadyClaimed { recipe },
+            ClaimOutcome::Muted => RunOutcome::Muted,
+            ClaimOutcome::OverBudget => RunOutcome::OverBudget,
+            ClaimOutcome::Cooldown => RunOutcome::Cooldown,
+        };
+        self.history.push(outcome.clone());
+        outcome
+    }
 }
 
 fn target_is_current(claim: &ActiveClaim, current: (i64, Option<String>)) -> bool {
     current.0 == claim.tx_id && current.1.as_deref() == Some(claim.target_text.as_str())
 }
 
-// Card creation time must come from the caller's host clock, not a hidden wall clock. The public
-// `run_automatic` needs the context's now_ms for cooldown on the *next* call; we capture it through
-// a temporary field-free helper by leaving created_at_ms at 0 when the caller is unit-testing guard-
-// rails directly. The runner's tests use `note_unresolved_card` when they need a real timestamp.
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use crate::lineage::manual_sweep::{run_manual_sweep, ManualSweep, SweepOutcome};
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     struct Scripted {
@@ -592,18 +625,43 @@ mod tests {
         }
     }
 
-    fn comment_json(text: &str) -> String {
+    fn comment_json_for_node(node_id: &str, text: &str) -> String {
         serde_json::json!({
             "action": "CARD",
             "card": {
                 "kind": "comment",
-                "target_node_id": "n_one",
+                "target_node_id": node_id,
                 "body": "A short note.",
                 "rationale": text,
                 "evidence": {"lineage_ids": [], "burst_ids": []}
             }
         })
         .to_string()
+    }
+
+    fn comment_json(text: &str) -> String {
+        comment_json_for_node("n_one", text)
+    }
+
+    struct AlwaysCard {
+        gate_calls: usize,
+        draft_calls: usize,
+    }
+
+    impl ActiveModelTransport for AlwaysCard {
+        fn gate(&mut self, request: &ActiveModelRequest) -> Result<String, String> {
+            self.gate_calls += 1;
+            Ok(comment_json_for_node(&request.node_id, "gate"))
+        }
+
+        fn draft(
+            &mut self,
+            request: &ActiveModelRequest,
+            _gate_card: &CardDraft,
+        ) -> Result<String, String> {
+            self.draft_calls += 1;
+            Ok(comment_json_for_node(&request.node_id, "draft"))
+        }
     }
 
     fn context() -> RecipeContext {
@@ -629,6 +687,21 @@ mod tests {
         context.current_tx_id = 9;
         context.now_ms = 1_000_000;
         context
+    }
+
+    fn sweep_context(index: usize) -> RecipeContext {
+        let mut context = context();
+        let node_id = format!("n_{index}");
+        context.node_id = node_id.clone();
+        context.current_text = Some(format!("Now {index}"));
+        context.burst.node_id = Some(node_id);
+        context.burst.burst_id = Some(100 + index as i64);
+        context.now_ms = 1_000_000 + index as i64 * 90_000;
+        context
+    }
+
+    fn sweep_current(context: &RecipeContext) -> (i64, Option<String>) {
+        (context.current_tx_id, context.current_text.clone())
     }
 
     #[test]
@@ -821,6 +894,115 @@ mod tests {
             assert_eq!(transport.draft_calls, 0);
         }
         assert_eq!(runner.cards().len(), 0);
+    }
+
+    #[test]
+    fn manual_sweep_pauses_at_budget_then_resumes_to_the_five_card_cap() {
+        let contexts: Vec<_> = (0..6).map(sweep_context).collect();
+        let mut runner = ActiveModeRunner::new(ActiveProfile::Summoned);
+        let mut sweep = ManualSweep::default();
+        let mut transport = AlwaysCard {
+            gate_calls: 0,
+            draft_calls: 0,
+        };
+        let mut current = sweep_current;
+        let mut never_cancel = || false;
+        let first = run_manual_sweep(
+            &mut sweep,
+            &contexts,
+            &mut runner,
+            &mut transport,
+            &mut current,
+            &mut never_cancel,
+        );
+        assert_eq!(
+            first,
+            SweepOutcome::BudgetPaused {
+                next_index: 3,
+                cards_created: 3
+            }
+        );
+        assert_eq!(sweep.created_card_ids.len(), 3);
+        assert_eq!(runner.unresolved_card_count("p_one"), 3);
+
+        let created = sweep.created_card_ids.clone();
+        for card_id in created {
+            assert!(runner.resolve_card(card_id));
+        }
+        assert_eq!(runner.unresolved_card_count("p_one"), 0);
+        let resumed = run_manual_sweep(
+            &mut sweep,
+            &contexts,
+            &mut runner,
+            &mut transport,
+            &mut current,
+            &mut never_cancel,
+        );
+        assert_eq!(resumed, SweepOutcome::CapReached { cards_created: 5 });
+        assert_eq!(
+            sweep.next_index, 5,
+            "the sixth context is beyond the 5-card cap"
+        );
+        assert_eq!(sweep.created_card_ids.len(), 5);
+        assert_eq!(runner.unresolved_card_count("p_one"), 2);
+    }
+
+    #[test]
+    fn manual_sweep_is_one_card_per_node_and_can_cancel_mid_sweep() {
+        let mut duplicate = sweep_context(1);
+        duplicate.node_id = "n_0".into();
+        duplicate.current_text = Some("Now 0".into());
+        duplicate.burst.node_id = Some("n_0".into());
+        let contexts = vec![sweep_context(0), duplicate];
+        let mut runner = ActiveModeRunner::new(ActiveProfile::Summoned);
+        let mut sweep = ManualSweep::default();
+        let mut transport = AlwaysCard {
+            gate_calls: 0,
+            draft_calls: 0,
+        };
+        let mut current = sweep_current;
+        let mut never_cancel = || false;
+        let outcome = run_manual_sweep(
+            &mut sweep,
+            &contexts,
+            &mut runner,
+            &mut transport,
+            &mut current,
+            &mut never_cancel,
+        );
+        assert_eq!(outcome, SweepOutcome::Completed { cards_created: 1 });
+        assert_eq!(runner.unresolved_card_count("p_one"), 1);
+
+        let contexts: Vec<_> = (0..5).map(sweep_context).collect();
+        let mut runner = ActiveModeRunner::new(ActiveProfile::Summoned);
+        let mut sweep = ManualSweep::default();
+        let mut transport = AlwaysCard {
+            gate_calls: 0,
+            draft_calls: 0,
+        };
+        let mut current = sweep_current;
+        let calls = Cell::new(0usize);
+        let mut cancel_after_first = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        };
+        let outcome = run_manual_sweep(
+            &mut sweep,
+            &contexts,
+            &mut runner,
+            &mut transport,
+            &mut current,
+            &mut cancel_after_first,
+        );
+        assert_eq!(outcome, SweepOutcome::Cancelled { cards_created: 1 });
+        assert!(sweep.finished);
+        assert_eq!(sweep.created_card_ids.len(), 1);
+        assert_eq!(runner.unresolved_card_count("p_one"), 1);
+        assert_eq!(
+            runner.cards().len(),
+            1,
+            "cancel leaves created cards in place"
+        );
     }
 
     #[test]

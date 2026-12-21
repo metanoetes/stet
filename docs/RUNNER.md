@@ -1,9 +1,9 @@
 # RUNNER — deterministic Active Mode recipes and guardrails
 
-**Status:** partial WP4. `crates/stet-vault/src/lineage/{recipe,active,runner}.rs` implement the
+**Status:** partial WP4. `crates/stet-vault/src/lineage/{recipe,active,runner,manual_sweep}.rs` implement the
 deterministic recipe predicates, model-output validation, and in-memory G1–G4 guardrail state
 machine with scripted transports. This is not the full WP4 gate: there is no live model transport,
-margin-card UI/Accept-Modify workflow, manual sweep, or end-to-end acceptance path yet. The
+margin-card UI/Accept-Modify workflow, scheduler, or end-to-end acceptance path yet. The
 persistent `margin_cards` store exists as schema v4 (see `docs/CORE_SCHEMA.md` §4.3) but the runner's
 live card ledger is not bridged to it yet.
 
@@ -50,18 +50,30 @@ draft card. A mismatch is `StaleTx` and records no card.
 G4: 3 unresolved cards, 90,000 ms cooldown from card creation, and a session post-wide mute after a
 human dismissal; profile changes do not clear the mute.
 
+### Manual whole-work sweep (`lineage/manual_sweep.rs`)
+
+`ManualSweep` + `run_manual_sweep` walk ordered node contexts for an explicit
+`whole_work_upgrade` request. `claim_manual`/`run_manual_candidate` skip profile gating and the
+post-wide dismissal mute (the human explicitly asked), while still using the same claim, in-flight,
+budget, cooldown, validation and stale checks. The sweep tracks processed `(post_id, node_id)` pairs,
+creates at most one card per node and at most `WHOLE_WORK_CAP = 5` cards. On a full 3-card budget it
+returns `BudgetPaused` with `next_index` at the blocked node; after cards are resolved, calling again
+resumes from that index. `should_cancel` is checked before and after each node and returns
+`Cancelled` with already-created card ids left in the runner.
+
 ## Scripted test coverage
 
 `cargo test -p stet-vault --lib lineage::runner` covers gate-no-draft on NO_OP/error/malformed replies,
 single-winner consumption/no retry, stale tx and text changes during gate/draft, budget/cooldown/mute
 including a profile switch, and a 200-context lively Drafting run with no high-friction bursts producing
-zero cards. `lineage::recipe` covers the profile table, all-five precedence and a fire/no-fire case
+zero cards. The manual-sweep tests cover the budget pause/resume, 5-card cap, one-card-per-node and
+cancel-after-first-card path. `lineage::recipe` covers the profile table, all-five precedence and a fire/no-fire case
 for every recipe. `lineage::active` covers the output shape and context validation.
 
 ## Known gaps before the WP4 gate
 
-- Manual `whole_work_upgrade` sweep (one card per node, 5-card cap, mid-sweep cancel) and explicit
-  manual summon are not implemented.
+- The manual sweep engine is implemented; the user-facing manual-summon control (and association
+  with a document/burst list) is not wired to the DSH UI yet.
 - The runner's claim/card state is still in memory. `Vault::{add_margin_card,list_margin_cards,
   count_unresolved_margin_cards,resolve_margin_card}` persist v4 proposal/resolution rows, but they are
   not wired into the runner or a UI/Accept-Modify workflow yet.

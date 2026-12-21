@@ -18,8 +18,8 @@ the database. Hermes and the MCP bridge are deferred and are not part of this bu
 
 **WP0, WP1, WP2, and WP3 are complete. WP4 is in progress — its deterministic taste foundation,
 semantic-lineage record/parser/storage, in-memory Active Mode guardrail runner, and persistent
-margin-card store are landed; live model dispatch, card UI/human workflow, manual sweep, and
-scheduling are next.** The
+margin-card store are landed; the manual whole-work sweep engine is implemented, while live model
+dispatch, card UI/human workflow, manual-summon wiring, and scheduling are next.** The
 `@stet/dsh-plugin-stet` bundle is installed
 and its `stet` main panel and sidebar launcher are active. The host owns a Rust vault sidecar and the
 `POST /api/stet` route; the installed head renders nested posts, pruned stubs, Reply/Prune/Cue Turn,

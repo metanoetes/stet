@@ -307,6 +307,15 @@ pub fn select_recipe(context: &RecipeContext, profile: ActiveProfile) -> Option<
     })
 }
 
+/// The explicit manual sweep path: all five recipe predicates are eligible regardless of the
+/// active profile, because the human explicitly requested the sweep. Precedence is unchanged.
+pub fn select_recipe_manual(context: &RecipeContext) -> Option<Recipe> {
+    Recipe::PRECEDENCE
+        .iter()
+        .copied()
+        .find(|recipe| context.fires(*recipe))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
