@@ -238,6 +238,11 @@ test('sidecar errors and unknown methods become ok:false envelopes, not exceptio
   assert.equal(STET_METHODS.includes('acceptMarginCard'), true)
   assert.equal(STET_METHODS.includes('dismissMarginCard'), true)
   assert.equal(STET_METHODS.includes('reanalyzeTaste'), true)
+  assert.equal(STET_METHODS.includes('setActiveProfile'), true)
+  assert.equal(STET_METHODS.includes('activePrepare'), false)
+  assert.equal(STET_METHODS.includes('activeAdvanceGate'), false)
+  assert.equal(STET_METHODS.includes('activeCommitDraft'), false)
+  assert.equal(STET_METHODS.includes('activeAbort'), false)
 
   const invalidParams = await route.call('state', [])
   assert.equal(invalidParams.ok, false)

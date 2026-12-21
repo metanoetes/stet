@@ -14,7 +14,7 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
 
 ## DSH HTTP methods
 
-- `state` — `{ author_pubkey, posts, edges, bursts, cards }` where each post carries
+- `state` — `{ author_pubkey, active_profile, posts, edges, bursts, cards }` where each post carries
   `post_id, parent_post_id, board, visibility, vault_only, created_at, author_pubkey, tx_id, nodes`
   and each node is `{ node_id, ordinal, kind, text, attribution_json, tx_id }`. Only the latest
   `post_nodes` projection per post is sent. Edges carry their locked fields; bursts carry the locked
@@ -65,6 +65,19 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
   returns the existing snapshot. The Host runs it about one second after startup and every five
   minutes (overlap-suppressed, cleaned up with the plugin effect); the **Reanalyze my voice** header
   button calls it with `manual: true`.
+- `setActiveProfile` — params `{ profile: "summoned" | "drafting" | "revising" }`. In-memory for
+  the sidecar session (default `summoned`; not persisted across sidecar restart). Returns
+  `{ active_profile }`; `state.active_profile` reports the same value.
+- Host-only active-mode phase RPCs (deliberately not in `STET_METHODS`; the Host orchestrator calls
+  them over the sidecar protocol): `activePrepare { post_id, burst_id }` (vault-only gate, context
+  hydration, `prepare_automatic`; returns `{ claimed, claim_token, claim }` or `{ claimed:false,
+  outcome }`), `activeAdvanceGate { claim_token, post_id, raw_reply? | transport_error? }`
+  (`complete_gate`; returns `{ proceed, gate_card? }` or `{ proceed:false, outcome }`),
+  `activeCommitDraft` (validates the draft, calls `complete_draft`, persists the resulting card via
+  `Vault::add_margin_card` and links the runner card; returns `{ committed:true, card }`), and
+  `activeAbort { claim_token, post_id }` (clears in-flight while keeping the consumed burst claim).
+  These routes rehydrate unresolved/cooldown state from stored cards on sidecar startup and sync
+  Accept/Dismiss decisions back to the in-memory runner.
 - `cueTurn` — params `{ post_id }`. Creates an empty child post under that parent and returns
   `{ post_id, tx_id }`. This is the Cue Turn action.
 - `prunePost` — params `{ post_id }`. Sets visibility to `pruned` without changing its parent,

@@ -75,11 +75,16 @@ dispatch, manual-summon UI wiring, and automatic proposal persistence remain pro
   resolves a per-stage or `agentDefaultModel.currentSelection()` route, calls `prepareCall` then
   `llm.stream` once, accumulates text-delta only, and maps timeouts/aborts/finish errors to
   fail-closed results. It is not wired to the sidecar or trigger yet.
+- `crates/stet-vault/src/bin/stet-vault-host.rs` — sidecar active-mode state: hydration from stored
+  cards, `activePrepare` / `activeAdvanceGate` / `activeCommitDraft` / `activeAbort` host-only phase
+  RPCs, `setActiveProfile`, and `state.active_profile`. `activeCommitDraft` persists the validated
+  `CardDraft` through `add_margin_card` and links the runner card. Context hydration reads only after
+  the export gate; not-yet-live facts stay conservative.
 - `docs/RUNNER.md` — runner contract, implemented guardrails, scripted test coverage, and gaps.
 - `crates/stet-vault/src/lineage/manual_sweep.rs` — resumable `whole_work_upgrade` sweep: ordered
   node contexts, profile-bypassing manual claims, one card per node, `WHOLE_WORK_CAP = 5`,
   `BudgetPaused`/resume, and `Cancelled` with created cards left in place.
-- `crates/stet-vault/tests/margin_card_store.rs` — 3 integration tests: bot-only proposal,
+- `crates/stet-vault/tests/margin_card_store.rs` — 5 integration tests: bot-only proposal,
   budget/vault-only refusal, human accepted/dismissed resolution with tx ownership, raw immutability,
   and v3→v4 data-preserving migration.
 - `crates/stet-vault/src/store/model.rs` + `store/vault.rs` — `MarginCardStatus`, `NewMarginCard`,
@@ -131,26 +136,25 @@ dispatch, manual-summon UI wiring, and automatic proposal persistence remain pro
 | `cargo test -p stet-vault --lib lineage::reanalysis` | 4 passed |
 | `cargo test -p stet-vault --test wp4_gate` | 1 passed |
 | `cargo test -p stet-vault --test reanalysis_schedule` | 1 passed |
-| `cargo test -p stet-vault --test sidecar_protocol` | 10 passed |
+| `cargo test -p stet-vault --test sidecar_protocol` | 11 passed |
 | `cargo test -p stet-vault --test taste_store` | 5 passed |
 | `cargo test -p stet-vault --test margin_card_store` | 5 passed |
 | `cargo test -p stet-vault --test store_floor` | 17 passed |
-| `cargo test --workspace` | exit 0 — 37 lib tests + 26 burst + 10 sidecar + 17 store + 5 taste + 5 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
+| `cargo test --workspace` | exit 0 — 37 lib tests + 26 burst + 11 sidecar + 17 store + 5 taste + 5 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
 | `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 50 passed |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
 
-The 10 sidecar tests include the committed `stet_link`/`proposeEdge` slice (`0275fb6`), not the WP4
+The 11 sidecar tests include the committed `stet_link`/`proposeEdge` slice (`0275fb6`), not the WP4
 taste or lineage rows.
 
 ### Still required for the live/product WP4 integration
 
-1. wire the lineage parser/storage into a model-called worker on high-friction bursts. A DSH `llm`
-   single-call helper exists, but no host orchestration, sidecar phase RPCs, or automatic dispatch
-   exists yet;
-2. add automatic proposal persistence through `Vault::add_margin_card`; the host `state.cards` API and
-   DSH Accept/Modify/Dismiss UI exist. Human Accept/Modify is atomic via
-   `Vault::apply_margin_card` (change + node projection + resolution in one transaction);
+1. wire the DSH `llm` helper, host orchestration, and a trigger to the sidecar phase RPCs; the phase
+   RPCs exist but no live model call or automatic dispatch is wired yet;
+2. wire automatic proposal generation into that host orchestration/trigger (sidecar
+   `activeCommitDraft` can persist a validated card); the host `state.cards` API and DSH
+   Accept/Modify/Dismiss UI exist. Human Accept/Modify is atomic via `Vault::apply_margin_card`;
 3. wire the manual sweep engine to an explicit manual-summon UI action and node-context builder;
 
 ## 1. WP3 result (historical)

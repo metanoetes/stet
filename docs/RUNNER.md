@@ -103,10 +103,10 @@ for every recipe. `lineage::active` covers the output shape and context validati
 - The manual sweep engine is implemented; the user-facing manual-summon control (and association
   with a document/burst list) is not wired to the DSH UI yet.
 - The runner's claim/card ledger remains in memory with a seed/sync bridge to stored rows. Automatic
-  proposal persistence into `Vault::add_margin_card` is not wired yet; the host route and card UI
-  exist.
+  proposal persistence is available through sidecar `activeCommitDraft`, but the host orchestrator
+  and trigger are not wired yet; the host route and card UI exist.
 - A DSH `llm` single-call helper (`host/active-llm.js`) exists with fake-service tests, but it is
-  not yet connected to sidecar phase RPCs, a trigger, or the runner's live path.
+  not yet connected to the sidecar phase RPCs, a trigger, or the runner's live path.
 - Reanalysis is wired through the Host startup/five-minute loop and the **Reanalyze my voice**
   control (policy-gated; unchanged content returns the existing immutable snapshot).
 - Drafting adds the `high_friction` protected-flow gate; the binding doc does not give separate numeric

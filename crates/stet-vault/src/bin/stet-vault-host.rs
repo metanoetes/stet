@@ -16,7 +16,7 @@
 //! `post_nodes` projection. Drafts whose anchor is not live or that have no transaction stay
 //! drafts; no burst row is written for them.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -27,20 +27,52 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use stet_vault::burst::{
-    analyze, BurstEvent, BurstThresholds, CloseReason as BurstCloseReason, L0Event,
+    analyze, BurstEvent, BurstThresholds, CloseReason as BurstCloseReason, DiffSnapshot, L0Event,
 };
 use stet_vault::lineage::taste::NewTasteEvidence;
-use stet_vault::lineage::ReanalysisPolicy;
+use stet_vault::lineage::{
+    ActiveClaim, ActiveModeRunner, ActiveProfile, CardDraft, ReanalysisPolicy, RecipeContext,
+    RunOutcome,
+};
 use stet_vault::store::{
     ActorKind, ApplyMarginCard, BurstRow, CloseReason, EdgeStatus, Key, MarginCard,
-    MarginCardStatus, NewActor, NewBurst, NewChange, NewEdge, NewPost, NewPulseBatch, NodeInput,
-    NodeKind, Post, PostEdge, StoreError, Vault, Visibility,
+    MarginCardStatus, NewActor, NewBurst, NewChange, NewEdge, NewMarginCard, NewPost,
+    NewPulseBatch, NodeInput, NodeKind, Post, PostEdge, StoreError, Vault, Visibility,
 };
 
 const LOCAL_ACTOR_LABEL: &str = "Stet local author";
 const LOCAL_BOT_ACTOR_LABEL: &str = "Stet Arrow agent";
 const DEFAULT_BOARD: &str = "stet";
 const HOST_CHANGE_SCHEMA: &str = "stet.host.change.v1";
+
+struct ActiveModeState {
+    runner: ActiveModeRunner,
+    pending: HashMap<String, ActiveClaim>,
+}
+
+fn hydrate_active_mode(vault: &Vault) -> Result<ActiveModeState, StoreError> {
+    let mut runner = ActiveModeRunner::new(ActiveProfile::Summoned);
+    for post in vault.list_posts()? {
+        match vault.list_margin_cards(&post.post_id) {
+            Ok(cards) => {
+                for card in cards {
+                    runner.observe_persistent_card(
+                        &card.card_id,
+                        &card.post_id,
+                        card.created_at,
+                        card.status == MarginCardStatus::Proposed,
+                    );
+                }
+            }
+            Err(StoreError::VaultOnly(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(ActiveModeState {
+        runner,
+        pending: HashMap::new(),
+    })
+}
 
 static FALLBACK_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -126,6 +158,8 @@ fn run() -> Result<(), String> {
     let actor = ensure_local_actor(&vault, &key_hex)
         .map_err(|error| format!("cannot ensure the local human actor: {}", error.message))?;
     let actor_hex = hex::encode(actor);
+    let mut active = hydrate_active_mode(&vault)
+        .map_err(|error| format!("cannot hydrate active-mode guardrails: {error}"))?;
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -145,7 +179,8 @@ fn run() -> Result<(), String> {
             continue;
         }
 
-        let (response, shutdown) = handle_request_line(&line, &vault, &actor, &actor_hex);
+        let (response, shutdown) =
+            handle_request_line(&line, &vault, &actor, &actor_hex, &mut active);
         let text = serde_json::to_string(&response)
             .map_err(|error| format!("serializing a response failed: {error}"))?;
         if writeln!(writer, "{text}").is_err() || writer.flush().is_err() {
@@ -168,6 +203,7 @@ fn handle_request_line(
     vault: &Vault,
     actor: &[u8; 32],
     actor_hex: &str,
+    active: &mut ActiveModeState,
 ) -> (Value, bool) {
     let request: Value = match serde_json::from_str(line) {
         Ok(value) => value,
@@ -204,7 +240,7 @@ fn handle_request_line(
         Some(value) => value.clone(),
     };
 
-    match dispatch(method, &params, vault, actor, actor_hex) {
+    match dispatch(method, &params, vault, actor, actor_hex, active) {
         Ok(value) => {
             let shutdown = method == "shutdown";
             (json!({"id": id, "ok": true, "value": value}), shutdown)
@@ -234,20 +270,38 @@ fn dispatch(
     vault: &Vault,
     actor: &[u8; 32],
     actor_hex: &str,
+    active: &mut ActiveModeState,
 ) -> Result<Value, HostError> {
     let object = params
         .as_object()
         .ok_or_else(|| HostError::invalid("params must be a JSON object"))?;
     match method {
         "ping" => Ok(json!({"pong": true})),
-        "state" => state(vault, actor_hex),
+        "state" => state(vault, actor_hex, active.runner.profile()),
         "createPost" => create_post(vault, actor, actor_hex, object),
         "createEdge" => create_edge(vault, actor, actor_hex, object),
         "proposeEdge" => propose_edge(vault, actor, actor_hex, object),
         "setEdgeStatus" => set_edge_status(vault, actor, object),
         "updatePost" => update_post(vault, actor, actor_hex, object),
-        "acceptMarginCard" => accept_margin_card(vault, actor, object),
-        "dismissMarginCard" => dismiss_margin_card(vault, actor, object),
+        "acceptMarginCard" => {
+            let result = accept_margin_card(vault, actor, object)?;
+            if let Some(card_id) = object.get("card_id").and_then(Value::as_str) {
+                active.runner.mark_persistent_card_resolved(card_id, false);
+            }
+            Ok(result)
+        }
+        "dismissMarginCard" => {
+            let result = dismiss_margin_card(vault, actor, object)?;
+            if let Some(card_id) = object.get("card_id").and_then(Value::as_str) {
+                active.runner.mark_persistent_card_resolved(card_id, true);
+            }
+            Ok(result)
+        }
+        "setActiveProfile" => set_active_profile(active, object),
+        "activePrepare" => active_prepare(vault, active, object),
+        "activeAdvanceGate" => active_advance_gate(vault, active, object),
+        "activeCommitDraft" => active_commit_draft(vault, actor, active, object),
+        "activeAbort" => active_abort(active, object),
         "cueTurn" => cue_turn(vault, actor, actor_hex, object),
         "prunePost" => prune_post(vault, actor, object),
         "ingestPulse" => ingest_pulse(vault, object),
@@ -418,9 +472,355 @@ fn reanalyze_taste(vault: &Vault, params: &Map<String, Value>) -> Result<Value, 
     }))
 }
 
+// ---- active mode ------------------------------------------------------------------------------
+
+fn required_i64(object: &Map<String, Value>, key: &str) -> Result<i64, HostError> {
+    object
+        .get(key)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| HostError::invalid(format!("params.{key} must be an integer")))
+}
+
+fn active_outcome_json(outcome: &RunOutcome) -> Value {
+    match outcome {
+        RunOutcome::NoCandidate => json!({"outcome": "no_candidate"}),
+        RunOutcome::InFlight => json!({"outcome": "in_flight"}),
+        RunOutcome::AlreadyClaimed { recipe } => {
+            json!({"outcome": "already_claimed", "recipe": recipe.as_str()})
+        }
+        RunOutcome::Muted => json!({"outcome": "muted"}),
+        RunOutcome::OverBudget => json!({"outcome": "over_budget"}),
+        RunOutcome::Cooldown => json!({"outcome": "cooldown"}),
+        RunOutcome::GateNoOp { recipe, reason } => {
+            json!({"outcome": "gate_no_op", "recipe": recipe.as_str(), "reason": reason})
+        }
+        RunOutcome::GateFailed { recipe, reason } => {
+            json!({"outcome": "gate_failed", "recipe": recipe.as_str(), "reason": reason})
+        }
+        RunOutcome::GateRejected { recipe, reason } => {
+            json!({"outcome": "gate_rejected", "recipe": recipe.as_str(), "reason": reason})
+        }
+        RunOutcome::StaleTx { recipe } => {
+            json!({"outcome": "stale_tx", "recipe": recipe.as_str()})
+        }
+        RunOutcome::DraftNoOp { recipe, reason } => {
+            json!({"outcome": "draft_no_op", "recipe": recipe.as_str(), "reason": reason})
+        }
+        RunOutcome::DraftFailed { recipe, reason } => {
+            json!({"outcome": "draft_failed", "recipe": recipe.as_str(), "reason": reason})
+        }
+        RunOutcome::DraftRejected { recipe, reason } => {
+            json!({"outcome": "draft_rejected", "recipe": recipe.as_str(), "reason": reason})
+        }
+        RunOutcome::Proposed { recipe, card_id } => {
+            json!({"outcome": "proposed", "recipe": recipe.as_str(), "card_id": card_id})
+        }
+    }
+}
+
+fn active_claim_json(claim: &ActiveClaim) -> Value {
+    json!({
+        "post_id": claim.post_id,
+        "node_id": claim.node_id,
+        "burst_id": claim.burst_id,
+        "tx_id": claim.tx_id,
+        "recipe": claim.recipe.as_str(),
+        "profile": claim.profile.as_str(),
+        "target_text": claim.target_text,
+        "allowed_lineage_ids": claim.allowed_lineage_ids.iter().collect::<Vec<_>>(),
+        "allowed_burst_ids": claim.allowed_burst_ids.iter().collect::<Vec<_>>()
+    })
+}
+
+fn card_draft_json(draft: &CardDraft) -> Value {
+    let diff = draft
+        .diff
+        .as_ref()
+        .map(|diff| json!({"from": diff.from, "to": diff.to}));
+    json!({
+        "kind": draft.kind.as_str(),
+        "target_node_id": draft.target_node_id,
+        "body": draft.body,
+        "diff": diff,
+        "rationale": draft.rationale,
+        "evidence": {
+            "lineage_ids": draft.lineage_ids,
+            "burst_ids": draft.burst_ids
+        }
+    })
+}
+
+/// Build the deterministic runner input from the stored burst and current post projection.
+///
+/// The exporter gate runs before any body text is read. Facts not yet produced by a live worker
+/// stay conservative: no synthetic length history, pinned-trait, or cut-restoration claims. There
+/// is no shared hardware clock with the browser, so silence is measured from the burst end (zero
+/// elapsed), which keeps `stall_bridge` silent until a host-owned timer supplies that fact.
+fn active_recipe_context(
+    vault: &Vault,
+    post_id: &str,
+    burst_id: i64,
+    now_wall_ms: i64,
+) -> Result<RecipeContext, HostError> {
+    let post = vault.get_post_for_export(post_id)?;
+    let bursts = vault.list_bursts(post_id)?;
+    let row = bursts
+        .iter()
+        .find(|burst| burst.burst_id == burst_id)
+        .ok_or_else(|| {
+            HostError::new(
+                "burst_not_found",
+                format!("burst {burst_id} not found on post {post_id}"),
+            )
+        })?;
+    let snapshot: DiffSnapshot = serde_json::from_str(&row.snapshot_json).map_err(|error| {
+        HostError::new(
+            "store_error",
+            format!("stored burst snapshot is unreadable: {error}"),
+        )
+    })?;
+    let nodes = vault.list_nodes(post_id)?;
+    let latest_tx = vault
+        .list_changes(post_id, None)?
+        .last()
+        .map(|change| change.tx_id)
+        .unwrap_or(0);
+    let mut context = RecipeContext::new(post_id, &row.node_id, &snapshot);
+    context.current_text = nodes
+        .iter()
+        .find(|node| node.node_id == row.node_id)
+        .map(|node| node.text.clone());
+    context.current_tx_id = latest_tx;
+    context.lineage = vault.list_lineage_nodes(post_id)?;
+    context.now_ms = now_wall_ms;
+    context.now_hw_us = snapshot.t_end_hw_us;
+    context.is_last_burst_on_node = bursts
+        .iter()
+        .filter(|burst| burst.node_id == row.node_id)
+        .max_by_key(|burst| burst.burst_id)
+        .is_some_and(|burst| burst.burst_id == burst_id);
+    context.edited_since_burst = latest_tx > row.tx_last;
+    context.stall_at_end = nodes.last().is_some_and(|node| node.node_id == row.node_id);
+    context.profile_readable = vault.latest_taste_snapshot("global", "")?.is_some()
+        || vault
+            .latest_taste_snapshot("project", &post.board)?
+            .is_some()
+        || vault.latest_taste_snapshot("document", post_id)?.is_some();
+    Ok(context)
+}
+
+fn active_current_target(
+    vault: &Vault,
+    post_id: &str,
+    node_id: &str,
+) -> Result<(i64, Option<String>), HostError> {
+    let latest_tx = vault
+        .list_changes(post_id, None)?
+        .last()
+        .map(|change| change.tx_id)
+        .unwrap_or(0);
+    let text = vault
+        .list_nodes(post_id)?
+        .into_iter()
+        .find(|node| node.node_id == node_id)
+        .map(|node| node.text);
+    Ok((latest_tx, text))
+}
+
+fn set_active_profile(
+    active: &mut ActiveModeState,
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let name = required_string(params, "profile")?;
+    let profile = ActiveProfile::parse(name).ok_or_else(|| {
+        HostError::invalid("params.profile must be summoned, drafting, or revising")
+    })?;
+    active.runner.set_profile(profile);
+    Ok(json!({"active_profile": profile.as_str()}))
+}
+
+fn active_prepare(
+    vault: &Vault,
+    active: &mut ActiveModeState,
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let post_id = required_string(params, "post_id")?;
+    let burst_id = required_i64(params, "burst_id")?;
+    let context = active_recipe_context(vault, post_id, burst_id, now_ms())?;
+    let current = (context.current_tx_id, context.current_text.clone());
+    match active.runner.prepare_automatic(&context, current) {
+        Ok(claim) => {
+            let token = mint_id("ac");
+            active.pending.insert(token.clone(), claim.clone());
+            Ok(json!({
+                "claimed": true,
+                "claim_token": token,
+                "claim": active_claim_json(&claim)
+            }))
+        }
+        Err(outcome) => Ok(json!({
+            "claimed": false,
+            "outcome": active_outcome_json(&outcome)
+        })),
+    }
+}
+
+fn active_phase_reply(params: &Map<String, Value>) -> Result<Result<String, String>, HostError> {
+    let raw_reply = match params.get("raw_reply") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return Err(HostError::invalid("params.raw_reply must be a string")),
+    };
+    let transport_error = match params.get("transport_error") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => {
+            return Err(HostError::invalid(
+                "params.transport_error must be a string",
+            ))
+        }
+    };
+    match (raw_reply, transport_error) {
+        (Some(reply), None) => Ok(Ok(reply)),
+        (None, Some(error)) => Ok(Err(error)),
+        _ => Err(HostError::invalid(
+            "exactly one of params.raw_reply or params.transport_error is required",
+        )),
+    }
+}
+
+fn active_advance_gate(
+    vault: &Vault,
+    active: &mut ActiveModeState,
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let token = required_string(params, "claim_token")?;
+    let post_id = required_string(params, "post_id")?;
+    let Some(claim) = active.pending.get(token).cloned() else {
+        return Ok(json!({
+            "proceed": false,
+            "outcome": {"outcome": "unknown_claim"}
+        }));
+    };
+    if claim.post_id != post_id {
+        return Err(HostError::invalid(
+            "params.claim_token belongs to a different post",
+        ));
+    }
+    let reply = active_phase_reply(params)?;
+    let current = active_current_target(vault, &claim.post_id, &claim.node_id)?;
+    let gate = reply.as_ref().map(String::as_str).map_err(String::as_str);
+    match active.runner.complete_gate(&claim, gate, current) {
+        Ok(card) => Ok(json!({
+            "proceed": true,
+            "gate_card": card_draft_json(&card)
+        })),
+        Err(outcome) => {
+            let keep_pending = matches!(outcome, RunOutcome::InFlight);
+            if !keep_pending {
+                active.pending.remove(token);
+            }
+            Ok(json!({
+                "proceed": false,
+                "outcome": active_outcome_json(&outcome)
+            }))
+        }
+    }
+}
+
+fn active_commit_draft(
+    vault: &Vault,
+    actor: &[u8; 32],
+    active: &mut ActiveModeState,
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let token = required_string(params, "claim_token")?;
+    let post_id = required_string(params, "post_id")?;
+    let Some(claim) = active.pending.get(token).cloned() else {
+        return Ok(json!({
+            "committed": false,
+            "outcome": {"outcome": "unknown_claim"}
+        }));
+    };
+    if claim.post_id != post_id {
+        return Err(HostError::invalid(
+            "params.claim_token belongs to a different post",
+        ));
+    }
+    active.pending.remove(token);
+    let reply = active_phase_reply(params)?;
+    let current = active_current_target(vault, &claim.post_id, &claim.node_id)?;
+    let draft_reply = reply.as_ref().map(String::as_str).map_err(String::as_str);
+    let outcome = active.runner.complete_draft(&claim, draft_reply, current);
+    let (recipe, runner_card_id) = match outcome {
+        RunOutcome::Proposed { recipe, card_id } => (recipe, card_id),
+        other => {
+            return Ok(json!({
+                "committed": false,
+                "outcome": active_outcome_json(&other)
+            }))
+        }
+    };
+    let draft = active
+        .runner
+        .card_draft(runner_card_id)
+        .cloned()
+        .ok_or_else(|| {
+            HostError::new(
+                "internal",
+                "runner proposed a card without a readable draft",
+            )
+        })?;
+    let bot = ensure_local_bot_actor(vault, actor)?;
+    let external_id = mint_id("mc");
+    vault.add_margin_card(NewMarginCard {
+        card_id: external_id.clone(),
+        post_id: claim.post_id.clone(),
+        target_node_id: claim.node_id.clone(),
+        author_pubkey: bot,
+        recipe: recipe.as_str().to_string(),
+        kind: draft.kind.as_str().to_string(),
+        body: draft.body.clone(),
+        diff_from: draft.diff.as_ref().map(|diff| diff.from.clone()),
+        diff_to: draft.diff.as_ref().map(|diff| diff.to.clone()),
+        rationale: draft.rationale.clone(),
+        evidence_json: json!({
+            "lineage_ids": draft.lineage_ids,
+            "burst_ids": draft.burst_ids
+        })
+        .to_string(),
+        created_at: claim.now_ms,
+    })?;
+    active
+        .runner
+        .link_persistent_card(runner_card_id, &external_id);
+    let card = vault
+        .get_margin_card(&external_id)?
+        .ok_or_else(|| HostError::new("internal", "persisted margin card is unreadable"))?;
+    Ok(json!({"committed": true, "card": margin_card_json(&card)}))
+}
+
+fn active_abort(
+    active: &mut ActiveModeState,
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let token = required_string(params, "claim_token")?;
+    let post_id = required_string(params, "post_id")?;
+    let Some(claim) = active.pending.get(token).cloned() else {
+        return Ok(json!({"aborted": false}));
+    };
+    if claim.post_id != post_id {
+        return Err(HostError::invalid(
+            "params.claim_token belongs to a different post",
+        ));
+    }
+    active.pending.remove(token);
+    Ok(json!({"aborted": active.runner.abort_claim(&claim)}))
+}
+
 // ---- state -------------------------------------------------------------------------------------
 
-fn state(vault: &Vault, actor_hex: &str) -> Result<Value, HostError> {
+fn state(vault: &Vault, actor_hex: &str, profile: ActiveProfile) -> Result<Value, HostError> {
     let mut posts = Vec::new();
     let mut bursts: Vec<BurstRow> = Vec::new();
     let mut cards: Vec<MarginCard> = Vec::new();
@@ -446,6 +846,7 @@ fn state(vault: &Vault, actor_hex: &str) -> Result<Value, HostError> {
 
     Ok(json!({
         "author_pubkey": actor_hex,
+        "active_profile": profile.as_str(),
         "posts": posts,
         "edges": edges,
         "bursts": bursts,

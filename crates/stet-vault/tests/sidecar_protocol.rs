@@ -10,8 +10,10 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{json, Value};
+use stet_vault::burst::{analyze, BurstEvent, BurstThresholds, L1Edit, StructuralSignals};
 use stet_vault::store::{
-    ActorKind, Key, NewActor, NewEdge, NewMarginCard, NewPost, StoreError, Vault, Visibility,
+    ActorKind, CloseReason as StoreCloseReason, Key, NewActor, NewBurst, NewEdge, NewMarginCard,
+    NewPost, StoreError, Vault, Visibility,
 };
 
 fn key_hex(byte: u8) -> String {
@@ -734,6 +736,142 @@ fn sidecar_reanalyze_taste_respects_the_policy_and_manual_refresh_adds_a_changed
     let vault = Vault::open(&db, Key::from_bytes([0xAA; 32])).unwrap();
     assert_eq!(vault.list_taste_snapshots().unwrap().len(), 4);
     vault.close().unwrap();
+}
+
+#[test]
+fn sidecar_active_mode_phases_persist_one_card_and_refuse_a_replayed_burst() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("active.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x55));
+    assert_eq!(
+        sidecar.value("state", json!({}))["active_profile"],
+        json!("summoned")
+    );
+    let created = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "Initial line with a useful contrast."}),
+    );
+    let post_id = created["post_id"].as_str().unwrap().to_string();
+    let tx_id = created["tx_id"].as_i64().unwrap();
+    let node_id = {
+        let state = sidecar.value("state", json!({}));
+        find_post(&state, &post_id)["nodes"][0]["node_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+
+    // Seed the deterministic L2 trigger; this is the same big-delete shape as wp4_gate.
+    let vault = Vault::open(&db, Key::from_bytes([0x55; 32])).unwrap();
+    let event = BurstEvent {
+        post_id: post_id.clone(),
+        node_id: Some(node_id.clone()),
+        tx_id: Some(tx_id),
+        hw_ts_us: 100,
+        pulse: None,
+        edit: Some(L1Edit {
+            inserted: String::new(),
+            deleted: "x".repeat(21),
+        }),
+        signals: StructuralSignals::default(),
+    };
+    let snapshots = analyze(&[event], &BurstThresholds::default(), 100);
+    assert_eq!(snapshots.len(), 1);
+    let snapshot = &snapshots[0];
+    let close_reason = StoreCloseReason::parse(
+        serde_json::to_value(snapshot.close_reason)
+            .unwrap()
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    vault
+        .insert_burst(NewBurst {
+            post_id: post_id.clone(),
+            node_id: node_id.clone(),
+            tx_first: snapshot.tx_first.unwrap(),
+            tx_last: snapshot.tx_last.unwrap(),
+            t_start_hw_us: snapshot.t_start_hw_us as i64,
+            t_end_hw_us: snapshot.t_end_hw_us as i64,
+            close_reason,
+            high_friction: snapshot.high_friction,
+            snapshot_json: serde_json::to_string(snapshot).unwrap(),
+            created_at: 1_000,
+        })
+        .unwrap();
+    let burst_id = vault.list_bursts(&post_id).unwrap()[0].burst_id;
+    vault.close().unwrap();
+
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x55));
+    assert_eq!(
+        sidecar.value("setActiveProfile", json!({"profile": "revising"}))["active_profile"],
+        json!("revising")
+    );
+    assert_eq!(
+        sidecar.value("state", json!({}))["active_profile"],
+        json!("revising")
+    );
+    let prepared = sidecar.value(
+        "activePrepare",
+        json!({"post_id": post_id, "burst_id": burst_id}),
+    );
+    assert_eq!(prepared["claimed"], json!(true), "prepare: {prepared}");
+    assert_eq!(prepared["claim"]["recipe"], json!("cut_check"));
+    assert_eq!(
+        prepared["claim"]["target_text"],
+        json!("Initial line with a useful contrast.")
+    );
+    assert_eq!(prepared["claim"]["allowed_burst_ids"], json!([burst_id]));
+    let token = prepared["claim_token"].as_str().unwrap().to_string();
+    let card = json!({
+        "action": "CARD",
+        "card": {
+            "kind": "comment",
+            "target_node_id": node_id,
+            "body": "This cut removed a useful contrast.",
+            "rationale": "The removed contrast may carry into the next paragraph.",
+            "evidence": {"lineage_ids": [], "burst_ids": [burst_id]}
+        }
+    });
+
+    let gate = sidecar.value(
+        "activeAdvanceGate",
+        json!({"claim_token": token, "post_id": post_id, "raw_reply": card.to_string()}),
+    );
+    assert_eq!(gate["proceed"], json!(true), "gate: {gate}");
+    let committed = sidecar.value(
+        "activeCommitDraft",
+        json!({"claim_token": token, "post_id": post_id, "raw_reply": card.to_string()}),
+    );
+    assert_eq!(committed["committed"], json!(true), "draft: {committed}");
+    assert_eq!(committed["card"]["status"], json!("proposed"));
+    assert_eq!(committed["card"]["recipe"], json!("cut_check"));
+    assert_eq!(committed["card"]["target_node_id"], json!(node_id));
+
+    let state = sidecar.value("state", json!({}));
+    assert_eq!(state["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        find_post(&state, &post_id)["nodes"][0]["text"],
+        json!("Initial line with a useful contrast."),
+        "a proposed card never writes the post body"
+    );
+    let again = sidecar.value(
+        "activePrepare",
+        json!({"post_id": post_id, "burst_id": burst_id}),
+    );
+    assert_eq!(again["claimed"], json!(false));
+    assert_eq!(again["outcome"]["outcome"], json!("already_claimed"));
+    let missing = sidecar.value(
+        "activeCommitDraft",
+        json!({"claim_token": "ac_missing", "post_id": post_id, "raw_reply": card.to_string()}),
+    );
+    assert_eq!(missing["committed"], json!(false));
+    assert_eq!(missing["outcome"]["outcome"], json!("unknown_claim"));
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
 }
 
 #[test]
