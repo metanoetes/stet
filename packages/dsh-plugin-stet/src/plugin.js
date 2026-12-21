@@ -596,6 +596,182 @@ export function createPlugin(React) {
             : null))
     }
 
+    /** Read-only lens over the associative `post_edges` graph. */
+    function ArrowsLens({ posts, edges, onCreateEdge, pending }) {
+      const postById = useMemo(() => {
+        const map = new Map()
+        for (const post of asArray(posts)) {
+          if (post && typeof post.post_id === 'string') map.set(post.post_id, post)
+        }
+        return map
+      }, [posts])
+
+      const arrows = useMemo(() => asArray(edges)
+        .filter((edge) => edge && typeof edge === 'object')
+        .map((edge) => ({
+          id: typeof edge.edge_id === 'string' ? edge.edge_id : '',
+          source: typeof edge.source_post_id === 'string' ? edge.source_post_id : '',
+          target: typeof edge.target_post_id === 'string' ? edge.target_post_id : '',
+          type: typeof edge.edge_type === 'string' && edge.edge_type.trim() ? edge.edge_type.trim() : 'edge',
+          status: typeof edge.status === 'string' && edge.status ? edge.status : 'unknown',
+          rationale: typeof edge.rationale === 'string' ? edge.rationale : '',
+          createdAt: Number(edge.created_at) || 0,
+        }))
+        .sort((left, right) => {
+          const byType = left.type.localeCompare(right.type)
+          if (byType !== 0) return byType
+          if (left.createdAt !== right.createdAt) return left.createdAt - right.createdAt
+          return left.id.localeCompare(right.id)
+        }), [edges])
+
+      const counts = useMemo(() => {
+        const map = new Map()
+        for (const arrow of arrows) map.set(arrow.type, (map.get(arrow.type) || 0) + 1)
+        return Array.from(map.entries()).sort((left, right) =>
+          right[1] - left[1] || left[0].localeCompare(right[0]))
+      }, [arrows])
+
+      const postLabel = (postId) => {
+        const post = postById.get(postId)
+        return post ? docTitle(post) : shortKey(postId)
+      }
+
+      const postOptions = useMemo(() => asArray(posts)
+        .filter((post) => post && typeof post.post_id === 'string' && post.visibility !== 'pruned')
+        .slice()
+        .sort(compareByCreation)
+        .map((post) => ({ id: post.post_id, label: docTitle(post) })), [posts])
+      const [sourceId, setSourceId] = useState('')
+      const [targetId, setTargetId] = useState('')
+      const [edgeType, setEdgeType] = useState('tag')
+      const [rationale, setRationale] = useState('')
+      const [submitting, setSubmitting] = useState(false)
+      const endsValid = sourceId !== '' && targetId !== '' && sourceId !== targetId
+
+      async function createArrow() {
+        if (pending || submitting || !endsValid) return
+        setSubmitting(true)
+        try {
+          const created = await onCreateEdge({
+            source_post_id: sourceId,
+            target_post_id: targetId,
+            edge_type: edgeType,
+            rationale: rationale.trim(),
+          })
+          if (created) {
+            setSourceId('')
+            setTargetId('')
+            setRationale('')
+          }
+        } finally {
+          setSubmitting(false)
+        }
+      }
+
+      const heading = h('div', { className: 'stet-arrowsHeading' },
+        h('p', { className: 'stet-eyebrow' }, 'Associative graph'),
+        h('h2', { className: 'stet-arrowsTitle' }, 'Arrows'))
+
+      const arrowForm = h('div', { className: 'stet-arrowForm', 'data-stet-arrow-form': '' },
+        h('p', { className: 'stet-arrowsFormTitle' }, 'Add an arrow'),
+        postOptions.length < 2
+          ? h('p', { className: 'stet-emptyText' },
+            'Create another post first: an arrow needs a source and a target.')
+          : h('div', { className: 'stet-arrowFields' },
+            h('label', { className: 'stet-arrowField' },
+              h('span', { className: 'stet-arrowFieldLabel' }, 'Source'),
+              h('select', {
+                className: 'stet-arrowSelect',
+                'data-stet-edge-source': '',
+                value: sourceId,
+                onChange: (event) => setSourceId(event.target.value),
+              },
+                h('option', { value: '' }, 'Choose a post'),
+                postOptions.map((option) => h('option', { key: option.id, value: option.id }, option.label)))),
+            h('label', { className: 'stet-arrowField' },
+              h('span', { className: 'stet-arrowFieldLabel' }, 'Target'),
+              h('select', {
+                className: 'stet-arrowSelect',
+                'data-stet-edge-target': '',
+                value: targetId,
+                onChange: (event) => setTargetId(event.target.value),
+              },
+                h('option', { value: '' }, 'Choose a post'),
+                postOptions.map((option) => h('option', { key: option.id, value: option.id }, option.label)))),
+            h('label', { className: 'stet-arrowField' },
+              h('span', { className: 'stet-arrowFieldLabel' }, 'Relation'),
+              h('select', {
+                className: 'stet-arrowSelect',
+                'data-stet-edge-type': '',
+                value: edgeType,
+                onChange: (event) => setEdgeType(event.target.value),
+              },
+                h('option', { value: 'tag' }, 'tag'),
+                h('option', { value: 'next' }, 'next'),
+                h('option', { value: 'starts' }, 'starts'))),
+            h('label', { className: 'stet-arrowField stet-arrowFieldWide' },
+              h('span', { className: 'stet-arrowFieldLabel' }, 'Rationale'),
+              h('input', {
+                className: 'stet-arrowInput',
+                'data-stet-edge-rationale': '',
+                type: 'text',
+                value: rationale,
+                placeholder: 'Why does this arrow exist?',
+                onChange: (event) => setRationale(event.target.value),
+              })),
+            h('div', { className: 'stet-arrowFormActions' },
+              h('button', {
+                type: 'button',
+                className: 'stet-btn stet-btnPrimary',
+                'data-stet-edge-submit': '',
+                disabled: Boolean(pending) || submitting || !endsValid,
+                onClick: () => { void createArrow() },
+              }, submitting ? 'Adding\u2026' : 'Add arrow')),
+            sourceId !== '' && targetId !== '' && sourceId === targetId
+              ? h('p', { className: 'stet-arrowFieldHint', role: 'alert' }, 'Source and target must be different posts.')
+              : null))
+
+      const arrowList = arrows.length === 0
+        ? h('div', { className: 'stet-arrowsEmpty' },
+          h('p', { className: 'stet-emptyTitle' }, 'No arrows yet'),
+          h('p', { className: 'stet-emptyText' }, 'Add the first one below.'))
+        : h('div', null,
+          h('p', { className: 'stet-arrowsIntro' },
+            arrows.length + ' ' + (arrows.length === 1 ? 'arrow' : 'arrows') +
+            ' \u00b7 ' + counts.length + ' ' + (counts.length === 1 ? 'type' : 'types')),
+          h('ul', { className: 'stet-arrowSummary', 'aria-label': 'Arrow types' },
+            counts.map(([type, count]) => h('li', { key: type, className: 'stet-arrowSummaryItem' },
+              h('span', { className: 'stet-arrowSummaryType' }, type),
+              h('span', { className: 'stet-arrowSummaryCount' }, String(count))))),
+          h('ol', { className: 'stet-arrowList', 'aria-label': 'Arrows list' },
+            arrows.map((arrow) => h('li', {
+              key: arrow.id || arrow.source + '\u0000' + arrow.target + '\u0000' + arrow.type,
+              className: 'stet-arrow',
+              'data-edge-id': arrow.id,
+              'data-edge-type': arrow.type,
+              'data-edge-status': arrow.status,
+            },
+              h('div', { className: 'stet-arrowTop' },
+                h('span', { className: 'stet-arrowType' }, arrow.type),
+                h('span', { className: 'stet-arrowStatus' }, arrow.status)),
+              h('p', { className: 'stet-arrowEnds' },
+                h('span', { className: 'stet-arrowEnd' }, postLabel(arrow.source)),
+                h('span', { className: 'stet-arrowGlyph', 'aria-hidden': true }, ' \u2192 '),
+                h('span', { className: 'stet-arrowEnd' }, postLabel(arrow.target))),
+              arrow.rationale.trim()
+                ? h('p', { className: 'stet-arrowRationale' }, arrow.rationale)
+                : null))))
+
+      return h('section', {
+        className: 'stet-arrowsLens',
+        'data-stet-arrows-lens': '',
+        'aria-label': 'Arrows',
+      },
+        heading,
+        arrowList,
+        arrowForm)
+    }
+
     /* ------------------------------------------------------------------- page */
 
     function StetPage() {
@@ -607,6 +783,7 @@ export function createPlugin(React) {
       const [actionError, setActionError] = useState(null)
       const [pending, setPending] = useState(null)
       const [readerMode, setReaderMode] = useState(false)
+      const [view, setView] = useState('thread')
       const [composerTarget, setComposerTarget] = useState(undefined)
       const [docTabs, setDocTabs] = useState([])
       const [editTarget, setEditTarget] = useState(null)
@@ -786,6 +963,24 @@ export function createPlugin(React) {
         }
       }, [pending, loadState])
 
+      const createEdge = useCallback(async (params) => {
+        if (pending) return false
+        setPending({ kind: 'edge' })
+        setActionError(null)
+        setNotice(null)
+        try {
+          const created = await callHost('createEdge', params)
+          await loadState(true)
+          setNotice('Arrow created.')
+          return created
+        } catch (err) {
+          setActionError('Could not create this arrow: ' + errorMessage(err))
+          return false
+        } finally {
+          setPending(null)
+        }
+      }, [pending, loadState])
+
       const handlePulseIngested = useCallback(() => { void loadState(true) }, [loadState])
 
       const posts = state ? state.posts : EMPTY
@@ -844,6 +1039,8 @@ export function createPlugin(React) {
               onClick: () => { void loadState(false) },
             }, refreshing ? 'Retrying\u2026' : 'Retry'))
         }
+      } else if (view === 'arrows') {
+        content = h(ArrowsLens, { posts: posts, edges: edges, onCreateEdge: createEdge, pending: pending })
       } else if (posts.length === 0) {
         content = h('div', { className: 'stet-empty' },
           h('p', { className: 'stet-emptyTitle' }, 'No posts yet'),
@@ -861,7 +1058,7 @@ export function createPlugin(React) {
           forest.roots.map((post) => h(PostNode, { key: post.post_id, post: post, depth: 0 })))
       }
 
-      const newThreadComposer = !readerMode && composerTarget === null
+      const newThreadComposer = !readerMode && view === 'thread' && composerTarget === null
         ? h(Composer, {
           composerKey: ROOT_KEY,
           parentId: null,
@@ -879,7 +1076,7 @@ export function createPlugin(React) {
         : null
 
       // Document dock + the one edit composer (only while a tab is selected and Reader Mode is off).
-      const docDock = !readerMode && docTabs.length > 0
+      const docDock = !readerMode && view === 'thread' && docTabs.length > 0
         ? h('div', { className: 'stet-docDock', 'data-stet-doc-dock': '' },
           h('div', { className: 'stet-docDockLabel', id: 'stet-docTabs-label' }, 'Open documents'),
           h('div', { className: 'stet-docTabs', role: 'tablist', 'aria-labelledby': 'stet-docTabs-label' },
@@ -910,7 +1107,7 @@ export function createPlugin(React) {
       const editTab = editTarget ? docTabs.find((tab) => tab.postId === editTarget) : null
       const editPost = editTab && state ? state.posts.find((post) => post.post_id === editTab.postId) : null
       const editDraftKey = editTarget ? EDIT_KEY_PREFIX + editTarget : null
-      const editComposer = !readerMode && editTab && editPost && editDraftKey
+      const editComposer = !readerMode && view === 'thread' && editTab && editPost && editDraftKey
         ? h(Composer, {
           key: 'edit:' + editTarget,
           mode: 'edit',
@@ -968,16 +1165,23 @@ export function createPlugin(React) {
                 h('button', {
                   type: 'button',
                   className: 'stet-btn',
+                  'aria-pressed': view === 'arrows',
+                  onClick: () => setView((current) => current === 'arrows' ? 'thread' : 'arrows'),
+                  title: 'Show the associative post_edges graph',
+                }, view === 'arrows' ? 'Thread' : 'Arrows'),
+                h('button', {
+                  type: 'button',
+                  className: 'stet-btn',
                   'aria-pressed': readerMode,
                   onClick: toggleReader,
                   title: 'Hide editing controls and center a comfortable reading column',
                 }, 'Reader mode'),
-                readerMode
+                readerMode || view === 'arrows'
                   ? null
                   : h('button', {
                     type: 'button',
                     className: 'stet-btn stet-btnPrimary',
-                    onClick: () => openComposer(null),
+                    onClick: () => { setView('thread'); openComposer(null) },
                   }, 'New thread'))),
             state
               ? h('div', { className: 'stet-statusBar' },
@@ -1070,6 +1274,32 @@ export function createPlugin(React) {
 .stet-alertText { min-width: 0; overflow-wrap: anywhere; }
 .stet-alert .stet-btn, .stet-notice .stet-btn { flex: none; }
 .stet-thread { list-style: none; margin: 10px 0 0; padding: 0; }
+.stet-arrowsLens { margin-top: 18px; }
+.stet-arrowsHeading { margin-bottom: 2px; }
+.stet-arrowsTitle { margin: 0; font-size: 19px; line-height: 26px; font-weight: 600; }
+.stet-arrowsIntro { margin: 6px 0 10px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; font-variant-numeric: tabular-nums; }
+.stet-arrowsEmpty { margin-top: 14px; padding: 16px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-1); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l1); }
+.stet-arrowSummary { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin: 0 0 12px; padding: 0; }
+.stet-arrowSummaryItem { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; background: var(--dsw-alias-bg-layer-1); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); font-size: 11.5px; line-height: 18px; }
+.stet-arrowSummaryCount { color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; }
+.stet-arrowList { list-style: none; margin: 0; padding: 0; }
+.stet-arrow { padding: 12px 0 13px; border-top: .5px solid var(--dsw-alias-border-l1); }
+.stet-arrowTop { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.stet-arrowType { color: var(--dsw-alias-label-secondary); font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11px; }
+.stet-arrowStatus { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.stet-arrowEnds { margin: 6px 0 0; font-size: 14px; line-height: 20px; }
+.stet-arrowGlyph { color: var(--dsw-alias-label-tertiary); }
+.stet-arrowRationale { margin: 5px 0 0; color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 19px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.stet-arrowForm { margin-top: 22px; padding: 14px 16px 16px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-1); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l1); }
+.stet-arrowsFormTitle { margin: 0 0 10px; font-size: 13px; line-height: 19px; font-weight: 600; }
+.stet-arrowFields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
+.stet-arrowField { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.stet-arrowFieldWide { grid-column: 1 / -1; }
+.stet-arrowFieldLabel { color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 16px; }
+.stet-arrowSelect, .stet-arrowInput { box-sizing: border-box; width: 100%; height: 31px; padding: 0 8px; border: 0; border-radius: var(--dsw-radius-sm, 6px); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2); font: inherit; font-size: 12.5px; }
+.stet-arrowSelect:focus-visible, .stet-arrowInput:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+.stet-arrowFormActions { display: flex; justify-content: flex-end; grid-column: 1 / -1; }
+.stet-arrowFieldHint { grid-column: 1 / -1; margin: 0; color: var(--dsw-alias-state-error-primary); font-size: 12px; line-height: 18px; }
 .stet-postItem { list-style: none; min-width: 0; }
 .stet-thread > .stet-postItem + .stet-postItem { border-top: .5px solid var(--dsw-alias-border-l1); margin-top: 4px; }
 .stet-post { padding: 16px 0 4px; border-radius: var(--dsw-radius-md, 8px); }

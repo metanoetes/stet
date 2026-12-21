@@ -121,6 +121,9 @@ cross-links. There is no parent column here and no query may use these rows to b
 ancestry. The six canonical `edge_type` values are `synthesizes`, `contradicts`, `supports`, `echoes`,
 `depends_on`, and `tag`; any other non-empty value is freeform and remains text.
 
+The host's `createEdge` additionally recognises two structural thread edge types, `starts` and
+`next`, and enforces their chain invariants before inserting the row.
+
 The writer determines the author from the authenticated actor, not from a caller-supplied field:
 
 - human-created edge → default `canon`;

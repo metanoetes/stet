@@ -105,6 +105,22 @@ async function createApp(options = {}) {
       })
       return { post_id: id, tx_id: host.nextId }
     },
+    createEdge(params) {
+      const id = 'e_new' + host.nextId
+      host.nextId += 1
+      const edge = {
+        edge_id: id,
+        source_post_id: params.source_post_id,
+        target_post_id: params.target_post_id,
+        edge_type: params.edge_type,
+        author_pubkey: 'a'.repeat(64),
+        rationale: params.rationale || '',
+        status: 'canon',
+        created_at: 10000 + host.nextId,
+      }
+      host.state.edges.push(edge)
+      return edge
+    },
     updatePost(params) {
       const post = host.state.posts.find((row) => row.post_id === params.post_id)
       if (!post) throw new Error('post not found: ' + params.post_id)
@@ -271,6 +287,79 @@ async function createApp(options = {}) {
     setEditorText, pressKeys, cleanup,
   }
 }
+
+test('the Arrows lens reads post_edges and toggles back to the thread', async (t) => {
+  const app = await createApp()
+  t.after(() => app.cleanup())
+  const { container, click, button, flush } = app
+
+  assert.ok(container.querySelector('.stet-thread'), 'thread is the initial view')
+  assert.equal(container.querySelector('[data-stet-arrows-lens]'), null)
+
+  await act(async () => { click(button(container, 'Arrows')) })
+  await flush()
+  const lens = container.querySelector('[data-stet-arrows-lens]')
+  assert.ok(lens, 'Arrows lens is visible')
+  assert.equal(container.querySelector('.stet-thread'), null, 'the thread view is replaced, not duplicated')
+  assert.match(lens.textContent, /2 arrows/)
+  assert.match(lens.textContent, /2 types/)
+
+  const supports = lens.querySelector('[data-edge-id="e1"]')
+  assert.ok(supports, 'the supports arrow is listed')
+  assert.equal(supports.getAttribute('data-edge-type'), 'supports')
+  assert.equal(supports.getAttribute('data-edge-status'), 'canon')
+  assert.match(supports.textContent, /supports/)
+  assert.match(supports.textContent, /Root body/)
+  assert.match(supports.textContent, /Open child/)
+  assert.match(supports.textContent, /because/)
+
+  const echoes = lens.querySelector('[data-edge-id="e2"]')
+  assert.equal(echoes.getAttribute('data-edge-status'), 'proposed')
+
+  await act(async () => { click(button(container, 'Thread')) })
+  await flush()
+  assert.ok(container.querySelector('.stet-thread'))
+  assert.equal(container.querySelector('[data-stet-arrows-lens]'), null)
+})
+
+test('the Arrows lens creates a tag Arrow through createEdge and reloads state', async (t) => {
+  const app = await createApp()
+  t.after(() => app.cleanup())
+  const { container, dom, host, click, button, flush, waitFor } = app
+
+  await act(async () => { click(button(container, 'Arrows')) })
+  await flush()
+  const setValue = async (node, value) => {
+    await act(async () => {
+      const prototype = node.tagName === 'SELECT'
+        ? dom.window.HTMLSelectElement.prototype
+        : dom.window.HTMLInputElement.prototype
+      Object.getOwnPropertyDescriptor(prototype, 'value').set.call(node, value)
+      node.dispatchEvent(new dom.window.Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+    })
+  }
+
+  await setValue(container.querySelector('[data-stet-edge-source]'), 'p_root')
+  await setValue(container.querySelector('[data-stet-edge-target]'), 'p_open')
+  await setValue(container.querySelector('[data-stet-edge-type]'), 'tag')
+  await setValue(container.querySelector('[data-stet-edge-rationale]'), 'classified')
+
+  const submit = container.querySelector('[data-stet-edge-submit]')
+  assert.equal(submit.disabled, false)
+  await act(async () => { click(submit) })
+  await waitFor(() => host.calls.some((call) => call.method === 'createEdge'))
+  await waitFor(() => host.state.edges.length === 3)
+  await flush(40)
+
+  assert.deepEqual(
+    host.calls.find((call) => call.method === 'createEdge').params,
+    { source_post_id: 'p_root', target_post_id: 'p_open', edge_type: 'tag', rationale: 'classified' })
+  const added = host.state.edges.find((edge) => edge.edge_type === 'tag')
+  assert.ok(added, 'the mock host received the tag arrow')
+  assert.match(container.querySelector('[data-stet-arrows-lens]').textContent, /3 arrows/)
+  assert.ok(container.querySelector('[data-edge-id="' + added.edge_id + '"]'), 'the new Arrow is rendered')
+  assert.equal(container.querySelector('[data-stet-edge-source]').value, '', 'the form clears after success')
+})
 
 test('thread renders, the live composer posts a pulse batch, then cues, prunes and toggles Reader Mode', async (t) => {
   const app = await createApp()

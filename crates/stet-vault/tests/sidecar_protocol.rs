@@ -778,3 +778,112 @@ fn sidecar_update_post_saves_nodes_and_rejects_a_stale_base() {
     assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
     assert!(sidecar.exit_status().success());
 }
+
+#[test]
+fn sidecar_create_edge_is_first_class_and_enforces_thread_shape() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("vault.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x31));
+
+    let a = sidecar.value("createPost", json!({"parent_post_id": null, "text": "A"}));
+    let b = sidecar.value("createPost", json!({"parent_post_id": null, "text": "B"}));
+    let c = sidecar.value("createPost", json!({"parent_post_id": null, "text": "C"}));
+    let thread = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "Thread"}),
+    );
+    let tag = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "grace"}),
+    );
+    let a_id = a["post_id"].as_str().expect("a id");
+    let b_id = b["post_id"].as_str().expect("b id");
+    let c_id = c["post_id"].as_str().expect("c id");
+    let thread_id = thread["post_id"].as_str().expect("thread id");
+    let tag_id = tag["post_id"].as_str().expect("tag id");
+
+    let starts = sidecar.value(
+        "createEdge",
+        json!({"source_post_id": thread_id, "target_post_id": a_id, "edge_type": "starts"}),
+    );
+    assert!(starts["edge_id"]
+        .as_str()
+        .expect("edge id")
+        .starts_with("e_"));
+    assert_eq!(starts["source_post_id"], json!(thread_id));
+    assert_eq!(starts["target_post_id"], json!(a_id));
+    assert_eq!(starts["edge_type"], json!("starts"));
+    assert_eq!(starts["status"], json!("canon"));
+
+    let ab = sidecar.value(
+        "createEdge",
+        json!({"source_post_id": a_id, "target_post_id": b_id, "edge_type": "next", "rationale": "read first"}),
+    );
+    assert_eq!(ab["rationale"], json!("read first"));
+    let bc = sidecar.value(
+        "createEdge",
+        json!({"source_post_id": b_id, "target_post_id": c_id, "edge_type": "next"}),
+    );
+    assert_eq!(bc["status"], json!("canon"));
+
+    // One outgoing next per source: a -> b is already canonical.
+    let second_out = sidecar.request(
+        "createEdge",
+        json!({"source_post_id": a_id, "target_post_id": c_id, "edge_type": "next"}),
+    );
+    assert_eq!(second_out["ok"], json!(false));
+    assert_eq!(second_out["error"]["code"], json!("edge_conflict"));
+
+    // a -> b -> c exists; c -> a would close a thread cycle.
+    let cycle = sidecar.request(
+        "createEdge",
+        json!({"source_post_id": c_id, "target_post_id": a_id, "edge_type": "next"}),
+    );
+    assert_eq!(cycle["ok"], json!(false));
+    assert_eq!(cycle["error"]["code"], json!("edge_conflict"));
+
+    // One starts arrow per thread source.
+    let second_starts = sidecar.request(
+        "createEdge",
+        json!({"source_post_id": thread_id, "target_post_id": b_id, "edge_type": "starts"}),
+    );
+    assert_eq!(second_starts["ok"], json!(false));
+    assert_eq!(second_starts["error"]["code"], json!("edge_conflict"));
+
+    // The tag itself is a trivial post; the tag arrow points into it and may repeat.
+    let tagged = sidecar.value(
+        "createEdge",
+        json!({"source_post_id": a_id, "target_post_id": tag_id, "edge_type": "tag", "rationale": "topic"}),
+    );
+    assert_eq!(tagged["edge_type"], json!("tag"));
+    let tagged_again = sidecar.value(
+        "createEdge",
+        json!({"source_post_id": b_id, "target_post_id": tag_id, "edge_type": "tag"}),
+    );
+    assert_ne!(tagged["edge_id"], tagged_again["edge_id"]);
+
+    let missing = sidecar.request(
+        "createEdge",
+        json!({"source_post_id": a_id, "target_post_id": "p_missing", "edge_type": "tag"}),
+    );
+    assert_eq!(missing["error"]["code"], json!("post_not_found"));
+    let self_edge = sidecar.request(
+        "createEdge",
+        json!({"source_post_id": a_id, "target_post_id": a_id, "edge_type": "tag"}),
+    );
+    assert_eq!(self_edge["error"]["code"], json!("invalid_params"));
+
+    let state = sidecar.value("state", json!({}));
+    let edges = state["edges"].as_array().expect("edges array");
+    assert_eq!(edges.len(), 5);
+    let rendered = edges
+        .iter()
+        .find(|edge| edge["edge_id"] == tagged["edge_id"])
+        .expect("tag edge in state");
+    assert_eq!(rendered["source_post_id"], json!(a_id));
+    assert_eq!(rendered["target_post_id"], json!(tag_id));
+    assert_eq!(rendered["rationale"], json!("topic"));
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+}

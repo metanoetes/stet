@@ -16,6 +16,7 @@ export const STET_METHODS = Object.freeze([
   'ping',
   'state',
   'createPost',
+  'createEdge',
   'updatePost',
   'cueTurn',
   'prunePost',

@@ -30,8 +30,8 @@ use stet_vault::burst::{
     analyze, BurstEvent, BurstThresholds, CloseReason as BurstCloseReason, L0Event,
 };
 use stet_vault::store::{
-    ActorKind, BurstRow, CloseReason, Key, NewActor, NewBurst, NewChange, NewPost, NewPulseBatch,
-    NodeInput, NodeKind, Post, PostEdge, StoreError, Vault, Visibility,
+    ActorKind, BurstRow, CloseReason, EdgeStatus, Key, NewActor, NewBurst, NewChange, NewEdge,
+    NewPost, NewPulseBatch, NodeInput, NodeKind, Post, PostEdge, StoreError, Vault, Visibility,
 };
 
 const LOCAL_ACTOR_LABEL: &str = "Stet local author";
@@ -238,6 +238,7 @@ fn dispatch(
         "ping" => Ok(json!({"pong": true})),
         "state" => state(vault, actor_hex),
         "createPost" => create_post(vault, actor, actor_hex, object),
+        "createEdge" => create_edge(vault, actor, actor_hex, object),
         "updatePost" => update_post(vault, actor, actor_hex, object),
         "cueTurn" => cue_turn(vault, actor, actor_hex, object),
         "prunePost" => prune_post(vault, actor, object),
@@ -408,6 +409,114 @@ fn create_post(
         }
     };
     create_post_inner(vault, actor, actor_hex, parent.as_ref(), text, "createPost")
+}
+
+/// Create a first-class Arrow: a row in `post_edges` addressed by its own edge id.
+///
+/// `next` is the thread reading order: a canonical source can have only one outgoing
+/// `next`, and the new chain must not cycle. `starts` is the thread head pointer and is
+/// likewise unique per source. Other edge types (including `tag`) may be repeated.
+fn create_edge(
+    vault: &Vault,
+    actor: &[u8; 32],
+    _actor_hex: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let source_post_id = required_string(params, "source_post_id")?;
+    let target_post_id = required_string(params, "target_post_id")?;
+    let edge_type = required_string(params, "edge_type")?.trim();
+    let rationale = match params.get("rationale") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(value)) => value.as_str(),
+        Some(_) => return Err(HostError::invalid("params.rationale must be a string")),
+    };
+    if source_post_id == target_post_id {
+        return Err(HostError::invalid(
+            "an edge needs a source and a different target",
+        ));
+    }
+    if edge_type.is_empty() || edge_type.chars().count() > 64 {
+        return Err(HostError::invalid(
+            "params.edge_type must be 1 to 64 characters",
+        ));
+    }
+    if vault.get_post(source_post_id)?.is_none() {
+        return Err(HostError::new(
+            "post_not_found",
+            format!("post not found: {source_post_id}"),
+        ));
+    }
+    if vault.get_post(target_post_id)?.is_none() {
+        return Err(HostError::new(
+            "post_not_found",
+            format!("post not found: {target_post_id}"),
+        ));
+    }
+
+    let edges = vault.list_edges()?;
+    let canon_edges = || edges.iter().filter(|edge| edge.status == EdgeStatus::Canon);
+    match edge_type {
+        "next" => {
+            if canon_edges()
+                .any(|edge| edge.edge_type == "next" && edge.source_post_id == source_post_id)
+            {
+                return Err(HostError::new(
+                    "edge_conflict",
+                    "source already has a canonical outgoing next arrow",
+                ));
+            }
+            // Adding source -> target closes a cycle iff source is reachable from target.
+            let mut cursor = target_post_id;
+            let mut visited = HashSet::new();
+            while visited.insert(cursor) {
+                if cursor == source_post_id {
+                    return Err(HostError::new(
+                        "edge_conflict",
+                        "this next arrow would create a thread cycle",
+                    ));
+                }
+                match edges.iter().find(|edge| {
+                    edge.status == EdgeStatus::Canon
+                        && edge.edge_type == "next"
+                        && edge.source_post_id == cursor
+                }) {
+                    Some(edge) => cursor = edge.target_post_id.as_str(),
+                    None => break,
+                }
+            }
+        }
+        "starts" => {
+            if canon_edges()
+                .any(|edge| edge.edge_type == "starts" && edge.source_post_id == source_post_id)
+            {
+                return Err(HostError::new(
+                    "edge_conflict",
+                    "source already has a canonical starts arrow",
+                ));
+            }
+        }
+        _ => {}
+    }
+
+    let edge_id = mint_id("e");
+    let now = now_ms();
+    vault.create_edge(NewEdge {
+        edge_id: edge_id.clone(),
+        source_post_id: source_post_id.to_string(),
+        target_post_id: target_post_id.to_string(),
+        edge_type: edge_type.to_string(),
+        author_pubkey: *actor,
+        rationale: rationale.to_string(),
+        status: None,
+        created_at: now,
+    })?;
+    let edge = vault.get_edge(&edge_id)?.ok_or_else(|| {
+        HostError::new(
+            "internal",
+            "create_edge acknowledged without a readable edge",
+        )
+    })?;
+    Ok(edge_json(&edge))
 }
 
 fn cue_turn(

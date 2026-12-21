@@ -16,6 +16,13 @@ The active composer is a real CodeMirror 6 editor bound to an Automerge post doc
 tabs, edited and saved (with stale-base detection), and other posts can be injected into the active
 post as a one-transaction text paste.
 
+**Uncommitted addition (2026-12-20): the Arrows lens.** The Stet panel now has an **Arrows** toggle
+over `post_edges`: an `ArrowsLens` lists typed edges by direction, status and rationale and offers a
+small `createEdge` form for `tag`, `next` and `starts`. `stet-vault-host` has a `createEdge` method
+that mints the edge id, uses the authenticated human actor, and enforces one outgoing `next` and
+`starts` per source plus `next`-chain acyclicity. Tests: 33 plugin tests (two new UI tests), 7
+sidecar tests (one new end-to-end `createEdge` case), full `cargo test -p stet-vault` green.
+
 ### Files added / changed
 
 - `crates/stet-vault/src/bin/stet-vault-host.rs` — JSON-lines vault sidecar: ping, state, createPost,

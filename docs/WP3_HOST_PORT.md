@@ -23,6 +23,12 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
   human-authored initial change, projects its node (or no nodes for empty text), returns
   `{ post_id, tx_id }`. The host mints ids and supplies the stored human actor; the browser never
   chooses an author.
+- `createEdge` — params `{ source_post_id, target_post_id, edge_type, rationale? }`. Inserts a
+  human-authored `post_edges` row with a minted `e_…` edge id and returns the full edge object.
+  Missing posts, a self-edge, or an invalid `edge_type` fail before insertion. For a canonical
+  `next` edge the host enforces one outgoing `next` per source and rejects a cycle; `starts` is
+  likewise unique per source. Other edge types, including `tag`, may repeat and may point at a
+  trivial tag post. The vault store still decides human/bot status defaults and provenance.
 - `updatePost` — params `{ post_id, base_tx_id, text, nodes? }` where `base_tx_id` is the tab's
   captured latest `tx_id` and `nodes` is an optional ordered projection of
   `{ node_id, ordinal, kind: "paragraph" | "heading", text, attribution_json? }`. Appends a new
@@ -47,7 +53,10 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
 Registers a root `main` panel with key `stet` and a `sidebar.panellist` entry with id/order/label.
 It renders the causal tree from `parent_post_id` (no use of edges for nesting), settled post bodies
 from node text as Markdown (pruned posts show a collapsed stub while children stay visible), canonical
-edge flairs, Reply, Prune, Cue Turn, a Reader Mode toggle, and a single active composer. A live
+edge flairs, Reply, Prune, Cue Turn, a Reader Mode toggle, and a single active composer. An
+**Arrows** toggle switches to a read-only lens over `post_edges` (grouped by `edge_type`, with
+direction, status and rationale); its small form creates `tag`, `next` or `starts` edges through
+`createEdge`, then reloads state. A live
 composer sends at least one canonical pulse batch through `ingestPulse` before it posts; posting uses
 `createPost`. Existing posts can be opened in a document tab and edited through `updatePost`, with
 per-tab draft state and the captured base transaction. `Inject document` inserts the text snapshot
