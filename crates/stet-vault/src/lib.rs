@@ -1,8 +1,9 @@
-//! Stet's core vault crate (WP0 scaffold).
+//! Stet's core vault crate (WP2: encrypted store and deterministic burst analyzer).
 //!
-//! WP2 adds the SQLCipher store and deterministic burst analyzer. WP4 adds semantic lineage.
-//! The pre-core-first implementation in `src-tauri/` is migration material until those work
-//! packages land; this crate deliberately contains no second implementation of it yet.
+//! [`store`] owns SQLCipher, the single writer queue, the causal post tree and associative edges,
+//! per-post change history, pulse ingestion and immutable burst rows. [`burst`] is the pure
+//! deterministic L2 analyzer over ordered L0/L1 input. WP4 adds semantic lineage.
+//! The pre-core-first implementation in `src-tauri/` is migration material only.
 
 pub mod burst;
 pub mod lineage;

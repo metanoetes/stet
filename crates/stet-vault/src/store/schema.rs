@@ -1,0 +1,377 @@
+//! Locked SQLite STRICT schema from `docs/CORE_SCHEMA.md`, plus append-only triggers.
+//!
+//! The DDL below is emitted verbatim for a fresh vault. The only additions to the locked tables,
+//! indexes, and cycle triggers are the required append-only triggers on `post_changes` and the
+//! matching immutability triggers on `bursts` (the PULSE contract says persisted burst rows are
+//! immutable). `PRAGMA user_version` is the schema version: zero means "fresh and safe to
+//! initialize", the expected value means "verified and reusable", anything else fails closed.
+
+use std::time::Duration;
+
+use rusqlite::{Connection, ErrorCode, OptionalExtension};
+
+use super::error::StoreError;
+use super::key::Key;
+
+/// The schema version written to `PRAGMA user_version`.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// The user-visible tables the locked schema must contain.
+pub(crate) const REQUIRED_TABLES: &[&str] = &[
+    "actors",
+    "posts",
+    "post_edges",
+    "post_changes",
+    "post_snapshots",
+    "post_nodes",
+    "pulse_batches",
+    "bursts",
+];
+
+/// The named indexes the locked schema must contain.
+pub(crate) const REQUIRED_INDEXES: &[&str] = &[
+    "posts_parent",
+    "posts_board_visibility",
+    "posts_author",
+    "post_edges_source_status",
+    "post_edges_target_status",
+    "post_changes_post_tx",
+    "pulse_batches_post_received",
+    "bursts_post_high_friction",
+];
+
+/// Every trigger the store expects after setup.
+pub(crate) const REQUIRED_TRIGGERS: &[&str] = &[
+    "posts_no_cycle_on_insert",
+    "posts_no_cycle_on_parent_update",
+    "post_changes_no_update",
+    "post_changes_no_delete",
+    "bursts_no_update",
+    "bursts_no_delete",
+];
+
+/// The complete locked schema. `execute_batch` runs this inside one transaction on a fresh vault.
+pub(crate) const SCHEMA_DDL: &str = r#"
+CREATE TABLE actors (
+  pubkey         BLOB PRIMARY KEY CHECK (length(pubkey) = 32),
+  kind           TEXT NOT NULL CHECK (kind IN ('human','bot')),
+  label          TEXT NOT NULL CHECK (length(trim(label)) > 0),
+  parent_pubkey  BLOB REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  created_at     INTEGER NOT NULL CHECK (created_at >= 0),
+  CHECK (kind = 'human' OR parent_pubkey IS NOT NULL)
+) STRICT;
+
+CREATE TABLE posts (
+  post_id         TEXT PRIMARY KEY CHECK (length(post_id) > 0),
+  parent_post_id  TEXT REFERENCES posts(post_id) ON DELETE RESTRICT,
+  author_pubkey   BLOB NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  board           TEXT NOT NULL CHECK (length(trim(board)) > 0),
+  visibility      TEXT NOT NULL CHECK (visibility IN ('canon','open','collapsed','pruned')),
+  vault_only      INTEGER NOT NULL DEFAULT 0 CHECK (vault_only IN (0,1)),
+  created_at      INTEGER NOT NULL CHECK (created_at >= 0),
+  CHECK (parent_post_id IS NULL OR parent_post_id <> post_id)
+) STRICT;
+
+CREATE INDEX posts_parent ON posts(parent_post_id);
+CREATE INDEX posts_board_visibility ON posts(board, visibility);
+CREATE INDEX posts_author ON posts(author_pubkey);
+
+CREATE TRIGGER posts_no_cycle_on_insert
+BEFORE INSERT ON posts
+WHEN NEW.parent_post_id IS NOT NULL
+BEGIN
+  SELECT RAISE(ABORT, 'posts.parent_post_id would create a cycle')
+  WHERE EXISTS (
+    WITH RECURSIVE ancestors(id) AS (
+      SELECT NEW.parent_post_id
+      UNION
+      SELECT p.parent_post_id FROM posts p JOIN ancestors a ON p.post_id = a.id
+      WHERE p.parent_post_id IS NOT NULL
+    )
+    SELECT 1 FROM ancestors WHERE id = NEW.post_id
+  );
+END;
+
+CREATE TRIGGER posts_no_cycle_on_parent_update
+BEFORE UPDATE OF parent_post_id ON posts
+WHEN NEW.parent_post_id IS NOT NULL
+BEGIN
+  SELECT RAISE(ABORT, 'posts.parent_post_id would create a cycle')
+  WHERE EXISTS (
+    WITH RECURSIVE ancestors(id) AS (
+      SELECT NEW.parent_post_id
+      UNION
+      SELECT p.parent_post_id FROM posts p JOIN ancestors a ON p.post_id = a.id
+      WHERE p.parent_post_id IS NOT NULL
+    )
+    SELECT 1 FROM ancestors WHERE id = NEW.post_id
+  );
+END;
+
+CREATE TABLE post_edges (
+  edge_id           TEXT PRIMARY KEY CHECK (length(edge_id) > 0),
+  source_post_id    TEXT NOT NULL REFERENCES posts(post_id) ON DELETE RESTRICT,
+  target_post_id    TEXT NOT NULL REFERENCES posts(post_id) ON DELETE RESTRICT,
+  edge_type         TEXT NOT NULL CHECK (length(trim(edge_type)) BETWEEN 1 AND 64),
+  author_pubkey     BLOB NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  rationale         TEXT NOT NULL DEFAULT '',
+  status            TEXT NOT NULL CHECK (status IN ('proposed','canon','pruned')),
+  created_at        INTEGER NOT NULL CHECK (created_at >= 0),
+  CHECK (source_post_id <> target_post_id)
+) STRICT;
+
+CREATE INDEX post_edges_source_status ON post_edges(source_post_id, status);
+CREATE INDEX post_edges_target_status ON post_edges(target_post_id, status);
+
+CREATE TABLE post_changes (
+  tx_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  post_id        TEXT NOT NULL REFERENCES posts(post_id) ON DELETE RESTRICT,
+  author_pubkey  BLOB NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  change_hash    BLOB NOT NULL CHECK (length(change_hash) = 32),
+  heads_json     TEXT NOT NULL CHECK (json_valid(heads_json) AND json_type(heads_json) = 'array'),
+  change_bytes   BLOB NOT NULL CHECK (length(change_bytes) > 0),
+  created_at     INTEGER NOT NULL CHECK (created_at >= 0),
+  UNIQUE (post_id, change_hash)
+) STRICT;
+
+CREATE INDEX post_changes_post_tx ON post_changes(post_id, tx_id);
+
+CREATE TABLE post_snapshots (
+  post_id    TEXT PRIMARY KEY REFERENCES posts(post_id) ON DELETE RESTRICT,
+  tx_id      INTEGER NOT NULL REFERENCES post_changes(tx_id) ON DELETE RESTRICT,
+  bytes      BLOB NOT NULL CHECK (length(bytes) > 0),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0)
+) STRICT;
+
+CREATE TABLE post_nodes (
+  post_id          TEXT NOT NULL REFERENCES posts(post_id) ON DELETE RESTRICT,
+  node_id          TEXT NOT NULL CHECK (length(node_id) > 0),
+  ordinal          INTEGER NOT NULL CHECK (ordinal >= 0),
+  kind             TEXT NOT NULL CHECK (kind IN ('paragraph','heading')),
+  text             TEXT NOT NULL,
+  attribution_json TEXT NOT NULL CHECK (json_valid(attribution_json)),
+  tx_id            INTEGER NOT NULL REFERENCES post_changes(tx_id) ON DELETE RESTRICT,
+  PRIMARY KEY (post_id, node_id),
+  UNIQUE (post_id, ordinal)
+) STRICT;
+
+CREATE TABLE pulse_batches (
+  batch_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+  post_id     TEXT NOT NULL REFERENCES posts(post_id) ON DELETE RESTRICT,
+  session_id  TEXT NOT NULL CHECK (length(session_id) > 0),
+  batch_seq   INTEGER NOT NULL CHECK (batch_seq >= 1),
+  schema      TEXT NOT NULL CHECK (schema = 'stet.pulse.batch.v1'),
+  payload     TEXT NOT NULL CHECK (json_valid(payload)),
+  received_at INTEGER NOT NULL CHECK (received_at >= 0),
+  UNIQUE (session_id, batch_seq)
+) STRICT;
+
+CREATE INDEX pulse_batches_post_received ON pulse_batches(post_id, received_at);
+
+CREATE TABLE bursts (
+  burst_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  post_id         TEXT NOT NULL REFERENCES posts(post_id) ON DELETE RESTRICT,
+  node_id         TEXT NOT NULL,
+  tx_first        INTEGER NOT NULL REFERENCES post_changes(tx_id) ON DELETE RESTRICT,
+  tx_last         INTEGER NOT NULL REFERENCES post_changes(tx_id) ON DELETE RESTRICT,
+  t_start_hw_us   INTEGER NOT NULL CHECK (t_start_hw_us >= 0),
+  t_end_hw_us     INTEGER NOT NULL CHECK (t_end_hw_us >= t_start_hw_us),
+  close_reason    TEXT NOT NULL CHECK (close_reason IN
+                    ('pause','node_jump','enter','paste','big_delete','undo','ai_resolution')),
+  high_friction   INTEGER NOT NULL CHECK (high_friction IN (0,1)),
+  snapshot_json   TEXT NOT NULL CHECK (json_valid(snapshot_json)),
+  created_at      INTEGER NOT NULL CHECK (created_at >= 0),
+  UNIQUE (post_id, node_id, tx_first, tx_last, close_reason)
+) STRICT;
+
+CREATE INDEX bursts_post_high_friction ON bursts(post_id, high_friction, t_end_hw_us);
+
+-- CORE_SCHEMA §3: post_changes is append-only. Lossless history is never rewritten or deleted.
+CREATE TRIGGER post_changes_no_update
+BEFORE UPDATE ON post_changes
+BEGIN
+  SELECT RAISE(ABORT, 'post_changes is append-only');
+END;
+
+CREATE TRIGGER post_changes_no_delete
+BEFORE DELETE ON post_changes
+BEGIN
+  SELECT RAISE(ABORT, 'post_changes is append-only');
+END;
+
+-- PULSE_SCHEMA §5: persisted burst rows are immutable.
+CREATE TRIGGER bursts_no_update
+BEFORE UPDATE ON bursts
+BEGIN
+  SELECT RAISE(ABORT, 'bursts is append-only');
+END;
+
+CREATE TRIGGER bursts_no_delete
+BEFORE DELETE ON bursts
+BEGIN
+  SELECT RAISE(ABORT, 'bursts is append-only');
+END;
+"#;
+
+/// `PRAGMA key`, the SQLCipher presence check, and the first real read that fails closed on a
+/// wrong key. Returns [`StoreError::WrongKey`] when the file cannot be decrypted with `key`.
+pub(crate) fn unlock(conn: &Connection, key: &Key) -> Result<(), StoreError> {
+    // The raw-key form skips the passphrase KDF. SQLCipher requires the key before the first
+    // statement that touches the database file.
+    let pragma = format!("PRAGMA key = \"{}\";", key.pragma_literal());
+    conn.execute_batch(&pragma)?;
+
+    // A linked plain SQLite would ignore PRAGMA key silently. Refuse to run without SQLCipher.
+    let cipher: Option<String> = conn
+        .query_row("PRAGMA cipher_version", [], |row| row.get(0))
+        .optional()?;
+    if cipher.unwrap_or_default().is_empty() {
+        return Err(StoreError::NotSqlcipher);
+    }
+
+    // The first read decrypts page 1; a wrong key (or a plaintext file) fails here.
+    match conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+        row.get::<_, i64>(0)
+    }) {
+        Ok(_) => Ok(()),
+        Err(err) if err.sqlite_error_code() == Some(ErrorCode::NotADatabase) => {
+            Err(StoreError::WrongKey)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Set and verify the locked connection pragmas: `foreign_keys=ON`, `synchronous=FULL`, and
+/// `journal_mode=WAL` for file-backed databases. In-memory SQLite cannot use WAL; its mode is
+/// reported as `memory` and left alone.
+pub(crate) fn apply_pragmas(conn: &Connection, file_backed: bool) -> Result<(), StoreError> {
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+
+    let journal_mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    if file_backed && !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(StoreError::Pragma {
+            pragma: "journal_mode",
+            expected: "wal",
+            got: journal_mode,
+        });
+    }
+
+    let synchronous: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+    if synchronous != 2 {
+        return Err(StoreError::Pragma {
+            pragma: "synchronous",
+            expected: "2 (FULL)",
+            got: synchronous.to_string(),
+        });
+    }
+    let foreign_keys: i64 = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    if foreign_keys != 1 {
+        return Err(StoreError::Pragma {
+            pragma: "foreign_keys",
+            expected: "1 (ON)",
+            got: foreign_keys.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Set a writer-friendly busy timeout. The queue is the only writer by contract; this only makes
+/// an external reader's brief write lock a wait rather than an immediate SQLITE_BUSY error.
+pub(crate) fn set_busy_timeout(conn: &Connection) -> Result<(), StoreError> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(())
+}
+
+/// Create the schema on a fresh vault, or verify an existing versioned vault. Safe to call on
+/// every open (idempotent): an already-initialized vault is only verified, never re-created.
+pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version == SCHEMA_VERSION {
+        return verify_schema(conn);
+    }
+    if version != 0 {
+        return Err(StoreError::SchemaVersion {
+            found: version,
+            expected: SCHEMA_VERSION,
+        });
+    }
+
+    // user_version == 0 is only safe to adopt when no user objects exist. An existing schema that
+    // lost its version marker must fail closed rather than be re-initialized or overwritten.
+    let existing: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master \
+         WHERE type IN ('table','index','trigger','view') AND name NOT LIKE 'sqlite_%'",
+        [],
+        |row| row.get(0),
+    )?;
+    if existing != 0 {
+        return Err(StoreError::UnversionedSchema);
+    }
+
+    let tx = conn.transaction()?;
+    tx.execute_batch(SCHEMA_DDL)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+
+    verify_schema(conn)
+}
+
+/// Verify that `user_version` is the expected value and every required table, index, and trigger
+/// exists. Missing objects are a fail-closed [`StoreError::SchemaIncomplete`].
+pub(crate) fn verify_schema(conn: &Connection) -> Result<(), StoreError> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != SCHEMA_VERSION {
+        return Err(StoreError::SchemaVersion {
+            found: version,
+            expected: SCHEMA_VERSION,
+        });
+    }
+
+    for (kind, names) in [
+        ("table", REQUIRED_TABLES),
+        ("index", REQUIRED_INDEXES),
+        ("trigger", REQUIRED_TRIGGERS),
+    ] {
+        for name in names {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2",
+                    rusqlite::params![kind, name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if found.is_none() {
+                return Err(StoreError::SchemaIncomplete(format!("{kind} {name}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Values read back from the writer connection's PRAGMAs (for tests and host diagnostics).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PragmaState {
+    /// `journal_mode` in lowercase (`wal` for file-backed vaults, `memory` for in-memory ones).
+    pub journal_mode: String,
+    /// SQLite synchronous level: 0 OFF, 1 NORMAL, 2 FULL, 3 EXTRA.
+    pub synchronous: i64,
+    /// Whether foreign-key enforcement is on for this connection.
+    pub foreign_keys: bool,
+    /// `PRAGMA user_version`.
+    pub user_version: i64,
+}
+
+/// Read the pragma state from the writer connection.
+pub(crate) fn read_pragma_state(conn: &Connection) -> Result<PragmaState, StoreError> {
+    let journal_mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    let synchronous: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+    let foreign_keys: i64 = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok(PragmaState {
+        journal_mode,
+        synchronous,
+        foreign_keys: foreign_keys != 0,
+        user_version,
+    })
+}

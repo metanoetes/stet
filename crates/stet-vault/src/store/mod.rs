@@ -1,2 +1,41 @@
-//! WP2 destination: SQLCipher storage, NIP-06 identities, posts/post_edges, and Automerge rows.
-//! Intentionally empty in the WP0 scaffold.
+//! The encrypted vault store (WP2).
+//!
+//! This module owns SQLCipher, the locked `docs/CORE_SCHEMA.md` SQLite STRICT schema, a single
+//! writer queue, durable acknowledgements, the causal post tree and associative edges, per-post
+//! Automerge change/snapshot rows, and ingestion of canonical L0 pulse batches.
+//!
+//! - **Keys are injected.** There is no OS keychain call, keyring dependency, environment lookup,
+//!   or key file here. Tests construct a [`Key`] directly.
+//! - **Fail closed.** A missing/wrong key, a non-SQLCipher build, an unexpected `user_version`, or
+//!   an unversioned non-empty database refuses to open. The recursive `vault_only` gate refuses a
+//!   post when itself or any causal ancestor is private.
+//! - **One writer.** A dedicated thread owns the only SQLCipher connection. Writes are submitted
+//!   through its channel; [`DurableAck`] is returned only after the SQL transaction commits under
+//!   `synchronous=FULL` in WAL mode. Reads go through the same actor, so this crate never opens a
+//!   second writer.
+//! - **Authorization lives in the store.** Actor kind is looked up by pubkey from `actors`; it is
+//!   never trusted from a caller. Bots may create only `proposed` edges, cannot change any edge's
+//!   status, cannot reparent, and cannot author body changes. Humans decide edge status.
+//!
+//! See `docs/CORE_SCHEMA.md` for the binding table, trigger, and privacy contract.
+
+mod error;
+mod key;
+mod model;
+mod queries;
+mod schema;
+mod validate;
+mod vault;
+mod writer;
+
+pub use error::StoreError;
+pub use key::Key;
+pub use model::{
+    Actor, ActorKind, BurstRow, CloseReason, EdgeStatus, LoadedPost, NewActor, NewBurst, NewChange,
+    NewEdge, NewPost, NewPulseBatch, NewSnapshot, NodeInput, NodeKind, Post, PostChange, PostEdge,
+    PostNode, PostSnapshot, PulseBatchRow, Visibility,
+};
+pub use schema::{PragmaState, SCHEMA_VERSION};
+pub use validate::{BURST_SNAPSHOT_SCHEMA, PULSE_BATCH_SCHEMA};
+pub use vault::Vault;
+pub use writer::DurableAck;

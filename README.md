@@ -16,10 +16,11 @@ the database. Hermes and the MCP bridge are deferred and are not part of this bu
 
 ## Status (2026-12-20)
 
-**WP0 and WP1 are complete. WP2 has not started.** WP1 implements the zero-dependency L0 sensor and
-the CM6 ↔ Automerge anchor boundary in `packages/pulse/`, with Vitest coverage for timing, privacy,
-ring batching, anchor persistence and `ImmutableString` merge semantics. `crates/stet-vault` is still
-the empty WP2 destination and the DSH plugin is still a WP3 manifest.
+**WP0, WP1, and WP2 are complete. WP3 has not started.** WP1 implements the zero-dependency L0 sensor
+and the CM6 ↔ Automerge anchor boundary in `packages/pulse/`. WP2 implements the SQLCipher vault and
+deterministic burst analyzer in `crates/stet-vault/`: encrypted reload, tree/edge constraints, a single
+writer queue with `DurableAck`, append-only Automerge history, pulse ingestion and L2 `DiffSnapshot`
+persistence. The DSH plugin is still a WP3 manifest.
 
 The complete prior implementation remains in `src/` and `src-tauri/` as **migration material** from
 the pre-core-first model. Its 401 tests still pass, but they encode the old document/thread model and
@@ -31,7 +32,7 @@ that tree as the new structure. `docs/STATUS.md` has the measured commands and t
 ```sh
 pnpm test                                             # 42 files, 485 tests: 401 legacy + 84 WP1
 pnpm exec tsc --noEmit                               # TypeScript 7.0.2 / Vite 8
-cargo test --workspace                               # new workspace scaffold: compiles, 0 tests
+cargo test --workspace                               # WP2 gate: 42 test functions + 2 doctests
 cargo test --manifest-path src-tauri/Cargo.toml      # preserved legacy engine: 315 + 1 + 1 tests
 pnpm install --lockfile-only --frozen-lockfile --ignore-scripts --offline
 ```
