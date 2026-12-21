@@ -16,20 +16,20 @@ the database. Hermes and the MCP bridge are deferred and are not part of this bu
 
 ## Status (2026-12-20)
 
-**WP0 is complete. WP1 has not started.** WP0 fixed the contracts in `SPEC.md`,
-`docs/PULSE_SCHEMA.md`, and `docs/ACTIVE_MODE.md`, set up the Cargo + pnpm workspaces, and added only
-an empty `stet-vault` crate plus package manifests for the pulse sensor and DSH plugin. No core or
-head behavior in the new package paths exists yet.
+**WP0 and WP1 are complete. WP2 has not started.** WP1 implements the zero-dependency L0 sensor and
+the CM6 ↔ Automerge anchor boundary in `packages/pulse/`, with Vitest coverage for timing, privacy,
+ring batching, anchor persistence and `ImmutableString` merge semantics. `crates/stet-vault` is still
+the empty WP2 destination and the DSH plugin is still a WP3 manifest.
 
 The complete prior implementation remains in `src/` and `src-tauri/` as **migration material** from
-the pre-core-first model. Its existing tests still pass, but they encode the old document/thread
-model and the old recipe order; they are not acceptance tests for WP1–WP4. Do not treat that tree as
-the new structure. `docs/STATUS.md` has the measured commands and the exact boundary.
+the pre-core-first model. Its 401 tests still pass, but they encode the old document/thread model and
+the old recipe order; they are not acceptance tests for the current WP1–WP4 contracts. Do not treat
+that tree as the new structure. `docs/STATUS.md` has the measured commands and the exact boundary.
 
 ## Run the existing checks
 
 ```sh
-pnpm test                                             # old Vitest suite: 401 tests
+pnpm test                                             # 42 files, 485 tests: 401 legacy + 84 WP1
 pnpm exec tsc --noEmit                               # TypeScript 7.0.2 / Vite 8
 cargo test --workspace                               # new workspace scaffold: compiles, 0 tests
 cargo test --manifest-path src-tauri/Cargo.toml      # preserved legacy engine: 315 + 1 + 1 tests

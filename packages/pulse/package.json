@@ -5,6 +5,17 @@
   "type": "module",
   "description": "Stet's zero-dependency, opt-in biometric keystroke sensor (L0).",
   "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./pulse": "./src/pulse.ts",
+    "./types": "./src/types.ts",
+    "./codemirror": "./src/codemirror.ts",
+    "./codemirror-pulse": "./src/codemirror-pulse.ts",
+    "./stet-codemirror-pulse": "./src/stet-codemirror-pulse.ts"
+  },
+  "scripts": {
+    "test": "vitest run"
+  },
   "engines": {
     "node": ">=20"
   }
