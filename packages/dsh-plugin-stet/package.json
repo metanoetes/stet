@@ -1,0 +1,11 @@
+{
+  "name": "@stet/dsh-plugin-stet",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DeepSeek Harness GUI head for Stet's local-first writing core.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

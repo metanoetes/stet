@@ -1,6 +1,10 @@
 # Threads are a two-level DAG — Phase 4 spec (margin)
 
-Status: **decided 2026-12-07**, binding for the margin's thread model. Supersedes the flat
+> **Superseded — 2026-12-20.** The DSH-first model is a strict causal `posts.parent_post_id` tree plus
+> a separate associative `post_edges` graph. This two-level thread DAG describes the pre-core-first
+> implementation only and is not the current data model. See `SPEC.md` §3.
+
+Status: **decided 2026-12-07**, historical for the margin thread model. Supersedes the flat
 `thread_messages` list of Phase 4 slice A (`docs/PHASE4-NOTES.md` §A) and nothing else.
 
 ## 1. The shape

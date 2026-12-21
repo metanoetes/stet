@@ -4,6 +4,7 @@ dist/
 .DS_Store
 *.tsbuildinfo
 coverage/
+target/
 src-tauri/target/
 src-tauri/gen/
 .agent-runs/

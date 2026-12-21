@@ -1,0 +1,10 @@
+[package]
+name = "stet-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Stet's core biometric writing engine: encrypted store, burst analyzer, semantic lineage."
+
+[lib]
+path = "src/lib.rs"

@@ -1,0 +1,12 @@
+[workspace]
+resolver = "3"
+members = ["crates/stet-vault"]
+# The existing phase1-automerge implementation remains a separate, valid Cargo workspace until
+# its code moves into the core crate. Do not let Cargo mistake it for a member of this one.
+exclude = ["src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false

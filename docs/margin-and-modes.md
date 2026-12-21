@@ -1,5 +1,9 @@
 # Margin proposals and AI modes — Phase 4 specification
 
+> **Superseded for Active Mode — 2026-12-20.** `docs/ACTIVE_MODE.md` is now the binding spec for
+> recipe order, profiles, the 3-card budget, 90 s cooldown, post-dismissal mute, and the other three
+> runner guardrails. This file is historical context for the old document-centric implementation.
+
 Status: **design only.** Decided 2026-12-06. Nothing here is built in Phase 1.
 Companions: `docs/DECISIONS.md` (rulings), `docs/taste-profile.md` (Phase 3), `docs/PROPOSAL.md` §2
 (the `proposals` DDL this depends on).

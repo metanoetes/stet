@@ -1,3 +1,9 @@
+# DEFERRED — old Hermes/MCP bridge (not in the DSH-first plan)
+
+> **Deferred 2026-12-20.** The active DSH-first build drops Hermes and `stet-mcp` from the plan. This
+> file describes the earlier document-centric design and is retained only as history. Nothing here is
+> a current contract; use `SPEC.md`, `docs/PULSE_SCHEMA.md`, and `docs/ACTIVE_MODE.md`.
+
 # HERMES_BRIDGE — the MCP tool surface and the loopback run lane
 
 Status: **design, 2026-12-07.** Binding for WP3 (WP4/WP5 consume it). Nothing here is built yet; every shape below is
@@ -309,7 +315,7 @@ model, not a prompt trick); the frontier is never woken by a trigger that the ga
 
 ### 4.4 The reply, and the failure modes
 
-The reply is exactly `docs/active-mode.md` §5 — `{"action":"NO_OP","reason":"…"}` or
+The reply is exactly `docs/ACTIVE_MODE.md` §5 — `{"action":"NO_OP","reason":"…"}` or
 `{"action":"CARD","card":{…}}` — arriving as the terminal event of the run, not as a prompt convention. Stet
 **re-validates** it (`core::recipes::validate_card`): the prompt is not the contract, the validator is. A reply that
 does not parse, or a card that fails the six refusals, is a `failed` job with the reason recorded and nothing shown.

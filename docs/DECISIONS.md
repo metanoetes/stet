@@ -1,6 +1,13 @@
 # Decisions — approved 2026-12-06
 
-Authoritative. Any coding agent working in this repo reads this before `SPEC.md` §7 work resumes.
+> **Core-first supersession — 2026-12-20.** The DSH-first rebuild is authoritative in `SPEC.md`,
+> `docs/PULSE_SCHEMA.md`, and `docs/ACTIVE_MODE.md` wherever this file differs. In particular the
+> post-centric `posts`/`post_edges` model, the precedence
+> `undo_fork > cut_check > loop_breaker > voice_drift > stall_bridge`, and the four guardrails in
+> `docs/ACTIVE_MODE.md` supersede older document/thread/cooldown rulings below. Hermes and MCP are
+> deferred. The rest of this file is historical and migration reference.
+
+Authoritative for the pre-core-first implementation. Any coding agent working in this repo reads this before `SPEC.md` §7 work resumes.
 `docs/PROPOSAL.md` is the analysis; this file is the ruling.
 
 ## The twelve open questions
@@ -57,7 +64,7 @@ input loop on rapid typing. `DurableAck` is minted by the queue's commit, not by
 
 ## Phase 4 ruling — margin proposals, Modify, staleness, Active mode (decided 2026-12-06, spec: `docs/margin-and-modes.md`)
 
-**Active Mode has its own binding spec: `docs/active-mode.md` (2026-12-07).** It supersedes any looser
+**Active Mode has its own binding spec: `docs/ACTIVE_MODE.md` (2026-12-07).** It supersedes any looser
 reading of the toggle below: three modes (Summoned / Active-Drafting / Active-Revising), five named
 recipes with explicit `NO_OP` contracts, one shared system prompt, and an output schema whose violations
 are rejected by a validator rather than by retrying with a firmer prompt. Profiles gate recipes **by name
@@ -96,7 +103,7 @@ in the runner**, so Drafting physically cannot reach `undo_fork`/`cut_check`/`vo
 - **Nothing is silently re-parented.** An edge to a message outside the thread is refused; an edge the renderer cannot
   place (a hand-written third level, or a cycle) becomes an *orphan* the margin reports, never a promoted root.
 
-## Hermes lane ruling — D3: loopback `/v1/runs`, and nothing else in the MVP (decided 2026-12-07, detail in `docs/HERMES_BRIDGE.md` §4)
+## Hermes lane ruling — D3: loopback `/v1/runs`, and nothing else in the MVP (decided 2026-12-07, detail in `docs/DEFERRED_HERMES_BRIDGE.md` §4)
 
 - **The lane is `POST http://127.0.0.1:8642/v1/runs` + `GET /v1/runs/{id}/events`.** ACP is deferred (single-session
   stdio, awkward for concurrent branches); webhook is ruled out (inverts control flow onto the desktop app). The lane is
@@ -125,7 +132,7 @@ in the runner**, so Drafting physically cannot reach `undo_fork`/`cut_check`/`vo
 - **D1 is ruled and now built (`0008_node_text`, 2026-12-07).** The webview projects `node_text`. Rust cannot read a paragraph (no `automerge` in the crate), so the
   write that commits a change also upserts the text of the paragraphs it touched, with the heads it produced. A read
   whose heads do not match the frontier is refused rather than served. This also turns `before_text` in
-  `propose_margin_card` and `observed_node_text` in a resolution from *trusted* into *checked* (`docs/HERMES_BRIDGE.md`
+  `propose_margin_card` and `observed_node_text` in a resolution from *trusted* into *checked* (`docs/DEFERRED_HERMES_BRIDGE.md`
   §6). Cost: migration `0008`, one upsert per changed paragraph, ~1 MB per 100k characters.
 
 ## Invariant ruling — a model call never rides the persistence chain (decided 2026-12-07)

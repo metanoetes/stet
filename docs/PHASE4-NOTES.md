@@ -197,7 +197,7 @@ and dismissals come from `proposalList` rows whose `resolution === 'dismissed'` 
 
 The parked slice left `core/recipes.rs` (1,119 lines, `0005`'s migration) unexecuted: its `include!("recipes_tests.rs")`
 pointed at a file nobody wrote, and the tail said so in a standin module. This run wrote that file from
-`docs/active-mode.md` rather than from the code, and wired it back in.
+`docs/ACTIVE_MODE.md` rather than from the code, and wired it back in.
 
 ### What is now proven
 
@@ -247,7 +247,7 @@ listed in the test file rather than approximated: the 200-op script, and the swe
 
 ## Slice C — `vault_only`, the promise that nothing leaves the app (2026-12-07)
 
-`docs/HERMES_BRIDGE.md` §4.5 names the boundary the Hermes lane crosses: prose and bot turns land in `~/.hermes/` in
+`docs/DEFERRED_HERMES_BRIDGE.md` §4.5 names the boundary the Hermes lane crosses: prose and bot turns land in `~/.hermes/` in
 plaintext. The guardrail is a per-document column, and it guards the lane that exists *today* — the in-process agent and
 the Layer 3 worker — not only the one that does not.
 
@@ -421,7 +421,7 @@ one-click mute for that recipe, six notes an hour, and silence after a dismissal
 notes and can be cancelled. The AI still never writes the document: an agent output is a row, and only a human click applies text.
 **What is not built or not proven, across the whole product:** the live OS Keychain and a real WebView/IPC round trip are exercised by no
 test (every test uses an in-memory key store and jsdom or a fake bridge, and `commands/` is never entered); no real model provider has been
-called by anything but a script; the Hermes bridge lane in `docs/HERMES_BRIDGE.md` is a design, not code; model-backed calls from slice A
+called by anything but a script; the Hermes bridge lane in `docs/DEFERRED_HERMES_BRIDGE.md` is a design, not code; model-backed calls from slice A
 still hold up typing's persistence (finding 2); behaviour on long documents, the new UI's appearance and the quality of every Layer 3 and
 agent output are unmeasured; the browser build has no vault, no margin and no agent; and old changes in existing vaults still carry a NULL
 author. Nothing in this slice is committed.

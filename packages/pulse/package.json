@@ -1,0 +1,11 @@
+{
+  "name": "@stet/pulse",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Stet's zero-dependency, opt-in biometric keystroke sensor (L0).",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}
