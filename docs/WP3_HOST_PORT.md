@@ -14,11 +14,14 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
 
 ## DSH HTTP methods
 
-- `state` — `{ author_pubkey, posts, edges, bursts }` where each post carries
+- `state` — `{ author_pubkey, posts, edges, bursts, cards }` where each post carries
   `post_id, parent_post_id, board, visibility, vault_only, created_at, author_pubkey, tx_id, nodes`
   and each node is `{ node_id, ordinal, kind, text, attribution_json, tx_id }`. Only the latest
   `post_nodes` projection per post is sent. Edges carry their locked fields; bursts carry the locked
-  `bursts` columns plus `snapshot_json`.
+  `bursts` columns plus `snapshot_json`. `cards` carries the visible margin-card rows
+  (`card_id, post_id, target_node_id, author_pubkey, recipe, kind, body, diff, rationale, evidence,
+  evidence_json, status, created_at, resolved_at, resolved_by, resolution_tx_id`), sorted by
+  `(created_at, card_id)`. Cards for a `vault_only` subtree are omitted by the read gate.
 - `createPost` — params `{ parent_post_id: string | null, text: string }`. Creates the post and a
   human-authored initial change, projects its node (or no nodes for empty text), returns
   `{ post_id, tx_id }`. The host mints ids and supplies the stored human actor; the browser never
@@ -44,6 +47,15 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
   `stale_base` and does not change the post. Omitted `nodes` becomes one paragraph node (or none for
   empty text); an explicit empty array clears the projection. This is how an opened document tab
   saves without overwriting a newer revision.
+- `acceptMarginCard` — params `{ card_id, text? }` for a proposed `inline_edit` card. It requires
+  the card's `diff.from` to equal the current target-node text, then appends a human-authored change
+  preserving every current node. Without `text` it applies `diff.to` and marks the card `accepted`;
+  with human `text` it marks it `modified`. Returns `{ card_id, status, tx_id }` and records a
+  positive `acceptance` taste-evidence row. Comment cards have no text to apply and fail
+  `card_not_actionable`.
+- `dismissMarginCard` — params `{ card_id }` for a proposed card. Marks it `dismissed` without a
+  body change, returns `{ card_id, status: "dismissed" }`, and records a negative `rejection`
+  taste-evidence row.
 - `cueTurn` — params `{ post_id }`. Creates an empty child post under that parent and returns
   `{ post_id, tx_id }`. This is the Cue Turn action.
 - `prunePost` — params `{ post_id }`. Sets visibility to `pruned` without changing its parent,
@@ -55,6 +67,10 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
   `{ accepted: true, burst_ids: number[] }`. It must not require a browser key and must fail closed
   without writing a partial burst.
 - `state` is also the refresh call after every mutation.
+
+Accepting an inline card currently performs two sequential writer operations: append the human
+change, then resolve the card. Both are durable before success is returned, but there is no single
+transaction spanning them yet; a failed card resolve would leave the appended body change visible.
 
 ## Browser UI
 

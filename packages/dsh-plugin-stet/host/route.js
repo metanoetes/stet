@@ -20,6 +20,8 @@ export const STET_METHODS = Object.freeze([
   'proposeEdge',
   'setEdgeStatus',
   'updatePost',
+  'acceptMarginCard',
+  'dismissMarginCard',
   'cueTurn',
   'prunePost',
   'ingestPulse',

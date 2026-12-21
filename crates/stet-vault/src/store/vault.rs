@@ -1635,6 +1635,27 @@ impl Vault {
         })
     }
 
+    /// Look up one margin card by id. Missing ids return `None`; vault-only reads are refused.
+    pub fn get_margin_card(&self, card_id: &str) -> Result<Option<MarginCard>, StoreError> {
+        let lookup_id = card_id.to_string();
+        let post_id: Option<String> = self.writer.read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT post_id FROM margin_cards WHERE card_id = ?1",
+                    params![lookup_id],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })?;
+        let Some(post_id) = post_id else {
+            return Ok(None);
+        };
+        Ok(self
+            .list_margin_cards(&post_id)?
+            .into_iter()
+            .find(|card| card.card_id == card_id))
+    }
+
     /// Number of unresolved (`proposed`) cards on one post. Vault-only reads are refused.
     pub fn count_unresolved_margin_cards(&self, post_id: &str) -> Result<usize, StoreError> {
         let post_id = post_id.to_string();

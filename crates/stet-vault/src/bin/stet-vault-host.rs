@@ -29,9 +29,11 @@ use sha2::{Digest, Sha256};
 use stet_vault::burst::{
     analyze, BurstEvent, BurstThresholds, CloseReason as BurstCloseReason, L0Event,
 };
+use stet_vault::lineage::taste::NewTasteEvidence;
 use stet_vault::store::{
-    ActorKind, BurstRow, CloseReason, EdgeStatus, Key, NewActor, NewBurst, NewChange, NewEdge,
-    NewPost, NewPulseBatch, NodeInput, NodeKind, Post, PostEdge, StoreError, Vault, Visibility,
+    ActorKind, BurstRow, CloseReason, EdgeStatus, Key, MarginCard, MarginCardStatus, NewActor,
+    NewBurst, NewChange, NewEdge, NewPost, NewPulseBatch, NodeInput, NodeKind, Post, PostEdge,
+    StoreError, Vault, Visibility,
 };
 
 const LOCAL_ACTOR_LABEL: &str = "Stet local author";
@@ -243,6 +245,8 @@ fn dispatch(
         "proposeEdge" => propose_edge(vault, actor, actor_hex, object),
         "setEdgeStatus" => set_edge_status(vault, actor, object),
         "updatePost" => update_post(vault, actor, actor_hex, object),
+        "acceptMarginCard" => accept_margin_card(vault, actor, object),
+        "dismissMarginCard" => dismiss_margin_card(vault, actor, object),
         "cueTurn" => cue_turn(vault, actor, actor_hex, object),
         "prunePost" => prune_post(vault, actor, object),
         "ingestPulse" => ingest_pulse(vault, object),
@@ -350,20 +354,33 @@ fn ensure_local_bot_actor(vault: &Vault, parent: &[u8; 32]) -> Result<[u8; 32], 
 fn state(vault: &Vault, actor_hex: &str) -> Result<Value, HostError> {
     let mut posts = Vec::new();
     let mut bursts: Vec<BurstRow> = Vec::new();
+    let mut cards: Vec<MarginCard> = Vec::new();
     for post in vault.list_posts()? {
         posts.push(post_json(vault, &post)?);
         bursts.extend(vault.list_bursts(&post.post_id)?);
+        match vault.list_margin_cards(&post.post_id) {
+            Ok(mut rows) => cards.append(&mut rows),
+            Err(StoreError::VaultOnly(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     bursts.sort_by_key(|burst| burst.burst_id);
+    cards.sort_by(|left, right| {
+        left.created_at
+            .cmp(&right.created_at)
+            .then_with(|| left.card_id.cmp(&right.card_id))
+    });
 
     let edges: Vec<Value> = vault.list_edges()?.iter().map(edge_json).collect();
     let bursts: Vec<Value> = bursts.iter().map(burst_json).collect();
+    let cards: Vec<Value> = cards.iter().map(margin_card_json).collect();
 
     Ok(json!({
         "author_pubkey": actor_hex,
         "posts": posts,
         "edges": edges,
-        "bursts": bursts
+        "bursts": bursts,
+        "cards": cards
     }))
 }
 
@@ -424,6 +441,32 @@ fn burst_json(burst: &BurstRow) -> Value {
         "high_friction": burst.high_friction,
         "snapshot_json": burst.snapshot_json,
         "created_at": burst.created_at
+    })
+}
+
+fn margin_card_json(card: &MarginCard) -> Value {
+    let diff = match (&card.diff_from, &card.diff_to) {
+        (Some(from), Some(to)) => json!({"from": from, "to": to}),
+        _ => Value::Null,
+    };
+    let evidence = serde_json::from_str::<Value>(&card.evidence_json).unwrap_or(Value::Null);
+    json!({
+        "card_id": card.card_id,
+        "post_id": card.post_id,
+        "target_node_id": card.target_node_id,
+        "author_pubkey": hex::encode(card.author_pubkey),
+        "recipe": card.recipe,
+        "kind": card.kind,
+        "body": card.body,
+        "diff": diff,
+        "rationale": card.rationale,
+        "evidence": evidence,
+        "evidence_json": card.evidence_json,
+        "status": card.status.as_str(),
+        "created_at": card.created_at,
+        "resolved_at": card.resolved_at,
+        "resolved_by": card.resolved_by.map(hex::encode),
+        "resolution_tx_id": card.resolution_tx_id
     })
 }
 
@@ -735,6 +778,203 @@ fn update_post(
         )
     })?;
     Ok(json!({"post_id": post_id, "tx_id": tx_id}))
+}
+
+fn proposed_margin_card(vault: &Vault, card_id: &str) -> Result<MarginCard, HostError> {
+    let card = vault.get_margin_card(card_id)?.ok_or_else(|| {
+        HostError::new(
+            "card_not_found",
+            format!("margin card not found: {card_id}"),
+        )
+    })?;
+    if card.status != MarginCardStatus::Proposed {
+        return Err(HostError::new(
+            "card_not_proposed",
+            format!("margin card {card_id} is {}", card.status.as_str()),
+        ));
+    }
+    Ok(card)
+}
+
+fn record_card_taste_decision(
+    vault: &Vault,
+    card: &MarginCard,
+    kind: &str,
+    polarity: &str,
+    origin: &str,
+    tx_id: Option<i64>,
+    now: i64,
+) -> Result<(), HostError> {
+    let evidence_id = format!("card-decision:{}:{kind}", card.card_id);
+    if vault
+        .list_taste_evidence()?
+        .iter()
+        .any(|row| row.evidence_id == evidence_id)
+    {
+        return Ok(());
+    }
+    let (post_id, node_id, tx_id) = match tx_id {
+        Some(tx_id) => (
+            Some(card.post_id.clone()),
+            Some(card.target_node_id.clone()),
+            Some(tx_id),
+        ),
+        None => (None, None, None),
+    };
+    vault.add_taste_evidence(NewTasteEvidence {
+        evidence_id,
+        kind: kind.to_string(),
+        polarity: polarity.to_string(),
+        scope: "document".to_string(),
+        scope_ref: card.post_id.clone(),
+        subject: format!("margin_card:{}", card.recipe),
+        detail_json: json!({
+            "card_id": card.card_id,
+            "recipe": card.recipe,
+            "kind": card.kind,
+            "target_node_id": card.target_node_id
+        })
+        .to_string(),
+        post_id,
+        node_id,
+        tx_id,
+        origin: origin.to_string(),
+        observed_at: now,
+    })?;
+    Ok(())
+}
+
+fn dismiss_margin_card(
+    vault: &Vault,
+    actor: &[u8; 32],
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let card_id = required_string(params, "card_id")?;
+    let card = proposed_margin_card(vault, card_id)?;
+    let now = now_ms();
+    vault.resolve_margin_card(card_id, actor, MarginCardStatus::Dismissed, None, now)?;
+    record_card_taste_decision(vault, &card, "rejection", "negative", "human", None, now)?;
+    Ok(json!({"card_id": card.card_id, "status": "dismissed"}))
+}
+
+fn accept_margin_card(
+    vault: &Vault,
+    actor: &[u8; 32],
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let card_id = required_string(params, "card_id")?;
+    let card = proposed_margin_card(vault, card_id)?;
+    if card.kind != "inline_edit" {
+        return Err(HostError::new(
+            "card_not_actionable",
+            "comment cards have no text to apply; dismiss them instead",
+        ));
+    }
+    let from = card.diff_from.clone().ok_or_else(|| {
+        HostError::new("card_not_actionable", "inline_edit card has no diff_from")
+    })?;
+    let proposed = card
+        .diff_to
+        .clone()
+        .ok_or_else(|| HostError::new("card_not_actionable", "inline_edit card has no diff_to"))?;
+    let replacement = match params.get("text") {
+        None | Some(Value::Null) => proposed.clone(),
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return Err(HostError::invalid("params.text must be a string")),
+    };
+    if replacement == from {
+        return Err(HostError::new(
+            "card_text_unchanged",
+            "the accepted text must differ from the current node text",
+        ));
+    }
+    let nodes = vault.list_nodes(&card.post_id)?;
+    let target = nodes
+        .iter()
+        .find(|node| node.node_id == card.target_node_id)
+        .ok_or_else(|| {
+            HostError::new(
+                "card_target_missing",
+                "the card target is not in the current post projection",
+            )
+        })?;
+    if target.text != from {
+        return Err(HostError::new(
+            "stale_card",
+            "the target text changed after this card was created; it was not applied",
+        ));
+    }
+    let new_nodes: Vec<NodeInput> = nodes
+        .iter()
+        .map(|node| NodeInput {
+            node_id: node.node_id.clone(),
+            ordinal: node.ordinal,
+            kind: node.kind,
+            text: if node.node_id == card.target_node_id {
+                replacement.clone()
+            } else {
+                node.text.clone()
+            },
+            attribution_json: node.attribution_json.clone(),
+        })
+        .collect();
+    let base_tx_id = vault
+        .list_changes(&card.post_id, None)?
+        .last()
+        .map(|change| change.tx_id);
+    let now = now_ms();
+    let change_bytes = serde_json::to_vec(&json!({
+        "schema": HOST_CHANGE_SCHEMA,
+        "op": "acceptMarginCard",
+        "card_id": card.card_id,
+        "post_id": card.post_id,
+        "author_pubkey": hex::encode(actor),
+        "text": replacement,
+        "created_at": now
+    }))
+    .map_err(|error| {
+        HostError::new(
+            "internal",
+            format!("serializing card acceptance failed: {error}"),
+        )
+    })?;
+    let change_hash: [u8; 32] = Sha256::digest(&change_bytes).into();
+    let ack = vault.append_change(NewChange {
+        post_id: card.post_id.clone(),
+        author_pubkey: *actor,
+        change_hash,
+        heads: vec![hex::encode(change_hash)],
+        change_bytes,
+        created_at: now,
+        base_tx_id,
+        nodes: Some(new_nodes),
+    })?;
+    let tx_id = ack.tx_id().ok_or_else(|| {
+        HostError::new(
+            "internal",
+            "acceptMarginCard acknowledged without a committed tx_id",
+        )
+    })?;
+    let status = if replacement == proposed {
+        MarginCardStatus::Accepted
+    } else {
+        MarginCardStatus::Modified
+    };
+    vault.resolve_margin_card(card_id, actor, status, Some(tx_id), now)?;
+    record_card_taste_decision(
+        vault,
+        &card,
+        "acceptance",
+        "positive",
+        "human_adopted",
+        Some(tx_id),
+        now,
+    )?;
+    Ok(json!({
+        "card_id": card.card_id,
+        "status": status.as_str(),
+        "tx_id": tx_id
+    }))
 }
 
 fn default_nodes(text: &str) -> Vec<NodeInput> {

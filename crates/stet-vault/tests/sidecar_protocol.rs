@@ -11,7 +11,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{json, Value};
 use stet_vault::store::{
-    ActorKind, Key, NewActor, NewEdge, NewPost, StoreError, Vault, Visibility,
+    ActorKind, Key, NewActor, NewEdge, NewMarginCard, NewPost, StoreError, Vault, Visibility,
 };
 
 fn key_hex(byte: u8) -> String {
@@ -515,6 +515,159 @@ fn sidecar_rejects_bad_keys_bad_methods_and_malformed_lines() {
 
     assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
     assert!(sidecar.exit_status().success());
+}
+
+#[test]
+fn sidecar_accept_modify_dismiss_margin_cards_and_records_taste_evidence() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("vault.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x99));
+
+    assert_eq!(sidecar.value("state", json!({}))["cards"], json!([]));
+    let created_a = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "Original A"}),
+    );
+    let created_b = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "Original B"}),
+    );
+    let post_a = created_a["post_id"].as_str().unwrap().to_string();
+    let post_b = created_b["post_id"].as_str().unwrap().to_string();
+    let state = sidecar.value("state", json!({}));
+    let author = state["author_pubkey"].as_str().unwrap().to_string();
+    let node_a = find_post(&state, &post_a)["nodes"][0]["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let node_b = find_post(&state, &post_b)["nodes"][0]["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+
+    // Seed real persisted cards with a stored bot actor, then restart the real host process.
+    let human: [u8; 32] = hex::decode(&author).unwrap().try_into().unwrap();
+    let bot = [0x99_u8; 32];
+    let vault = Vault::open(&db, Key::from_bytes([0x99; 32])).unwrap();
+    vault
+        .create_actor(NewActor {
+            pubkey: bot,
+            kind: ActorKind::Bot,
+            label: "card bot".into(),
+            parent_pubkey: Some(human),
+            created_at: 1,
+        })
+        .unwrap();
+    let card =
+        |id: &str, post: &str, node: &str, kind: &str, from: Option<&str>, to: Option<&str>| {
+            NewMarginCard {
+                card_id: id.into(),
+                post_id: post.into(),
+                target_node_id: node.into(),
+                author_pubkey: bot,
+                recipe: "undo_fork".into(),
+                kind: kind.into(),
+                body: "A reviewable proposal.".into(),
+                diff_from: from.map(str::to_string),
+                diff_to: to.map(str::to_string),
+                rationale: "test rationale".into(),
+                evidence_json: "{}".into(),
+                created_at: 1_000,
+            }
+        };
+    vault
+        .add_margin_card(card(
+            "mc_edit_a",
+            &post_a,
+            &node_a,
+            "inline_edit",
+            Some("Original A"),
+            Some("Accepted A"),
+        ))
+        .unwrap();
+    vault
+        .add_margin_card(card("mc_comment", &post_a, &node_a, "comment", None, None))
+        .unwrap();
+    vault
+        .add_margin_card(card(
+            "mc_edit_b",
+            &post_b,
+            &node_b,
+            "inline_edit",
+            Some("Original B"),
+            Some("Proposed B"),
+        ))
+        .unwrap();
+    vault.close().unwrap();
+
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x99));
+    let state = sidecar.value("state", json!({}));
+    assert_eq!(state["cards"].as_array().unwrap().len(), 3);
+    let accepted = sidecar.value("acceptMarginCard", json!({"card_id": "mc_edit_a"}));
+    assert_eq!(accepted["status"], json!("accepted"));
+    let modified = sidecar.value(
+        "acceptMarginCard",
+        json!({"card_id": "mc_edit_b", "text": "Human edited B"}),
+    );
+    assert_eq!(modified["status"], json!("modified"));
+    let dismissed = sidecar.value("dismissMarginCard", json!({"card_id": "mc_comment"}));
+    assert_eq!(dismissed["status"], json!("dismissed"));
+
+    let state = sidecar.value("state", json!({}));
+    assert_eq!(
+        find_post(&state, &post_a)["nodes"][0]["text"],
+        json!("Accepted A")
+    );
+    assert_eq!(
+        find_post(&state, &post_b)["nodes"][0]["text"],
+        json!("Human edited B")
+    );
+    let cards = state["cards"].as_array().unwrap();
+    let status_of = |id: &str| {
+        cards
+            .iter()
+            .find(|card| card["card_id"] == json!(id))
+            .map(|card| card["status"].as_str().unwrap())
+    };
+    assert_eq!(status_of("mc_edit_a"), Some("accepted"));
+    assert_eq!(status_of("mc_edit_b"), Some("modified"));
+    assert_eq!(status_of("mc_comment"), Some("dismissed"));
+
+    // A second response is refused; an accepted card cannot be applied twice.
+    let again = sidecar.request("acceptMarginCard", json!({"card_id": "mc_edit_a"}));
+    assert_eq!(again["ok"], json!(false));
+    assert_eq!(again["error"]["code"], json!("card_not_proposed"));
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+
+    let vault = Vault::open(&db, Key::from_bytes([0x99; 32])).unwrap();
+    let changes_a = vault.list_changes(&post_a, None).unwrap();
+    let changes_b = vault.list_changes(&post_b, None).unwrap();
+    assert!(changes_a.len() >= 2);
+    assert!(changes_b.len() >= 2);
+    assert!(changes_a.iter().all(|change| change.author_pubkey == human));
+    assert!(changes_b.iter().all(|change| change.author_pubkey == human));
+    let evidence = vault.list_taste_evidence().unwrap();
+    assert_eq!(evidence.len(), 3);
+    assert_eq!(
+        evidence
+            .iter()
+            .filter(|row| row.kind == "acceptance" && row.polarity == "positive")
+            .count(),
+        2
+    );
+    assert_eq!(
+        evidence
+            .iter()
+            .filter(|row| row.kind == "rejection" && row.polarity == "negative")
+            .count(),
+        1
+    );
+    vault.close().unwrap();
 }
 
 #[test]

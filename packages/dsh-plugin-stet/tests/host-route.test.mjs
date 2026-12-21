@@ -235,6 +235,8 @@ test('sidecar errors and unknown methods become ok:false envelopes, not exceptio
   assert.equal(STET_METHODS.includes('createEdge'), true)
   assert.equal(STET_METHODS.includes('proposeEdge'), true)
   assert.equal(STET_METHODS.includes('setEdgeStatus'), true)
+  assert.equal(STET_METHODS.includes('acceptMarginCard'), true)
+  assert.equal(STET_METHODS.includes('dismissMarginCard'), true)
 
   const invalidParams = await route.call('state', [])
   assert.equal(invalidParams.ok, false)

@@ -78,6 +78,11 @@ host reanalysis timer, and automatic proposal persistence remain product integra
   `MarginCard`; `add_margin_card`, `list_margin_cards`, `count_unresolved_margin_cards`, and
   `resolve_margin_card`. The store rejects >3 unresolved proposals, requires a bot author and human
   resolver, and requires a post-owned `resolution_tx_id` for accepted/modified cards.
+- `crates/stet-vault/src/bin/stet-vault-host.rs` + `packages/dsh-plugin-stet/host/route.js` — `state`
+  now carries gate-filtered `cards`; new methods `acceptMarginCard` (`{card_id,text?}`: Accept an
+  inline diff or human Modify text) and `dismissMarginCard`. Accept validates current `diff.from`,
+  appends a human-authored change while preserving all nodes, resolves the card, and records
+  positive taste evidence; dismiss records negative evidence. Both are in the browser method allowlist.
 - `docs/CORE_SCHEMA.md` §4.3 — exact v4 `margin_cards` DDL; `docs/RUNNER.md` notes the persistence
   bridge/UI remains unbuilt.
 - `crates/stet-vault/tests/wp4_gate.rs` — scripted end-to-end gate: a real synthetic L2 big-delete
@@ -104,23 +109,26 @@ host reanalysis timer, and automatic proposal persistence remain product integra
 | `cargo test -p stet-vault --lib lineage::reanalysis` | 4 passed |
 | `cargo test -p stet-vault --test wp4_gate` | 1 passed |
 | `cargo test -p stet-vault --test reanalysis_schedule` | 1 passed |
+| `cargo test -p stet-vault --test sidecar_protocol` | 9 passed |
 | `cargo test -p stet-vault --test taste_store` | 5 passed |
 | `cargo test -p stet-vault --test margin_card_store` | 3 passed |
 | `cargo test -p stet-vault --test store_floor` | 17 passed |
-| `cargo test --workspace` | exit 0 — 31 lib tests + 26 burst + 8 sidecar + 17 store + 5 taste + 3 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
+| `cargo test --workspace` | exit 0 — 31 lib tests + 26 burst + 9 sidecar + 17 store + 5 taste + 3 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
+| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 36 passed |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
 
-The 8 sidecar tests include the committed `stet_link`/`proposeEdge` slice (`0275fb6`), not the WP4
+The 9 sidecar tests include the committed `stet_link`/`proposeEdge` slice (`0275fb6`), not the WP4
 taste or lineage rows.
 
 ### Still required for the live/product WP4 integration
 
 1. wire the lineage parser/storage into a model-called worker on high-friction bursts (the scripted
    `LineageModel` boundary exists; no live transport or automatic dispatch exists yet);
-2. add automatic proposal persistence through `Vault::add_margin_card`, then build the card UI/human
-   Accept/Modify/Dismiss workflow (the v4 store and runner seed/sync bridge exist; no host route/UI
-   or automatic proposal write exists yet);
+2. add automatic proposal persistence through `Vault::add_margin_card` and build the card UI over the
+   new host `state.cards` / accept / dismiss API (host actions exist; no UI and no automatic
+   proposed-card write exists yet). Accept currently appends the human change and then resolves the
+   card in two writer calls, not one atomic transaction;
 3. wire the manual sweep engine to an explicit manual-summon UI action and node-context builder;
 4. wire `reanalyze_taste_if_due` into the DSH host startup/interval and a manual **Reanalyze my
    voice** action; the deterministic policy and Vault helper exist, the timer/UI call site does not.
