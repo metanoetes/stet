@@ -19,6 +19,8 @@ export const STET_METHODS = Object.freeze([
   'createEdge',
   'proposeEdge',
   'setEdgeStatus',
+  'voteEdge',
+  'recordEdgeWalk',
   'updatePost',
   'setActiveProfile',
   'acceptMarginCard',

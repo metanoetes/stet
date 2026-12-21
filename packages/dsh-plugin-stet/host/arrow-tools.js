@@ -5,6 +5,29 @@
 // `proposed`. A human canonizes or prunes it in the Stet panel (the HTTP route is the
 // human's path). There is deliberately no agent-facing status tool.
 
+const VOTES_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['up', 'down', 'score', 'mine'],
+  properties: {
+    up: { type: 'number' },
+    down: { type: 'number' },
+    score: { type: 'number' },
+    mine: { type: 'number' },
+  },
+}
+
+const WALKS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['out', 'in', 'total'],
+  properties: {
+    out: { type: 'number' },
+    in: { type: 'number' },
+    total: { type: 'number' },
+  },
+}
+
 const EDGE_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -17,6 +40,8 @@ const EDGE_SCHEMA = {
     'rationale',
     'status',
     'created_at',
+    'votes',
+    'walks',
   ],
   properties: {
     edge_id: { type: 'string' },
@@ -27,6 +52,8 @@ const EDGE_SCHEMA = {
     rationale: { type: 'string' },
     status: { type: 'string', enum: ['proposed', 'canon', 'pruned'] },
     created_at: { type: 'number' },
+    votes: VOTES_SCHEMA,
+    walks: WALKS_SCHEMA,
   },
 }
 
@@ -35,12 +62,59 @@ const EDGE_OUTPUT = {
   render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
 }
 
+const NULLABLE_STRING = { oneOf: [{ type: 'string' }, { type: 'null' }] }
+
+const POST_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['post_id', 'excerpt', 'parent_post_id', 'visibility', 'created_at'],
+  properties: {
+    post_id: { type: 'string' },
+    excerpt: { type: 'string' },
+    parent_post_id: NULLABLE_STRING,
+    visibility: { type: 'string' },
+    created_at: { type: 'number' },
+  },
+}
+
+const POSTS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['total', 'truncated', 'posts'],
+  properties: {
+    total: { type: 'number' },
+    truncated: { type: 'boolean' },
+    posts: { type: 'array', items: POST_SCHEMA },
+  },
+}
+
+const ARROWS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['total', 'truncated', 'edges'],
+  properties: {
+    total: { type: 'number' },
+    truncated: { type: 'boolean' },
+    edges: { type: 'array', items: EDGE_SCHEMA },
+  },
+}
+
+const POSTS_OUTPUT = {
+  schema: POSTS_SCHEMA,
+  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+}
+
+const ARROWS_OUTPUT = {
+  schema: ARROWS_SCHEMA,
+  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+}
+
 function unwrapEnvelope(result) {
   if (result !== null && typeof result === 'object' && result.ok === true) return result.value
   const error = result !== null && typeof result === 'object' && result.error
     ? result.error
     : {}
-  const failure = new Error(error.message || 'The Stet host refused the Arrow proposal.')
+  const failure = new Error(error.message || 'The Stet host refused the request.')
   if (typeof error.code === 'string' && error.code.length > 0) failure.code = error.code
   throw failure
 }
@@ -83,4 +157,103 @@ export function createStetArrowTools(call) {
       return unwrapEnvelope(await call('proposeEdge', params))
     },
   }]
+}
+
+function postExcerpt(post) {
+  const nodes = Array.isArray(post && post.nodes) ? post.nodes : []
+  for (const node of nodes) {
+    if (node && typeof node.text === 'string' && node.text.trim() !== '') {
+      return node.text.trim().replace(/\s+/g, ' ').slice(0, 160)
+    }
+  }
+  return ''
+}
+
+function optionalLimit(value, fallback, maximum) {
+  if (value === undefined || value === null) return fallback
+  if (!Number.isSafeInteger(value) || value < 1 || value > maximum) {
+    throw new Error('limit must be an integer from 1 through ' + maximum)
+  }
+  return value
+}
+
+/**
+ * Read-only list/search tools for finding Stet posts and Arrows.
+ * @param {(method: string, params: object) => Promise<{ok: true, value: unknown} | {ok: false, error: {code?: string, message?: string}}>} call
+ */
+export function createStetReadTools(call) {
+  if (typeof call !== 'function') throw new TypeError('createStetReadTools requires a call function')
+
+  return [
+    {
+      name: 'stet_posts',
+      host: 'independent',
+      description:
+        'List Stet posts so you can find ids for stet_link or stet_arrows. Returns short excerpts, not full bodies. Optional query is a case-insensitive substring over the excerpt and post id; limit defaults to 100 (max 500).',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          query: { type: 'string', description: 'Optional case-insensitive substring filter.' },
+          limit: { type: 'integer', description: 'Maximum posts to return, 1 through 500. Defaults to 100.' },
+        },
+      },
+      output: POSTS_OUTPUT,
+      async execute(args) {
+        const limit = optionalLimit(args.limit, 100, 500)
+        const state = unwrapEnvelope(await call('state', {}))
+        const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : ''
+        const rows = (Array.isArray(state && state.posts) ? state.posts : [])
+          .filter((post) => post && typeof post.post_id === 'string')
+          .map((post) => ({
+            post_id: post.post_id,
+            excerpt: postExcerpt(post),
+            parent_post_id: typeof post.parent_post_id === 'string' ? post.parent_post_id : null,
+            visibility: typeof post.visibility === 'string' ? post.visibility : 'unknown',
+            created_at: Number(post.created_at) || 0,
+          }))
+          .filter((post) => query === '' || post.post_id.toLowerCase().includes(query) ||
+            post.excerpt.toLowerCase().includes(query))
+          .sort((left, right) => left.created_at - right.created_at ||
+            left.post_id.localeCompare(right.post_id))
+        return {
+          total: rows.length,
+          truncated: rows.length > limit,
+          posts: rows.slice(0, limit),
+        }
+      },
+    },
+    {
+      name: 'stet_arrows',
+      host: 'independent',
+      description:
+        'List Stet Arrows (post_edges) after optional filters: edge_type, status, or post_id (matches either endpoint). Returns the arrows with votes and walks; limit defaults to 200 (max 1000). Read-only.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          edge_type: { type: 'string', description: 'Exact relation type, e.g. tag, next, starts, supports.' },
+          status: { type: 'string', enum: ['proposed', 'canon', 'pruned'], description: 'Exact standing filter.' },
+          post_id: { type: 'string', description: 'Only arrows incident to this post id.' },
+          limit: { type: 'integer', description: 'Maximum arrows to return, 1 through 1000. Defaults to 200.' },
+        },
+      },
+      output: ARROWS_OUTPUT,
+      async execute(args) {
+        const limit = optionalLimit(args.limit, 200, 1000)
+        const state = unwrapEnvelope(await call('state', {}))
+        const rows = (Array.isArray(state && state.edges) ? state.edges : [])
+          .filter((edge) => edge && typeof edge === 'object')
+          .filter((edge) => args.edge_type === undefined || edge.edge_type === args.edge_type)
+          .filter((edge) => args.status === undefined || edge.status === args.status)
+          .filter((edge) => args.post_id === undefined ||
+            edge.source_post_id === args.post_id || edge.target_post_id === args.post_id)
+        return {
+          total: rows.length,
+          truncated: rows.length > limit,
+          edges: rows.slice(0, limit),
+        }
+      },
+    },
+  ]
 }

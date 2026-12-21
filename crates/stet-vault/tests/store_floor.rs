@@ -21,7 +21,7 @@ const HUMAN: [u8; 32] = [0x11; 32];
 const BOT: [u8; 32] = [0x21; 32];
 const BOT2: [u8; 32] = [0x22; 32];
 
-const REQUIRED_TABLES: [&str; 13] = [
+const REQUIRED_TABLES: [&str; 15] = [
     "actors",
     "posts",
     "post_edges",
@@ -35,9 +35,11 @@ const REQUIRED_TABLES: [&str; 13] = [
     "taste_snapshots",
     "lineage_nodes",
     "margin_cards",
+    "edge_votes",
+    "edge_walks",
 ];
 
-const REQUIRED_INDEXES: [&str; 14] = [
+const REQUIRED_INDEXES: [&str; 16] = [
     "posts_parent",
     "posts_board_visibility",
     "posts_author",
@@ -52,9 +54,11 @@ const REQUIRED_INDEXES: [&str; 14] = [
     "lineage_nodes_post",
     "lineage_nodes_burst",
     "margin_cards_post_status",
+    "edge_votes_edge",
+    "edge_walks_edge",
 ];
 
-const REQUIRED_TRIGGERS: [&str; 14] = [
+const REQUIRED_TRIGGERS: [&str; 16] = [
     "posts_no_cycle_on_insert",
     "posts_no_cycle_on_parent_update",
     "post_changes_no_update",
@@ -69,6 +73,8 @@ const REQUIRED_TRIGGERS: [&str; 14] = [
     "lineage_nodes_no_delete",
     "margin_cards_content_immutable",
     "margin_cards_no_delete",
+    "edge_walks_no_update",
+    "edge_walks_no_delete",
 ];
 
 fn key() -> Key {
@@ -1998,14 +2004,15 @@ fn v2_vault_migrates_to_v4_and_lineage_rows_are_immutable() {
 
     let raw = raw_conn(&path);
     raw.execute_batch(
-        "DROP TABLE lineage_nodes; DROP TABLE margin_cards; PRAGMA user_version = 2;",
+        "DROP TABLE lineage_nodes; DROP TABLE margin_cards; \
+         DROP TABLE edge_votes; DROP TABLE edge_walks; PRAGMA user_version = 2;",
     )
     .unwrap();
     drop(raw);
 
     let vault = Vault::open(&path, key()).unwrap();
-    assert_eq!(SCHEMA_VERSION, 4);
-    assert_eq!(vault.schema_version().unwrap(), 4);
+    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(vault.schema_version().unwrap(), 5);
     assert_eq!(vault.list_lineage_nodes("p_migrate").unwrap(), Vec::new());
     vault
         .add_lineage_node(NewLineageNode {
@@ -2038,4 +2045,99 @@ fn v2_vault_migrates_to_v4_and_lineage_rows_are_immutable() {
             [],
         )
         .is_err());
+}
+
+#[test]
+fn edge_votes_and_walks_are_human_only_and_aggregate_per_edge() {
+    let vault = Vault::open_in_memory(key()).unwrap();
+    let second_human = [0x13; 32];
+    vault.create_actor(human_actor()).unwrap();
+    vault
+        .create_actor(NewActor {
+            pubkey: second_human,
+            kind: ActorKind::Human,
+            label: "second author".into(),
+            parent_pubkey: None,
+            created_at: 3,
+        })
+        .unwrap();
+    vault.create_actor(bot_actor(BOT)).unwrap();
+    vault.create_post(post("p_a", None, false)).unwrap();
+    vault.create_post(post("p_b", None, false)).unwrap();
+    vault
+        .create_edge(edge("e_ab", "p_a", "p_b", HUMAN, None))
+        .unwrap();
+
+    // No votes initially: the aggregate is the default zero-valued tally.
+    assert_eq!(
+        vault.edge_vote_tally("e_ab", &HUMAN).unwrap(),
+        EdgeVoteTally::default()
+    );
+    vault.vote_edge("e_ab", &HUMAN, 1, 100).unwrap();
+    let tally = vault.edge_vote_tally("e_ab", &HUMAN).unwrap();
+    assert_eq!(
+        (tally.up, tally.down, tally.score, tally.mine),
+        (1, 0, 1, 1)
+    );
+
+    vault.vote_edge("e_ab", &HUMAN, -1, 101).unwrap();
+    vault.vote_edge("e_ab", &second_human, 1, 102).unwrap();
+    let tally = vault.edge_vote_tally("e_ab", &HUMAN).unwrap();
+    assert_eq!(
+        (tally.up, tally.down, tally.score, tally.mine),
+        (1, 1, 0, -1)
+    );
+    assert_eq!(
+        vault.edge_vote_tally("e_ab", &second_human).unwrap().mine,
+        1
+    );
+
+    // Clearing removes only that human's vote.
+    vault.vote_edge("e_ab", &HUMAN, 0, 103).unwrap();
+    let tally = vault.edge_vote_tally("e_ab", &HUMAN).unwrap();
+    assert_eq!(
+        (tally.up, tally.down, tally.score, tally.mine),
+        (1, 0, 1, 0)
+    );
+
+    // Voting never changes the Arrow's standing.
+    assert_eq!(
+        vault.get_edge("e_ab").unwrap().unwrap().status,
+        EdgeStatus::Canon
+    );
+    assert!(matches!(
+        vault.vote_edge("e_ab", &BOT, 1, 104),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        vault.vote_edge("e_ab", &HUMAN, 2, 105),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        vault.vote_edge("e_missing", &HUMAN, 1, 106),
+        Err(StoreError::EdgeNotFound(_))
+    ));
+
+    // Walks are append-only, direction-scoped counts; they do not affect votes or standing.
+    assert_eq!(
+        vault.edge_walk_tally("e_ab").unwrap(),
+        EdgeWalkTally::default()
+    );
+    vault.record_edge_walk("e_ab", &HUMAN, "out", 200).unwrap();
+    vault.record_edge_walk("e_ab", &HUMAN, "out", 201).unwrap();
+    vault.record_edge_walk("e_ab", &HUMAN, "in", 202).unwrap();
+    let walks = vault.edge_walk_tally("e_ab").unwrap();
+    assert_eq!((walks.outbound, walks.inbound, walks.total), (2, 1, 3));
+    assert!(matches!(
+        vault.record_edge_walk("e_ab", &BOT, "out", 203),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        vault.record_edge_walk("e_ab", &HUMAN, "sideways", 204),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        vault.record_edge_walk("e_missing", &HUMAN, "out", 205),
+        Err(StoreError::EdgeNotFound(_))
+    ));
 }

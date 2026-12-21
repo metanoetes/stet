@@ -235,6 +235,8 @@ test('sidecar errors and unknown methods become ok:false envelopes, not exceptio
   assert.equal(STET_METHODS.includes('createEdge'), true)
   assert.equal(STET_METHODS.includes('proposeEdge'), true)
   assert.equal(STET_METHODS.includes('setEdgeStatus'), true)
+  assert.equal(STET_METHODS.includes('voteEdge'), true)
+  assert.equal(STET_METHODS.includes('recordEdgeWalk'), true)
   assert.equal(STET_METHODS.includes('acceptMarginCard'), true)
   assert.equal(STET_METHODS.includes('dismissMarginCard'), true)
   assert.equal(STET_METHODS.includes('reanalyzeTaste'), true)
@@ -398,16 +400,15 @@ test('apply registers the route and stet_link tool, and its effects dispose both
   assert.equal(webServer.registrations.length, 1)
   assert.equal(webServer.registrations[0].path, '/api/stet')
   assert.equal(webServer.registrations[0].auth, 'required')
-  assert.equal(effects.length, 3)
+  assert.equal(effects.length, 5)
   assert.equal(typeof effects[0].cleanup, 'function')
-  assert.deepEqual(toolDefs.map((tool) => tool.name), ['stet_link'])
+  assert.deepEqual(toolDefs.map((tool) => tool.name), ['stet_link', 'stet_posts', 'stet_arrows'])
   assert.equal(toolDefs[0].host, 'independent')
 
   await effects[0].cleanup()
   assert.equal(webServer.active, null)
-  await effects[1].cleanup()
+  for (const effect of effects.slice(1)) await effect.cleanup()
   assert.equal(toolDefs.length, 0, 'the tool is unregistered with the plugin')
-  await effects[2].cleanup()
 
   // Without the optional webServer service the Host half still loads cleanly.
   const noWeb = { get: () => undefined, effect: () => assert.fail('no effect expected') }

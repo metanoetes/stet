@@ -35,9 +35,10 @@ use stet_vault::lineage::{
     CardDraft, LineageRequest, ReanalysisPolicy, RecipeContext, RunOutcome,
 };
 use stet_vault::store::{
-    ActorKind, ApplyMarginCard, BurstRow, CloseReason, EdgeStatus, Key, MarginCard,
-    MarginCardStatus, NewActor, NewBurst, NewChange, NewEdge, NewMarginCard, NewPost,
-    NewPulseBatch, NodeInput, NodeKind, Post, PostEdge, PostNode, StoreError, Vault, Visibility,
+    ActorKind, ApplyMarginCard, BurstRow, CloseReason, EdgeStatus, EdgeVoteTally, EdgeWalkTally,
+    Key, MarginCard, MarginCardStatus, NewActor, NewBurst, NewChange, NewEdge, NewMarginCard,
+    NewPost, NewPulseBatch, NodeInput, NodeKind, Post, PostEdge, PostNode, StoreError, Vault,
+    Visibility,
 };
 
 const LOCAL_ACTOR_LABEL: &str = "Stet local author";
@@ -279,11 +280,13 @@ fn dispatch(
         .ok_or_else(|| HostError::invalid("params must be a JSON object"))?;
     match method {
         "ping" => Ok(json!({"pong": true})),
-        "state" => state(vault, actor_hex, active.runner.profile()),
+        "state" => state(vault, actor, actor_hex, active.runner.profile()),
         "createPost" => create_post(vault, actor, actor_hex, object),
         "createEdge" => create_edge(vault, actor, actor_hex, object),
         "proposeEdge" => propose_edge(vault, actor, actor_hex, object),
         "setEdgeStatus" => set_edge_status(vault, actor, object),
+        "voteEdge" => vote_edge(vault, actor, object),
+        "recordEdgeWalk" => record_edge_walk(vault, actor, object),
         "updatePost" => update_post(vault, actor, actor_hex, object),
         "acceptMarginCard" => {
             let result = accept_margin_card(vault, actor, object)?;
@@ -965,7 +968,12 @@ fn lineage_abort(
 
 // ---- state -------------------------------------------------------------------------------------
 
-fn state(vault: &Vault, actor_hex: &str, profile: ActiveProfile) -> Result<Value, HostError> {
+fn state(
+    vault: &Vault,
+    actor: &[u8; 32],
+    actor_hex: &str,
+    profile: ActiveProfile,
+) -> Result<Value, HostError> {
     let mut posts = Vec::new();
     let mut bursts: Vec<BurstRow> = Vec::new();
     let mut cards: Vec<MarginCard> = Vec::new();
@@ -985,7 +993,11 @@ fn state(vault: &Vault, actor_hex: &str, profile: ActiveProfile) -> Result<Value
             .then_with(|| left.card_id.cmp(&right.card_id))
     });
 
-    let edges: Vec<Value> = vault.list_edges()?.iter().map(edge_json).collect();
+    let edges: Vec<Value> = vault
+        .list_edges()?
+        .iter()
+        .map(|edge| edge_json_with_stats(vault, actor, edge))
+        .collect::<Result<Vec<_>, _>>()?;
     let bursts: Vec<Value> = bursts.iter().map(burst_json).collect();
     let cards: Vec<Value> = cards.iter().map(margin_card_json).collect();
 
@@ -1030,7 +1042,7 @@ fn post_json(vault: &Vault, post: &Post) -> Result<Value, HostError> {
     }))
 }
 
-fn edge_json(edge: &PostEdge) -> Value {
+fn edge_json(edge: &PostEdge, votes: &EdgeVoteTally, walks: &EdgeWalkTally) -> Value {
     json!({
         "edge_id": edge.edge_id,
         "source_post_id": edge.source_post_id,
@@ -1039,8 +1051,29 @@ fn edge_json(edge: &PostEdge) -> Value {
         "author_pubkey": hex::encode(edge.author_pubkey),
         "rationale": edge.rationale,
         "status": edge.status.as_str(),
-        "created_at": edge.created_at
+        "created_at": edge.created_at,
+        "votes": {
+            "up": votes.up,
+            "down": votes.down,
+            "score": votes.score,
+            "mine": votes.mine
+        },
+        "walks": {
+            "out": walks.outbound,
+            "in": walks.inbound,
+            "total": walks.total
+        }
     })
+}
+
+fn edge_json_with_stats(
+    vault: &Vault,
+    viewer: &[u8; 32],
+    edge: &PostEdge,
+) -> Result<Value, HostError> {
+    let votes = vault.edge_vote_tally(&edge.edge_id, viewer)?;
+    let walks = vault.edge_walk_tally(&edge.edge_id)?;
+    Ok(edge_json(edge, &votes, &walks))
 }
 
 fn burst_json(burst: &BurstRow) -> Value {
@@ -1267,7 +1300,7 @@ fn create_edge(
         None,
     )?;
     let edge = insert_edge(vault, actor, &spec)?;
-    Ok(edge_json(&edge))
+    Ok(edge_json_with_stats(vault, actor, &edge)?)
 }
 
 /// Create an Arrow as the local bot actor. The store therefore records it as `proposed`;
@@ -1281,7 +1314,7 @@ fn propose_edge(
     let spec = parse_edge_spec(vault, params)?;
     let bot = ensure_local_bot_actor(vault, actor)?;
     let edge = insert_edge(vault, &bot, &spec)?;
-    Ok(edge_json(&edge))
+    Ok(edge_json_with_stats(vault, actor, &edge)?)
 }
 
 fn set_edge_status(
@@ -1316,7 +1349,46 @@ fn set_edge_status(
     let edge = vault
         .get_edge(edge_id)?
         .ok_or_else(|| HostError::new("edge_not_found", format!("edge not found: {edge_id}")))?;
-    Ok(edge_json(&edge))
+    Ok(edge_json_with_stats(vault, actor, &edge)?)
+}
+
+fn vote_edge(
+    vault: &Vault,
+    actor: &[u8; 32],
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let edge_id = required_string(params, "edge_id")?;
+    let value = params
+        .get("value")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| HostError::invalid("params.value must be an integer"))?;
+    if !(-1..=1).contains(&value) {
+        return Err(HostError::invalid("params.value must be -1, 0, or 1"));
+    }
+    vault.vote_edge(edge_id, actor, value, now_ms())?;
+    let edge = vault
+        .get_edge(edge_id)?
+        .ok_or_else(|| HostError::new("edge_not_found", format!("edge not found: {edge_id}")))?;
+    edge_json_with_stats(vault, actor, &edge)
+}
+
+fn record_edge_walk(
+    vault: &Vault,
+    actor: &[u8; 32],
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let edge_id = required_string(params, "edge_id")?;
+    let direction = required_string(params, "direction")?;
+    if direction != "out" && direction != "in" {
+        return Err(HostError::invalid(
+            "params.direction must be \"out\" or \"in\"",
+        ));
+    }
+    vault.record_edge_walk(edge_id, actor, direction, now_ms())?;
+    let edge = vault
+        .get_edge(edge_id)?
+        .ok_or_else(|| HostError::new("edge_not_found", format!("edge not found: {edge_id}")))?;
+    edge_json_with_stats(vault, actor, &edge)
 }
 
 fn cue_turn(

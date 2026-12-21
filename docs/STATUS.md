@@ -208,6 +208,15 @@ registers the agent-facing `stet_link` DSH tool through `ctx.tools`; it calls `p
 There is deliberately no agent-facing canonize/prune tool. The plugin also tolerates a missing
 `tools` service (the route still loads).
 
+**Votes, walks and read tools (2026-12-21).** Schema **v5** appends `edge_votes` and append-only
+`edge_walks`; `state` edges now carry `votes: {up, down, score, mine}` and
+`walks: {out, in, total}`. `voteEdge` records a human's -1/0/1 vote (0 clears); `recordEdgeWalk`
+records an out/in clickthrough. The Arrows lens has Upvote/Downvote, shows score and walks, and its
+source/target endpoints record a walk then reveal that post in Thread view. DSH gains the read-only
+`stet_posts` and `stet_arrows` tools (query/filter/limit); `stet_link` remains the only agent writer.
+Current tests: 73 plugin tests (including read-tool and UI vote/walk cases) and the full
+`cargo test -p stet-vault` suite are green.
+
 ### Files added / changed
 
 - `crates/stet-vault/src/bin/stet-vault-host.rs` — JSON-lines vault sidecar: ping, state, createPost,

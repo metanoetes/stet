@@ -8,10 +8,10 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use super::error::StoreError;
 use super::key::Key;
 use super::model::{
-    Actor, ActorKind, ApplyMarginCard, BurstRow, EdgeStatus, LoadedPost, MarginCard,
-    MarginCardStatus, NewActor, NewBurst, NewChange, NewEdge, NewMarginCard, NewPost,
-    NewPulseBatch, NewSnapshot, NodeInput, Post, PostChange, PostEdge, PostNode, PostSnapshot,
-    PulseBatchRow, Visibility,
+    Actor, ActorKind, ApplyMarginCard, BurstRow, EdgeStatus, EdgeVoteTally, EdgeWalkTally,
+    LoadedPost, MarginCard, MarginCardStatus, NewActor, NewBurst, NewChange, NewEdge,
+    NewMarginCard, NewPost, NewPulseBatch, NewSnapshot, NodeInput, Post, PostChange, PostEdge,
+    PostNode, PostSnapshot, PulseBatchRow, Visibility,
 };
 use super::queries;
 use super::schema::{self, PragmaState, SCHEMA_VERSION};
@@ -434,6 +434,113 @@ impl Vault {
             tx.execute(
                 "UPDATE post_edges SET status = ?1 WHERE edge_id = ?2",
                 params![status.as_str(), edge_id],
+            )?;
+            Ok(None)
+        })
+    }
+
+    /// Read the aggregate vote tally for one edge and the viewer's own vote.
+    pub fn edge_vote_tally(
+        &self,
+        edge_id: &str,
+        viewer: &[u8; 32],
+    ) -> Result<EdgeVoteTally, StoreError> {
+        let edge_id = edge_id.to_string();
+        let viewer = *viewer;
+        self.writer
+            .read(move |conn| queries::edge_vote_tally(conn, &edge_id, &viewer))
+    }
+
+    /// Read the aggregate walk (clickthrough) tally for one edge.
+    pub fn edge_walk_tally(&self, edge_id: &str) -> Result<EdgeWalkTally, StoreError> {
+        let edge_id = edge_id.to_string();
+        self.writer
+            .read(move |conn| queries::edge_walk_tally(conn, &edge_id))
+    }
+
+    /// Cast, change, or clear a human actor's vote on an Edge.
+    ///
+    /// `value` is `-1`, `0`, or `1`; zero deletes this actor's vote. Votes never alter the
+    /// Edge's status. A bot actor may not vote.
+    pub fn vote_edge(
+        &self,
+        edge_id: &str,
+        actor_pubkey: &[u8; 32],
+        value: i64,
+        created_at: i64,
+    ) -> Result<DurableAck, StoreError> {
+        if !(-1..=1).contains(&value) {
+            return Err(StoreError::InvalidInput(
+                "an edge vote must be -1, 0, or 1".to_string(),
+            ));
+        }
+        let edge_id = edge_id.to_string();
+        let actor_pubkey = *actor_pubkey;
+        self.writer.write(move |tx| {
+            match queries::actor_kind(tx, &actor_pubkey)? {
+                None => return Err(actor_not_found(&actor_pubkey)),
+                Some(ActorKind::Bot) => {
+                    return Err(StoreError::InvalidInput(
+                        "only a human actor may vote on an edge".to_string(),
+                    ))
+                }
+                Some(ActorKind::Human) => {}
+            }
+            if queries::get_edge(tx, &edge_id)?.is_none() {
+                return Err(StoreError::EdgeNotFound(edge_id));
+            }
+            if value == 0 {
+                tx.execute(
+                    "DELETE FROM edge_votes WHERE edge_id = ?1 AND actor_pubkey = ?2",
+                    params![edge_id, actor_pubkey.as_slice()],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO edge_votes (edge_id, actor_pubkey, value, created_at) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT(edge_id, actor_pubkey) DO UPDATE SET \
+                       value = excluded.value, created_at = excluded.created_at",
+                    params![edge_id, actor_pubkey.as_slice(), value, created_at],
+                )?;
+            }
+            Ok(None)
+        })
+    }
+
+    /// Record one human clickthrough on an Edge. `direction` is `"out"` (source -> target) or
+    /// `"in"` (target -> source). Walks are append-only and never change the Edge's status.
+    pub fn record_edge_walk(
+        &self,
+        edge_id: &str,
+        actor_pubkey: &[u8; 32],
+        direction: &str,
+        created_at: i64,
+    ) -> Result<DurableAck, StoreError> {
+        if direction != "out" && direction != "in" {
+            return Err(StoreError::InvalidInput(
+                "an edge walk direction must be \"out\" or \"in\"".to_string(),
+            ));
+        }
+        let edge_id = edge_id.to_string();
+        let actor_pubkey = *actor_pubkey;
+        let direction = direction.to_string();
+        self.writer.write(move |tx| {
+            match queries::actor_kind(tx, &actor_pubkey)? {
+                None => return Err(actor_not_found(&actor_pubkey)),
+                Some(ActorKind::Bot) => {
+                    return Err(StoreError::InvalidInput(
+                        "only a human actor may record an edge walk".to_string(),
+                    ))
+                }
+                Some(ActorKind::Human) => {}
+            }
+            if queries::get_edge(tx, &edge_id)?.is_none() {
+                return Err(StoreError::EdgeNotFound(edge_id));
+            }
+            tx.execute(
+                "INSERT INTO edge_walks (edge_id, actor_pubkey, direction, created_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![edge_id, actor_pubkey.as_slice(), direction, created_at],
             )?;
             Ok(None)
         })

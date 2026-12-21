@@ -5,7 +5,7 @@
 // POST /api/stet and never receives the vault key.
 
 import { createStetRoute } from './host/route.js'
-import { createStetArrowTools } from './host/arrow-tools.js'
+import { createStetArrowTools, createStetReadTools } from './host/arrow-tools.js'
 import { STALL_RECHECK_MS, createActiveOrchestrator } from './host/active-orchestrator.js'
 import { createLineageOrchestrator } from './host/lineage-orchestrator.js'
 
@@ -108,7 +108,11 @@ export function apply(ctx, config = {}) {
 
   const tools = ctx.get('tools')
   if (tools !== undefined && tools !== null && typeof tools.register === 'function') {
-    for (const tool of createStetArrowTools(route.call)) {
+    const arrowTools = [
+      ...createStetArrowTools(route.call),
+      ...createStetReadTools(route.call),
+    ]
+    for (const tool of arrowTools) {
       ctx.effect(() => tools.register(tool), 'stet: tool ' + tool.name)
     }
   }

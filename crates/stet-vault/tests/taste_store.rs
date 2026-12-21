@@ -151,6 +151,7 @@ fn v1_vault_migrates_to_v3_and_keeps_authored_data() {
     raw.execute_batch(
         "DROP TABLE taste_evidence; DROP TABLE taste_snapshots; DROP TABLE taste_rules; \
          DROP TABLE lineage_nodes; DROP TABLE margin_cards; \
+         DROP TABLE edge_votes; DROP TABLE edge_walks; \
          PRAGMA user_version = 1;",
     )
     .unwrap();
@@ -158,7 +159,7 @@ fn v1_vault_migrates_to_v3_and_keeps_authored_data() {
 
     let vault = Vault::open(&path, key()).unwrap();
     assert_eq!(vault.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(SCHEMA_VERSION, 5);
     assert_eq!(vault.get_post("p_keep").unwrap().unwrap().post_id, "p_keep");
     assert_eq!(vault.list_nodes("p_keep").unwrap().len(), 1);
     assert_eq!(vault.list_taste_rules().unwrap(), Vec::new());

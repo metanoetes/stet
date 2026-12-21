@@ -1,6 +1,6 @@
 # CORE_SCHEMA — locked vault schema for the DSH-first build
 
-**Status:** binding for WP2 and the v2/v3/v4 WP4 taste, lineage and margin-card ledgers. These tables replace the pre-core-first
+**Status:** binding for WP2 and the v2/v3/v4 WP4 taste, lineage and margin-card ledgers, plus the v5 Arrow vote/walk ledgers. These tables replace the pre-core-first
 `docs`, nodes, and thread tables.
 They are SQLite `STRICT` tables in the SQLCipher database. Connections set `PRAGMA foreign_keys=ON`;
 the store uses WAL, one writer queue, and `synchronous=FULL`. All `created_at`/`received_at` values are
@@ -397,6 +397,40 @@ only from `proposed`, and requires a post-owned `resolution_tx_id` for accepted/
 dismissed cards carry no tx. The caller performs the human-authored post change separately.
 
 No active MCP or Hermes table surface is introduced.
+
+## 4.4 Arrow votes and walks — schema v5
+
+Schema **v5** appends two ledgers to the Arrow layer. The migration path is
+v1 → v2 (taste) → v3 (lineage) → v4 (margin cards) → v5 (Arrow votes/walks).
+
+```sql
+CREATE TABLE edge_votes (
+  edge_id         TEXT NOT NULL REFERENCES post_edges(edge_id) ON DELETE RESTRICT,
+  actor_pubkey    BLOB NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  value           INTEGER NOT NULL CHECK (value IN (-1, 1)),
+  created_at      INTEGER NOT NULL CHECK (created_at >= 0),
+  PRIMARY KEY (edge_id, actor_pubkey)
+) STRICT;
+
+CREATE INDEX edge_votes_edge ON edge_votes(edge_id);
+
+CREATE TABLE edge_walks (
+  walk_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  edge_id         TEXT NOT NULL REFERENCES post_edges(edge_id) ON DELETE RESTRICT,
+  actor_pubkey    BLOB NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  direction       TEXT NOT NULL CHECK (direction IN ('out', 'in')),
+  created_at      INTEGER NOT NULL CHECK (created_at >= 0)
+) STRICT;
+
+CREATE INDEX edge_walks_edge ON edge_walks(edge_id);
+```
+
+`edge_walks` is append-only: `edge_walks_no_update` and `edge_walks_no_delete` block raw mutation.
+`Vault::vote_edge` accepts only a stored human actor and value `-1`, `0` (clears the actor's vote),
+or `1`; `Vault::record_edge_walk` accepts only a stored human actor and direction `out`/`in`.
+Neither changes the Edge's `status`. Tallies are read from these ledgers (no denormalized counters);
+`edge_json` exposes `votes: {up, down, score, mine}` and `walks: {out, in, total}` alongside the
+existing edge fields, with `mine` the requesting human actor's own vote.
 
 ## 5. WP2 schema test floor
 

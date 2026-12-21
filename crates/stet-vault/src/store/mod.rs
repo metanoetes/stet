@@ -31,10 +31,10 @@ mod writer;
 pub use error::StoreError;
 pub use key::Key;
 pub use model::{
-    Actor, ActorKind, ApplyMarginCard, BurstRow, CloseReason, EdgeStatus, LoadedPost, MarginCard,
-    MarginCardStatus, NewActor, NewBurst, NewChange, NewEdge, NewMarginCard, NewPost,
-    NewPulseBatch, NewSnapshot, NodeInput, NodeKind, Post, PostChange, PostEdge, PostNode,
-    PostSnapshot, PulseBatchRow, Visibility,
+    Actor, ActorKind, ApplyMarginCard, BurstRow, CloseReason, EdgeStatus, EdgeVoteTally,
+    EdgeWalkTally, LoadedPost, MarginCard, MarginCardStatus, NewActor, NewBurst, NewChange,
+    NewEdge, NewMarginCard, NewPost, NewPulseBatch, NewSnapshot, NodeInput, NodeKind, Post,
+    PostChange, PostEdge, PostNode, PostSnapshot, PulseBatchRow, Visibility,
 };
 pub use schema::{PragmaState, SCHEMA_VERSION};
 pub use validate::{BURST_SNAPSHOT_SCHEMA, PULSE_BATCH_SCHEMA};

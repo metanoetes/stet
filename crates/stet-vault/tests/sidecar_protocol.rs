@@ -1646,3 +1646,75 @@ fn sidecar_propose_edge_is_proposed_and_human_sets_standing() {
     assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
     assert!(sidecar.exit_status().success());
 }
+
+#[test]
+fn sidecar_edge_votes_and_walks_are_aggregated_in_state() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("vault.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x51));
+
+    let a = sidecar.value("createPost", json!({"parent_post_id": null, "text": "A"}));
+    let b = sidecar.value("createPost", json!({"parent_post_id": null, "text": "B"}));
+    let a_id = a["post_id"].as_str().expect("a id");
+    let b_id = b["post_id"].as_str().expect("b id");
+    let created = sidecar.value(
+        "createEdge",
+        json!({"source_post_id": a_id, "target_post_id": b_id, "edge_type": "tag"}),
+    );
+    let edge_id = created["edge_id"].as_str().expect("edge id");
+    assert_eq!(created["votes"]["score"], json!(0));
+    assert_eq!(created["walks"]["total"], json!(0));
+
+    let up = sidecar.value("voteEdge", json!({"edge_id": edge_id, "value": 1}));
+    assert_eq!(
+        up["votes"],
+        json!({"up": 1, "down": 0, "score": 1, "mine": 1})
+    );
+    let down = sidecar.value("voteEdge", json!({"edge_id": edge_id, "value": -1}));
+    assert_eq!(
+        down["votes"],
+        json!({"up": 0, "down": 1, "score": -1, "mine": -1})
+    );
+    let cleared = sidecar.value("voteEdge", json!({"edge_id": edge_id, "value": 0}));
+    assert_eq!(
+        cleared["votes"],
+        json!({"up": 0, "down": 0, "score": 0, "mine": 0})
+    );
+
+    sidecar.value(
+        "recordEdgeWalk",
+        json!({"edge_id": edge_id, "direction": "out"}),
+    );
+    sidecar.value(
+        "recordEdgeWalk",
+        json!({"edge_id": edge_id, "direction": "out"}),
+    );
+    let walked = sidecar.value(
+        "recordEdgeWalk",
+        json!({"edge_id": edge_id, "direction": "in"}),
+    );
+    assert_eq!(walked["walks"], json!({"out": 2, "in": 1, "total": 3}));
+
+    let state = sidecar.value("state", json!({}));
+    let edge = state["edges"]
+        .as_array()
+        .expect("edges array")
+        .iter()
+        .find(|edge| edge["edge_id"] == json!(edge_id))
+        .expect("edge in state");
+    assert_eq!(edge["votes"]["score"], json!(0));
+    assert_eq!(edge["walks"]["total"], json!(3));
+
+    let bad_value = sidecar.request("voteEdge", json!({"edge_id": edge_id, "value": 2}));
+    assert_eq!(bad_value["error"]["code"], json!("invalid_params"));
+    let bad_direction = sidecar.request(
+        "recordEdgeWalk",
+        json!({"edge_id": edge_id, "direction": "sideways"}),
+    );
+    assert_eq!(bad_direction["error"]["code"], json!("invalid_params"));
+    let missing = sidecar.request("voteEdge", json!({"edge_id": "e_missing", "value": 1}));
+    assert_eq!(missing["error"]["code"], json!("edge_not_found"));
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+}

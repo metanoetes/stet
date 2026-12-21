@@ -16,8 +16,8 @@ use super::key::Key;
 /// The schema version written to `PRAGMA user_version`.
 ///
 /// v1 is the WP2 core. v2 appends the WP4 taste ledger. v3 appends immutable semantic lineage
-/// nodes. v4 appends persistent Active Mode margin cards.
-pub const SCHEMA_VERSION: i64 = 4;
+/// nodes. v4 appends persistent Active Mode margin cards. v5 appends Arrow votes and walks.
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// The user-visible tables the locked schema must contain.
 pub(crate) const REQUIRED_TABLES: &[&str] = &[
@@ -34,6 +34,8 @@ pub(crate) const REQUIRED_TABLES: &[&str] = &[
     "taste_snapshots",
     "lineage_nodes",
     "margin_cards",
+    "edge_votes",
+    "edge_walks",
 ];
 
 /// The named indexes the locked schema must contain.
@@ -52,6 +54,8 @@ pub(crate) const REQUIRED_INDEXES: &[&str] = &[
     "lineage_nodes_post",
     "lineage_nodes_burst",
     "margin_cards_post_status",
+    "edge_votes_edge",
+    "edge_walks_edge",
 ];
 
 /// Every trigger the store expects after setup.
@@ -70,6 +74,8 @@ pub(crate) const REQUIRED_TRIGGERS: &[&str] = &[
     "lineage_nodes_no_delete",
     "margin_cards_content_immutable",
     "margin_cards_no_delete",
+    "edge_walks_no_update",
+    "edge_walks_no_delete",
 ];
 
 /// The complete locked schema. `execute_batch` runs this inside one transaction on a fresh vault.
@@ -399,6 +405,40 @@ BEGIN
 END;
 "#;
 
+const ARROW_STATS_DDL: &str = r#"
+CREATE TABLE edge_votes (
+  edge_id         TEXT NOT NULL REFERENCES post_edges(edge_id) ON DELETE RESTRICT,
+  actor_pubkey    BLOB NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  value           INTEGER NOT NULL CHECK (value IN (-1, 1)),
+  created_at      INTEGER NOT NULL CHECK (created_at >= 0),
+  PRIMARY KEY (edge_id, actor_pubkey)
+) STRICT;
+
+CREATE INDEX edge_votes_edge ON edge_votes(edge_id);
+
+CREATE TABLE edge_walks (
+  walk_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  edge_id         TEXT NOT NULL REFERENCES post_edges(edge_id) ON DELETE RESTRICT,
+  actor_pubkey    BLOB NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  direction       TEXT NOT NULL CHECK (direction IN ('out', 'in')),
+  created_at      INTEGER NOT NULL CHECK (created_at >= 0)
+) STRICT;
+
+CREATE INDEX edge_walks_edge ON edge_walks(edge_id);
+
+CREATE TRIGGER edge_walks_no_update
+BEFORE UPDATE ON edge_walks
+BEGIN
+  SELECT RAISE(ABORT, 'edge_walks are append-only');
+END;
+
+CREATE TRIGGER edge_walks_no_delete
+BEFORE DELETE ON edge_walks
+BEGIN
+  SELECT RAISE(ABORT, 'edge_walks are append-only');
+END;
+"#;
+
 /// `PRAGMA key`, the SQLCipher presence check, and the first real read that fails closed on a
 /// wrong key. Returns [`StoreError::WrongKey`] when the file cannot be decrypted with `key`.
 pub(crate) fn unlock(conn: &Connection, key: &Key) -> Result<(), StoreError> {
@@ -478,8 +518,9 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
     }
     if (1..SCHEMA_VERSION).contains(&version) {
         // Ordered additive migrations: v1 -> v2 (taste ledger), v3 (semantic lineage), v4
-        // (persistent margin cards). The existing tables and rows are never touched. verify_schema
-        // still runs before commit, so an incomplete old vault fails closed and rolls back.
+        // (persistent margin cards), v5 (Arrow votes and walks). The existing tables and rows are
+        // never touched. verify_schema still runs before commit, so an incomplete old vault fails
+        // closed and rolls back.
         let tx = conn.transaction()?;
         if version == 1 {
             tx.execute_batch(TASTE_DDL)?;
@@ -487,7 +528,10 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
         if version <= 2 {
             tx.execute_batch(LINEAGE_DDL)?;
         }
-        tx.execute_batch(MARGIN_DDL)?;
+        if version <= 3 {
+            tx.execute_batch(MARGIN_DDL)?;
+        }
+        tx.execute_batch(ARROW_STATS_DDL)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         verify_schema(&tx)?;
         tx.commit()?;
@@ -517,6 +561,7 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
     tx.execute_batch(TASTE_DDL)?;
     tx.execute_batch(LINEAGE_DDL)?;
     tx.execute_batch(MARGIN_DDL)?;
+    tx.execute_batch(ARROW_STATS_DDL)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
 

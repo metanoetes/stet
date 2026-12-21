@@ -4,8 +4,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::error::StoreError;
 use super::model::{
-    Actor, ActorKind, BurstRow, CloseReason, EdgeStatus, NodeKind, Post, PostChange, PostEdge,
-    PostNode, PostSnapshot, PulseBatchRow, Visibility,
+    Actor, ActorKind, BurstRow, CloseReason, EdgeStatus, EdgeVoteTally, EdgeWalkTally, NodeKind,
+    Post, PostChange, PostEdge, PostNode, PostSnapshot, PulseBatchRow, Visibility,
 };
 
 type ActorRaw = (Vec<u8>, String, String, Option<Vec<u8>>, i64);
@@ -247,6 +247,48 @@ pub(crate) fn list_edges(conn: &Connection) -> Result<Vec<PostEdge>, StoreError>
             },
         )
         .collect()
+}
+
+pub(crate) fn edge_vote_tally(
+    conn: &Connection,
+    edge_id: &str,
+    viewer: &[u8; 32],
+) -> Result<EdgeVoteTally, StoreError> {
+    let (up, down, mine): (i64, i64, i64) = conn.query_row(
+        "SELECT \
+           COALESCE(SUM(CASE WHEN value = 1 THEN 1 ELSE 0 END), 0), \
+           COALESCE(SUM(CASE WHEN value = -1 THEN 1 ELSE 0 END), 0), \
+           COALESCE(SUM(CASE WHEN actor_pubkey = ?2 THEN value ELSE 0 END), 0) \
+         FROM edge_votes WHERE edge_id = ?1",
+        params![edge_id, viewer.as_slice()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    Ok(EdgeVoteTally {
+        up,
+        down,
+        score: up - down,
+        mine,
+    })
+}
+
+pub(crate) fn edge_walk_tally(
+    conn: &Connection,
+    edge_id: &str,
+) -> Result<EdgeWalkTally, StoreError> {
+    let (outbound, inbound, total): (i64, i64, i64) = conn.query_row(
+        "SELECT \
+           COALESCE(SUM(CASE WHEN direction = 'out' THEN 1 ELSE 0 END), 0), \
+           COALESCE(SUM(CASE WHEN direction = 'in' THEN 1 ELSE 0 END), 0), \
+           COUNT(*) \
+         FROM edge_walks WHERE edge_id = ?1",
+        params![edge_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    Ok(EdgeWalkTally {
+        outbound,
+        inbound,
+        total,
+    })
 }
 
 pub(crate) fn list_changes(

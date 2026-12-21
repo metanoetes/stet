@@ -48,8 +48,14 @@ function initialState() {
       },
     ],
     edges: [
-      { edge_id: 'e1', source_post_id: 'p_root', target_post_id: 'p_open', edge_type: 'supports', status: 'canon', rationale: 'because' },
-      { edge_id: 'e2', source_post_id: 'p_open', target_post_id: 'p_grand', edge_type: 'echoes', status: 'proposed' },
+      {
+        edge_id: 'e1', source_post_id: 'p_root', target_post_id: 'p_open', edge_type: 'supports', status: 'canon', rationale: 'because',
+        votes: { up: 0, down: 0, score: 0, mine: 0 }, walks: { out: 0, in: 0, total: 0 },
+      },
+      {
+        edge_id: 'e2', source_post_id: 'p_open', target_post_id: 'p_grand', edge_type: 'echoes', status: 'proposed',
+        votes: { up: 0, down: 0, score: 0, mine: 0 }, walks: { out: 0, in: 0, total: 0 },
+      },
     ],
     bursts: [
       { burst_id: 1, close_reason: 'pause' },
@@ -117,6 +123,8 @@ async function createApp(options = {}) {
         rationale: params.rationale || '',
         status: 'canon',
         created_at: 10000 + host.nextId,
+        votes: { up: 0, down: 0, score: 0, mine: 0 },
+        walks: { out: 0, in: 0, total: 0 },
       }
       host.state.edges.push(edge)
       return edge
@@ -125,6 +133,29 @@ async function createApp(options = {}) {
       const edge = host.state.edges.find((row) => row.edge_id === params.edge_id)
       if (!edge) throw new Error('edge not found: ' + params.edge_id)
       edge.status = params.status
+      return { ...edge }
+    },
+    voteEdge(params) {
+      const edge = host.state.edges.find((row) => row.edge_id === params.edge_id)
+      if (!edge) throw new Error('edge not found: ' + params.edge_id)
+      const votes = edge.votes || { up: 0, down: 0, score: 0, mine: 0 }
+      if (votes.mine === 1) votes.up = Math.max(0, votes.up - 1)
+      if (votes.mine === -1) votes.down = Math.max(0, votes.down - 1)
+      if (params.value === 1) votes.up += 1
+      if (params.value === -1) votes.down += 1
+      votes.mine = params.value
+      votes.score = votes.up - votes.down
+      edge.votes = votes
+      return { ...edge }
+    },
+    recordEdgeWalk(params) {
+      const edge = host.state.edges.find((row) => row.edge_id === params.edge_id)
+      if (!edge) throw new Error('edge not found: ' + params.edge_id)
+      const walks = edge.walks || { out: 0, in: 0, total: 0 }
+      if (params.direction === 'out') walks.out += 1
+      if (params.direction === 'in') walks.in += 1
+      walks.total += 1
+      edge.walks = walks
       return { ...edge }
     },
     updatePost(params) {
@@ -451,6 +482,36 @@ test('the Arrows lens canonizes and prunes an Arrow through setEdgeStatus', asyn
     { edge_id: 'e2', status: 'pruned' })
   assert.equal(container.querySelector('[data-edge-id="e2"]').getAttribute('data-edge-status'), 'pruned')
   assert.equal(container.querySelector('[data-stet-edge-prune="e2"]'), null)
+})
+
+test('the Arrows lens votes on an Arrow and records a clickthrough walk', async (t) => {
+  const app = await createApp()
+  t.after(() => app.cleanup())
+  const { container, host, click, button, flush, waitFor } = app
+
+  await act(async () => { click(button(container, 'Arrows')) })
+  await flush()
+  const upvote = container.querySelector('[data-stet-edge-upvote="e1"]')
+  assert.ok(upvote, 'a vote control is present')
+  assert.equal(upvote.getAttribute('aria-pressed'), 'false')
+
+  await act(async () => { click(upvote) })
+  await waitFor(() => host.state.edges.find((edge) => edge.edge_id === 'e1').votes.up === 1)
+  await flush(25)
+  assert.deepEqual(
+    host.calls.find((call) => call.method === 'voteEdge').params,
+    { edge_id: 'e1', value: 1 })
+  assert.equal(container.querySelector('[data-stet-edge-score="e1"]').textContent, '+1')
+  assert.equal(container.querySelector('[data-stet-edge-upvote="e1"]').getAttribute('aria-pressed'), 'true')
+
+  await act(async () => { click(container.querySelector('[data-stet-edge-follow-out="e1"]')) })
+  await waitFor(() => host.state.edges.find((edge) => edge.edge_id === 'e1').walks.out === 1)
+  await flush(50)
+  assert.deepEqual(
+    host.calls.find((call) => call.method === 'recordEdgeWalk').params,
+    { edge_id: 'e1', direction: 'out' })
+  await waitFor(() => container.querySelector('.stet-thread') !== null)
+  assert.equal(container.querySelector('[data-stet-arrows-lens]'), null, 'following returns to Thread view')
 })
 
 test('thread renders, the live composer posts a pulse batch, then cues, prunes and toggles Reader Mode', async (t) => {

@@ -710,7 +710,7 @@ export function createPlugin(React) {
     }
 
     /** Read-only lens over the associative `post_edges` graph. */
-    function ArrowsLens({ posts, edges, onCreateEdge, onSetEdgeStatus, pending }) {
+    function ArrowsLens({ posts, edges, onCreateEdge, onSetEdgeStatus, onVoteEdge, onFollowEdge, pending }) {
       const postById = useMemo(() => {
         const map = new Map()
         for (const post of asArray(posts)) {
@@ -728,6 +728,17 @@ export function createPlugin(React) {
           type: typeof edge.edge_type === 'string' && edge.edge_type.trim() ? edge.edge_type.trim() : 'edge',
           status: typeof edge.status === 'string' && edge.status ? edge.status : 'unknown',
           rationale: typeof edge.rationale === 'string' ? edge.rationale : '',
+          votes: {
+            up: Number(edge.votes && edge.votes.up) || 0,
+            down: Number(edge.votes && edge.votes.down) || 0,
+            score: Number(edge.votes && edge.votes.score) || 0,
+            mine: Number(edge.votes && edge.votes.mine) || 0,
+          },
+          walks: {
+            out: Number(edge.walks && edge.walks.out) || 0,
+            in: Number(edge.walks && edge.walks.in) || 0,
+            total: Number(edge.walks && edge.walks.total) || 0,
+          },
           createdAt: Number(edge.created_at) || 0,
         }))
         .sort((left, right) => {
@@ -868,9 +879,44 @@ export function createPlugin(React) {
                 h('span', { className: 'stet-arrowType' }, arrow.type),
                 h('span', { className: 'stet-arrowStatus' }, arrow.status)),
               h('p', { className: 'stet-arrowEnds' },
-                h('span', { className: 'stet-arrowEnd' }, postLabel(arrow.source)),
+                h('button', {
+                  type: 'button',
+                  className: 'stet-arrowEnd stet-arrowEndButton',
+                  'data-stet-edge-follow-in': arrow.id,
+                  title: 'Follow this arrow backwards to its source',
+                  disabled: Boolean(pending),
+                  onClick: () => { void onFollowEdge(arrow.id, 'in', arrow.source) },
+                }, postLabel(arrow.source)),
                 h('span', { className: 'stet-arrowGlyph', 'aria-hidden': true }, ' \u2192 '),
-                h('span', { className: 'stet-arrowEnd' }, postLabel(arrow.target))),
+                h('button', {
+                  type: 'button',
+                  className: 'stet-arrowEnd stet-arrowEndButton',
+                  'data-stet-edge-follow-out': arrow.id,
+                  title: 'Follow this arrow to its target',
+                  disabled: Boolean(pending),
+                  onClick: () => { void onFollowEdge(arrow.id, 'out', arrow.target) },
+                }, postLabel(arrow.target))),
+              h('div', { className: 'stet-arrowSignals' },
+                h('button', {
+                  type: 'button',
+                  className: 'stet-btn stet-btnQuiet',
+                  'data-stet-edge-upvote': arrow.id,
+                  'aria-pressed': arrow.votes.mine === 1,
+                  disabled: Boolean(pending),
+                  onClick: () => { void onVoteEdge(arrow.id, arrow.votes.mine === 1 ? 0 : 1) },
+                }, 'Upvote'),
+                h('span', { className: 'stet-arrowScore', 'data-stet-edge-score': arrow.id },
+                  arrow.votes.score > 0 ? '+' + arrow.votes.score : String(arrow.votes.score)),
+                h('button', {
+                  type: 'button',
+                  className: 'stet-btn stet-btnQuiet',
+                  'data-stet-edge-downvote': arrow.id,
+                  'aria-pressed': arrow.votes.mine === -1,
+                  disabled: Boolean(pending),
+                  onClick: () => { void onVoteEdge(arrow.id, arrow.votes.mine === -1 ? 0 : -1) },
+                }, 'Downvote'),
+                h('span', { className: 'stet-arrowWalks', 'data-stet-edge-walks': arrow.id },
+                  arrow.walks.total + ' ' + (arrow.walks.total === 1 ? 'walk' : 'walks'))),
               arrow.rationale.trim()
                 ? h('p', { className: 'stet-arrowRationale' }, arrow.rationale)
                 : null,
@@ -1131,6 +1177,42 @@ export function createPlugin(React) {
         }
       }, [pending, loadState])
 
+      const voteEdge = useCallback(async (edgeId, value) => {
+        if (pending) return false
+        setPending({ kind: 'edge-vote', edgeId: edgeId })
+        setActionError(null)
+        setNotice(null)
+        try {
+          await callHost('voteEdge', { edge_id: edgeId, value: value })
+          await loadState(true)
+          return true
+        } catch (err) {
+          setActionError('Could not vote on this arrow: ' + errorMessage(err))
+          return false
+        } finally {
+          setPending(null)
+        }
+      }, [pending, loadState])
+
+      const followEdge = useCallback(async (edgeId, direction, postId) => {
+        if (pending) return false
+        setPending({ kind: 'edge-walk', edgeId: edgeId })
+        setActionError(null)
+        setNotice(null)
+        try {
+          await callHost('recordEdgeWalk', { edge_id: edgeId, direction: direction })
+          setView('thread')
+          if (postId) setRevealId(postId)
+          await loadState(true)
+          return true
+        } catch (err) {
+          setActionError('Could not follow this arrow: ' + errorMessage(err))
+          return false
+        } finally {
+          setPending(null)
+        }
+      }, [pending, loadState])
+
       const acceptCard = useCallback(async (cardId, text) => {
         if (pending) return false
         setPending({ kind: 'card-accept', cardId: cardId })
@@ -1289,6 +1371,8 @@ export function createPlugin(React) {
           edges: edges,
           onCreateEdge: createEdge,
           onSetEdgeStatus: setEdgeStatus,
+          onVoteEdge: voteEdge,
+          onFollowEdge: followEdge,
           pending: pending,
         })
       } else if (posts.length === 0) {
@@ -1563,6 +1647,12 @@ export function createPlugin(React) {
 .stet-arrowStatus { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
 .stet-arrowEnds { margin: 6px 0 0; font-size: 14px; line-height: 20px; }
 .stet-arrowGlyph { color: var(--dsw-alias-label-tertiary); }
+.stet-arrowEndButton { padding: 0; border: 0; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; text-align: left; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; }
+.stet-arrowEndButton:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; }
+.stet-arrowEndButton:disabled { color: var(--dsw-alias-label-tertiary); cursor: default; }
+.stet-arrowSignals { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 7px; margin-top: 5px; color: var(--dsw-alias-label-tertiary); font-size: 11.5px; line-height: 18px; }
+.stet-arrowScore { min-width: 22px; text-align: center; font-variant-numeric: tabular-nums; }
+.stet-arrowWalks { margin-left: auto; color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; }
 .stet-arrowRationale { margin: 5px 0 0; color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 19px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .stet-arrowActions { display: flex; justify-content: flex-end; gap: 4px; margin-top: 4px; }
 .stet-arrowForm { margin-top: 22px; padding: 14px 16px 16px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-1); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l1); }

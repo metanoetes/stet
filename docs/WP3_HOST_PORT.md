@@ -17,7 +17,8 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
 - `state` — `{ author_pubkey, active_profile, posts, edges, bursts, cards }` where each post carries
   `post_id, parent_post_id, board, visibility, vault_only, created_at, author_pubkey, tx_id, nodes`
   and each node is `{ node_id, ordinal, kind, text, attribution_json, tx_id }`. Only the latest
-  `post_nodes` projection per post is sent. Edges carry their locked fields; bursts carry the locked
+  `post_nodes` projection per post is sent. Edges carry their locked fields plus
+  `votes: {up, down, score, mine}` and `walks: {out, in, total}`; bursts carry the locked
   `bursts` columns plus `snapshot_json`. `cards` carries the visible margin-card rows
   (`card_id, post_id, target_node_id, author_pubkey, recipe, kind, body, diff, rationale, evidence,
   evidence_json, status, created_at, resolved_at, resolved_by, resolution_tx_id`), sorted by
@@ -40,6 +41,13 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
   source and `next`-chain acyclicity before updating; a proposed `next` can be rejected as
   `edge_conflict` and remains proposed. `pruned` frees the slot. Invalid statuses fail
   `invalid_params`; missing edges fail `edge_not_found`.
+- `voteEdge` — params `{ edge_id, value: -1 | 0 | 1 }`. A human actor casts, changes, or clears
+  (value 0) their vote on the Arrow itself; returns the updated edge with vote/walk aggregates.
+  Voting never changes `status`. A missing edge is `edge_not_found`; other values are
+  `invalid_params`.
+- `recordEdgeWalk` — params `{ edge_id, direction: "out" | "in" }`. Records one human clickthrough
+  in the named direction and returns the updated edge. Out is source→target; in is target→source.
+  Walks are append-only and never change `status`. Missing edges are `edge_not_found`.
 - `updatePost` — params `{ post_id, base_tx_id, text, nodes? }` where `base_tx_id` is the tab's
   captured latest `tx_id` and `nodes` is an optional ordered projection of
   `{ node_id, ordinal, kind: "paragraph" | "heading", text, attribution_json? }`. Appends a new
@@ -123,7 +131,10 @@ edge flairs, Reply, Prune, Cue Turn, a Reader Mode toggle, and a single active c
 **Arrows** toggle switches to a read-only lens over `post_edges` (grouped by `edge_type`, with
 direction, status and rationale); its small form creates `tag`, `next` or `starts` edges through
 `createEdge`, then reloads state. Each Arrow also has human-only **Canonize** (only while
-`proposed`) and **Prune** actions through `setEdgeStatus`. Proposed margin cards from `state.cards`
+`proposed`) and **Prune** actions through `setEdgeStatus`, a vote tally with **Upvote**/**Downvote**
+buttons, walk totals, and clickable source/target endpoints. Following an endpoint calls
+`recordEdgeWalk` (`in` to source, `out` to target), switches to Thread view, and reveals that post.
+Proposed margin cards from `state.cards`
 render under their post: inline cards show their from→to diff with **Accept**, **Modify** (an editable
 replacement) and **Dismiss**; comment cards offer **Dismiss** only. Each action calls the host and
 refreshes state; Reader Mode hides the card suggestions. A live

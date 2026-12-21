@@ -303,6 +303,30 @@ pub struct PostEdge {
     pub created_at: i64,
 }
 
+/// Aggregate votes on one Arrow, from one viewer's perspective.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EdgeVoteTally {
+    /// Number of +1 votes.
+    pub up: i64,
+    /// Number of -1 votes.
+    pub down: i64,
+    /// `up - down`.
+    pub score: i64,
+    /// The viewer's own vote (`-1`, `0`, or `1`).
+    pub mine: i64,
+}
+
+/// Aggregate clickthroughs on one Arrow.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EdgeWalkTally {
+    /// Walks following the edge from source to target.
+    pub outbound: i64,
+    /// Walks following the edge from target to source.
+    pub inbound: i64,
+    /// All walks on this edge.
+    pub total: i64,
+}
+
 /// One projected node in an append-change input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeInput {
