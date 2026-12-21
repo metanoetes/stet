@@ -68,6 +68,13 @@ dispatch, manual-summon UI wiring, and automatic proposal persistence remain pro
   behavior, G3 tx/text stale drops, G4 3-card budget/90 s cooldown/post mute, and an outcome history.
   The persistence bridge adds `observe_persistent_card`, `link_persistent_card`, `card_draft`, and
   `mark_persistent_card_resolved` for seeding guardrail state and syncing Accept/Modify/Dismiss.
+  The async phase API adds `prepare_automatic`/`prepare_manual`/`prepare_claim`, `complete_gate`,
+  `complete_draft`, `abort_claim`, `profile`, and `set_profile`; `execute_claim` now delegates to
+  those phases so host-mediated gate/draft calls share the same G1–G4 implementation.
+- `packages/dsh-plugin-stet/host/active-llm.js` — Gemini-written DSH `llm` single-call helper:
+  resolves a per-stage or `agentDefaultModel.currentSelection()` route, calls `prepareCall` then
+  `llm.stream` once, accumulates text-delta only, and maps timeouts/aborts/finish errors to
+  fail-closed results. It is not wired to the sidecar or trigger yet.
 - `docs/RUNNER.md` — runner contract, implemented guardrails, scripted test coverage, and gaps.
 - `crates/stet-vault/src/lineage/manual_sweep.rs` — resumable `whole_work_upgrade` sweep: ordered
   node contexts, profile-bypassing manual claims, one card per node, `WHOLE_WORK_CAP = 5`,
@@ -120,7 +127,7 @@ dispatch, manual-summon UI wiring, and automatic proposal persistence remain pro
 | `cargo test -p stet-vault --lib lineage::node` | 4 passed |
 | `cargo test -p stet-vault --lib lineage::recipe` | 3 passed |
 | `cargo test -p stet-vault --lib lineage::active` | 4 passed |
-| `cargo test -p stet-vault --lib lineage::runner` | 10 passed (includes manual sweep, Vault-backed card bridge, Drafting routing) |
+| `cargo test -p stet-vault --lib lineage::runner` | 16 passed (includes phase API, manual sweep, Vault-backed card bridge, Drafting routing) |
 | `cargo test -p stet-vault --lib lineage::reanalysis` | 4 passed |
 | `cargo test -p stet-vault --test wp4_gate` | 1 passed |
 | `cargo test -p stet-vault --test reanalysis_schedule` | 1 passed |
@@ -128,8 +135,8 @@ dispatch, manual-summon UI wiring, and automatic proposal persistence remain pro
 | `cargo test -p stet-vault --test taste_store` | 5 passed |
 | `cargo test -p stet-vault --test margin_card_store` | 5 passed |
 | `cargo test -p stet-vault --test store_floor` | 17 passed |
-| `cargo test --workspace` | exit 0 — 31 lib tests + 26 burst + 10 sidecar + 17 store + 5 taste + 5 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
-| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 39 passed |
+| `cargo test --workspace` | exit 0 — 37 lib tests + 26 burst + 10 sidecar + 17 store + 5 taste + 5 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
+| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 50 passed |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
 
@@ -138,8 +145,9 @@ taste or lineage rows.
 
 ### Still required for the live/product WP4 integration
 
-1. wire the lineage parser/storage into a model-called worker on high-friction bursts (the scripted
-   `LineageModel` boundary exists; no live transport or automatic dispatch exists yet);
+1. wire the lineage parser/storage into a model-called worker on high-friction bursts. A DSH `llm`
+   single-call helper exists, but no host orchestration, sidecar phase RPCs, or automatic dispatch
+   exists yet;
 2. add automatic proposal persistence through `Vault::add_margin_card`; the host `state.cards` API and
    DSH Accept/Modify/Dismiss UI exist. Human Accept/Modify is atomic via
    `Vault::apply_margin_card` (change + node projection + resolution in one transaction);

@@ -208,13 +208,19 @@ pub trait ActiveModelTransport {
     ) -> Result<String, String>;
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InFlightClaim {
+    claim: ActiveClaim,
+    gate_passed: bool,
+}
+
 /// Deterministic runner with session-local claims, cards, and post mutes.
 #[derive(Clone, Debug)]
 pub struct ActiveModeRunner {
     /// Current profile.
     pub profile: ActiveProfile,
     claims: BTreeMap<(String, i64), Recipe>,
-    in_flight: BTreeMap<String, ActiveClaim>,
+    in_flight: BTreeMap<String, InFlightClaim>,
     cards: Vec<RunnerCard>,
     muted_posts: BTreeSet<String>,
     next_card_id: u64,
@@ -234,6 +240,11 @@ impl ActiveModeRunner {
             next_card_id: 1,
             history: Vec::new(),
         }
+    }
+
+    /// Current Active Mode profile.
+    pub fn profile(&self) -> ActiveProfile {
+        self.profile
     }
 
     /// Change profile without resetting session mute/claims/cooldown state.
@@ -256,7 +267,7 @@ impl ActiveModeRunner {
 
     /// The current in-flight claim for a post, if any.
     pub fn in_flight(&self, post_id: &str) -> Option<&ActiveClaim> {
-        self.in_flight.get(post_id)
+        self.in_flight.get(post_id).map(|entry| &entry.claim)
     }
 
     /// All in-memory cards, useful to a future persistence bridge.
@@ -453,54 +464,150 @@ impl ActiveModeRunner {
         };
         self.claims
             .insert((context.post_id.clone(), burst_id), recipe);
-        self.in_flight
-            .insert(context.post_id.clone(), claim.clone());
+        self.in_flight.insert(
+            context.post_id.clone(),
+            InFlightClaim {
+                claim: claim.clone(),
+                gate_passed: false,
+            },
+        );
         ClaimOutcome::Claimed(claim)
     }
 
-    /// Run the G1 gate, G3 stale checks, and draft pass for an already-acquired claim.
+    fn map_unclaimed(outcome: ClaimOutcome) -> Result<ActiveClaim, RunOutcome> {
+        match outcome {
+            ClaimOutcome::Claimed(claim) => Ok(claim),
+            ClaimOutcome::NoCandidate => Err(RunOutcome::NoCandidate),
+            ClaimOutcome::InFlight => Err(RunOutcome::InFlight),
+            ClaimOutcome::AlreadyClaimed { recipe } => Err(RunOutcome::AlreadyClaimed { recipe }),
+            ClaimOutcome::Muted => Err(RunOutcome::Muted),
+            ClaimOutcome::OverBudget => Err(RunOutcome::OverBudget),
+            ClaimOutcome::Cooldown => Err(RunOutcome::Cooldown),
+        }
+    }
+
+    fn check_in_flight(
+        &self,
+        claim: &ActiveClaim,
+        expect_gate_passed: bool,
+    ) -> Result<(), RunOutcome> {
+        match self.in_flight.get(&claim.post_id) {
+            Some(entry) if entry.claim == *claim && entry.gate_passed == expect_gate_passed => {
+                Ok(())
+            }
+            Some(_) => Err(RunOutcome::InFlight),
+            None => {
+                if let Some(recipe) = self
+                    .claims
+                    .get(&(claim.post_id.clone(), claim.burst_id))
+                    .copied()
+                {
+                    Err(RunOutcome::AlreadyClaimed { recipe })
+                } else {
+                    Err(RunOutcome::StaleTx {
+                        recipe: claim.recipe,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Phase 1 (automatic): acquire a burst claim via G2/G4 and run the pre-gate G3 freshness check.
     ///
-    /// `current` returns the live `(tx_id, node_text)` for the target node. It is called before the
-    /// gate call, after a gate CARD, and before recording a draft card. Any mismatch yields
-    /// `StaleTx` and no card.
-    pub fn execute_claim(
+    /// If the target `(tx_id, text)` is already stale, the in-flight lock is cleared while the
+    /// burst claim stays consumed (G2: never retry).
+    pub fn prepare_automatic(
+        &mut self,
+        context: &RecipeContext,
+        current: (i64, Option<String>),
+    ) -> Result<ActiveClaim, RunOutcome> {
+        let claim = Self::map_unclaimed(self.claim_automatic(context))?;
+        self.prepare_claim(claim, current)
+    }
+
+    /// Phase 1 (manual): acquire a manual claim (skipping profile gating and session mute) and run
+    /// the pre-gate G3 freshness check.
+    ///
+    /// On stale target state, clears `in_flight` while keeping the burst claim consumed.
+    pub fn prepare_manual(
+        &mut self,
+        context: &RecipeContext,
+        current: (i64, Option<String>),
+    ) -> Result<ActiveClaim, RunOutcome> {
+        let claim = Self::map_unclaimed(self.claim_manual(context))?;
+        self.prepare_claim(claim, current)
+    }
+
+    /// Pre-gate G3 freshness check for an already-acquired claim.
+    ///
+    /// On stale target state, clears `in_flight` while keeping the burst claim consumed.
+    pub fn prepare_claim(
         &mut self,
         claim: ActiveClaim,
-        transport: &mut dyn ActiveModelTransport,
-        current: &mut dyn FnMut() -> (i64, Option<String>),
-    ) -> RunOutcome {
-        let request = ActiveModelRequest::from(&claim);
-        if !target_is_current(&claim, current()) {
+        current: (i64, Option<String>),
+    ) -> Result<ActiveClaim, RunOutcome> {
+        self.check_in_flight(&claim, false)?;
+        if !target_is_current(&claim, current) {
             self.in_flight.remove(&claim.post_id);
-            return RunOutcome::StaleTx {
+            return Err(RunOutcome::StaleTx {
                 recipe: claim.recipe,
-            };
+            });
         }
-        let gate_raw = match transport.gate(&request) {
+        Ok(claim)
+    }
+
+    /// Phase 2: validate a raw gate reply (or transport error) against G1 and run the post-gate G3
+    /// freshness check.
+    ///
+    /// On success, keeps the claim in flight for the draft phase and returns the validated gate
+    /// `CardDraft`. On any failure, NO_OP, rejection, or stale target, clears `in_flight` (keeping
+    /// the burst claim consumed) and returns the corresponding `RunOutcome`.
+    pub fn complete_gate(
+        &mut self,
+        claim: &ActiveClaim,
+        gate_reply: Result<&str, &str>,
+        current: (i64, Option<String>),
+    ) -> Result<CardDraft, RunOutcome> {
+        let mut current_once = Some(current);
+        self.complete_gate_with(claim, gate_reply, &mut || {
+            current_once
+                .take()
+                .expect("post-gate G3 check runs at most once")
+        })
+    }
+
+    fn complete_gate_with(
+        &mut self,
+        claim: &ActiveClaim,
+        gate_reply: Result<&str, &str>,
+        current: &mut dyn FnMut() -> (i64, Option<String>),
+    ) -> Result<CardDraft, RunOutcome> {
+        self.check_in_flight(claim, false)?;
+        let gate_raw = match gate_reply {
             Ok(raw) => raw,
             Err(reason) => {
                 self.in_flight.remove(&claim.post_id);
-                return RunOutcome::GateFailed {
+                return Err(RunOutcome::GateFailed {
                     recipe: claim.recipe,
-                    reason,
-                };
+                    reason: reason.to_string(),
+                });
             }
         };
-        let gate_card = match parse_active_reply(&gate_raw) {
+        let gate_card = match parse_active_reply(gate_raw) {
             Ok(ActiveReply::NoOp { reason }) => {
                 self.in_flight.remove(&claim.post_id);
-                return RunOutcome::GateNoOp {
+                return Err(RunOutcome::GateNoOp {
                     recipe: claim.recipe,
                     reason,
-                };
+                });
             }
             Ok(ActiveReply::Card(card)) => card,
             Err(error) => {
                 self.in_flight.remove(&claim.post_id);
-                return RunOutcome::GateRejected {
+                return Err(RunOutcome::GateRejected {
                     recipe: claim.recipe,
                     reason: error.to_string(),
-                };
+                });
             }
         };
         if let Err(error) = validate_active_card_against_ids(
@@ -511,29 +618,64 @@ impl ActiveModeRunner {
             &claim.allowed_burst_ids,
         ) {
             self.in_flight.remove(&claim.post_id);
-            return RunOutcome::GateRejected {
+            return Err(RunOutcome::GateRejected {
                 recipe: claim.recipe,
                 reason: error.to_string(),
-            };
+            });
         }
         // G3: re-check after the gate and immediately before sending to the drafting model.
-        if !target_is_current(&claim, current()) {
+        if !target_is_current(claim, current()) {
             self.in_flight.remove(&claim.post_id);
-            return RunOutcome::StaleTx {
+            return Err(RunOutcome::StaleTx {
                 recipe: claim.recipe,
-            };
+            });
         }
-        let draft_raw = match transport.draft(&request, &gate_card) {
+        if let Some(entry) = self.in_flight.get_mut(&claim.post_id) {
+            entry.gate_passed = true;
+        }
+        Ok(gate_card)
+    }
+
+    /// Phase 3: validate a raw draft reply (or transport error), run the final G3 freshness check,
+    /// register the `RunnerCard`, and clear `in_flight`.
+    ///
+    /// Requires the claim to have passed `complete_gate` first. On any failure, NO_OP, rejection,
+    /// or stale target, clears `in_flight` without registering a card (keeping the burst claim
+    /// consumed).
+    pub fn complete_draft(
+        &mut self,
+        claim: &ActiveClaim,
+        draft_reply: Result<&str, &str>,
+        current: (i64, Option<String>),
+    ) -> RunOutcome {
+        let mut current_once = Some(current);
+        self.complete_draft_with(claim, draft_reply, &mut || {
+            current_once
+                .take()
+                .expect("post-draft G3 check runs at most once")
+        })
+    }
+
+    fn complete_draft_with(
+        &mut self,
+        claim: &ActiveClaim,
+        draft_reply: Result<&str, &str>,
+        current: &mut dyn FnMut() -> (i64, Option<String>),
+    ) -> RunOutcome {
+        if let Err(outcome) = self.check_in_flight(claim, true) {
+            return outcome;
+        }
+        let draft_raw = match draft_reply {
             Ok(raw) => raw,
             Err(reason) => {
                 self.in_flight.remove(&claim.post_id);
                 return RunOutcome::DraftFailed {
                     recipe: claim.recipe,
-                    reason,
+                    reason: reason.to_string(),
                 };
             }
         };
-        let card = match parse_active_reply(&draft_raw) {
+        let card = match parse_active_reply(draft_raw) {
             Ok(ActiveReply::NoOp { reason }) => {
                 self.in_flight.remove(&claim.post_id);
                 return RunOutcome::DraftNoOp {
@@ -564,7 +706,7 @@ impl ActiveModeRunner {
             };
         }
         // G3 again: never record a proposal against moved text/tx.
-        if !target_is_current(&claim, current()) {
+        if !target_is_current(claim, current()) {
             self.in_flight.remove(&claim.post_id);
             return RunOutcome::StaleTx {
                 recipe: claim.recipe,
@@ -589,6 +731,56 @@ impl ActiveModeRunner {
         }
     }
 
+    /// Clear `in_flight` for an active claim after a transport abort or cancellation while keeping
+    /// the burst claim consumed (G2: never retry).
+    ///
+    /// Returns `true` if `claim` matched the active in-flight entry and was removed.
+    pub fn abort_claim(&mut self, claim: &ActiveClaim) -> bool {
+        let matches = self
+            .in_flight
+            .get(&claim.post_id)
+            .is_some_and(|entry| entry.claim == *claim);
+        if matches {
+            self.in_flight.remove(&claim.post_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Run the G1 gate, G3 stale checks, and draft pass for an already-acquired claim.
+    ///
+    /// `current` returns the live `(tx_id, node_text)` for the target node. It is called before the
+    /// gate call, after a gate CARD, and before recording a draft card. Any mismatch yields
+    /// `StaleTx` and no card.
+    pub fn execute_claim(
+        &mut self,
+        claim: ActiveClaim,
+        transport: &mut dyn ActiveModelTransport,
+        current: &mut dyn FnMut() -> (i64, Option<String>),
+    ) -> RunOutcome {
+        let claim = match self.prepare_claim(claim, current()) {
+            Ok(claim) => claim,
+            Err(outcome) => return outcome,
+        };
+        let request = ActiveModelRequest::from(&claim);
+        let gate_raw = transport.gate(&request);
+        let gate_card = match self.complete_gate_with(
+            &claim,
+            gate_raw.as_deref().map_err(String::as_str),
+            current,
+        ) {
+            Ok(card) => card,
+            Err(outcome) => return outcome,
+        };
+        let draft_raw = transport.draft(&request, &gate_card);
+        self.complete_draft_with(
+            &claim,
+            draft_raw.as_deref().map_err(String::as_str),
+            current,
+        )
+    }
+
     /// Acquire a claim and run the complete gate→draft guardrail path in one synchronous call.
     pub fn run_automatic(
         &mut self,
@@ -596,14 +788,9 @@ impl ActiveModeRunner {
         transport: &mut dyn ActiveModelTransport,
         current: &mut dyn FnMut() -> (i64, Option<String>),
     ) -> RunOutcome {
-        let outcome = match self.claim_automatic(context) {
-            ClaimOutcome::Claimed(claim) => self.execute_claim(claim, transport, current),
-            ClaimOutcome::NoCandidate => RunOutcome::NoCandidate,
-            ClaimOutcome::InFlight => RunOutcome::InFlight,
-            ClaimOutcome::AlreadyClaimed { recipe } => RunOutcome::AlreadyClaimed { recipe },
-            ClaimOutcome::Muted => RunOutcome::Muted,
-            ClaimOutcome::OverBudget => RunOutcome::OverBudget,
-            ClaimOutcome::Cooldown => RunOutcome::Cooldown,
+        let outcome = match Self::map_unclaimed(self.claim_automatic(context)) {
+            Ok(claim) => self.execute_claim(claim, transport, current),
+            Err(outcome) => outcome,
         };
         self.history.push(outcome.clone());
         outcome
@@ -617,14 +804,9 @@ impl ActiveModeRunner {
         transport: &mut dyn ActiveModelTransport,
         current: &mut dyn FnMut() -> (i64, Option<String>),
     ) -> RunOutcome {
-        let outcome = match self.claim_manual(context) {
-            ClaimOutcome::Claimed(claim) => self.execute_claim(claim, transport, current),
-            ClaimOutcome::NoCandidate => RunOutcome::NoCandidate,
-            ClaimOutcome::InFlight => RunOutcome::InFlight,
-            ClaimOutcome::AlreadyClaimed { recipe } => RunOutcome::AlreadyClaimed { recipe },
-            ClaimOutcome::Muted => RunOutcome::Muted,
-            ClaimOutcome::OverBudget => RunOutcome::OverBudget,
-            ClaimOutcome::Cooldown => RunOutcome::Cooldown,
+        let outcome = match Self::map_unclaimed(self.claim_manual(context)) {
+            Ok(claim) => self.execute_claim(claim, transport, current),
+            Err(outcome) => outcome,
         };
         self.history.push(outcome.clone());
         outcome
@@ -1287,5 +1469,319 @@ mod tests {
             fresh.claim_automatic(&context),
             ClaimOutcome::Claimed(_)
         ));
+    }
+
+    #[test]
+    fn phase_sequence_matches_execute_claim_card() {
+        let context = context();
+        let current = (9, Some("Now".to_string()));
+        let gate_reply = comment_json("gate");
+        let draft_reply = comment_json("draft");
+
+        let mut sync_runner = ActiveModeRunner::new(ActiveProfile::Revising);
+        let mut transport =
+            Scripted::new(vec![Ok(gate_reply.clone())], vec![Ok(draft_reply.clone())]);
+        let sync_outcome =
+            sync_runner.run_automatic(&context, &mut transport, &mut || current.clone());
+
+        let mut phase_runner = ActiveModeRunner::new(ActiveProfile::Revising);
+        let claim = phase_runner
+            .prepare_automatic(&context, current.clone())
+            .expect("phase prepare claims");
+        assert_eq!(phase_runner.in_flight("p_one"), Some(&claim));
+
+        let gate_card = phase_runner
+            .complete_gate(&claim, Ok(&gate_reply), current.clone())
+            .expect("phase gate passes");
+        assert_eq!(gate_card.rationale, "gate");
+        assert_eq!(
+            phase_runner.in_flight("p_one"),
+            Some(&claim),
+            "in_flight stays held between gate and draft"
+        );
+
+        let phase_outcome = phase_runner.complete_draft(&claim, Ok(&draft_reply), current.clone());
+        assert_eq!(phase_outcome, sync_outcome);
+        assert!(phase_runner.in_flight("p_one").is_none());
+        assert_eq!(phase_runner.cards(), sync_runner.cards());
+    }
+
+    #[test]
+    fn phase_stale_before_gate_post_gate_and_post_draft_drops_and_clears() {
+        // 1. Stale before gate (during prepare_automatic).
+        let mut runner = ActiveModeRunner::new(ActiveProfile::Revising);
+        let mut ctx = context();
+        let outcome = runner
+            .prepare_automatic(&ctx, (10, Some("Now".into())))
+            .expect_err("stale tx before gate");
+        assert_eq!(
+            outcome,
+            RunOutcome::StaleTx {
+                recipe: Recipe::CutCheck
+            }
+        );
+        assert!(runner.in_flight("p_one").is_none());
+        assert!(runner.cards().is_empty());
+        assert_eq!(
+            runner.prepare_automatic(&ctx, (9, Some("Now".into()))),
+            Err(RunOutcome::AlreadyClaimed {
+                recipe: Recipe::CutCheck
+            }),
+            "consumed claim is preserved after pre-gate stale"
+        );
+
+        // 2. Stale post-gate (text moved while gate was in flight).
+        ctx.burst.burst_id = Some(2);
+        let claim = runner
+            .prepare_automatic(&ctx, (9, Some("Now".into())))
+            .expect("burst 2 claims");
+        let gate_err = runner
+            .complete_gate(
+                &claim,
+                Ok(&comment_json("gate")),
+                (9, Some("Moved text.".into())),
+            )
+            .expect_err("stale text post-gate");
+        assert_eq!(
+            gate_err,
+            RunOutcome::StaleTx {
+                recipe: Recipe::CutCheck
+            }
+        );
+        assert!(runner.in_flight("p_one").is_none());
+        assert!(runner.cards().is_empty());
+        assert_eq!(
+            runner.prepare_automatic(&ctx, (9, Some("Now".into()))),
+            Err(RunOutcome::AlreadyClaimed {
+                recipe: Recipe::CutCheck
+            })
+        );
+
+        // 3. Stale post-draft (tx moved while draft was in flight).
+        ctx.burst.burst_id = Some(3);
+        let claim = runner
+            .prepare_automatic(&ctx, (9, Some("Now".into())))
+            .expect("burst 3 claims");
+        let _gate_card = runner
+            .complete_gate(&claim, Ok(&comment_json("gate")), (9, Some("Now".into())))
+            .expect("gate succeeds");
+        let draft_out =
+            runner.complete_draft(&claim, Ok(&comment_json("draft")), (10, Some("Now".into())));
+        assert_eq!(
+            draft_out,
+            RunOutcome::StaleTx {
+                recipe: Recipe::CutCheck
+            }
+        );
+        assert!(runner.in_flight("p_one").is_none());
+        assert!(runner.cards().is_empty());
+        assert_eq!(
+            runner.prepare_automatic(&ctx, (9, Some("Now".into()))),
+            Err(RunOutcome::AlreadyClaimed {
+                recipe: Recipe::CutCheck
+            })
+        );
+    }
+
+    #[test]
+    fn phase_gate_noop_error_and_malformed_never_reach_draft() {
+        let current = (9, Some("Now".to_string()));
+        let wrong_node = comment_json_for_node("n_other", "wrong node");
+        let cases: Vec<(Result<&str, &str>, RunOutcome)> = vec![
+            (
+                Ok(r#"{"action":"NO_OP","reason":"author is moving on"}"#),
+                RunOutcome::GateNoOp {
+                    recipe: Recipe::CutCheck,
+                    reason: "author is moving on".into(),
+                },
+            ),
+            (
+                Err("transport timeout"),
+                RunOutcome::GateFailed {
+                    recipe: Recipe::CutCheck,
+                    reason: "transport timeout".into(),
+                },
+            ),
+            (
+                Ok("not json"),
+                RunOutcome::GateRejected {
+                    recipe: Recipe::CutCheck,
+                    reason: parse_active_reply("not json").unwrap_err().to_string(),
+                },
+            ),
+            (
+                Ok(wrong_node.as_str()),
+                RunOutcome::GateRejected {
+                    recipe: Recipe::CutCheck,
+                    reason: "card.target_node_id does not equal the arbitrated target".into(),
+                },
+            ),
+        ];
+
+        for (i, (reply, expected)) in cases.into_iter().enumerate() {
+            let mut runner = ActiveModeRunner::new(ActiveProfile::Revising);
+            let mut ctx = context();
+            ctx.burst.burst_id = Some((i + 10) as i64);
+            let claim = runner
+                .prepare_automatic(&ctx, current.clone())
+                .expect("claim");
+            let gate_res = runner.complete_gate(&claim, reply, current.clone());
+            assert_eq!(gate_res, Err(expected));
+            assert!(runner.in_flight("p_one").is_none());
+
+            // Attempting draft after a failed gate cannot register a card.
+            let draft_out =
+                runner.complete_draft(&claim, Ok(&comment_json("draft")), current.clone());
+            assert_eq!(
+                draft_out,
+                RunOutcome::AlreadyClaimed {
+                    recipe: Recipe::CutCheck
+                }
+            );
+            assert!(runner.cards().is_empty());
+        }
+    }
+
+    #[test]
+    fn phase_prevents_double_claim_out_of_order_and_double_register() {
+        let current = (9, Some("Now".to_string()));
+        let mut runner = ActiveModeRunner::new(ActiveProfile::Revising);
+        let ctx1 = context();
+        let claim = runner
+            .prepare_automatic(&ctx1, current.clone())
+            .expect("first claim");
+
+        // Second claim on same post while in flight is rejected.
+        let mut ctx2 = context();
+        ctx2.burst.burst_id = Some(2);
+        assert_eq!(
+            runner.prepare_automatic(&ctx2, current.clone()),
+            Err(RunOutcome::InFlight)
+        );
+        assert_eq!(
+            runner.prepare_automatic(&ctx1, current.clone()),
+            Err(RunOutcome::InFlight)
+        );
+
+        // Skipping gate before draft is rejected and does not register a card.
+        assert_eq!(
+            runner.complete_draft(&claim, Ok(&comment_json("draft")), current.clone()),
+            RunOutcome::InFlight
+        );
+        assert!(runner.cards().is_empty());
+        assert_eq!(runner.in_flight("p_one"), Some(&claim));
+
+        // Passing gate keeps in_flight; a duplicate complete_gate is rejected.
+        let _gate = runner
+            .complete_gate(&claim, Ok(&comment_json("gate")), current.clone())
+            .expect("gate");
+        assert_eq!(
+            runner.complete_gate(&claim, Ok(&comment_json("gate")), current.clone()),
+            Err(RunOutcome::InFlight)
+        );
+        assert_eq!(runner.in_flight("p_one"), Some(&claim));
+
+        // Completing draft registers exactly one card; replaying complete_draft does not double-register.
+        let first_draft =
+            runner.complete_draft(&claim, Ok(&comment_json("draft")), current.clone());
+        assert_eq!(
+            first_draft,
+            RunOutcome::Proposed {
+                recipe: Recipe::CutCheck,
+                card_id: 1
+            }
+        );
+        assert!(runner.in_flight("p_one").is_none());
+        assert_eq!(runner.cards().len(), 1);
+
+        let replay_draft =
+            runner.complete_draft(&claim, Ok(&comment_json("draft")), current.clone());
+        assert_eq!(
+            replay_draft,
+            RunOutcome::AlreadyClaimed {
+                recipe: Recipe::CutCheck
+            }
+        );
+        assert_eq!(runner.cards().len(), 1);
+    }
+
+    #[test]
+    fn abort_claim_clears_in_flight_keeps_consumed_and_ignores_mismatch() {
+        let current = (9, Some("Now".to_string()));
+        let mut runner = ActiveModeRunner::new(ActiveProfile::Revising);
+        let ctx1 = context();
+        let claim1 = runner
+            .prepare_automatic(&ctx1, current.clone())
+            .expect("claim1");
+        assert_eq!(runner.in_flight("p_one"), Some(&claim1));
+
+        assert!(runner.abort_claim(&claim1));
+        assert!(runner.in_flight("p_one").is_none());
+        assert!(!runner.abort_claim(&claim1));
+        assert!(runner.cards().is_empty());
+
+        // Same burst stays consumed (G2: never retry).
+        assert_eq!(
+            runner.prepare_automatic(&ctx1, current.clone()),
+            Err(RunOutcome::AlreadyClaimed {
+                recipe: Recipe::CutCheck
+            })
+        );
+
+        // A new burst on the same post can now claim; aborting the old claim does not clear it.
+        let mut ctx2 = context();
+        ctx2.burst.burst_id = Some(2);
+        let claim2 = runner
+            .prepare_automatic(&ctx2, current.clone())
+            .expect("claim2");
+        assert!(!runner.abort_claim(&claim1));
+        assert_eq!(runner.in_flight("p_one"), Some(&claim2));
+        assert!(runner.abort_claim(&claim2));
+        assert!(runner.in_flight("p_one").is_none());
+    }
+
+    #[test]
+    fn profile_getter_and_setter_preserve_mutes_and_claims() {
+        let current = (9, Some("Now".to_string()));
+        let mut runner = ActiveModeRunner::new(ActiveProfile::Revising);
+        assert_eq!(runner.profile(), ActiveProfile::Revising);
+
+        let ctx1 = context();
+        let claim1 = runner
+            .prepare_automatic(&ctx1, current.clone())
+            .expect("claim1");
+        let _gate = runner
+            .complete_gate(&claim1, Ok(&comment_json("gate")), current.clone())
+            .expect("gate");
+        let proposed = runner.complete_draft(&claim1, Ok(&comment_json("draft")), current.clone());
+        let RunOutcome::Proposed { card_id, .. } = proposed else {
+            panic!("expected proposed");
+        };
+        assert!(runner.dismiss_card(card_id));
+        assert!(runner.is_muted("p_one"));
+
+        runner.set_profile(ActiveProfile::Drafting);
+        assert_eq!(runner.profile(), ActiveProfile::Drafting);
+        assert!(runner.is_muted("p_one"));
+
+        runner.set_profile(ActiveProfile::Summoned);
+        assert_eq!(runner.profile(), ActiveProfile::Summoned);
+        assert!(runner.is_muted("p_one"));
+
+        // Manual prepare bypasses Summoned profile and mute, while burst 1 remains consumed.
+        assert_eq!(
+            runner.prepare_manual(&ctx1, current.clone()),
+            Err(RunOutcome::AlreadyClaimed {
+                recipe: Recipe::CutCheck
+            })
+        );
+        let mut ctx2 = context();
+        ctx2.burst.burst_id = Some(2);
+        ctx2.now_ms += CARD_COOLDOWN_MS;
+        let manual_claim = runner
+            .prepare_manual(&ctx2, current)
+            .expect("manual prepare works while muted in Summoned");
+        assert_eq!(manual_claim.profile, ActiveProfile::Summoned);
+        assert!(runner.abort_claim(&manual_claim));
     }
 }

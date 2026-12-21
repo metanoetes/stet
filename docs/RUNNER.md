@@ -41,6 +41,10 @@ current text, and every evidence lineage/burst id is attached to the post.
 - `run_automatic(context, transport, current)` — the normal convenience path; outcome is appended to
   `runner.history`.
 - `ActiveModelTransport` — scripted boundary with separate `gate` and `draft` calls.
+- Host-mediated async phase API: `prepare_automatic` / `prepare_manual` / `prepare_claim`,
+  `complete_gate` (returns the validated gate `CardDraft` while keeping in-flight),
+  `complete_draft`, and `abort_claim`; `profile` / `set_profile` do not reset mutes or claims.
+  `execute_claim` delegates to these phases so the scripted and real paths share G1–G4.
 
 G1: gate `NO_OP`, transport error, malformed reply, or invalid card ends the attempt; the draft
 transport is never called.
@@ -88,7 +92,9 @@ plus a stale gate result dropped and a human-authored acceptance change with tas
 single-winner consumption/no retry, stale tx and text changes during gate/draft, budget/cooldown/mute
 including a profile switch, and a 200-context lively Drafting run with no high-friction bursts producing
 zero cards. The manual-sweep tests cover the budget pause/resume, 5-card cap, one-card-per-node and
-cancel-after-first-card path. A Vault-backed bridge test covers seeding from stored cards, cooldown
+cancel-after-first-card path. Phase tests cover stale drops before gate/after gate/after draft,
+gate NO_OP/error/malformed no-draft, double-claim prevention, and abort keeping a consumed claim.
+A Vault-backed bridge test covers seeding from stored cards, cooldown
 and session-local mute. `lineage::recipe` covers the profile table, all-five precedence and a fire/no-fire case
 for every recipe. `lineage::active` covers the output shape and context validation.
 
@@ -99,7 +105,8 @@ for every recipe. `lineage::active` covers the output shape and context validati
 - The runner's claim/card ledger remains in memory with a seed/sync bridge to stored rows. Automatic
   proposal persistence into `Vault::add_margin_card` is not wired yet; the host route and card UI
   exist.
-- No live model transport is wired. Tests use scripted transports only.
+- A DSH `llm` single-call helper (`host/active-llm.js`) exists with fake-service tests, but it is
+  not yet connected to sidecar phase RPCs, a trigger, or the runner's live path.
 - Reanalysis is wired through the Host startup/five-minute loop and the **Reanalyze my voice**
   control (policy-gated; unchanged content returns the existing immutable snapshot).
 - Drafting adds the `high_friction` protected-flow gate; the binding doc does not give separate numeric
