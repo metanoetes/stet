@@ -6,6 +6,7 @@
 pub mod active;
 pub mod manual_sweep;
 pub mod node;
+pub mod reanalysis;
 pub mod recipe;
 pub mod runner;
 pub mod taste;
@@ -18,6 +19,9 @@ pub use manual_sweep::{run_manual_sweep, ManualSweep, SweepOutcome, WHOLE_WORK_C
 pub use node::{
     lineage_node_from_reply, parse_lineage_reply, LineageJudgement, LineageKind, LineageModel,
     LineageNode, LineageReplyError, LineageRequest, NewLineageNode,
+};
+pub use reanalysis::{
+    decide_taste_reanalysis, ReanalysisDecision, ReanalysisPolicy, ReanalysisReason,
 };
 pub use recipe::{
     select_recipe, select_recipe_manual, ActiveProfile, Recipe, RecipeContext,

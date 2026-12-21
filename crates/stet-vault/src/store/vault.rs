@@ -17,11 +17,15 @@ use super::schema::{self, PragmaState, SCHEMA_VERSION};
 use super::validate::{parse_pulse_batch, validate_burst_snapshot, PULSE_BATCH_SCHEMA};
 use super::writer::{DurableAck, Writer};
 use crate::lineage::taste::{
-    analyze_taste, valid_evidence_kind, valid_evidence_origin, valid_evidence_polarity,
-    valid_rule_polarity, validate_scope, NewTasteEvidence, NewTasteRule, NewTasteSnapshot,
-    TasteDocument, TasteEvidence, TasteProfile, TasteRule, TasteSnapshot, TASTE_PROFILE_SCHEMA,
+    analyze_taste, corpus_watermark, valid_evidence_kind, valid_evidence_origin,
+    valid_evidence_polarity, valid_rule_polarity, validate_scope, NewTasteEvidence, NewTasteRule,
+    NewTasteSnapshot, TasteDocument, TasteEvidence, TasteProfile, TasteRule, TasteSnapshot,
+    TASTE_PROFILE_SCHEMA,
 };
-use crate::lineage::{CardKind, LineageKind, LineageNode, NewLineageNode, Recipe};
+use crate::lineage::{
+    decide_taste_reanalysis, CardKind, LineageKind, LineageNode, NewLineageNode,
+    ReanalysisDecision, ReanalysisPolicy, Recipe,
+};
 
 const VAULT_ONLY_CLOSURE_SQL: &str = "
 WITH RECURSIVE ancestors(post_id) AS (
@@ -1200,6 +1204,66 @@ impl Vault {
             })
             .collect();
         Ok(analyze_taste(&documents, &rules, &evidence))
+    }
+
+    /// Run the deterministic full-corpus taste pass only when the injected scheduling policy says
+    /// it is due.
+    ///
+    /// The caller provides `now_ms` (wall-clock scheduling belongs at the host edge), a unique
+    /// `snapshot_id`, and a policy. This never calls a model. If the content and algorithm are
+    /// unchanged, any due decision returns the existing immutable snapshot instead of trying
+    /// to insert a duplicate identity.
+    pub fn reanalyze_taste_if_due(
+        &self,
+        scope: &str,
+        scope_ref: &str,
+        now_ms: i64,
+        snapshot_id: &str,
+        policy: &ReanalysisPolicy,
+        manual: bool,
+    ) -> Result<Option<TasteSnapshot>, StoreError> {
+        validate_scope(scope, scope_ref).map_err(StoreError::InvalidInput)?;
+        let latest = self.latest_taste_snapshot(scope, scope_ref)?;
+        let documents = self.load_taste_corpus(scope, scope_ref)?;
+        let watermark = corpus_watermark(&documents);
+        let decision = decide_taste_reanalysis(now_ms, latest.as_ref(), &watermark, policy, manual);
+        if !matches!(decision, ReanalysisDecision::Due(_)) {
+            return Ok(None);
+        }
+        // A manual refresh with identical content/algorithm has no new immutable identity to store.
+        if let Some(existing) = &latest {
+            if existing.corpus_watermark == watermark
+                && existing.schema == TASTE_PROFILE_SCHEMA
+                && existing.algorithm_version == crate::lineage::taste::TASTE_ALGORITHM_VERSION
+            {
+                return Ok(Some(existing.clone()));
+            }
+        }
+        let profile = self.analyze_taste_corpus(scope, scope_ref)?;
+        let profile_json = serde_json::to_string(&profile).map_err(|error| {
+            StoreError::Internal(format!("serializing taste profile failed: {error}"))
+        })?;
+        let snapshot = NewTasteSnapshot {
+            snapshot_id: snapshot_id.to_string(),
+            scope: scope.to_string(),
+            scope_ref: scope_ref.to_string(),
+            schema: profile.schema.clone(),
+            algorithm_version: profile.algorithm_version.clone(),
+            corpus_watermark: profile.corpus.corpus_watermark.clone(),
+            profile_json: profile_json.clone(),
+            created_at: now_ms,
+        };
+        self.save_taste_snapshot(snapshot)?;
+        Ok(Some(TasteSnapshot {
+            snapshot_id: snapshot_id.to_string(),
+            scope: scope.to_string(),
+            scope_ref: scope_ref.to_string(),
+            schema: profile.schema,
+            algorithm_version: profile.algorithm_version,
+            corpus_watermark: profile.corpus.corpus_watermark,
+            profile_json,
+            created_at: now_ms,
+        }))
     }
 
     /// Persist one validated semantic lineage node for a high-friction burst.

@@ -3,9 +3,9 @@
 **Revised 2026-12-20. Read this before any other doc for what is actually on disk.**
 Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4's deterministic/headless test
 floor is green: taste, semantic lineage, the Active Mode recipe/guardrail runner, manual sweep,
-persistent margin cards, the runner↔card bridge, and the scripted end-to-end gate are implemented.
-Live model dispatch, card UI/human resolution workflow, manual-summon UI wiring, automatic proposal
-persistence, and the routine reanalysis scheduler remain.**
+persistent margin cards, the runner↔card bridge, the scripted end-to-end gate, and the deterministic
+reanalysis due policy are implemented. Live model dispatch, card UI/human resolution workflow,
+manual-summon UI wiring, automatic proposal persistence, and the host reanalysis timer remain.**
 
 The active plan is the DSH-first core rebuild: `@stet/pulse` → `stet-vault` → `dsh-plugin-stet`.
 Hermes and `stet-mcp` are deferred and have no active workspace package. The old implementation under
@@ -17,7 +17,7 @@ The deterministic positive-voice half of the Author Taste Profile, the semantic-
 classification record/parser/storage, the in-memory recipe/guardrail runner, persistent margin
 cards, and the scripted end-to-end gate are implemented. The **headless ACTIVE_MODE §6 test floor is
 green**. Live model dispatch, the card UI/human resolution workflow, manual-summon UI wiring, the
-scheduler, and automatic proposal persistence remain product integration work.
+host reanalysis timer, and automatic proposal persistence remain product integration work.
 
 ### Added
 
@@ -85,6 +85,12 @@ scheduler, and automatic proposal persistence remain product integration work.
   produces one card, a gate-in-flight tx change is dropped with zero draft calls, the card is
   persisted, the human accepts it with a real post change, acceptance taste evidence + a taste
   snapshot are recorded, and all body-change rows are proven human-authored.
+- `crates/stet-vault/src/lineage/reanalysis.rs` — deterministic due policy (5-minute
+  changed-watermark debounce, 24-hour unchanged-corpus re-check, schema/algorithm invalidation,
+  manual reason). `Vault::reanalyze_taste_if_due` runs `analyze_taste_corpus` only when due, saves a
+  new snapshot, and returns the existing immutable snapshot on unchanged content.
+- `crates/stet-vault/tests/reanalysis_schedule.rs` — first pass, changed-corpus debounce, new
+  watermark snapshot, daily re-check, and manual no-duplicate behavior.
 
 ### Measured gates
 
@@ -95,11 +101,13 @@ scheduler, and automatic proposal persistence remain product integration work.
 | `cargo test -p stet-vault --lib lineage::recipe` | 3 passed |
 | `cargo test -p stet-vault --lib lineage::active` | 4 passed |
 | `cargo test -p stet-vault --lib lineage::runner` | 10 passed (includes manual sweep, Vault-backed card bridge, Drafting routing) |
+| `cargo test -p stet-vault --lib lineage::reanalysis` | 4 passed |
 | `cargo test -p stet-vault --test wp4_gate` | 1 passed |
+| `cargo test -p stet-vault --test reanalysis_schedule` | 1 passed |
 | `cargo test -p stet-vault --test taste_store` | 5 passed |
 | `cargo test -p stet-vault --test margin_card_store` | 3 passed |
 | `cargo test -p stet-vault --test store_floor` | 17 passed |
-| `cargo test --workspace` | exit 0 — 27 lib tests + 26 burst + 8 sidecar + 17 store + 5 taste + 3 margin-card + 1 WP4 gate + 1 WP2 gate + 2 doctests |
+| `cargo test --workspace` | exit 0 — 31 lib tests + 26 burst + 8 sidecar + 17 store + 5 taste + 3 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
 
@@ -114,8 +122,8 @@ taste or lineage rows.
    Accept/Modify/Dismiss workflow (the v4 store and runner seed/sync bridge exist; no host route/UI
    or automatic proposal write exists yet);
 3. wire the manual sweep engine to an explicit manual-summon UI action and node-context builder;
-4. routine reanalysis scheduling that compares the current corpus watermark with the latest snapshot
-   (the snapshot identity and analyzer exist; the scheduler does not).
+4. wire `reanalyze_taste_if_due` into the DSH host startup/interval and a manual **Reanalyze my
+   voice** action; the deterministic policy and Vault helper exist, the timer/UI call site does not.
 
 ## 1. WP3 result (historical)
 

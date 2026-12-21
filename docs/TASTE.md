@@ -69,7 +69,17 @@ Each `taste_snapshots` row is immutable and carries a snapshot id, scope, schema
 corpus_watermark, algorithm_version)` tuple is unique, so repeating a pass with unchanged content is
 idempotent. `latest_taste_snapshot(scope, scope_ref)` is the current profile.
 
-## 4. Storage (schema v2)
+**Implemented scheduling policy (WP4):** `lineage::reanalysis::decide_taste_reanalysis` is a pure,
+clock-injected due check with defaults of 5 minutes (`min_interval_ms`) for a changed watermark and
+24 hours (`max_age_ms`) for an unchanged-corpus re-check. A missing snapshot or a
+schema/algorithm-version change is immediately due; `manual = true` selects the explicit reason.
+`Vault::reanalyze_taste_if_due` computes the current watermark, applies the policy, runs the
+full-corpus analyzer, stores a due snapshot, and returns `None` when not due. Because snapshots are
+immutable by content identity, an unchanged daily/manual re-check returns the existing snapshot
+instead of inserting a duplicate. The DSH host interval/startup call and **Reanalyze my voice**
+button are not wired yet.
+
+## 4. Storage (schema v2–v4)
 
 `taste_rules` stores explicit directions with author pubkey, scope, polarity, instruction, active
 flag and timestamps. The store requires a stored human actor and validates scope/polarity.
