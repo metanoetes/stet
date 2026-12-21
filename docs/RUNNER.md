@@ -4,8 +4,9 @@
 deterministic recipe predicates, model-output validation, and in-memory G1–G4 guardrail state
 machine with scripted transports. This is not the full WP4 gate: there is no live model transport,
 margin-card UI/Accept-Modify workflow, scheduler, or end-to-end acceptance path yet. The
-persistent `margin_cards` store exists as schema v4 (see `docs/CORE_SCHEMA.md` §4.3) but the runner's
-live card ledger is not bridged to it yet.
+persistent `margin_cards` store exists as schema v4 (see `docs/CORE_SCHEMA.md` §4.3) and the runner
+has a seed/resolution bridge to it; automatic proposal persistence, the host route and UI are not
+wired yet.
 
 `docs/ACTIVE_MODE.md` remains the binding contract.
 
@@ -61,22 +62,37 @@ returns `BudgetPaused` with `next_index` at the blocked node; after cards are re
 resumes from that index. `should_cancel` is checked before and after each node and returns
 `Cancelled` with already-created card ids left in the runner.
 
+### Persistent-card bridge (`lineage/runner.rs`)
+
+- `observe_persistent_card(external_id, post_id, created_at_ms, unresolved)` seeds unresolved counts
+  and the 90-second cooldown from stored rows. It is idempotent per external id and does not turn an
+  old dismissed row into a current-session mute.
+- `link_persistent_card(local_id, external_id)` attaches the stored `margin_cards.card_id` after a
+  proposal is persisted. `card_draft(local_id)` exposes the validated `CardDraft` for that write.
+- `mark_persistent_card_resolved(external_id, dismissed)` syncs a human Accept/Modify/Dismiss result
+  back to the runner; dismissal adds the post-wide session mute.
+
+The bridge is tested with a real in-memory `Vault`: 3 stored unresolved cards seed `OverBudget`;
+stored dismissal syncs mute; a fresh session gets cooldown but not the old mute. The runner still
+does not call `Vault::add_margin_card` automatically; that wiring belongs to the future host/UI.
+
 ## Scripted test coverage
 
 `cargo test -p stet-vault --lib lineage::runner` covers gate-no-draft on NO_OP/error/malformed replies,
 single-winner consumption/no retry, stale tx and text changes during gate/draft, budget/cooldown/mute
 including a profile switch, and a 200-context lively Drafting run with no high-friction bursts producing
 zero cards. The manual-sweep tests cover the budget pause/resume, 5-card cap, one-card-per-node and
-cancel-after-first-card path. `lineage::recipe` covers the profile table, all-five precedence and a fire/no-fire case
+cancel-after-first-card path. A Vault-backed bridge test covers seeding from stored cards, cooldown
+and session-local mute. `lineage::recipe` covers the profile table, all-five precedence and a fire/no-fire case
 for every recipe. `lineage::active` covers the output shape and context validation.
 
 ## Known gaps before the WP4 gate
 
 - The manual sweep engine is implemented; the user-facing manual-summon control (and association
   with a document/burst list) is not wired to the DSH UI yet.
-- The runner's claim/card state is still in memory. `Vault::{add_margin_card,list_margin_cards,
-  count_unresolved_margin_cards,resolve_margin_card}` persist v4 proposal/resolution rows, but they are
-  not wired into the runner or a UI/Accept-Modify workflow yet.
+- The runner's claim/card ledger remains in memory with a seed/sync bridge to stored rows. Automatic
+  proposal persistence into `Vault::add_margin_card`, the host route, and the UI/Accept-Modify
+  workflow are not wired yet.
 - No live model transport is wired. Tests use scripted transports only.
 - No routine taste-reanalysis scheduler is wired.
 - Drafting adds the `high_friction` protected-flow gate; the binding doc does not give separate numeric

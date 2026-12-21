@@ -156,6 +156,10 @@ pub struct RunnerCard {
     pub unresolved: bool,
     /// True when this card was dismissed by a human.
     pub dismissed: bool,
+    /// Persistent `margin_cards.card_id` after the proposed card is stored, if any.
+    pub external_id: Option<String>,
+    /// Validated proposal from a live model path (not present for guardrail-only seeded rows).
+    pub draft: Option<CardDraft>,
 }
 
 /// A single model-call request (gate or draft). The request is bounded evidence identity only.
@@ -272,8 +276,85 @@ impl ActiveModeRunner {
             created_at_ms,
             unresolved: true,
             dismissed: false,
+            external_id: None,
+            draft: None,
         });
         card_id
+    }
+
+    /// Seed guardrail state from one stored `MarginCard` row. The external id deduplicates repeated
+    /// syncs. A previously resolved card still contributes its creation time to the 90-second
+    /// cooldown; it is not treated as unresolved. A historical dismissed row does not create a
+    /// session mute by itself (mute is current-session state). Returns the runner-local card id.
+    pub fn observe_persistent_card(
+        &mut self,
+        external_id: &str,
+        post_id: &str,
+        created_at_ms: i64,
+        unresolved: bool,
+    ) -> u64 {
+        if let Some(existing) = self
+            .cards
+            .iter()
+            .find(|card| card.external_id.as_deref() == Some(external_id))
+        {
+            return existing.card_id;
+        }
+        let card_id = self.next_card_id;
+        self.next_card_id += 1;
+        self.cards.push(RunnerCard {
+            card_id,
+            post_id: post_id.to_string(),
+            recipe: None,
+            created_at_ms,
+            unresolved,
+            dismissed: false,
+            external_id: Some(external_id.to_string()),
+            draft: None,
+        });
+        card_id
+    }
+
+    /// Attach the persistent id after a proposed runner card has been written to `margin_cards`.
+    pub fn link_persistent_card(&mut self, card_id: u64, external_id: &str) -> bool {
+        if self
+            .cards
+            .iter()
+            .any(|card| card.card_id != card_id && card.external_id.as_deref() == Some(external_id))
+        {
+            return false;
+        }
+        let Some(card) = self.cards.iter_mut().find(|card| card.card_id == card_id) else {
+            return false;
+        };
+        card.external_id = Some(external_id.to_string());
+        true
+    }
+
+    /// Sync a human resolution of a stored card back to the runner's session state. `dismissed`
+    /// adds the post-wide mute; accepted/modified cards are simply no longer unresolved.
+    pub fn mark_persistent_card_resolved(&mut self, external_id: &str, dismissed: bool) -> bool {
+        let Some(card_id) = self
+            .cards
+            .iter()
+            .find(|card| card.external_id.as_deref() == Some(external_id))
+            .map(|card| card.card_id)
+        else {
+            return false;
+        };
+        if dismissed {
+            self.dismiss_card(card_id)
+        } else {
+            self.resolve_card(card_id)
+        }
+    }
+
+    /// The parsed proposal for a runner-local card id, once a gate+draft has been validated.
+    pub fn card_draft(&self, card_id: u64) -> Option<&CardDraft> {
+        self.cards
+            .iter()
+            .find(|card| card.card_id == card_id)
+            .and_then(|card| card.draft.as_ref())
     }
 
     /// Mark a card resolved without muting the post.
@@ -498,6 +579,8 @@ impl ActiveModeRunner {
             created_at_ms: claim.now_ms,
             unresolved: true,
             dismissed: false,
+            external_id: None,
+            draft: Some(card),
         });
         self.in_flight.remove(&claim.post_id);
         RunOutcome::Proposed {
@@ -1032,5 +1115,144 @@ mod tests {
         assert_eq!(transport.draft_calls, 1);
         assert_eq!(runner.unresolved_card_count("p_one"), 1);
         assert_eq!(runner.cards()[0].recipe, Some(Recipe::CutCheck));
+        assert_eq!(runner.card_draft(1).unwrap().body, "A note.");
+        assert!(runner.link_persistent_card(1, "mc_external"));
+        assert_eq!(
+            runner.cards()[0].external_id.as_deref(),
+            Some("mc_external")
+        );
+    }
+
+    #[test]
+    fn vault_persisted_cards_seed_guardrails_and_sync_resolution() {
+        use crate::store::{
+            ActorKind, Key, MarginCardStatus, NewActor, NewChange, NewMarginCard, NewPost,
+            NodeInput, NodeKind, Vault, Visibility,
+        };
+
+        let vault = Vault::open_in_memory(Key::from_bytes([0x44; 32])).unwrap();
+        let human = [0x11; 32];
+        let bot = [0x21; 32];
+        vault
+            .create_actor(NewActor {
+                pubkey: human,
+                kind: ActorKind::Human,
+                label: "author".into(),
+                parent_pubkey: None,
+                created_at: 1,
+            })
+            .unwrap();
+        vault
+            .create_actor(NewActor {
+                pubkey: bot,
+                kind: ActorKind::Bot,
+                label: "bot".into(),
+                parent_pubkey: Some(human),
+                created_at: 2,
+            })
+            .unwrap();
+        vault
+            .create_post(NewPost {
+                post_id: "p_one".into(),
+                parent_post_id: None,
+                author_pubkey: human,
+                board: "stet".into(),
+                visibility: Visibility::Canon,
+                vault_only: false,
+                created_at: 3,
+            })
+            .unwrap();
+        vault
+            .append_change(NewChange {
+                post_id: "p_one".into(),
+                author_pubkey: human,
+                change_hash: [0x55; 32],
+                heads: vec!["h".into()],
+                change_bytes: vec![1, 2, 3],
+                created_at: 4,
+                base_tx_id: None,
+                nodes: Some(vec![NodeInput {
+                    node_id: "n_one".into(),
+                    ordinal: 0,
+                    kind: NodeKind::Paragraph,
+                    text: "Now".into(),
+                    attribution_json: "[]".into(),
+                }]),
+            })
+            .unwrap();
+        for id in ["mc_1", "mc_2", "mc_3"] {
+            vault
+                .add_margin_card(NewMarginCard {
+                    card_id: id.into(),
+                    post_id: "p_one".into(),
+                    target_node_id: "n_one".into(),
+                    author_pubkey: bot,
+                    recipe: "cut_check".into(),
+                    kind: "comment".into(),
+                    body: "A note.".into(),
+                    diff_from: None,
+                    diff_to: None,
+                    rationale: "relevant".into(),
+                    evidence_json: "{}".into(),
+                    created_at: 1_000_000,
+                })
+                .unwrap();
+        }
+        let cards = vault.list_margin_cards("p_one").unwrap();
+        let mut runner = ActiveModeRunner::new(ActiveProfile::Revising);
+        for card in &cards {
+            runner.observe_persistent_card(
+                &card.card_id,
+                &card.post_id,
+                card.created_at,
+                card.status == MarginCardStatus::Proposed,
+            );
+        }
+        let before_resync = runner.cards().len();
+        runner.observe_persistent_card(
+            &cards[0].card_id,
+            &cards[0].post_id,
+            cards[0].created_at,
+            true,
+        );
+        assert_eq!(
+            runner.cards().len(),
+            before_resync,
+            "persistent sync is idempotent"
+        );
+        assert_eq!(runner.unresolved_card_count("p_one"), 3);
+        let initial_context = context();
+        assert_eq!(
+            runner.claim_automatic(&initial_context),
+            ClaimOutcome::OverBudget
+        );
+
+        // A stored human dismissal syncs to the current session mute.
+        vault
+            .resolve_margin_card("mc_1", &human, MarginCardStatus::Dismissed, None, 1_000_010)
+            .unwrap();
+        assert!(runner.mark_persistent_card_resolved("mc_1", true));
+        assert!(runner.is_muted("p_one"));
+
+        // A fresh session seeded from the same rows gets cooldown but not yesterday's mute.
+        let mut fresh = ActiveModeRunner::new(ActiveProfile::Revising);
+        let changed = vault.list_margin_cards("p_one").unwrap();
+        for card in &changed {
+            fresh.observe_persistent_card(
+                &card.card_id,
+                &card.post_id,
+                card.created_at,
+                card.status == MarginCardStatus::Proposed,
+            );
+        }
+        assert!(!fresh.is_muted("p_one"));
+        let mut context = context();
+        context.now_ms = 1_000_000; // within 90 s of committed cards
+        assert_eq!(fresh.claim_automatic(&context), ClaimOutcome::Cooldown);
+        context.now_ms = 1_090_000; // exactly at the cooldown boundary
+        assert!(matches!(
+            fresh.claim_automatic(&context),
+            ClaimOutcome::Claimed(_)
+        ));
     }
 }

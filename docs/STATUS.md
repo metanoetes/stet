@@ -3,9 +3,9 @@
 **Revised 2026-12-20. Read this before any other doc for what is actually on disk.**
 Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4 is in progress: deterministic
 taste, semantic lineage, the in-memory Active Mode recipe/guardrail runner, and persistent margin-card
-storage are implemented; the manual whole-work sweep engine is implemented. Live model dispatch,
-card UI/human resolution workflow, manual-summon UI wiring, and the routine reanalysis scheduler
-remain.**
+storage are implemented; the manual whole-work sweep engine and a runner↔stored-card guardrail
+bridge are implemented. Live model dispatch, card UI/human resolution workflow, manual-summon UI
+wiring, automatic proposal persistence, and the routine reanalysis scheduler remain.**
 
 The active plan is the DSH-first core rebuild: `@stet/pulse` → `stet-vault` → `dsh-plugin-stet`.
 Hermes and `stet-mcp` are deferred and have no active workspace package. The old implementation under
@@ -64,6 +64,8 @@ resolution workflow, manual-summon UI wiring, the scheduler, and the end-to-end 
 - `crates/stet-vault/src/lineage/runner.rs` — `ActiveModeRunner` / `ActiveModelTransport` with
   in-memory claims, one in-flight arbitration per post, consumed-burst suppression, G1 gate/no-draft
   behavior, G3 tx/text stale drops, G4 3-card budget/90 s cooldown/post mute, and an outcome history.
+  The persistence bridge adds `observe_persistent_card`, `link_persistent_card`, `card_draft`, and
+  `mark_persistent_card_resolved` for seeding guardrail state and syncing Accept/Modify/Dismiss.
 - `docs/RUNNER.md` — runner contract, implemented guardrails, scripted test coverage, and gaps.
 - `crates/stet-vault/src/lineage/manual_sweep.rs` — resumable `whole_work_upgrade` sweep: ordered
   node contexts, profile-bypassing manual claims, one card per node, `WHOLE_WORK_CAP = 5`,
@@ -86,11 +88,11 @@ resolution workflow, manual-summon UI wiring, the scheduler, and the end-to-end 
 | `cargo test -p stet-vault --lib lineage::node` | 4 passed |
 | `cargo test -p stet-vault --lib lineage::recipe` | 3 passed |
 | `cargo test -p stet-vault --lib lineage::active` | 4 passed |
-| `cargo test -p stet-vault --lib lineage::runner` | 8 passed (includes manual sweep) |
+| `cargo test -p stet-vault --lib lineage::runner` | 9 passed (includes manual sweep + Vault-backed card bridge) |
 | `cargo test -p stet-vault --test taste_store` | 5 passed |
 | `cargo test -p stet-vault --test margin_card_store` | 3 passed |
 | `cargo test -p stet-vault --test store_floor` | 17 passed |
-| `cargo test --workspace` | exit 0 — 25 lib tests + 26 burst + 8 sidecar + 17 store + 5 taste + 3 margin-card + 1 WP2 gate + 2 doctests |
+| `cargo test --workspace` | exit 0 — 26 lib tests + 26 burst + 8 sidecar + 17 store + 5 taste + 3 margin-card + 1 WP2 gate + 2 doctests |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
 
@@ -101,8 +103,9 @@ taste or lineage rows.
 
 1. wire the lineage parser/storage into a model-called worker on high-friction bursts (the scripted
    `LineageModel` boundary exists; no live transport or automatic dispatch exists yet);
-2. wire persisted margin cards to the runner and build the card UI/human Accept/Modify/Dismiss
-   workflow (the v4 table/store exists; no host route/UI or runner bridge exists yet);
+2. add automatic proposal persistence through `Vault::add_margin_card`, then build the card UI/human
+   Accept/Modify/Dismiss workflow (the v4 store and runner seed/sync bridge exist; no host route/UI
+   or automatic proposal write exists yet);
 3. wire the manual sweep engine to an explicit manual-summon UI action and node-context builder;
 4. E2E scripted test: typing → L2 → L3 → taste → gated card, with stale-tx drop;
 5. routine reanalysis scheduling that compares the current corpus watermark with the latest snapshot
@@ -380,7 +383,7 @@ real Automerge slim WASM for anchor and merge persistence.
 |---|---|
 | WP0 docs | complete: `SPEC.md`, `docs/PULSE_SCHEMA.md`, `docs/CORE_SCHEMA.md`, `docs/ACTIVE_MODE.md`, this file |
 | `packages/pulse` | **WP1 complete** — L0 sensor, CM6/Automerge boundary, 84 tests |
-| `crates/stet-vault` | **WP2 complete + WP4 taste/lineage/runner/card foundation** — SQLCipher store, burst analyzer, schema v4 ledgers, deterministic full-corpus analyzer, lineage parser/storage, in-memory guardrail runner, persistent margin cards; 23 lib + 26 burst + 8 sidecar + 17 store + 5 taste + 3 margin-card + 1 WP2 gate + 2 doctests |
+| `crates/stet-vault` | **WP2 complete + WP4 taste/lineage/runner/card foundation** — SQLCipher store, burst analyzer, schema v4 ledgers, deterministic full-corpus analyzer, lineage parser/storage, guardrail runner with manual sweep and persisted-card bridge, persistent margin cards; 26 lib + 26 burst + 8 sidecar + 17 store + 5 taste + 3 margin-card + 1 WP2 gate + 2 doctests |
 | `packages/dsh-plugin-stet` | **WP3 complete** — installed DSH head, real CM6+Automerge+pulse composer, document tabs + one-step doc injection, host route/sidecar, 31 tests |
 | legacy `src/` + `src-tauri/` | preserved old phase implementation; migration source only, not WP1–WP4 acceptance |
 | Hermes / `stet-mcp` | **deferred, not active**; old code in `src-tauri/src/{bridge,mcp}.rs` is legacy and excluded from the new workspace |
