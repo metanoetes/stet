@@ -582,6 +582,30 @@ pub struct NewMarginCard {
     pub created_at: i64,
 }
 
+/// Input for atomically accepting or modifying a proposed inline-edit margin card.
+///
+/// The store derives the new node projection and both `Accepted` / `Modified` resolution fields in
+/// the same transaction as the change insert. `change_hash` / `heads` / `change_bytes` describe the
+/// caller's new synthesized change record; `now_ms` becomes both the change `created_at` and the
+/// card `resolved_at`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplyMarginCard {
+    /// Proposed inline-edit card being resolved.
+    pub card_id: String,
+    /// Human resolver and author of the resulting change.
+    pub actor_pubkey: [u8; 32],
+    /// Human-chosen replacement text for the target node.
+    pub replacement_text: String,
+    /// 32-byte change hash for the new post change.
+    pub change_hash: [u8; 32],
+    /// Canonical heads frontier after this change.
+    pub heads: Vec<String>,
+    /// Opaque change bytes for the new post change.
+    pub change_bytes: Vec<u8>,
+    /// Unix epoch milliseconds for the change and card resolution.
+    pub now_ms: i64,
+}
+
 /// A stored Active Mode margin card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarginCard {

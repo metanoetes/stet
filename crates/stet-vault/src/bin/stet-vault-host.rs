@@ -32,9 +32,9 @@ use stet_vault::burst::{
 use stet_vault::lineage::taste::NewTasteEvidence;
 use stet_vault::lineage::ReanalysisPolicy;
 use stet_vault::store::{
-    ActorKind, BurstRow, CloseReason, EdgeStatus, Key, MarginCard, MarginCardStatus, NewActor,
-    NewBurst, NewChange, NewEdge, NewPost, NewPulseBatch, NodeInput, NodeKind, Post, PostEdge,
-    StoreError, Vault, Visibility,
+    ActorKind, ApplyMarginCard, BurstRow, CloseReason, EdgeStatus, Key, MarginCard,
+    MarginCardStatus, NewActor, NewBurst, NewChange, NewEdge, NewPost, NewPulseBatch, NodeInput,
+    NodeKind, Post, PostEdge, StoreError, Vault, Visibility,
 };
 
 const LOCAL_ACTOR_LABEL: &str = "Stet local author";
@@ -973,24 +973,6 @@ fn accept_margin_card(
             "the target text changed after this card was created; it was not applied",
         ));
     }
-    let new_nodes: Vec<NodeInput> = nodes
-        .iter()
-        .map(|node| NodeInput {
-            node_id: node.node_id.clone(),
-            ordinal: node.ordinal,
-            kind: node.kind,
-            text: if node.node_id == card.target_node_id {
-                replacement.clone()
-            } else {
-                node.text.clone()
-            },
-            attribution_json: node.attribution_json.clone(),
-        })
-        .collect();
-    let base_tx_id = vault
-        .list_changes(&card.post_id, None)?
-        .last()
-        .map(|change| change.tx_id);
     let now = now_ms();
     let change_bytes = serde_json::to_vec(&json!({
         "schema": HOST_CHANGE_SCHEMA,
@@ -1008,15 +990,14 @@ fn accept_margin_card(
         )
     })?;
     let change_hash: [u8; 32] = Sha256::digest(&change_bytes).into();
-    let ack = vault.append_change(NewChange {
-        post_id: card.post_id.clone(),
-        author_pubkey: *actor,
+    let ack = vault.apply_margin_card(ApplyMarginCard {
+        card_id: card.card_id.clone(),
+        actor_pubkey: *actor,
+        replacement_text: replacement.clone(),
         change_hash,
         heads: vec![hex::encode(change_hash)],
         change_bytes,
-        created_at: now,
-        base_tx_id,
-        nodes: Some(new_nodes),
+        now_ms: now,
     })?;
     let tx_id = ack.tx_id().ok_or_else(|| {
         HostError::new(
@@ -1029,7 +1010,6 @@ fn accept_margin_card(
     } else {
         MarginCardStatus::Modified
     };
-    vault.resolve_margin_card(card_id, actor, status, Some(tx_id), now)?;
     record_card_taste_decision(
         vault,
         &card,

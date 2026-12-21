@@ -3,14 +3,15 @@
 
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use super::error::StoreError;
 use super::key::Key;
 use super::model::{
-    Actor, ActorKind, BurstRow, EdgeStatus, LoadedPost, MarginCard, MarginCardStatus, NewActor,
-    NewBurst, NewChange, NewEdge, NewMarginCard, NewPost, NewPulseBatch, NewSnapshot, Post,
-    PostChange, PostEdge, PostNode, PostSnapshot, PulseBatchRow, Visibility,
+    Actor, ActorKind, ApplyMarginCard, BurstRow, EdgeStatus, LoadedPost, MarginCard,
+    MarginCardStatus, NewActor, NewBurst, NewChange, NewEdge, NewMarginCard, NewPost,
+    NewPulseBatch, NewSnapshot, NodeInput, Post, PostChange, PostEdge, PostNode, PostSnapshot,
+    PulseBatchRow, Visibility,
 };
 use super::queries;
 use super::schema::{self, PragmaState, SCHEMA_VERSION};
@@ -43,6 +44,92 @@ fn has_vault_only_ancestor(conn: &Connection, post_id: &str) -> Result<bool, Sto
 
 fn actor_not_found(pubkey: &[u8; 32]) -> StoreError {
     StoreError::ActorNotFound(hex::encode(pubkey))
+}
+
+/// Insert one human-authored change and optional complete node projection inside the caller's
+/// transaction. All authorship, base-tx, duplicate-hash, and projection checks stay here so
+/// `append_change` and atomic card acceptance cannot drift.
+fn append_change_in_tx(tx: &Transaction<'_>, change: NewChange) -> Result<i64, StoreError> {
+    let NewChange {
+        post_id,
+        author_pubkey,
+        change_hash,
+        heads,
+        change_bytes,
+        created_at,
+        base_tx_id,
+        nodes,
+    } = change;
+    match queries::actor_kind(tx, &author_pubkey)? {
+        None => return Err(actor_not_found(&author_pubkey)),
+        Some(ActorKind::Bot) => return Err(StoreError::BotCannotAuthorChange),
+        Some(ActorKind::Human) => {}
+    }
+    if !queries::post_exists(tx, &post_id)? {
+        return Err(StoreError::PostNotFound(post_id));
+    }
+
+    let current = queries::max_tx_id(tx, &post_id)?;
+    if current != base_tx_id {
+        return Err(StoreError::StaleBase {
+            post_id,
+            expected: base_tx_id,
+            actual: current,
+        });
+    }
+
+    let duplicate: Option<i64> = tx
+        .query_row(
+            "SELECT tx_id FROM post_changes WHERE post_id = ?1 AND change_hash = ?2",
+            params![post_id, change_hash.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if duplicate.is_some() {
+        return Err(StoreError::DuplicateChange { post_id });
+    }
+
+    let heads_json = serde_json::to_string(&heads)
+        .map_err(|err| StoreError::Internal(format!("serializing heads failed: {err}")))?;
+    tx.execute(
+        "INSERT INTO post_changes \
+           (post_id, author_pubkey, change_hash, heads_json, change_bytes, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            post_id,
+            author_pubkey.as_slice(),
+            change_hash.as_slice(),
+            heads_json,
+            change_bytes,
+            created_at
+        ],
+    )?;
+    let tx_id = tx.last_insert_rowid();
+
+    if let Some(nodes) = nodes {
+        tx.execute(
+            "DELETE FROM post_nodes WHERE post_id = ?1",
+            params![post_id],
+        )?;
+        for node in nodes {
+            tx.execute(
+                "INSERT INTO post_nodes \
+                   (post_id, node_id, ordinal, kind, text, attribution_json, tx_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    post_id,
+                    node.node_id,
+                    node.ordinal,
+                    node.kind.as_str(),
+                    node.text,
+                    node.attribution_json,
+                    tx_id
+                ],
+            )?;
+        }
+    }
+
+    Ok(tx_id)
 }
 
 /// An open encrypted vault. Dropping it drains queued writes, stops the writer thread, and closes
@@ -365,88 +452,8 @@ impl Vault {
     /// - `nodes: Some(list)` replaces all `post_nodes` rows for the post with `list` at the new
     ///   `tx_id`; `nodes: None` leaves the existing projection untouched.
     pub fn append_change(&self, change: NewChange) -> Result<DurableAck, StoreError> {
-        let NewChange {
-            post_id,
-            author_pubkey,
-            change_hash,
-            heads,
-            change_bytes,
-            created_at,
-            base_tx_id,
-            nodes,
-        } = change;
-        self.writer.write(move |tx| {
-            match queries::actor_kind(tx, &author_pubkey)? {
-                None => return Err(actor_not_found(&author_pubkey)),
-                Some(ActorKind::Bot) => return Err(StoreError::BotCannotAuthorChange),
-                Some(ActorKind::Human) => {}
-            }
-            if !queries::post_exists(tx, &post_id)? {
-                return Err(StoreError::PostNotFound(post_id.clone()));
-            }
-
-            let current = queries::max_tx_id(tx, &post_id)?;
-            if current != base_tx_id {
-                return Err(StoreError::StaleBase {
-                    post_id: post_id.clone(),
-                    expected: base_tx_id,
-                    actual: current,
-                });
-            }
-
-            let duplicate: Option<i64> = tx
-                .query_row(
-                    "SELECT tx_id FROM post_changes WHERE post_id = ?1 AND change_hash = ?2",
-                    params![post_id, change_hash.as_slice()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if duplicate.is_some() {
-                return Err(StoreError::DuplicateChange { post_id });
-            }
-
-            let heads_json = serde_json::to_string(&heads)
-                .map_err(|err| StoreError::Internal(format!("serializing heads failed: {err}")))?;
-            tx.execute(
-                "INSERT INTO post_changes \
-                   (post_id, author_pubkey, change_hash, heads_json, change_bytes, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    post_id,
-                    author_pubkey.as_slice(),
-                    change_hash.as_slice(),
-                    heads_json,
-                    change_bytes,
-                    created_at
-                ],
-            )?;
-            let tx_id = tx.last_insert_rowid();
-
-            if let Some(nodes) = nodes {
-                tx.execute(
-                    "DELETE FROM post_nodes WHERE post_id = ?1",
-                    params![post_id],
-                )?;
-                for node in nodes {
-                    tx.execute(
-                        "INSERT INTO post_nodes \
-                           (post_id, node_id, ordinal, kind, text, attribution_json, tx_id) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        params![
-                            post_id,
-                            node.node_id,
-                            node.ordinal,
-                            node.kind.as_str(),
-                            node.text,
-                            node.attribution_json,
-                            tx_id
-                        ],
-                    )?;
-                }
-            }
-
-            Ok(Some(tx_id))
-        })
+        self.writer
+            .write(move |tx| append_change_in_tx(tx, change).map(Some))
     }
 
     /// List a post's changes in `tx_id` order. `after_tx_id` is exclusive; `None` returns every
@@ -1758,6 +1765,173 @@ impl Vault {
                 ],
             )?;
             Ok(None)
+        })
+    }
+
+    /// Atomically accept or modify a proposed `inline_edit` margin card.
+    ///
+    /// One writer transaction validates the human actor, card status/kind, target node and its
+    /// current text, builds a replacement `post_nodes` projection preserving every other node's
+    /// ordinal/kind/attribution, appends the human-authored change, and resolves the card to
+    /// `accepted` (exact card `diff_to`) or `modified` (any other human text). Any validation failure
+    /// rolls back the change and leaves the card proposed. The returned ack's `tx_id()` is the
+    /// new change and the card's `resolution_tx_id`.
+    pub fn apply_margin_card(
+        &self,
+        application: ApplyMarginCard,
+    ) -> Result<DurableAck, StoreError> {
+        let ApplyMarginCard {
+            card_id,
+            actor_pubkey,
+            replacement_text,
+            change_hash,
+            heads,
+            change_bytes,
+            now_ms,
+        } = application;
+        self.writer.write(move |tx| {
+            match queries::actor_kind(tx, &actor_pubkey)? {
+                None => return Err(actor_not_found(&actor_pubkey)),
+                Some(ActorKind::Bot) => return Err(StoreError::BotCannotAuthorChange),
+                Some(ActorKind::Human) => {}
+            }
+
+            struct CardRow {
+                post_id: String,
+                kind: String,
+                target_node_id: String,
+                diff_from: Option<String>,
+                diff_to: Option<String>,
+                current_status: String,
+                created_at: i64,
+            }
+
+            let row = tx
+                .query_row(
+                    "SELECT post_id, kind, target_node_id, diff_from, diff_to, status, created_at \
+                     FROM margin_cards WHERE card_id = ?1",
+                    params![card_id],
+                    |row| {
+                        Ok(CardRow {
+                            post_id: row.get(0)?,
+                            kind: row.get(1)?,
+                            target_node_id: row.get(2)?,
+                            diff_from: row.get(3)?,
+                            diff_to: row.get(4)?,
+                            current_status: row.get(5)?,
+                            created_at: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(CardRow {
+                post_id,
+                kind,
+                target_node_id,
+                diff_from,
+                diff_to,
+                current_status,
+                created_at,
+            }) = row
+            else {
+                return Err(StoreError::InvalidInput(format!(
+                    "margin card not found: {card_id}"
+                )));
+            };
+            if has_vault_only_ancestor(tx, &post_id)? {
+                return Err(StoreError::VaultOnly(post_id));
+            }
+            if current_status != "proposed" {
+                return Err(StoreError::InvalidInput(format!(
+                    "margin card {card_id} is already {current_status}"
+                )));
+            }
+            if kind != "inline_edit" {
+                return Err(StoreError::InvalidInput(format!(
+                    "margin card {card_id} is not an inline_edit card"
+                )));
+            }
+            let from = diff_from.ok_or_else(|| {
+                StoreError::InvalidInput(format!("margin card {card_id} has no diff_from"))
+            })?;
+            let to = diff_to.ok_or_else(|| {
+                StoreError::InvalidInput(format!("margin card {card_id} has no diff_to"))
+            })?;
+            if replacement_text == from {
+                return Err(StoreError::InvalidInput(
+                    "the accepted text must differ from the current node text".into(),
+                ));
+            }
+            if now_ms < created_at {
+                return Err(StoreError::InvalidInput(
+                    "the margin card resolution cannot precede its creation".into(),
+                ));
+            }
+
+            let nodes = queries::list_nodes(tx, &post_id)?;
+            let target = nodes
+                .iter()
+                .find(|node| node.node_id == target_node_id)
+                .ok_or_else(|| {
+                    StoreError::InvalidInput(format!(
+                        "margin card {card_id} target node is missing"
+                    ))
+                })?;
+            if target.text != from {
+                return Err(StoreError::InvalidInput(format!(
+                    "margin card {card_id} target text changed; it was not applied"
+                )));
+            }
+            let new_nodes: Vec<NodeInput> = nodes
+                .iter()
+                .map(|node| NodeInput {
+                    node_id: node.node_id.clone(),
+                    ordinal: node.ordinal,
+                    kind: node.kind,
+                    text: if node.node_id == target_node_id {
+                        replacement_text.clone()
+                    } else {
+                        node.text.clone()
+                    },
+                    attribution_json: node.attribution_json.clone(),
+                })
+                .collect();
+            let base_tx_id = queries::max_tx_id(tx, &post_id)?;
+            let tx_id = append_change_in_tx(
+                tx,
+                NewChange {
+                    post_id,
+                    author_pubkey: actor_pubkey,
+                    change_hash,
+                    heads,
+                    change_bytes,
+                    created_at: now_ms,
+                    base_tx_id,
+                    nodes: Some(new_nodes),
+                },
+            )?;
+            let status = if replacement_text == to {
+                MarginCardStatus::Accepted
+            } else {
+                MarginCardStatus::Modified
+            };
+            let updated = tx.execute(
+                "UPDATE margin_cards SET status = ?1, resolved_at = ?2, resolved_by = ?3, \
+                  resolution_tx_id = ?4 WHERE card_id = ?5 AND status = 'proposed'",
+                params![
+                    status.as_str(),
+                    now_ms,
+                    actor_pubkey.as_slice(),
+                    tx_id,
+                    card_id
+                ],
+            )?;
+            if updated != 1 {
+                return Err(StoreError::InvalidInput(format!(
+                    "margin card {card_id} was resolved concurrently"
+                )));
+            }
+            Ok(Some(tx_id))
         })
     }
 }

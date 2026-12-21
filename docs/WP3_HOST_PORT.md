@@ -77,9 +77,13 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
   without writing a partial burst.
 - `state` is also the refresh call after every mutation.
 
-Accepting an inline card currently performs two sequential writer operations: append the human
-change, then resolve the card. Both are durable before success is returned, but there is no single
-transaction spanning them yet; a failed card resolve would leave the appended body change visible.
+Accepting an inline card runs atomically in one `stet-vault` writer transaction via
+`Vault::apply_margin_card`: the store re-validates the human actor, card status/kind, target node,
+and unchanged `diff.from` text, appends the human-authored change with the updated `post_nodes`
+projection, and resolves the card (`accepted` or `modified`) with `resolution_tx_id` set to the new
+`tx_id`. Any validation or write failure rolls back the transaction so no partial body change or
+card resolution is committed. The host then records the idempotent `acceptance` taste-evidence row
+against that `tx_id`.
 
 ## Browser UI
 

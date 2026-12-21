@@ -79,6 +79,11 @@ dispatch, manual-summon UI wiring, and automatic proposal persistence remain pro
   `MarginCard`; `add_margin_card`, `list_margin_cards`, `count_unresolved_margin_cards`, and
   `resolve_margin_card`. The store rejects >3 unresolved proposals, requires a bot author and human
   resolver, and requires a post-owned `resolution_tx_id` for accepted/modified cards.
+- `ApplyMarginCard` + `Vault::apply_margin_card` — single-transaction human Accept/Modify:
+  re-validates the human actor, proposed inline-edit card, target text, and vault-only gate; appends
+  the human-authored change, replaces the node projection preserving all other nodes, and sets the
+  card's `resolution_tx_id` to that change before commit. Any failure rolls back both the change and
+  the resolution. `append_change` and card application share `append_change_in_tx`.
 - `crates/stet-vault/src/bin/stet-vault-host.rs` + `packages/dsh-plugin-stet/host/route.js` — `state`
   now carries gate-filtered `cards`; new methods `acceptMarginCard` (`{card_id,text?}`: Accept an
   inline diff or human Modify text) and `dismissMarginCard`. Accept validates current `diff.from`,
@@ -121,9 +126,9 @@ dispatch, manual-summon UI wiring, and automatic proposal persistence remain pro
 | `cargo test -p stet-vault --test reanalysis_schedule` | 1 passed |
 | `cargo test -p stet-vault --test sidecar_protocol` | 10 passed |
 | `cargo test -p stet-vault --test taste_store` | 5 passed |
-| `cargo test -p stet-vault --test margin_card_store` | 3 passed |
+| `cargo test -p stet-vault --test margin_card_store` | 5 passed |
 | `cargo test -p stet-vault --test store_floor` | 17 passed |
-| `cargo test --workspace` | exit 0 — 31 lib tests + 26 burst + 10 sidecar + 17 store + 5 taste + 3 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
+| `cargo test --workspace` | exit 0 — 31 lib tests + 26 burst + 10 sidecar + 17 store + 5 taste + 5 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
 | `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 39 passed |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
@@ -136,8 +141,8 @@ taste or lineage rows.
 1. wire the lineage parser/storage into a model-called worker on high-friction bursts (the scripted
    `LineageModel` boundary exists; no live transport or automatic dispatch exists yet);
 2. add automatic proposal persistence through `Vault::add_margin_card`; the host `state.cards` API and
-   DSH Accept/Modify/Dismiss UI exist. Accept currently appends the human change and then resolves
-   the card in two writer calls, not one atomic transaction;
+   DSH Accept/Modify/Dismiss UI exist. Human Accept/Modify is atomic via
+   `Vault::apply_margin_card` (change + node projection + resolution in one transaction);
 3. wire the manual sweep engine to an explicit manual-summon UI action and node-context builder;
 
 ## 1. WP3 result (historical)
