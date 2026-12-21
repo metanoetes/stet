@@ -14,8 +14,9 @@ in-memory G1–G4 guardrail runner are implemented in `crates/stet-vault/src/lin
 (`docs/CORE_SCHEMA.md` §4.3). The resumable manual sweep engine is in
 `crates/stet-vault/src/lineage/manual_sweep.rs`. The DSH host `llm` wrapper and orchestrator are
 wired to sidecar phase RPCs after `ingestPulse`; the margin-card UI and human resolution workflow
-exist. A live-provider smoke test, live lineage/L1 trigger facts, stall timing, and manual-summon
-wiring remain. This note does not relax any rule below.
+exist, and the header exposes the Summoned / Drafting / Revising profile selector. A live-provider
+smoke test, live lineage/L1 trigger facts, stall timing, and manual-summon wiring remain. This note
+does not relax any rule below.
 
 ## 1. Invariants
 

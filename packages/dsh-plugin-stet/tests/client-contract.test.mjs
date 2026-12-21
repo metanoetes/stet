@@ -261,6 +261,7 @@ test('normalizeState tolerates missing collections and rejects junk', () => {
   assert.equal(normalized.edges.length, 0)
   assert.equal(normalized.bursts.length, 0)
   assert.equal(normalized.cards.length, 0)
+  assert.equal(normalized.active_profile, 'summoned')
   assert.throws(() => plugin.__test.normalizeState(null), /unexpected state/i)
   assert.throws(() => plugin.__test.normalizeState([]), /unexpected state/i)
 })

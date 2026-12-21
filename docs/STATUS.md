@@ -114,6 +114,10 @@ L1/lineage trigger facts, and manual-summon UI wiring remain product integration
   cards show their from→to diff plus Accept, Modify (editable replacement text) and Dismiss; comment
   cards offer Dismiss only. Actions call the host, reload `state`, and Reader Mode hides the cards.
   The rebuilt client bundle includes this UI, covered by the new jsdom action test.
+- `packages/dsh-plugin-stet/src/plugin.js` — the header now has an **Active Mode** selector
+  (`summoned` default, `drafting`, `revising`) wired to `setActiveProfile`, with `state.active_profile`
+  carried through `normalizeState`, pending disable state, and a confirmation notice. This is the
+  browser control that can enable automatic Active Mode dispatch.
 - `docs/CORE_SCHEMA.md` §4.3 — exact v4 `margin_cards` DDL; `docs/RUNNER.md` notes the persistence
   bridge and host/UI review path, with automatic proposal persistence still unbuilt.
 - `crates/stet-vault/tests/wp4_gate.rs` — scripted end-to-end gate: a real synthetic L2 big-delete
@@ -150,7 +154,7 @@ L1/lineage trigger facts, and manual-summon UI wiring remain product integration
 | `cargo test -p stet-vault --test margin_card_store` | 5 passed |
 | `cargo test -p stet-vault --test store_floor` | 17 passed |
 | `cargo test --workspace` | exit 0 — 37 lib tests + 26 burst + 11 sidecar + 17 store + 5 taste + 5 margin-card + 1 WP4 gate + 1 reanalysis + 1 WP2 gate + 2 doctests |
-| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 62 passed |
+| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | 63 passed |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo clippy -p stet-vault --all-targets -- -D warnings` | exit 0 |
 

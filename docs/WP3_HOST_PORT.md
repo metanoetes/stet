@@ -120,6 +120,8 @@ direction, status and rationale); its small form creates `tag`, `next` or `start
 render under their post: inline cards show their from→to diff with **Accept**, **Modify** (an editable
 replacement) and **Dismiss**; comment cards offer **Dismiss** only. Each action calls the host and
 refreshes state; Reader Mode hides the card suggestions. A live
+**Active Mode** header selector exposes `summoned` (default), `drafting`, and `revising`; changing
+it calls `setActiveProfile` and refreshes `state.active_profile`. A live
 composer sends at least one canonical pulse batch through `ingestPulse` before it posts; posting uses
 `createPost`. Existing posts can be opened in a document tab and edited through `updatePost`, with
 per-tab draft state and the captured base transaction. `Inject document` inserts the text snapshot

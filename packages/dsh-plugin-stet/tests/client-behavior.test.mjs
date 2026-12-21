@@ -194,6 +194,13 @@ async function createApp(options = {}) {
         snapshots: [{ scope: 'global' }, { scope: 'project' }, { scope: 'document' }],
       }
     },
+    setActiveProfile(params) {
+      if (!['summoned', 'drafting', 'revising'].includes(params.profile)) {
+        throw new Error('bad profile: ' + params.profile)
+      }
+      host.state.active_profile = params.profile
+      return { active_profile: params.profile }
+    },
     cueTurn(params) {
       const id = 'p_cue' + host.nextId
       host.nextId += 1
@@ -1160,4 +1167,23 @@ test('Reanalyze my voice calls the manual host method and reports the scope coun
   const call = host.calls.find((row) => row.method === 'reanalyzeTaste')
   assert.deepEqual(call.params, { manual: true })
   await waitFor(() => /Voice rechecked across 3 scopes/.test(container.textContent))
+})
+
+test('the Active Mode selector changes the host profile and refreshes state', async (t) => {
+  const app = await createApp()
+  t.after(() => app.cleanup())
+  const { container, host, waitFor, dom } = app
+  const select = () => container.querySelector('select[aria-label="Active Mode profile"]')
+  assert.ok(select(), 'the Active Mode selector is present')
+  assert.equal(select().value, 'summoned')
+  await act(async () => {
+    select().value = 'revising'
+    select().dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+  })
+  await waitFor(() => host.calls.some((row) => row.method === 'setActiveProfile'))
+  assert.deepEqual(host.calls.find((row) => row.method === 'setActiveProfile').params,
+    { profile: 'revising' })
+  await waitFor(() => select().value === 'revising')
+  assert.equal(host.state.active_profile, 'revising')
+  await waitFor(() => /Active Mode: Revising/.test(container.textContent))
 })

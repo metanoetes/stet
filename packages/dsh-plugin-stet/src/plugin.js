@@ -12,6 +12,11 @@ export function createPlugin(React) {
     const EDIT_KEY_PREFIX = '\u0000edit:'
     const EMPTY = []
     const EMPTY_SET = new Set()
+    const ACTIVE_PROFILE_OPTIONS = [
+      ['summoned', 'Summoned'],
+      ['drafting', 'Drafting'],
+      ['revising', 'Revising'],
+    ]
 
     const StetContext = React.createContext(null)
 
@@ -80,6 +85,7 @@ export function createPlugin(React) {
       }
       return {
         author_pubkey: typeof value.author_pubkey === 'string' ? value.author_pubkey : null,
+        active_profile: typeof value.active_profile === 'string' ? value.active_profile : 'summoned',
         posts: asArray(value.posts).filter((post) => post && typeof post === 'object' && typeof post.post_id === 'string'),
         edges: asArray(value.edges).filter((edge) => edge && typeof edge === 'object'),
         bursts: asArray(value.bursts).filter((burst) => burst && typeof burst === 'object'),
@@ -1183,12 +1189,34 @@ export function createPlugin(React) {
         }
       }, [pending, loadState])
 
+      const setActiveProfile = useCallback(async (profile) => {
+        if (pending) return false
+        setPending({ kind: 'active-profile' })
+        setActionError(null)
+        setNotice(null)
+        try {
+          const result = await callHost('setActiveProfile', { profile: profile })
+          await loadState(true)
+          const next = result && typeof result.active_profile === 'string'
+            ? result.active_profile : profile
+          setNotice('Active Mode: ' +
+            (next === 'revising' ? 'Revising' : next === 'drafting' ? 'Drafting' : 'Summoned') + '.')
+          return true
+        } catch (err) {
+          setActionError('Could not change Active Mode: ' + errorMessage(err))
+          return false
+        } finally {
+          setPending(null)
+        }
+      }, [pending, loadState])
+
       const handlePulseIngested = useCallback(() => { void loadState(true) }, [loadState])
 
       const posts = state ? state.posts : EMPTY
       const edges = state ? state.edges : EMPTY
       const bursts = state ? state.bursts : EMPTY
       const cards = state ? state.cards : EMPTY
+      const activeProfile = state ? state.active_profile : 'summoned'
       const forest = useMemo(() => buildForest(posts), [posts])
       const edgesByPost = useMemo(() => groupEdges(edges), [edges])
       const cardsByPost = useMemo(() => {
@@ -1412,7 +1440,19 @@ export function createPlugin(React) {
                     type: 'button',
                     className: 'stet-btn stet-btnPrimary',
                     onClick: () => { setView('thread'); openComposer(null) },
-                  }, 'New thread'))),
+                  }, 'New thread'),
+                h('label', { className: 'stet-profileControl' },
+                  h('span', { className: 'stet-profileLabel' }, 'Active Mode'),
+                  h('select', {
+                    className: 'stet-profileSelect',
+                    'aria-label': 'Active Mode profile',
+                    'data-stet-active-profile': activeProfile,
+                    title: 'Choose how Active Mode may propose margin cards',
+                    value: activeProfile,
+                    disabled: pending !== null,
+                    onChange: (event) => { void setActiveProfile(event.target.value) },
+                  }, ACTIVE_PROFILE_OPTIONS.map(([value, label]) =>
+                    h('option', { key: value, value: value }, label)))))),
             state
               ? h('div', { className: 'stet-statusBar' },
                 h('span', null, posts.length + ' ' + (posts.length === 1 ? 'post' : 'posts')),
@@ -1488,6 +1528,10 @@ export function createPlugin(React) {
 .stet-eyebrow { margin: 0 0 2px; font-size: 10.5px; line-height: 16px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase; color: var(--dsw-alias-label-tertiary); }
 .stet-title { margin: 0; font-size: 24px; line-height: 32px; font-weight: 600; letter-spacing: -.015em; }
 .stet-headerActions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.stet-profileControl { display: inline-flex; align-items: center; gap: 4px; color: var(--dsw-alias-label-tertiary); font-size: 11.5px; line-height: 17px; white-space: nowrap; }
+.stet-profileSelect { box-sizing: border-box; height: 30px; padding: 0 6px; border: 0; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2); font: inherit; font-size: 12px; line-height: 18px; cursor: pointer; }
+.stet-profileSelect:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; }
+.stet-profileSelect:disabled { opacity: .45; cursor: not-allowed; }
 .stet-btn { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 30px; padding: 0 12px; border: 0; border-radius: var(--dsw-radius-md, 8px); background: transparent; color: var(--dsw-alias-label-primary); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2); font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; white-space: nowrap; }
 .stet-btn:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; }
 .stet-btn:disabled { opacity: .45; cursor: not-allowed; }
