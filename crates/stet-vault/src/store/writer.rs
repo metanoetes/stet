@@ -39,6 +39,9 @@ impl DurableAck {
 
 pub(crate) type WriteResult = Result<Option<i64>, StoreError>;
 type WriteRun = Box<dyn FnOnce(&Transaction<'_>) -> WriteResult + Send + 'static>;
+type WriteValue = Box<dyn Any + Send>;
+type WriteValueRun =
+    Box<dyn FnOnce(&Transaction<'_>) -> Result<WriteValue, StoreError> + Send + 'static>;
 type ReadRun =
     Box<dyn FnOnce(&Connection) -> Result<Box<dyn Any + Send>, StoreError> + Send + 'static>;
 
@@ -46,6 +49,10 @@ enum Command {
     Write {
         run: WriteRun,
         reply: SyncSender<Result<DurableAck, StoreError>>,
+    },
+    WriteValue {
+        run: WriteValueRun,
+        reply: SyncSender<Result<WriteValue, StoreError>>,
     },
     Read {
         run: ReadRun,
@@ -91,6 +98,32 @@ impl Writer {
         };
         self.send(command)?;
         recv_reply(&reply_rx)
+    }
+
+    /// Submit one transaction job that returns a typed value, and block until the writer either
+    /// commits (returning the value) or rolls back (returning the error). Like [`Writer::write`],
+    /// the value is handed back only after `COMMIT` succeeded, so a caller can never observe a
+    /// result for a write that was not durable. Used by the compound writes (DSH turn import)
+    /// whose outcome is more than one `tx_id`.
+    pub(crate) fn write_value<T, F>(&self, run: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T, StoreError> + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let run: WriteValueRun = Box::new(move |tx| {
+            let value = run(tx)?;
+            Ok(Box::new(value) as WriteValue)
+        });
+        self.send(Command::WriteValue {
+            run,
+            reply: reply_tx,
+        })?;
+        let boxed = recv_reply(&reply_rx)?;
+        boxed
+            .downcast::<T>()
+            .map(|value| *value)
+            .map_err(|_| StoreError::Internal("write job returned an unexpected type".into()))
     }
 
     /// Submit one read against the writer connection and return its typed result.
@@ -149,6 +182,10 @@ fn writer_loop(mut conn: Connection, rx: Receiver<Command>) {
                 // The caller may have gone away; the write is durable regardless.
                 let _ = reply.send(outcome);
             }
+            Command::WriteValue { run, reply } => {
+                let outcome = execute_write_value(&mut conn, run);
+                let _ = reply.send(outcome);
+            }
             Command::Read { run, reply } => {
                 let outcome = run(&conn);
                 let _ = reply.send(outcome);
@@ -167,4 +204,14 @@ fn execute_write(conn: &mut Connection, run: WriteRun) -> Result<DurableAck, Sto
     let tx_id = run(&tx)?;
     tx.commit()?; // under synchronous=FULL, fsync happens before commit returns
     Ok(DurableAck::new(tx_id))
+}
+
+fn execute_write_value(
+    conn: &mut Connection,
+    run: WriteValueRun,
+) -> Result<WriteValue, StoreError> {
+    let tx = conn.transaction()?;
+    let value = run(&tx)?; // an error drops `tx`, which rolls back every statement so far
+    tx.commit()?; // under synchronous=FULL, fsync happens before commit returns
+    Ok(value)
 }

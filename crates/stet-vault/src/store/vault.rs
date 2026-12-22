@@ -38,12 +38,15 @@ WITH RECURSIVE ancestors(post_id) AS (
 )
 SELECT EXISTS (SELECT 1 FROM ancestors a JOIN posts p ON p.post_id = a.post_id WHERE p.vault_only = 1)";
 
-fn has_vault_only_ancestor(conn: &Connection, post_id: &str) -> Result<bool, StoreError> {
+pub(super) fn has_vault_only_ancestor(
+    conn: &Connection,
+    post_id: &str,
+) -> Result<bool, StoreError> {
     let flag: i64 = conn.query_row(VAULT_ONLY_CLOSURE_SQL, params![post_id], |row| row.get(0))?;
     Ok(flag != 0)
 }
 
-fn actor_not_found(pubkey: &[u8; 32]) -> StoreError {
+pub(super) fn actor_not_found(pubkey: &[u8; 32]) -> StoreError {
     StoreError::ActorNotFound(hex::encode(pubkey))
 }
 
@@ -123,7 +126,10 @@ fn insert_change_in_tx(tx: &Transaction<'_>, change: NewChange) -> Result<i64, S
 /// Insert one human-authored change inside the caller's transaction. Every later edit of a post
 /// body goes through here: the author must be a stored human actor, the post must exist, and
 /// `base_tx_id` must equal the post's current `MAX(tx_id)` (`None` on a post without changes).
-fn append_change_in_tx(tx: &Transaction<'_>, change: NewChange) -> Result<i64, StoreError> {
+pub(super) fn append_change_in_tx(
+    tx: &Transaction<'_>,
+    change: NewChange,
+) -> Result<i64, StoreError> {
     match queries::actor_kind(tx, &change.author_pubkey)? {
         None => return Err(actor_not_found(&change.author_pubkey)),
         Some(ActorKind::Bot) => return Err(StoreError::BotCannotAuthorChange),
@@ -150,7 +156,7 @@ fn append_change_in_tx(tx: &Transaction<'_>, change: NewChange) -> Result<i64, S
 /// `author_pubkey` is that same bot, and the post has no changes yet with `base_tx_id == None`.
 /// Every later bot edit stays impossible (`append_change` refuses bots, and a second call here
 /// meets [`StoreError::BotSnapshotNotFirst`]); a human keeps editing through `append_change`.
-fn append_bot_initial_change_in_tx(
+pub(super) fn append_bot_initial_change_in_tx(
     tx: &Transaction<'_>,
     change: NewChange,
 ) -> Result<i64, StoreError> {
@@ -175,6 +181,73 @@ fn append_bot_initial_change_in_tx(
         });
     }
     insert_change_in_tx(tx, change)
+}
+
+/// Authorisation-independent part of [`Vault::create_edge`], inside the caller's transaction.
+///
+/// `status` is the **already decided** standing of the row: `create_edge` derives it from the
+/// author's stored kind (a bot may only be `proposed`), and the trusted DSH turn import passes
+/// `canon` for its structural facts. Everything else is identical for both callers, so no path
+/// around the invariants exists: the author must be a stored actor, `tag` is refused, both posts
+/// must exist, a bot may not attach an Arrow to a recursive `vault_only` closure on either end,
+/// and every non-pruned row passes [`edges::check_active_arrow`] over the active graph.
+pub(super) fn insert_edge_in_tx(
+    tx: &Transaction<'_>,
+    edge: NewEdge,
+    status: EdgeStatus,
+) -> Result<(), StoreError> {
+    let NewEdge {
+        edge_id,
+        source_post_id,
+        target_post_id,
+        edge_type,
+        author_pubkey,
+        rationale,
+        status: _,
+        anchor_node_id,
+        data_json,
+        created_at,
+    } = edge;
+    let kind =
+        queries::actor_kind(tx, &author_pubkey)?.ok_or_else(|| actor_not_found(&author_pubkey))?;
+    edges::reject_retired_type(&edge_type)?;
+    for post_id in [&source_post_id, &target_post_id] {
+        if !queries::post_exists(tx, post_id)? {
+            return Err(StoreError::PostNotFound(post_id.clone()));
+        }
+        if kind == ActorKind::Bot && has_vault_only_ancestor(tx, post_id)? {
+            return Err(StoreError::VaultOnly(post_id.clone()));
+        }
+    }
+    if status != EdgeStatus::Pruned {
+        edges::check_active_arrow(
+            tx,
+            &source_post_id,
+            &target_post_id,
+            &edge_type,
+            anchor_node_id.as_deref(),
+            None,
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO post_edges \
+           (edge_id, source_post_id, target_post_id, edge_type, author_pubkey, rationale, status, \
+            created_at, anchor_node_id, data_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            edge_id,
+            source_post_id,
+            target_post_id,
+            edge_type,
+            author_pubkey.as_slice(),
+            rationale,
+            status.as_str(),
+            created_at,
+            anchor_node_id,
+            data_json
+        ],
+    )?;
+    Ok(())
 }
 
 /// An open encrypted vault. Dropping it drains queued writes, stops the writer thread, and closes
@@ -230,6 +303,12 @@ impl Vault {
     /// The schema version this build emits and accepts.
     pub const fn expected_schema_version() -> i64 {
         SCHEMA_VERSION
+    }
+
+    /// The single writer queue, for the compound store paths that live in sibling modules
+    /// (the DSH turn import). Not part of the public surface.
+    pub(super) fn writer(&self) -> &Writer {
+        &self.writer
     }
 
     // ---- actors -------------------------------------------------------------------------------
@@ -459,42 +538,21 @@ impl Vault {
                     }
                 },
             };
-            edges::reject_retired_type(&edge_type)?;
-            for post_id in [&source_post_id, &target_post_id] {
-                if !queries::post_exists(tx, post_id)? {
-                    return Err(StoreError::PostNotFound(post_id.clone()));
-                }
-                if kind == ActorKind::Bot && has_vault_only_ancestor(tx, post_id)? {
-                    return Err(StoreError::VaultOnly(post_id.clone()));
-                }
-            }
-            if status != EdgeStatus::Pruned {
-                edges::check_active_arrow(
-                    tx,
-                    &source_post_id,
-                    &target_post_id,
-                    &edge_type,
-                    anchor_node_id.as_deref(),
-                    None,
-                )?;
-            }
-            tx.execute(
-                "INSERT INTO post_edges \
-                   (edge_id, source_post_id, target_post_id, edge_type, author_pubkey, rationale, status, \
-                    created_at, anchor_node_id, data_json) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
+            insert_edge_in_tx(
+                tx,
+                NewEdge {
                     edge_id,
                     source_post_id,
                     target_post_id,
                     edge_type,
-                    author_pubkey.as_slice(),
+                    author_pubkey,
                     rationale,
-                    status.as_str(),
-                    created_at,
+                    status: None,
                     anchor_node_id,
-                    data_json
-                ],
+                    data_json,
+                    created_at,
+                },
+                status,
             )?;
             Ok(None)
         })

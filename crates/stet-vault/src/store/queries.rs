@@ -244,6 +244,38 @@ pub(crate) fn post_exists(conn: &Connection, post_id: &str) -> Result<bool, Stor
     Ok(found.is_some())
 }
 
+/// Look up the post carrying an external origin (`posts.source_ref`, unique when set).
+pub(crate) fn get_post_by_source_ref(
+    conn: &Connection,
+    source_ref: &str,
+) -> Result<Option<Post>, StoreError> {
+    let raw: Option<PostRaw> = conn
+        .query_row(
+            "SELECT post_id, parent_post_id, author_pubkey, board, visibility, vault_only, created_at, \
+                    role, canonical_key, data_json, source_ref, source_meta_json \
+             FROM posts WHERE source_ref = ?1",
+            params![source_ref],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                ))
+            },
+        )
+        .optional()?;
+    raw.map(post_from_raw).transpose()
+}
+
 pub(crate) fn get_edge(conn: &Connection, edge_id: &str) -> Result<Option<PostEdge>, StoreError> {
     let raw: Option<EdgeRaw> = conn
         .query_row(
@@ -462,6 +494,16 @@ pub(crate) fn list_changes(
 pub(crate) fn max_tx_id(conn: &Connection, post_id: &str) -> Result<Option<i64>, StoreError> {
     let value: Option<i64> = conn.query_row(
         "SELECT MAX(tx_id) FROM post_changes WHERE post_id = ?1",
+        params![post_id],
+        |row| row.get(0),
+    )?;
+    Ok(value)
+}
+
+/// The post's first change (`MIN(tx_id)`), the one an import or a host `createPost` wrote.
+pub(crate) fn first_tx_id(conn: &Connection, post_id: &str) -> Result<Option<i64>, StoreError> {
+    let value: Option<i64> = conn.query_row(
+        "SELECT MIN(tx_id) FROM post_changes WHERE post_id = ?1",
         params![post_id],
         |row| row.get(0),
     )?;

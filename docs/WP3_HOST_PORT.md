@@ -95,6 +95,29 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
   orchestrator runs this for post-ingest high-friction bursts and cancels on `updatePost`.
 - `cueTurn` — params `{ post_id }`. Creates an empty child post under that parent and returns
   `{ post_id, tx_id }`. This is the Cue Turn action.
+- Host-only DSH turn import (also excluded from `STET_METHODS`; the plugin's DSH session hook
+  calls it over the sidecar protocol through `hostCall`): `importDshTurn { session_id, turn,
+  prompt_text, response_text, started_at_ms, outcome, ended_at_ms?, prompt_event_seqs?,
+  response_event_seqs?, prompt_message_ids?, response_message_ids?, provider?, model?,
+  parent_session_id?, extractor_version? }`. The plugin extracts clean text (the user's prompt and
+  the concatenated visible assistant text of the turn); DSH internals never cross the boundary.
+  One `stet-vault` writer transaction writes a `dsh_prompt` post authored by the local human actor
+  and a `dsh_response` post authored by the local bot actor (board `dsh`, roots, `canon`,
+  `source_ref = dsh:v1:<session>:t<turn>:prompt|response`, turn metadata and content hash in
+  `source_meta_json`), their first changes with the paragraph projection, and the structural
+  Arrows `response --answers--> prompt`, `prompt --next--> response`, plus
+  `previous_message --next--> prompt` when an earlier turn of the session was imported. These
+  Arrows are `canon` facts authored by the bot with `data_json.origin = "dsh_import"` — the one
+  trusted path that writes bot-authored canon rows; every active-graph invariant still applies,
+  so a manual Arrow on a structural slot fails the import with `edge_conflict` and writes nothing.
+  Returns `{ prompt_post_id, response_post_id, prompt_tx_id, response_tx_id, answer_edge_id,
+  next_edge_ids, already_imported }`. Ids are derived from the source refs, so a repeated call
+  with the same text returns the same ids with `already_imported: true` and writes nothing;
+  different text or a half-imported pair is `import_conflict`. `outcome` must be a DSH
+  `turn/end` kind (`completed`, `aborted`, `blocked`, `error`, `max-tokens`, `interrupted`,
+  `forked`); `ended_at_ms` defaults to `started_at_ms`; the arrays default to empty; blank
+  optional strings are stored as absent; a missing `extractor_version` is recorded as `unknown`.
+  Malformed params fail `invalid_params` before anything is written.
 - `prunePost` — params `{ post_id }`. Sets visibility to `pruned` without changing its parent,
   children, or edges; returns `{ post_id, visibility: "pruned" }`.
 - `ingestPulse` — params `{ post_id, batch }`, where `batch` is the canonical `stet.pulse.batch.v1`

@@ -23,8 +23,14 @@
 //!   acyclic `subtag_of` (+ `alias_of`) / `next` / `answers`, and no new `tag`. A violation is
 //!   [`StoreError::EdgeConflict`]; pruning is always allowed.
 //!
+//! The one trusted path that writes bot-authored `canon` Arrows is the DSH turn import
+//! ([`Vault::import_dsh_turn`], module `dsh_import`): it records event-log facts (which response
+//! answered which prompt, the order of messages) in a single idempotent transaction, and still
+//! runs every active-graph invariant. See that module's docs for the standing decision.
+//!
 //! See `docs/CORE_SCHEMA.md` for the binding table, trigger, and privacy contract.
 
+mod dsh_import;
 mod edges;
 mod error;
 mod key;
@@ -35,6 +41,10 @@ mod validate;
 mod vault;
 mod writer;
 
+pub use dsh_import::{
+    DshImportResult, DshTurnImport, DSH_BOARD, DSH_IMPORT_CHANGE_SCHEMA, DSH_IMPORT_EDGE_ORIGIN,
+    DSH_SOURCE_SCHEME,
+};
 pub use error::StoreError;
 pub use key::Key;
 pub use model::{

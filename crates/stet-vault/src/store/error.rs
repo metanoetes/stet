@@ -226,4 +226,16 @@ pub enum StoreError {
         /// The redundant column that disagrees.
         column: String,
     },
+
+    /// A DSH turn import was refused because the vault already holds a different or partial
+    /// version of that turn: the post behind `source_ref` exists with another content hash, only
+    /// one of the prompt/response pair exists, or a deterministic import id is taken by another
+    /// row. Nothing was written (the import is one transaction); the message says what to do.
+    #[error("dsh import conflict at {source_ref}: {reason}")]
+    DshImportConflict {
+        /// The `dsh:v1:…` source reference (or id) the conflict is about.
+        source_ref: String,
+        /// What the vault holds and why it does not match the import.
+        reason: String,
+    },
 }

@@ -2018,3 +2018,267 @@ fn sidecar_edges_carry_anchor_and_data_json_and_posts_carry_v6_facets() {
     assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
     assert!(sidecar.exit_status().success());
 }
+
+#[test]
+fn sidecar_import_dsh_turn_is_host_only_atomic_idempotent_and_validated() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("vault.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x71));
+
+    let author = sidecar.value("state", json!({}))["author_pubkey"]
+        .as_str()
+        .expect("author_pubkey")
+        .to_string();
+    let params = json!({
+        "session_id": "sess_1",
+        "turn": 0,
+        "prompt_text": "What is grace?",
+        "response_text": "Grace is unearned.\n\nIt precedes merit.",
+        "started_at_ms": 1_700_000_000_000_i64,
+        "ended_at_ms": 1_700_000_001_500_i64,
+        "outcome": "completed",
+        "prompt_event_seqs": [1],
+        "response_event_seqs": [2, 4],
+        "prompt_message_ids": ["m1"],
+        "response_message_ids": ["m2", "m3"],
+        "provider": "deepseek",
+        "model": "glm-5.4",
+        "extractor_version": "stet-dsh/0.1",
+    });
+    let first = sidecar.value("importDshTurn", params.clone());
+    assert_eq!(first["already_imported"], json!(false));
+    let prompt_id = first["prompt_post_id"]
+        .as_str()
+        .expect("prompt id")
+        .to_string();
+    let response_id = first["response_post_id"]
+        .as_str()
+        .expect("response id")
+        .to_string();
+    let answer_id = first["answer_edge_id"]
+        .as_str()
+        .expect("answer id")
+        .to_string();
+    assert!(prompt_id.starts_with("p_") && response_id.starts_with("p_"));
+    assert!(answer_id.starts_with("e_"));
+    assert_ne!(prompt_id, response_id);
+    assert_eq!(
+        first["next_edge_ids"].as_array().expect("next ids").len(),
+        1
+    );
+    assert!(first["prompt_tx_id"].as_i64().unwrap() > 0);
+    assert!(first["response_tx_id"].as_i64().unwrap() > 0);
+
+    // The pair: board dsh, canon roots, the stable source refs, the prompt by the human actor,
+    // the response by a different (bot) actor, and canon structural arrows authored by that bot.
+    let state = sidecar.value("state", json!({}));
+    assert_eq!(state["posts"].as_array().expect("posts").len(), 2);
+    let prompt = find_post(&state, &prompt_id);
+    let response = find_post(&state, &response_id);
+    for post in [prompt, response] {
+        assert_eq!(post["board"], json!("dsh"));
+        assert_eq!(post["parent_post_id"], Value::Null);
+        assert_eq!(post["visibility"], json!("canon"));
+        assert_eq!(post["vault_only"], json!(false));
+    }
+    assert_eq!(prompt["role"], json!("dsh_prompt"));
+    assert_eq!(prompt["author_pubkey"], json!(author));
+    assert_eq!(prompt["source_ref"], json!("dsh:v1:sess_1:t0:prompt"));
+    assert_eq!(prompt["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(response["role"], json!("dsh_response"));
+    let bot = response["author_pubkey"]
+        .as_str()
+        .expect("bot pubkey")
+        .to_string();
+    assert_ne!(
+        bot, author,
+        "the model's text is never attributed to the human"
+    );
+    assert_eq!(response["source_ref"], json!("dsh:v1:sess_1:t0:response"));
+    assert_eq!(response["nodes"].as_array().unwrap().len(), 2);
+    let prompt_meta: Value =
+        serde_json::from_str(prompt["source_meta_json"].as_str().unwrap()).unwrap();
+    assert_eq!(prompt_meta["session_id"], json!("sess_1"));
+    assert_eq!(prompt_meta["turn"], json!(0));
+    assert_eq!(prompt_meta["outcome"], json!("completed"));
+    assert_eq!(prompt_meta["provider"], json!("deepseek"));
+    assert_eq!(prompt_meta["model"], json!("glm-5.4"));
+    assert_eq!(prompt_meta["extractor_version"], json!("stet-dsh/0.1"));
+    assert_eq!(prompt_meta["event_seqs"], json!([1]));
+    assert_eq!(prompt_meta["content_hash"].as_str().unwrap().len(), 64);
+
+    let edges = state["edges"].as_array().expect("edges");
+    assert_eq!(edges.len(), 2);
+    for edge in edges {
+        assert_eq!(edge["status"], json!("canon"));
+        assert_eq!(edge["author_pubkey"], json!(bot));
+        assert_eq!(
+            serde_json::from_str::<Value>(edge["data_json"].as_str().unwrap()).unwrap()["origin"],
+            json!("dsh_import")
+        );
+    }
+    let answers = edges
+        .iter()
+        .find(|edge| edge["edge_id"] == json!(answer_id))
+        .expect("answers arrow");
+    assert_eq!(answers["edge_type"], json!("answers"));
+    assert_eq!(answers["source_post_id"], json!(response_id));
+    assert_eq!(answers["target_post_id"], json!(prompt_id));
+    let pair = edges
+        .iter()
+        .find(|edge| edge["edge_type"] == json!("next"))
+        .expect("pair next arrow");
+    assert_eq!(pair["source_post_id"], json!(prompt_id));
+    assert_eq!(pair["target_post_id"], json!(response_id));
+
+    // The same call is a no-op returning the same ids.
+    let again = sidecar.value("importDshTurn", params.clone());
+    assert_eq!(
+        again,
+        json!({
+            "prompt_post_id": prompt_id,
+            "response_post_id": response_id,
+            "prompt_tx_id": first["prompt_tx_id"],
+            "response_tx_id": first["response_tx_id"],
+            "answer_edge_id": answer_id,
+            "next_edge_ids": first["next_edge_ids"],
+            "already_imported": true,
+        })
+    );
+    assert_eq!(
+        sidecar.value("state", json!({}))["posts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Different text for an imported turn is a conflict; nothing is written.
+    let mut changed = params.clone();
+    changed["response_text"] = json!("Different.");
+    let conflict = sidecar.request("importDshTurn", changed);
+    assert_eq!(conflict["ok"], json!(false));
+    assert_eq!(conflict["error"]["code"], json!("import_conflict"));
+    assert!(conflict["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("dsh:v1:sess_1:t0:response"));
+
+    // Malformed params are refused before anything is written.
+    let valid = json!({
+        "session_id": "s", "turn": 0, "prompt_text": "q", "response_text": "a",
+        "started_at_ms": 1, "outcome": "completed",
+    });
+    let mut bad: Vec<(Value, &str)> = Vec::new();
+    let mut without_session = valid.clone();
+    without_session
+        .as_object_mut()
+        .unwrap()
+        .remove("session_id");
+    bad.push((without_session, "missing session_id"));
+    let mut blank_session = valid.clone();
+    blank_session["session_id"] = json!("  ");
+    bad.push((blank_session, "blank session_id"));
+    let mut negative_turn = valid.clone();
+    negative_turn["turn"] = json!(-1);
+    bad.push((negative_turn, "negative turn"));
+    let mut blank_prompt = valid.clone();
+    blank_prompt["prompt_text"] = json!("\n");
+    bad.push((blank_prompt, "blank prompt"));
+    let mut unknown_outcome = valid.clone();
+    unknown_outcome["outcome"] = json!("finished");
+    bad.push((unknown_outcome, "unknown outcome"));
+    let mut negative_start = valid.clone();
+    negative_start["started_at_ms"] = json!(-1);
+    bad.push((negative_start, "negative started_at_ms"));
+    let mut bad_seq = valid.clone();
+    bad_seq["prompt_event_seqs"] = json!([1, "x"]);
+    bad.push((bad_seq, "non-integer event seq"));
+    let mut bad_provider = valid.clone();
+    bad_provider["provider"] = json!(7);
+    bad.push((bad_provider, "non-string provider"));
+    let mut bad_end = valid.clone();
+    bad_end["ended_at_ms"] = json!("1500");
+    bad.push((bad_end, "non-integer ended_at_ms"));
+    bad.push((json!({"turn": 0}), "nearly empty params"));
+    for (params, why) in bad {
+        let refused = sidecar.request("importDshTurn", params);
+        assert_eq!(refused["ok"], json!(false), "{why}");
+        assert_eq!(refused["error"]["code"], json!("invalid_params"), "{why}");
+    }
+    assert_eq!(
+        sidecar.value("state", json!({}))["posts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // A later turn chains `next` from the previous response; `ended_at_ms` defaults to
+    // `started_at_ms`, blank optional strings are stored as absent, a missing extractor version
+    // is recorded as "unknown", and every DSH `turn/end` reason is accepted.
+    let second = sidecar.value(
+        "importDshTurn",
+        json!({
+            "session_id": "sess_1",
+            "turn": 1,
+            "prompt_text": "And virtue?",
+            "response_text": "Virtue.",
+            "started_at_ms": 1_700_000_002_000_i64,
+            "outcome": "max-tokens",
+            "provider": "",
+            "parent_session_id": null,
+        }),
+    );
+    assert_eq!(second["already_imported"], json!(false));
+    let next_ids = second["next_edge_ids"].as_array().expect("next ids");
+    assert_eq!(next_ids.len(), 2);
+    let state = sidecar.value("state", json!({}));
+    let chain = state["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|edge| edge["edge_id"] == next_ids[1])
+        .expect("chain arrow");
+    assert_eq!(chain["edge_type"], json!("next"));
+    assert_eq!(chain["source_post_id"], json!(response_id));
+    assert_eq!(chain["target_post_id"], second["prompt_post_id"]);
+    assert_eq!(chain["status"], json!("canon"));
+    let second_prompt = find_post(&state, second["prompt_post_id"].as_str().unwrap());
+    assert_eq!(second_prompt["created_at"], json!(1_700_000_002_000_i64));
+    let second_meta: Value =
+        serde_json::from_str(second_prompt["source_meta_json"].as_str().unwrap()).unwrap();
+    assert_eq!(second_meta["provider"], Value::Null);
+    assert_eq!(second_meta["parent_session_id"], Value::Null);
+    assert_eq!(second_meta["extractor_version"], json!("unknown"));
+    assert_eq!(second_meta["outcome"], json!("max-tokens"));
+    assert_eq!(second_meta["event_seqs"], json!([]));
+    assert_eq!(state["posts"].as_array().unwrap().len(), 4);
+    assert_eq!(state["edges"].as_array().unwrap().len(), 5);
+
+    // A human may prune an import arrow; a retry reports the same ids and leaves the decision.
+    sidecar.value(
+        "setEdgeStatus",
+        json!({"edge_id": next_ids[1], "status": "pruned"}),
+    );
+    let retry = sidecar.value(
+        "importDshTurn",
+        json!({
+            "session_id": "sess_1", "turn": 1, "prompt_text": "And virtue?",
+            "response_text": "Virtue.", "started_at_ms": 1_700_000_002_000_i64,
+            "outcome": "max-tokens",
+        }),
+    );
+    assert_eq!(retry["already_imported"], json!(true));
+    assert_eq!(retry["next_edge_ids"], json!(next_ids));
+    assert_eq!(
+        sidecar.value("state", json!({}))["edges"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+}

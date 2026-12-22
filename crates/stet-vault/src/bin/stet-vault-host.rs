@@ -15,6 +15,11 @@
 //! holds, attaching the post's latest change transaction and an anchor that is live in the current
 //! `post_nodes` projection. Drafts whose anchor is not live or that have no transaction stay
 //! drafts; no burst row is written for them.
+//!
+//! `importDshTurn` is a Host-only RPC (never in the browser `STET_METHODS` allowlist): the DSH
+//! session hook extracts a finished turn's visible prompt and response text and hands them to
+//! `Vault::import_dsh_turn`, which writes the message pair and its structural Arrows in one
+//! idempotent transaction.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
@@ -35,10 +40,10 @@ use stet_vault::lineage::{
     CardDraft, LineageRequest, ReanalysisPolicy, RecipeContext, RunOutcome,
 };
 use stet_vault::store::{
-    ActorKind, ApplyMarginCard, BurstRow, CloseReason, EdgeStatus, EdgeVoteTally, EdgeWalkTally,
-    Key, MarginCard, MarginCardStatus, NewActor, NewBurst, NewChange, NewEdge, NewMarginCard,
-    NewPost, NewPulseBatch, NodeInput, NodeKind, Post, PostEdge, PostNode, StoreError, Vault,
-    Visibility,
+    ActorKind, ApplyMarginCard, BurstRow, CloseReason, DshTurnImport, EdgeStatus, EdgeVoteTally,
+    EdgeWalkTally, Key, MarginCard, MarginCardStatus, NewActor, NewBurst, NewChange, NewEdge,
+    NewMarginCard, NewPost, NewPulseBatch, NodeInput, NodeKind, Post, PostEdge, PostNode,
+    StoreError, Vault, Visibility,
 };
 
 const LOCAL_ACTOR_LABEL: &str = "Stet local author";
@@ -113,6 +118,9 @@ impl From<StoreError> for HostError {
             StoreError::StaleBase { .. } => "stale_base",
             StoreError::DuplicateChange { .. } => "duplicate_change",
             StoreError::VaultOnly(_) => "vault_only",
+            // The vault already holds a different or half version of the DSH turn being
+            // imported; nothing was written.
+            StoreError::DshImportConflict { .. } => "import_conflict",
             // Graph invariants are decided by the store inside the writer transaction; the host
             // only forwards the code the Stet UI and the DSH tools already know.
             StoreError::EdgeConflict(_) => "edge_conflict",
@@ -322,6 +330,7 @@ fn dispatch(
         "cueTurn" => cue_turn(vault, actor, actor_hex, object),
         "prunePost" => prune_post(vault, actor, object),
         "ingestPulse" => ingest_pulse(vault, object),
+        "importDshTurn" => import_dsh_turn(vault, actor, object),
         "reanalyzeTaste" => reanalyze_taste(vault, object),
         "shutdown" => Ok(json!({"shutdown": true})),
         other => Err(HostError::new(
@@ -1851,6 +1860,198 @@ fn prune_post(
     }
     vault.set_post_visibility(post_id, actor, Visibility::Pruned)?;
     Ok(json!({"post_id": post_id, "visibility": "pruned"}))
+}
+
+// ---- DSH turn import ---------------------------------------------------------------------------
+
+/// The `turn/end` reason kinds DSH logs today (`TurnEndReasonMap` in
+/// `docs/subsystems/session.md` of the DSH install). The map is merge-extensible, so an unknown
+/// kind is refused as `invalid_params` instead of being stored as a misspelled outcome; add it
+/// here when DSH grows one.
+const DSH_TURN_OUTCOMES: &[&str] = &[
+    "completed",
+    "aborted",
+    "blocked",
+    "error",
+    "max-tokens",
+    "interrupted",
+    "forked",
+];
+
+/// Default extractor version when the plugin did not name one.
+const UNKNOWN_EXTRACTOR_VERSION: &str = "unknown";
+
+/// Import one finished DSH turn (Host-only; the browser allowlist never sees it).
+///
+/// Params — the plugin extracts clean text, DSH internals never cross this boundary:
+/// `{ session_id, turn, prompt_text, response_text, started_at_ms, outcome, ended_at_ms?,
+///    prompt_event_seqs?, response_event_seqs?, prompt_message_ids?, response_message_ids?,
+///    provider?, model?, parent_session_id?, extractor_version? }`.
+/// Required: a non-blank `session_id`, an integer `turn >= 0`, non-blank prompt and response text,
+/// an integer `started_at_ms >= 0`, and an `outcome` from [`DSH_TURN_OUTCOMES`]. `ended_at_ms`
+/// defaults to `started_at_ms`; the seq and id arrays default to empty; blank optional strings are
+/// stored as absent.
+///
+/// The store runs the whole import in one writer transaction and returns
+/// `{ prompt_post_id, response_post_id, prompt_tx_id, response_tx_id, answer_edge_id,
+///    next_edge_ids, already_imported }`. A repeated call with the same text is a no-op returning
+/// the same ids with `already_imported: true`; different text or a half-imported pair is
+/// `import_conflict`; a manual Arrow occupying a structural `next` slot is `edge_conflict`.
+fn import_dsh_turn(
+    vault: &Vault,
+    actor: &[u8; 32],
+    params: &Map<String, Value>,
+) -> Result<Value, HostError> {
+    let session_id = required_string(params, "session_id")?.trim();
+    if session_id.is_empty() {
+        return Err(HostError::invalid(
+            "params.session_id must be a non-empty string",
+        ));
+    }
+    let turn = required_i64(params, "turn")?;
+    if turn < 0 {
+        return Err(HostError::invalid("params.turn must be >= 0"));
+    }
+    let prompt_text = required_string(params, "prompt_text")?;
+    if prompt_text.trim().is_empty() {
+        return Err(HostError::invalid(
+            "params.prompt_text must contain visible text",
+        ));
+    }
+    let response_text = required_string(params, "response_text")?;
+    if response_text.trim().is_empty() {
+        return Err(HostError::invalid(
+            "params.response_text must contain visible text",
+        ));
+    }
+    let prompt_event_seqs = i64_array(params, "prompt_event_seqs")?;
+    let response_event_seqs = i64_array(params, "response_event_seqs")?;
+    let prompt_message_ids = string_array(params, "prompt_message_ids")?;
+    let response_message_ids = string_array(params, "response_message_ids")?;
+    let started_at_ms = required_i64(params, "started_at_ms")?;
+    if started_at_ms < 0 {
+        return Err(HostError::invalid("params.started_at_ms must be >= 0"));
+    }
+    let ended_at_ms = match params.get("ended_at_ms") {
+        None | Some(Value::Null) => started_at_ms,
+        Some(value) => value
+            .as_i64()
+            .ok_or_else(|| HostError::invalid("params.ended_at_ms must be an integer or null"))?,
+    };
+    let outcome = required_string(params, "outcome")?.trim();
+    if !DSH_TURN_OUTCOMES.contains(&outcome) {
+        return Err(HostError::invalid(format!(
+            "params.outcome must be one of: {}",
+            DSH_TURN_OUTCOMES.join(", ")
+        )));
+    }
+    let provider = optional_string(params, "provider")?;
+    let model = optional_string(params, "model")?;
+    let parent_session_id = optional_string(params, "parent_session_id")?;
+    let extractor_version = match params.get("extractor_version") {
+        None | Some(Value::Null) => UNKNOWN_EXTRACTOR_VERSION.to_string(),
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                UNKNOWN_EXTRACTOR_VERSION.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        Some(_) => {
+            return Err(HostError::invalid(
+                "params.extractor_version must be a string or null",
+            ))
+        }
+    };
+
+    // The response is authored by the local bot actor (a child of the human author), never by the
+    // human; the store re-checks both kinds inside its transaction.
+    let bot = ensure_local_bot_actor(vault, actor)?;
+    let result = vault.import_dsh_turn(DshTurnImport {
+        session_id: session_id.to_string(),
+        turn,
+        prompt_text: prompt_text.to_string(),
+        response_text: response_text.to_string(),
+        prompt_event_seqs,
+        response_event_seqs,
+        prompt_message_ids,
+        response_message_ids,
+        started_at_ms,
+        ended_at_ms,
+        outcome: outcome.to_string(),
+        provider,
+        model,
+        parent_session_id,
+        extractor_version,
+        human_pubkey: *actor,
+        bot_pubkey: bot,
+        imported_at_ms: now_ms(),
+    })?;
+
+    Ok(json!({
+        "prompt_post_id": result.prompt_post_id,
+        "response_post_id": result.response_post_id,
+        "prompt_tx_id": result.prompt_tx_id,
+        "response_tx_id": result.response_tx_id,
+        "answer_edge_id": result.answer_edge_id,
+        "next_edge_ids": result.next_edge_ids,
+        "already_imported": result.already_imported,
+    }))
+}
+
+/// `params.<key>`: absent or `null` means `None`; a string is trimmed and `None` when blank.
+fn optional_string(params: &Map<String, Value>, key: &str) -> Result<Option<String>, HostError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            Ok(if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            })
+        }
+        Some(_) => Err(HostError::invalid(format!(
+            "params.{key} must be a string or null"
+        ))),
+    }
+}
+
+/// `params.<key>`: absent or `null` means empty; otherwise an array of integers.
+fn i64_array(params: &Map<String, Value>, key: &str) -> Result<Vec<i64>, HostError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_i64().ok_or_else(|| {
+                    HostError::invalid(format!("each params.{key} entry must be an integer"))
+                })
+            })
+            .collect(),
+        Some(_) => Err(HostError::invalid(format!(
+            "params.{key} must be an array of integers or null"
+        ))),
+    }
+}
+
+/// `params.<key>`: absent or `null` means empty; otherwise an array of strings.
+fn string_array(params: &Map<String, Value>, key: &str) -> Result<Vec<String>, HostError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    HostError::invalid(format!("each params.{key} entry must be a string"))
+                })
+            })
+            .collect(),
+        Some(_) => Err(HostError::invalid(format!(
+            "params.{key} must be an array of strings or null"
+        ))),
+    }
 }
 
 fn ingest_pulse(vault: &Vault, params: &Map<String, Value>) -> Result<Value, HostError> {
