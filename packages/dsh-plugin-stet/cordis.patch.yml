@@ -1,3 +1,13 @@
 - insert:
     - id: stet
       name: '@stet/dsh-plugin-stet'
+      config:
+        v8Field: true
+    - id: stet-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: stet
+        transport: stdio
+        command: stet
+        args:
+          - mcp

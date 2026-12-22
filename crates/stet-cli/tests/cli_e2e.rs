@@ -1,0 +1,620 @@
+//! End-to-end integration tests for the unified `stet` Protocol Engine binary:
+//! 1. Zero-config `0600` key auto-bootstrap, *Genesis Census v1* CLI commands, and Tier 3 privacy
+//! 2. Two-user enzymatic Census reaction (`export` -> `census diff` -> `import --slice`) + Nostr
+//!    event round-trip (`export --format nostr` -> `import --format nostr`)
+//! 3. `stet ingest` (idempotent harness turns & Markdown documents) + `stet setup --target-dir`
+//! 4. `stet daemon --idle-timeout-ms` + `stet mcp` over a real Unix socket + new daemon RPC methods
+//! 5. `stet serve --port 0` localhost HTTP `/api/health`, `/`, and `POST /api/stet-v8` round-trip
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+fn stet_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_stet")
+}
+
+fn run_stet(vault_dir: &Path, args: &[&str]) -> Value {
+    let vault_db = vault_dir.join("vault.db");
+    let output = Command::new(stet_bin())
+        .arg("--vault")
+        .arg(&vault_db)
+        .arg("--json")
+        .args(args)
+        .env_remove("STET_VAULT_DB")
+        .env_remove("STET_VAULT_KEY_HEX")
+        .env_remove("STET_VAULT_KEY_FILE")
+        .env_remove("STET_IPC_SOCKET")
+        .output()
+        .expect("execute stet");
+    assert!(
+        output.status.success(),
+        "stet {:?} failed (status {:?}):\nstdout: {}\nstderr: {}",
+        args,
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "stet {:?} stdout was not valid JSON ({err}): {}",
+            args,
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+#[test]
+fn zero_config_bootstrap_census_cli_and_vault_only_privacy_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_dir = dir.path().join("fresh-user");
+
+    // First command on a nonexistent directory auto-creates `0700` dir, `0600` vault.key, and vault.db!
+    let seeded = run_stet(&vault_dir, &["census", "seed"]);
+    assert_eq!(seeded["seeded"], true);
+    assert_eq!(seeded["total_prompts"], 30);
+    assert_eq!(seeded["answered_count"], 0);
+
+    let key_path = vault_dir.join("vault.key");
+    assert!(
+        key_path.is_file(),
+        "vault.key auto-created on first command"
+    );
+    let key_mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(key_mode, 0o600, "vault.key must be 0600");
+
+    // Vote by 1-based prompt index + option letter ("1" "A").
+    let vote_out = run_stet(&vault_dir, &["census", "vote", "1", "A"]);
+    assert_eq!(vote_out["mode"], "vote");
+    assert_eq!(vote_out["node"]["visibility"], "staged");
+
+    // Public statement on Prompt 2.
+    let public_claim = "Spare sentences carry more weight than ornate hedging.";
+    let state_out = run_stet(
+        &vault_dir,
+        &[
+            "census",
+            "state",
+            "2",
+            public_claim,
+            "--visibility",
+            "public",
+        ],
+    );
+    assert_eq!(state_out["mode"], "state");
+    assert_eq!(state_out["node"]["visibility"], "public");
+
+    // Tier 3 Inner Chamber statement on Prompt 21 (defaults to `vault_only`!).
+    let inner_secret = "PRIVATE_INNER_CHAMBER_SECRET_21_NEVER_EXPORT";
+    let tier3_out = run_stet(&vault_dir, &["census", "state", "21", inner_secret]);
+    assert_eq!(tier3_out["node"]["visibility"], "vault_only");
+
+    let status = run_stet(&vault_dir, &["census", "status"]);
+    assert_eq!(status["answered_count"], 3);
+
+    // Public-only export includes Prompt 2's public claim, omits Prompt 1's staged vote,
+    // and NEVER leaks Prompt 21's `vault_only` text.
+    let pub_export = run_stet(&vault_dir, &["export"]);
+    let pub_jsonl = pub_export["jsonl"].as_str().unwrap();
+    assert!(pub_jsonl.contains(public_claim));
+    assert!(!pub_jsonl.contains(inner_secret));
+
+    // `--include-staged` includes Prompt 1's staged vote AND Prompt 2's public claim,
+    // while STILL strictly excluding Prompt 21's `vault_only` text!
+    let staged_export = run_stet(&vault_dir, &["export", "--include-staged"]);
+    let staged_jsonl = staged_export["jsonl"].as_str().unwrap();
+    assert!(staged_jsonl.contains(public_claim));
+    assert!(staged_jsonl.contains(vote_out["node"]["id"].as_str().unwrap()));
+    assert!(!staged_jsonl.contains(inner_secret));
+
+    let credo_md = run_stet(&vault_dir, &["census", "credo", "--include-staged"]);
+    assert_eq!(credo_md["included_prompts"], 2);
+    assert!(credo_md["content"].as_str().unwrap().contains(public_claim));
+    assert!(!credo_md["content"].as_str().unwrap().contains(inner_secret));
+}
+
+#[test]
+fn two_user_census_diff_jsonl_import_and_nostr_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let alice_dir = dir.path().join("alice");
+    let bob_dir = dir.path().join("bob");
+    let charlie_dir = dir.path().join("charlie");
+
+    // Alice answers Prompt 1 (prefers A), Prompt 2 (prefers B), Prompt 3 (fork), Prompt 11 (state).
+    run_stet(
+        &alice_dir,
+        &["census", "vote", "1", "A", "--visibility", "public"],
+    );
+    run_stet(
+        &alice_dir,
+        &["census", "vote", "2", "B", "--visibility", "public"],
+    );
+    run_stet(
+        &alice_dir,
+        &[
+            "census",
+            "fork",
+            "3",
+            "Critique works best when paired with a concrete rewrite.",
+            "--visibility",
+            "public",
+        ],
+    );
+    run_stet(
+        &alice_dir,
+        &[
+            "census",
+            "state",
+            "11",
+            "Alice: agency is choosing which incentive gradient you inhabit.",
+            "--visibility",
+            "public",
+        ],
+    );
+
+    // Bob answers Prompt 1 (prefers A -> agreement!), Prompt 2 (prefers A -> competing divergence!),
+    // Prompt 11 (state -> synthesis opportunity!).
+    run_stet(
+        &bob_dir,
+        &["census", "vote", "1", "A", "--visibility", "public"],
+    );
+    run_stet(
+        &bob_dir,
+        &["census", "vote", "2", "A", "--visibility", "public"],
+    );
+    run_stet(
+        &bob_dir,
+        &[
+            "census",
+            "state",
+            "11",
+            "Bob: structures bend slowly until one person refuses to comply.",
+            "--visibility",
+            "public",
+        ],
+    );
+
+    let alice_jsonl_path = dir.path().join("alice.stet.jsonl");
+    run_stet(
+        &alice_dir,
+        &["export", "--out", alice_jsonl_path.to_str().unwrap()],
+    );
+    assert!(alice_jsonl_path.is_file());
+
+    // Bob diffs against Alice's `.stet.jsonl`.
+    let diff = run_stet(
+        &bob_dir,
+        &["census", "diff", alice_jsonl_path.to_str().unwrap()],
+    );
+    assert_eq!(diff["shared_answered_prompts"], 3);
+    assert_eq!(diff["agreements"].as_array().unwrap().len(), 1);
+    assert_eq!(diff["divergences"].as_array().unwrap().len(), 1);
+    assert_eq!(diff["forks"].as_array().unwrap().len(), 1);
+    assert_eq!(diff["synthesis_opportunities"].as_array().unwrap().len(), 1);
+
+    // Bob imports Alice's `.stet.jsonl` under `--slice alice` (idempotent on second import).
+    let imported = run_stet(
+        &bob_dir,
+        &[
+            "import",
+            alice_jsonl_path.to_str().unwrap(),
+            "--slice",
+            "alice",
+        ],
+    );
+    assert_eq!(imported["slice_id"], "alice");
+    assert!(imported["imported_nodes"].as_u64().unwrap() >= 4);
+
+    let reimported = run_stet(
+        &bob_dir,
+        &[
+            "import",
+            alice_jsonl_path.to_str().unwrap(),
+            "--slice",
+            "alice",
+        ],
+    );
+    assert_eq!(reimported["imported_nodes"], 0);
+    assert!(reimported["skipped_duplicates"].as_u64().unwrap() >= 4);
+
+    // Nostr NIP-01 round-trip: Alice exports Nostr events -> Charlie imports `--format nostr`.
+    let nostr_path = dir.path().join("alice.nostr.json");
+    run_stet(
+        &alice_dir,
+        &[
+            "export",
+            "--format",
+            "nostr",
+            "--out",
+            nostr_path.to_str().unwrap(),
+        ],
+    );
+    let nostr_imported = run_stet(
+        &charlie_dir,
+        &[
+            "import",
+            nostr_path.to_str().unwrap(),
+            "--format",
+            "nostr",
+            "--slice",
+            "alice-nostr",
+        ],
+    );
+    assert_eq!(nostr_imported["slice_id"], "alice-nostr");
+    assert!(nostr_imported["imported_nodes"].as_u64().unwrap() >= 4);
+}
+
+#[test]
+fn ingest_turns_and_markdown_and_setup_host_configs_never_leak_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_dir = dir.path().join("ingest-vault");
+
+    // 1. Ingest a 2-turn harness session (NDJSON) and verify idempotence.
+    let turns_path = dir.path().join("session.jsonl");
+    fs::write(
+        &turns_path,
+        concat!(
+            r#"{"session_id":"s-42","turn_index":0,"prompt":"How does RFC 8785 sort keys?","response":"By UTF-16 code units."}"#,
+            "\n",
+            r#"{"session_id":"s-42","turn_index":1,"prompt":"And BIP-340?","response":"64-byte Schnorr over x-only secp256k1."}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let ing1 = run_stet(
+        &vault_dir,
+        &[
+            "ingest",
+            "--format",
+            "turns",
+            "--visibility",
+            "public",
+            turns_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ing1["ingested_nodes"], 4);
+    assert_eq!(ing1["ingested_arrows"], 3);
+
+    let ing2 = run_stet(
+        &vault_dir,
+        &[
+            "ingest",
+            "--format",
+            "turns",
+            "--visibility",
+            "public",
+            turns_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ing2["ingested_nodes"], 0);
+    assert_eq!(ing2["skipped_duplicates"], 7);
+
+    // 2. Ingest a Markdown essay file.
+    let md_path = dir.path().join("essay.md");
+    fs::write(
+        &md_path,
+        "# Enzymatic Protocols\n\nShared prompts bind isolated minds.\n\n```rust\nlet v = 1;\n```\n",
+    )
+    .unwrap();
+    let md_ing = run_stet(
+        &vault_dir,
+        &[
+            "ingest",
+            "--format",
+            "markdown",
+            "--visibility",
+            "public",
+            md_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(md_ing["ingested_nodes"], 4); // 1 doc + 3 blocks
+    assert_eq!(md_ing["ingested_arrows"], 3);
+
+    // Export verifies delegation for the `stet-ingest` derived bot was automatically minted!
+    let exported = run_stet(&vault_dir, &["export"]);
+    let jsonl = exported["jsonl"].as_str().unwrap();
+    assert!(jsonl.contains("\"record\":\"delegation\""));
+    assert!(jsonl.contains("\"label\":\"stet-ingest\""));
+
+    // 3. `stet setup --target-dir` writes configs for all 5 hosts and NEVER embeds raw key hex!
+    let setup_dir = dir.path().join("host-configs");
+    let raw_key_hex = fs::read_to_string(vault_dir.join("vault.key"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_eq!(raw_key_hex.len(), 64);
+
+    let setup_out = run_stet(
+        &vault_dir,
+        &["setup", "--target-dir", setup_dir.to_str().unwrap()],
+    );
+    let hosts = setup_out["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 5);
+    for h in hosts {
+        let cfg_path = PathBuf::from(h["config_path"].as_str().unwrap());
+        assert!(
+            cfg_path.is_file(),
+            "expected config file {}",
+            cfg_path.display()
+        );
+        let text = fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            !text.contains(&raw_key_hex),
+            "raw vault.key hex MUST NEVER appear in {}",
+            cfg_path.display()
+        );
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["mcpServers"]["stet"]["args"], json!(["mcp"]));
+        assert!(parsed["mcpServers"]["stet"]["env"]["STET_VAULT_KEY_FILE"]
+            .as_str()
+            .unwrap()
+            .ends_with("vault.key"));
+    }
+}
+
+#[test]
+fn unified_daemon_and_mcp_subcommands_speak_ipc_and_auto_shutdown_on_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_dir = dir.path().join("daemon-vault");
+    let vault_db = vault_dir.join("vault.db");
+    let socket_path = vault_dir.join("vault.sock");
+
+    // Seed one searchable public node first.
+    run_stet(
+        &vault_dir,
+        &[
+            "census",
+            "state",
+            "1",
+            "Epistemic skin in the game falsifies brittle theories.",
+            "--visibility",
+            "public",
+        ],
+    );
+
+    // Spawn `stet daemon --idle-timeout-ms 600`.
+    let mut daemon = Command::new(stet_bin())
+        .arg("--vault")
+        .arg(&vault_db)
+        .args(["daemon", "--idle-timeout-ms", "600"])
+        .env("STET_IPC_SOCKET", &socket_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn stet daemon");
+
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        if UnixStream::connect(&socket_path).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(socket_path.exists(), "daemon socket ready");
+
+    // Direct IPC call to new Protocol v1 RPCs (`field_state` includes delegations/attestations,
+    // `create_node`, `set_node_visibility`, `prune_node`).
+    {
+        let mut sock = UnixStream::connect(&socket_path).unwrap();
+        let mut call_ipc = |id: u64, method: &str, params: Value| -> Value {
+            let req = format!(
+                "{}\n",
+                json!({"id": id, "method": method, "params": params})
+            );
+            sock.write_all(req.as_bytes()).unwrap();
+            sock.flush().unwrap();
+            let mut reader = BufReader::new(&sock);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let resp: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(resp["ok"], true, "IPC {method} failed: {resp}");
+            resp["value"].clone()
+        };
+
+        let created = call_ipc(
+            1,
+            "create_node",
+            json!({"content": "Created over IPC", "visibility": "staged"}),
+        );
+        let nid = created["id"].as_str().unwrap().to_owned();
+        let flipped = call_ipc(
+            2,
+            "set_node_visibility",
+            json!({"node_id": nid, "visibility": "public"}),
+        );
+        assert_eq!(flipped["visibility"], "public");
+
+        let pruned = call_ipc(3, "prune_node", json!({"node_id": nid}));
+        assert!(pruned["attestation"]["id"].as_str().unwrap().len() == 64);
+
+        let fs_val = call_ipc(4, "field_state", json!({}));
+        assert!(fs_val["delegations"].is_array());
+        assert_eq!(fs_val["attestations"].as_array().unwrap().len(), 1);
+    }
+
+    // Spawn `stet mcp` against the running daemon and invoke `search_field` over stdio!
+    {
+        let mut mcp = Command::new(stet_bin())
+            .arg("--vault")
+            .arg(&vault_db)
+            .arg("mcp")
+            .env("STET_IPC_SOCKET", &socket_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stet mcp");
+
+        let mut mcp_in = mcp.stdin.take().unwrap();
+        let mut mcp_out = BufReader::new(mcp.stdout.take().unwrap());
+
+        mcp_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n",
+            )
+            .unwrap();
+        mcp_in.flush().unwrap();
+        let mut line = String::new();
+        mcp_out.read_line(&mut line).unwrap();
+        let init_resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(init_resp["result"]["serverInfo"]["name"], "stet-mcp");
+
+        line.clear();
+        mcp_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search_field\",\"arguments\":{\"query\":\"falsifies\"}}}\n",
+            )
+            .unwrap();
+        mcp_in.flush().unwrap();
+        mcp_out.read_line(&mut line).unwrap();
+        let search_resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(search_resp["result"]["isError"], false);
+        assert!(search_resp["result"]["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["node"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("falsifies")));
+
+        drop(mcp_in);
+        let status = mcp.wait().unwrap();
+        assert!(status.success());
+    }
+
+    // Verify daemon exits 0 cleanly on `--idle-timeout-ms 600`!
+    let wait_start = Instant::now();
+    let exit_status = loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "stet daemon did not auto-shutdown after idle timeout"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(exit_status.success());
+}
+
+fn raw_http_call(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect stet serve");
+    let payload = body.unwrap_or("");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    if body.is_some() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    if let Some(tok) = token {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+    req.push_str(payload);
+
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    let (head, resp_body) = resp.split_once("\r\n\r\n").expect("HTTP headers");
+    let status_line = head.lines().next().unwrap();
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (code, resp_body.to_owned())
+}
+
+#[test]
+fn stet_serve_ephemeral_port_auth_and_v8_http_rpc_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_dir = dir.path().join("serve-vault");
+    let vault_db = vault_dir.join("vault.db");
+
+    // Non-loopback bind without `--allow-remote` must fail closed.
+    let bad_bind = Command::new(stet_bin())
+        .arg("--vault")
+        .arg(&vault_db)
+        .args(["serve", "--host", "0.0.0.0", "--port", "0", "--once"])
+        .output()
+        .unwrap();
+    assert!(!bad_bind.status.success());
+
+    // Launch `stet serve --port 0 --max-requests 4 --json` and parse bound port + ephemeral token!
+    let mut server = Command::new(stet_bin())
+        .arg("--vault")
+        .arg(&vault_db)
+        .arg("--json")
+        .args(["serve", "--port", "0", "--max-requests", "4"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn stet serve");
+
+    let mut stdout = BufReader::new(server.stdout.take().unwrap());
+    let mut banner = String::new();
+    stdout.read_line(&mut banner).unwrap();
+    let info: Value = serde_json::from_str(&banner).expect("JSON startup banner");
+    let port = info["port"].as_u64().unwrap() as u16;
+    let token = info["token"].as_str().unwrap();
+    assert!(port > 0);
+    assert!(!token.is_empty());
+
+    // 1. Unauthenticated request returns 401 Unauthorized.
+    let (code_unauth, _) = raw_http_call(port, "GET", "/api/health", None, None);
+    assert_eq!(code_unauth, 401);
+
+    // 2. Authenticated `GET /api/health` returns 200 + schema_version 8.
+    let (code_health, health_body) = raw_http_call(port, "GET", "/api/health", Some(token), None);
+    assert_eq!(code_health, 200);
+    let health_json: Value = serde_json::from_str(&health_body).unwrap();
+    assert_eq!(health_json["ok"], true);
+    assert_eq!(health_json["value"]["schema_version"], 8);
+
+    // 3. Authenticated `GET /` serves the standalone Stet Protocol Studio HTML app.
+    let (code_html, html_body) = raw_http_call(port, "GET", "/", Some(token), None);
+    assert_eq!(code_html, 200);
+    assert!(html_body.contains("Stet Protocol Studio"));
+
+    // 4. Authenticated `POST /api/stet-v8` executes `answer_census` over HTTP!
+    let rpc_body = json!({
+        "method": "answer_census",
+        "params": {
+            "prompt_id": "1",
+            "mode": "vote",
+            "target_option_id": "B",
+            "preference": "prefers"
+        }
+    })
+    .to_string();
+    let (code_rpc, rpc_resp) =
+        raw_http_call(port, "POST", "/api/stet-v8", Some(token), Some(&rpc_body));
+    assert_eq!(code_rpc, 200);
+    let rpc_json: Value = serde_json::from_str(&rpc_resp).unwrap();
+    assert_eq!(rpc_json["ok"], true, "{rpc_json}");
+    assert_eq!(rpc_json["value"]["mode"], "vote");
+
+    let exit = server.wait().unwrap();
+    assert!(exit.success());
+}

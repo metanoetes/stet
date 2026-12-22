@@ -1,0 +1,26 @@
+{
+  "name": "@stet/bin-win32-x64",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Prebuilt Stet protocol engine binary for Windows x64.",
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "index.js"
+  ],
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "stet-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Stet's fail-closed stdio MCP client for the local v8 vault daemon."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "stet-mcp"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+stet-vault = { path = "../stet-vault" }
+tempfile = "3"

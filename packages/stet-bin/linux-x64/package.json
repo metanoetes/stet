@@ -1,0 +1,26 @@
+{
+  "name": "@stet/bin-linux-x64",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Prebuilt Stet protocol engine binary for Linux x64.",
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "index.js"
+  ],
+  "engines": {
+    "node": ">=20"
+  }
+}

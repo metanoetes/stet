@@ -1,4 +1,134 @@
-# STATUS — DSH-first disk handoff
+# STATUS — Stet Protocol (`stet/v1`) & DSH/Desktop Handoff
+
+## Protocol v1 — Full Buildout (`feat/protocol-v1`, 2026-12-22)
+
+The full three-audience `stet/v1` protocol architecture specified in [`docs/PROTOCOL.md`](./PROTOCOL.md) is implemented and verified across the workspace:
+
+1. **Core Wire & Provenance (`crates/stet-vault/src/v8/protocol/` + `signing.rs`)**:
+   - **RFC 8785 (JCS)** canonical JSON serializer (`protocol/jcs.rs`) with UTF-16 code-unit key ordering, ES6 number formatting, and domain-separated SHA-256 digests (`stet.node.v1`, `stet.arrow.v1`, `stet.delegation.v1`, `stet.attestation.v1`).
+   - **Immutable vs. local UI metadata split**: `signing.rs` strips mutable UI keys (`ui_state`, `local_*`) before JCS signing so visibility changes (`Vault::set_node_visibility`) and UI state transitions (`Vault::set_ui_state`) never invalidate BIP-340 `author_sig`.
+   - **Verifiable Delegation & Standing Attestation (`protocol/wire.rs`)**: `ensure_derived_actor` automatically mints and persists root-signed `DelegationRecord` (`stet.delegation.v1`) envelopes; `Vault::attest_standing` emits root-signed `AttestationRecord` (`stet.attestation.v1`) envelopes and atomically materializes arrow `canon`/`pruned` standing and `supersedes` retirement.
+   - **Authorship Trace Provenance (`stet-trace/v1` in `protocol/trace.rs`)**: first-class `signed` vs. `traced` tiers, `TraceCommitment` (`edit_span_ms`, `burst_count`, `revision_count`, `paste_ratio`, `trace_root_hash`), binary SHA-256 Merkle tree (`stet.trace.leaf.v1` / `stet.trace.branch.v1`) with selective-disclosure `TraceInclusionProof` generation/verification, and `SettleRequest.trace` integration.
+   - **Cross-Language Conformance Suite (`contract/`)**: deterministic Rust-generated fixture vectors (`contract/stet-core-v1-vectors.json`) independently verified by a zero-dependency Node test (`contract/verify-stet-core-v1.test.mjs`) implementing RFC 8785 JCS, Merkle trace proofs, NIP-01 digests, and pure-BigInt BIP-340 Schnorr `secp256k1` verification.
+
+2. **Transport Ladder & Enzymatic Cold-Start (`protocol/jsonl.rs`, `protocol/nostr.rs`, `protocol/census.rs`)**:
+   - **`.stet.jsonl` export/import**: `Vault::export_jsonl` enforces `effective_visibility` (never exporting `vault_only` or arrows touching `vault_only`); `Vault::import_peer_jsonl` verifies JCS digests, BIP-340 signatures, and `Delegation` chains before importing into isolated `<slice_context trust="untrusted_peer">` peer slices.
+   - **Nostr NIP-01 projection**: lossless bidirectional `wire_to_nostr` / `nostr_to_wire` event projection and relay frame codecs (`EVENT`, `REQ`, `CLOSE`, `OK`, `EOSE`, `NOTICE`) reusing Stet's `secp256k1` + BIP-340 keys.
+   - **30-Prompt *Genesis Census v1***: deterministic content-addressed manifest, 30 prompts across 3 tiers (Tier 1 Calibration & Taste [`staged`], Tier 2 Foundations & Tensions [`staged`], Tier 3 Inner Chamber [`vault_only`]), 90 starter option nodes, 3 response speeds (**Vote**, **State**, **Fork**) + bitemporal `supersedes`, `render_living_credo` (Markdown/HTML/JSONL), and `diff_census_jsonl` cross-mind comparison.
+
+3. **Three-Audience Distribution Surfaces**:
+   - **Tier 3 — Unified `stet` Protocol Engine (`crates/stet-cli` → `stet` binary)**: zero-config `0700`/`0600` vault bootstrap with `stet daemon` (including `--idle-timeout-ms`), `stet mcp`, `stet ingest` (turns, Markdown, text), `stet census` (`seed`, `status`, `list`, `vote`, `state`, `fork`, `credo`, `diff`), `stet export` / `stet import` (`.stet.jsonl` & Nostr), `stet setup` (DSH, Claude Code, Cursor, Antigravity, Codex), and `stet serve` (pure-Rust localhost HTTP studio).
+   - **Tier 2 — Distributable DSH Plugin (`packages/dsh-plugin-stet/` + `packages/stet-bin/`)**: 5-tier binary resolver (`host/binary-resolver.js`), 5 `@stet/bin-<platform>-<arch>` `optionalDependencies` packages + `stage-binaries.mjs`, auto-wired MCP in `cordis.patch.yml`, expanded 19-method `/api/stet-v8` allowlist, and rebuilt `client.js` featuring the 3-tab `Field` / `Genesis Census` / `Credo & Sync` workspace (`traced` provenance badges, visibility switcher, standing controls, Vote/State/Fork cards, and peer Credo diffing).
+   - **Tier 1 — `Stet.app` Full Desktop Client (`apps/desktop/`)**: pure-Node `DesktopSupervisor` (dual-mode embedded DSH or built-in localhost `/api/stet-v8` host with constant-time session token auth), atomic Essay/Credo `NativeBridge`, first-launch Genesis Census desktop web shell, and Tauri v2 staging bundler (`scripts/bundle-desktop.mjs`) with SHA-256 manifest and DSH redistribution license gate.
+
+### Protocol v1 verification gate (measured 2026-12-22)
+
+| command | result |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | exit 0 — 0 warnings across `stet-vault`, `stet-mcp`, `stet-cli` |
+| `cargo fmt --all -- --check` | exit 0 |
+| `cargo test -p stet-vault` | exit 0 — all unit, doc, v7, and v8 suites (`v8_protocol` 8, `v8_retrieval` 12, `v8_schema_identity` 9, `v8_settle` 7, `v8_mcp_tools` 6) passed |
+| `cargo test -p stet-cli --test cli_e2e` | exit 0 — 5/5 passed (zero-config bootstrap, Tier 3 privacy gate, 2-vault Census diff + `.stet.jsonl` + Nostr round-trip, ingest + `stet setup`, `stet daemon` + `stet mcp`, `stet serve`) |
+| `node --test contract/verify-stet-core-v1.test.mjs` | exit 0 — 6/6 cross-language RFC 8785 JCS, BIP-340 Schnorr, Merkle trace, NIP-01, and Genesis Census ID vectors passed |
+| `pnpm -r --if-present test` | exit 0 — `@stet/desktop` 7/7 + `@stet/dsh-plugin-stet` 145 passed (0 failures) + `@stet/pulse` passed |
+| `pnpm exec vitest run` | exit 0 — 43/43 files, 494/494 tests passed (including 9/9 `v8-field.test.mjs`) |
+| `pnpm exec tsc --noEmit` | exit 0 |
+| `node packages/stet-bin/stage-binaries.mjs` & `bundle-desktop.mjs` | exit 0 — platform package & `Stet.app` bundle manifest verified |
+
+---
+
+## Stage 1 — v8 graph core, MCP and Field foundation (2026-12-22)
+
+The Stage 1 v8 implementation is now in the workspace. It is **additive** over the v7 store:
+`crates/stet-vault/src/v8/` is the v8 engine (`v8::Vault`), while the old `store::Vault` remains
+compiled as the legacy v7 test surface. This preserves every v7 test and lets a real v7 SQLCipher
+file prove the migration without rewriting 20k lines of old WP4 code in the same cut. New code
+must use `v8::Vault`, `stet-vaultd`, or `stet-mcp`; the v7 module is not the v8 primary path.
+
+### Landed
+
+- `crates/stet-vault/src/v8/`: v8 `SCHEMA_VERSION_V8 = 8`, the unified `actors`,
+  `live_projections`, `nodes`, `arrows`, `arrow_witnesses`, `post_tool_events`, `dpo_pairs`,
+  `nodes_fts` and sqlite-vec `nodes_vec` schema; an internal root identity/seed table and the
+  inherited-visibility view. The `v7 → v8` migration is one transaction (v7 graph archived under
+  `v7_*`, actors rekeyed to hex, nodes/projections/arrows mapped, pruned arrows, witnesses, FTS
+  built, canonical sorted-head SHA-256 kept in `meta_json`, actual heads preserved).
+- Silent BIP-39 24-word / secp256k1 root identity, deterministic HMAC child actors for `bot` /
+  `proxy_sim` / `human_accepted_ai`, explicit recovery-phrase export, BIP-340 helpers; tests use
+  injected entropy and never touch a keychain.
+- `crates/stet-vault/src/field/`: pure weighted RRF (K=60, BM25 / vector / meme weights
+  1.0/1.0/0.75, explicit floor), weighted undirected PPR (α=0.85, deterministic convergence and
+  lexical tie break), context escaping and `<self_context>` / `<slice_context
+  trust="untrusted_peer">` assembly.
+- `v8::Vault::search_field`, `walk_arrows`, `get_node_subgraph`, `upsert_embedding`; bitemporal
+  active filtering, causal/structural/compilation DAG checks including arrow→arrow pointers,
+  grant checks and the `vault_only`/prune admission gate. `nodes_vec` is populated on demand by
+  `upsert_embedding`; the 384-d default embedder is a deterministic local hashing embedder (no
+  network; a semantic model can replace it through the same boundary).
+- Review hardening: new v8 nodes and arrows carry a BIP-340 `author_sig` over their immutable
+  assertion fields (root and derived authors sign; legacy v7 rows stay `NULL`), and
+  `v8::signing::verify_*_signature` checks them. Witnesses from vault-only nodes are filtered out
+  of `walk_arrows`/`get_node_subgraph`, and Arrow→Arrow visibility is resolved transitively. A
+  canonized `supersedes` arrow now stamps `valid_until` on the target node's outgoing arrows at
+  its `valid_from`; proposed supersedes do not retire anything.
+- `crates/stet-mcp/`: new stdio MCP server (`2025-11-25` protocol, newline JSON) and the new
+  `stet-vaultd` Unix-socket daemon in stet-vault. The MCP server exposes the four Stage 1 tools
+  `search_field`, `walk_arrows`, `get_node_subgraph`, `propose_arrow`; it never opens SQLCipher,
+  reads a key, or exposes a human-decision method. `propose_arrow` always writes `proposed` with
+  the derived bot key. The remaining five SPEC tools stay unregistered until their owning stages.
+- `packages/dsh-plugin-stet/host/v8-route.js` `/api/stet-v8` authenticated route (via the shared
+  vault daemon), `src/v8-field.js` pure v8 tree model (branches, merge parents, pruned stubs,
+  associative backlinks, live-draft overlay, cycle-safe roots), and a read-only `Stet Field`
+  sidebar/main panel (`src/v8-panel.js`, bundled into `client.js`). `cordis.patch.yml` sets
+  `v8Field: true`, so a fresh install registers both `/api/stet` (legacy v7) and `/api/stet-v8`.
+  Existing v7 tests keep using the legacy route; the new Field panel is additive.
+
+### Stage 1 gate (measured 2026-12-22)
+
+| command | result |
+|---|---|
+| `cargo test --workspace` | exit 0 — 214 tests passed (includes v8 schema/identity 7, v8 retrieval 9, MCP stdio 1, plus all legacy suites and 2 doctests) |
+| `cargo test --test v8_schema_identity` | 7 passed |
+| `cargo test --test v8_retrieval` | 9 passed |
+| `cargo test -p stet-mcp --test stdio` | 1 passed (real daemon + real stdio subprocess) |
+| `cargo fmt --all -- --check` | exit 0 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | exit 0 |
+| `pnpm -r test` | exit 0 — pulse 84 + dsh-plugin-stet 142 (includes the 4 new v8 route tests) |
+| `pnpm exec vitest run` | exit 0 — 43 files / 490 tests passed (includes the 5 v8 field-view tests) |
+| `pnpm exec tsc --noEmit` | exit 0 |
+
+`STAGE1_PROPOSAL.md` is the approved design. `stet-mcp` is wired by a config-only
+`@deepseek-ai/dsh-mcp-client` row (`serverName: stet`, stdio command `stet-mcp`, env
+`STET_IPC_SOCKET` / `STET_VAULT_DB` / `STET_VAULT_KEY_FILE`) rather than duplicate `ctx.tools`
+registrations. The v8 daemon may be started by either the plugin Host or `stet-mcp`; it is shared
+through the owner-only socket and the existing key never enters a protocol frame or argv.
+
+### Stage 1 remaining gaps (do not start Stage 2 until these are resolved or accepted)
+
+- The **existing `Stet` panel and `/api/stet` route still run the v7 store**. The new `Stet Field`
+  panel is the v8 thread view; it is read-only. The v7 panel's active composer has not yet been
+  re-pointed to `live_projections`/`v8::Vault` settlement and the v8 visibility/publish controls;
+  that is the last primary-head cutover, not a Stage 2 feature.
+- **Both routes currently resolve to the same `vaultPath`.** The v8 daemon migrates a v7 file to
+  `user_version=8` in place, after which the v7 store refuses it (`SchemaVersion`). Until the
+  composer cutover above is done, using the v8 panel or `stet-mcp` disrupts the legacy panel.
+- Five tools from the SPEC surface (`replay_node_lineage`, `get_recent_friction_events`,
+  `get_taste_profile`, `get_cognitive_profile`, `propose_margin_card`) are deliberately not
+  registered until Stage 2/3 back them with tests. `post_tool_events` / `dpo_pairs` CRUD APIs are
+  schema-only in this slice.
+- The default 384-d vector route is a deterministic local hashing embedder, not a semantic
+  transformer model. A local model can replace it via `Vault::upsert_embedding` without schema
+  changes; no model download or network call is in the write chain.
+- v1–v6 vault files must first be opened once through the v7 `store::Vault` (reaching v7) before
+  `v8::Vault::open` migrates them; v8 does not duplicate the v1→v7 migration chain.
+- The shared daemon does not yet have an idle shutdown or cross-platform socket path; Stage 1 is
+  the Unix-socket target used by macOS. `stet-vaultd` exits only with its process/OS session.
+- A real UI render/click pass against the installed DSH bundle was not run (the bundle was rebuilt
+  and headless registration tests pass). The installed profile must be reinstalled/reloaded to
+  pick up the updated bundle and `v8Field: true`.
+
+The legacy v7 notes below remain the implementation record for WP2–WP4 and for the still-green
+v7 store tests; they are not a description of the v8 primary path.
 
 **Revised 2026-12-20. Read this before any other doc for what is actually on disk.**
 Working branch: `main`. **WP0, WP1, WP2, and WP3 are complete. WP4's deterministic/headless test

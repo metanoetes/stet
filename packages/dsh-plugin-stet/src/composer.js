@@ -429,7 +429,9 @@ export function createComposer(React, helpers) {
             ? updated.tx_id
             : null
           if (newTxId === null) throw new Error('The Stet host did not return the new transaction id.')
-          if (typeof latest.current.onSaved === 'function') latest.current.onSaved(editPostId, newTxId)
+          // Await the caller's follow-up (for example Essay mode writing the Markdown file) before
+          // clearing busy: otherwise a second Save can overlap it with the same base tx/file hash.
+          if (typeof latest.current.onSaved === 'function') await latest.current.onSaved(editPostId, newTxId)
           return
         }
 
@@ -455,7 +457,9 @@ export function createComposer(React, helpers) {
       } catch (err) {
         if (mountedRef.current) {
           if (isEdit && err && err.code === 'stale_base') {
-            setError('This post changed elsewhere since you opened this tab. Your edit was not saved \u2014 refresh the thread and reopen this document tab to load the latest version.')
+            setError(typeof latest.current.staleBaseMessage === 'string' && latest.current.staleBaseMessage
+              ? latest.current.staleBaseMessage
+              : 'This post changed elsewhere since you opened this tab. Your edit was not saved \u2014 refresh the thread and reopen this document tab to load the latest version.')
           } else {
             setError(errorMessage(err))
           }

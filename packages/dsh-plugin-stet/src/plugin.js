@@ -1,10 +1,14 @@
 import { createComposer } from './composer.js'
+import { createEssayController, selectEssayComposer } from './essay-model.js'
+import { createEssayUi } from './essay-ui.js'
+import { createV8FieldPanel } from './v8-panel.js'
 
 // The Stet UI plugin factory. The build wraps this in the DSH browser module-loader envelope;
 // React is always the Host's own require('react') instance (see src/client.js).
 export function createPlugin(React) {
   const h = React.createElement
   const { useState, useEffect, useCallback, useMemo, useRef, useContext } = React
+  const V8FieldPage = createV8FieldPanel(React)
 
     const PANEL_ID = 'stet'
     const API_URL = '/api/stet'
@@ -506,6 +510,15 @@ export function createPlugin(React) {
     })
     const Composer = composerBridge.Composer
 
+    /* ----------------------------------------------------------------- essay */
+
+    // Essay mode: one Stet post per Markdown file, edited in place through a composer takeover.
+    // The pending-interaction precedence sits BELOW the built-in approvals (0) and questions
+    // (1, 2): larger values win, so those still take the column over this one.
+    const ESSAY_PENDING_PRECEDENCE = -1
+    // Chain entries are tried in ascending priority; this sits before the approval (1) entry and
+    // elects only while the session's own pending interaction is the Essay one.
+    const ESSAY_CHAIN_PRIORITY = 0
     /* ------------------------------------------------------------------- post */
 
     function PostNode({ post, depth, path }) {
@@ -2022,17 +2035,84 @@ export function createPlugin(React) {
     const plugin = {
       inject: ['slots'],
       apply(ctx) {
-        ctx.slots.inject('main', () => ctx.slots.register({
-          name: 'main',
-          key: PANEL_ID,
-        }, StetPage))
-        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-          name: 'sidebar.panellist',
-          id: PANEL_ID,
-          order: 60,
-          label: 'Stet',
-        }, StetNavIcon))
+        ctx.slots.inject('main', () => {
+          const disposeStet = ctx.slots.register({
+            name: 'main',
+            key: PANEL_ID,
+          }, StetPage)
+          const disposeField = ctx.slots.register({
+            name: 'main',
+            key: 'stet-field',
+          }, V8FieldPage)
+          return () => {
+            if (typeof disposeStet === 'function') disposeStet()
+            if (typeof disposeField === 'function') disposeField()
+          }
+        })
+        ctx.slots.inject('sidebar.panellist', () => {
+          const disposeStet = ctx.slots.register({
+            name: 'sidebar.panellist',
+            id: PANEL_ID,
+            order: 60,
+            label: 'Stet',
+          }, StetNavIcon)
+          const disposeField = ctx.slots.register({
+            name: 'sidebar.panellist',
+            id: 'stet-field',
+            order: 61,
+            label: 'Stet Field',
+          }, StetNavIcon)
+          return () => {
+            if (typeof disposeStet === 'function') disposeStet()
+            if (typeof disposeField === 'function') disposeField()
+          }
+        })
+        registerEssayMode(ctx)
       },
+    }
+
+    /**
+     * Register Essay mode's entry button and composer takeover. The `uiSession` and `sessions`
+     * Client services are optional: a Client without them (or a test double) still loads the rest of
+     * the plugin; the button then reports that Essay mode is unavailable instead of failing silently.
+     */
+    function registerEssayMode(ctx) {
+      const has = (name) => ctx && typeof ctx.get === 'function' && ctx.get(name) !== undefined && ctx.get(name) !== null
+      const uiSession = has('uiSession') ? ctx.get('uiSession') : ctx.uiSession
+      const sessions = has('sessions') ? ctx.get('sessions') : ctx.sessions
+      const slots = has('slots') ? ctx.get('slots') : ctx.slots
+      if (!slots || typeof slots.inject !== 'function') return null
+      // Without the pending-interaction service the chain could never elect this entry, so the
+      // button would promise something that cannot happen: register nothing instead.
+      if (!uiSession || typeof uiSession.registerPendingInteraction !== 'function') return null
+
+      const publish = uiSession.registerPendingInteraction(() => ESSAY_PENDING_PRECEDENCE)
+      const controller = createEssayController({ publish })
+      const ui = createEssayUi(React, {
+        callHost: callHost,
+        Composer: Composer,
+        postNodes: postNodes,
+        postMarkdown: postMarkdown,
+        normalizeState: normalizeState,
+        controller: controller,
+        sessions: sessions,
+      })
+
+      slots.inject('conversation.input.left', () => slots.register({
+        name: 'conversation.input.left',
+        id: 'stet-essay',
+        order: 90,
+      }, ui.EssayButton))
+      slots.inject('conversation.composer', () => slots.register({
+        name: 'conversation.composer',
+        priority: ESSAY_CHAIN_PRIORITY,
+        select: selectEssayComposer,
+      }, ui.EssayPanel))
+
+      if (typeof ctx.effect === 'function') {
+        ctx.effect(() => () => controller.dispose(), 'stet: essay mode')
+      }
+      return { controller, ui }
     }
 
     if (typeof window !== 'undefined' && window.__DSH_STET_TEST__ === true) {
@@ -2052,6 +2132,8 @@ export function createPlugin(React) {
         callHost: callHost,
         getActiveComposer: composerBridge.getActive,
         createPulseBridge: composerBridge.bridge,
+        registerEssayMode: registerEssayMode,
+        selectEssayComposer: selectEssayComposer,
       }
     }
   return plugin

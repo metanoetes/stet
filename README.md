@@ -14,6 +14,13 @@ The head can be swapped without changing the data layer. `@stet/pulse` never use
 `stet-vault` is the only owner of SQLCipher, the signing key, and the files; the DSH plugin never opens
 the database. Hermes and the MCP bridge are deferred and are not part of this build.
 
+> **Stage 1 v8 update (2026-12-22).** The v8 graph core now lives in
+> `crates/stet-vault/src/v8/`, alongside the unchanged v7 legacy store. New `stet-vaultd` and
+> `stet-mcp` binaries provide the local daemon and stdio MCP gatekeeper; the installable DSH
+> bundle adds a read-only `Stet Field` sidebar panel and `/api/stet-v8`. Read
+> [docs/STATUS.md](docs/STATUS.md) for the exact green gate and remaining primary-head cutover
+> gaps; the paragraphs below describe the pre-v8 WP4 starting point.
+
 ## Status (2026-12-20)
 
 **WP0, WP1, WP2, and WP3 are complete. WP4 is in progress — its deterministic taste foundation,

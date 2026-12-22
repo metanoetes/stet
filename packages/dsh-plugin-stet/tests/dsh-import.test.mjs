@@ -26,6 +26,17 @@ import {
   textBlocks,
 } from '../host/dsh-import.js'
 import { STET_METHODS } from '../host/route.js'
+import { resolveSidecarBinary } from '../host/sidecar.js'
+
+let sidecarBinary = null
+try {
+  sidecarBinary = resolveSidecarBinary()
+} catch {
+  sidecarBinary = null
+}
+const sidecarUnavailable = sidecarBinary === null
+  ? 'stet-vault-host is not built; run cargo build -p stet-vault --bin stet-vault-host'
+  : false
 
 /** The exact param keys the Host-only `importDshTurn` RPC accepts. */
 const PARAM_KEYS = [
@@ -625,7 +636,7 @@ test('importDshTurn stays Host-only: the browser allowlist never names it while 
   assert.deepEqual(seen, ['importDshTurn'])
 })
 
-test('apply end to end: a turn/end becomes a dsh prompt/response pair through the real sidecar', async (t) => {
+test('apply end to end: a turn/end becomes a dsh prompt/response pair through the real sidecar', { skip: sidecarUnavailable }, async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'stet-dsh-import-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
 

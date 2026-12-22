@@ -1,0 +1,31 @@
+{
+  "name": "@stet/desktop",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Tier 1 Stet.app desktop runtime supervisor, native file bridge, standalone local web shell, and Tauri v2 staging bundler.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "stet-desktop": "./src/cli.mjs"
+  },
+  "exports": {
+    ".": "./src/supervisor.mjs",
+    "./supervisor": "./src/supervisor.mjs",
+    "./local-web-host": "./src/local-web-host.mjs",
+    "./native-bridge": "./src/native-bridge.mjs",
+    "./genesis-census": "./src/genesis-census.mjs"
+  },
+  "files": [
+    "src",
+    "scripts",
+    "tauri.desktop.conf.json",
+    "README.md"
+  ],
+  "scripts": {
+    "start": "node ./src/cli.mjs",
+    "stage": "node ./scripts/bundle-desktop.mjs",
+    "test": "node --test tests/*.test.mjs"
+  }
+}

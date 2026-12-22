@@ -1,0 +1,1054 @@
+{
+  "attestation": {
+    "domain": "stet.attestation.v1",
+    "envelope": {
+      "author_pubkey": "ad536f5439481832efee3f68bb7d035e9a6c28ecc9a1ca4c04f942c44ccb8604",
+      "created_at": 1766435310000,
+      "id": "5366c6d692c24a1efb126d9569d94ec90d0ef9f8a403a241ec3dd7701d97d6ef",
+      "record": "attestation",
+      "sig": "5aa74d350b703282f82a0dbfb02e6f75239179df2ef91e9a659f77252246759a446aef12039626c141ccb957ec66e41352852791c64a0597aa9f478cdb9933b9",
+      "standing": "canon",
+      "target_id": "vec_arrow_01",
+      "v": 1,
+      "valid_until": null
+    },
+    "expected_id": "5366c6d692c24a1efb126d9569d94ec90d0ef9f8a403a241ec3dd7701d97d6ef",
+    "expected_unsigned_jcs": "{\"author_pubkey\":\"ad536f5439481832efee3f68bb7d035e9a6c28ecc9a1ca4c04f942c44ccb8604\",\"created_at\":1766435310000,\"record\":\"attestation\",\"standing\":\"canon\",\"target_id\":\"vec_arrow_01\",\"v\":1,\"valid_until\":null}"
+  },
+  "delegation": {
+    "domain": "stet.delegation.v1",
+    "envelope": {
+      "author_role": "bot",
+      "child_pubkey": "59e32c1aefbb770cf4e7ee06b849569a8a5504b6df662f4d988493334aac1011",
+      "created_at": 1766435000000,
+      "expires_at": null,
+      "id": "b8a3ba3158651a1622dc262ea57b560731dc1e724b429a6b72619491f62b23ec",
+      "label": "stet-scaffolder",
+      "operator_pubkey": "ad536f5439481832efee3f68bb7d035e9a6c28ecc9a1ca4c04f942c44ccb8604",
+      "record": "delegation",
+      "sig": "64691f2c483375de4c215ee8fe612260fe5adeace6cfa5ea18cbd0296f4b023e3d7e71e1992f7af05beeeba8b0bbe238a6bb40225b94b2e03c4f219fb1992d18",
+      "v": 1
+    },
+    "expected_id": "b8a3ba3158651a1622dc262ea57b560731dc1e724b429a6b72619491f62b23ec",
+    "expected_unsigned_jcs": "{\"author_role\":\"bot\",\"child_pubkey\":\"59e32c1aefbb770cf4e7ee06b849569a8a5504b6df662f4d988493334aac1011\",\"created_at\":1766435000000,\"expires_at\":null,\"label\":\"stet-scaffolder\",\"operator_pubkey\":\"ad536f5439481832efee3f68bb7d035e9a6c28ecc9a1ca4c04f942c44ccb8604\",\"record\":\"delegation\",\"v\":1}"
+  },
+  "genesis_census_v1": {
+    "actor_pubkey": "bb9320f7aecfbed1d3a9ea6d8d3ae57ff9aa520e258b16e0be59a280a1972c37",
+    "census_id": "census_genesis_v1",
+    "prompts": [
+      {
+        "default_visibility": "staged",
+        "index": 1,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p01_opt_a_25a957e1871f47e7",
+            "text": "They name the exact evidence that would force them to abandon their own thesis—and treat counterexamples as gifts rather than threats."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p01_opt_b_52c8c52e0184682f",
+            "text": "They speak from skin in the game: scars, failed experiments, and concrete trade-offs they personally paid for."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p01_opt_c_1d5d103c37becba7",
+            "text": "They compress complex systems into clean first-principles models whose predictions hold outside their home domain."
+          }
+        ],
+        "prompt_id": "census_p01_3454b48bd6ba6fe1",
+        "question": "Before you have time to audit every footnote, what makes you trust a thinker's judgment?",
+        "tier": 1,
+        "tier_name": "Calibration & Taste"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 2,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p02_opt_a_27c6f1b49f653d2a",
+            "text": "Spare, load-bearing sentences with zero ornament—every noun concrete, every verb doing structural work."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p02_opt_b_957982345efe3e82",
+            "text": "Essayistic cadence with warmth and sudden metaphor, where you can hear a real human thinking and turning in real time."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p02_opt_c_ed99bed5e5786050",
+            "text": "Architectural precision: explicit distinctions, numbered invariants, and arguments you could almost compile."
+          }
+        ],
+        "prompt_id": "census_p02_d0624934149867b8",
+        "question": "What kind of prose texture feels most alive to you on the page?",
+        "tier": 1,
+        "tier_name": "Calibration & Taste"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 3,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p03_opt_a_b8330886549fb6b6",
+            "text": "Attack the weakest load-bearing premise directly; skip the encouragement and show me where the bridge collapses."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p03_opt_b_e4b3efd8cab6dbd3",
+            "text": "Steelman what I am reaching for first so I know you see the core, then show me where the execution betrays the intention."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p03_opt_c_a627fe03cfc49ae3",
+            "text": "Bring an unexpected adjacent frame, historical parallel, or rival hypothesis that widens the territory I am mapping."
+          }
+        ],
+        "prompt_id": "census_p03_f4c6c47465d38cd3",
+        "question": "When you show an unfinished draft or idea to a peer or AI collaborator, what kind of critique actually helps?",
+        "tier": 1,
+        "tier_name": "Calibration & Taste"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 4,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p04_opt_a_57beaf4bc6c3ec8c",
+            "text": "With one vivid, anomalous concrete case studied in extreme detail before any general theory is allowed in."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p04_opt_b_de63533b56483c39",
+            "text": "With the governing invariants and formal structure first, then concrete examples as test vectors for the model."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p04_opt_c_45ab0c9c5a252189",
+            "text": "By oscillating rapidly between a toy prototype I can manipulate with my hands and the abstract frame explaining why it breaks."
+          }
+        ],
+        "prompt_id": "census_p04_a179a1afb12462cf",
+        "question": "When you encounter an unfamiliar domain, where does real understanding begin?",
+        "tier": 1,
+        "tier_name": "Calibration & Taste"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 5,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p05_opt_a_8cdbd946d99a7b48",
+            "text": "Throat-clearing and hedged institutional prose that summarizes every side so safely it risks asserting nothing at all."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p05_opt_b_066a7e96d55c5232",
+            "text": "Performative contrarianism that mistakes inverting the current consensus for genuine independent thought."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p05_opt_c_880b39cb529322e3",
+            "text": "Grand abstractions unmoored from mechanism—big words with no causal gears underneath them."
+          }
+        ],
+        "prompt_id": "census_p05_eb3143415a1ed08f",
+        "question": "What move in an essay, lecture, or conversation immediately triggers boredom or distrust in you?",
+        "tier": 1,
+        "tier_name": "Calibration & Taste"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 6,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p06_opt_a_f7f88ee3fdfa5dc2",
+            "text": "Subtraction: I overwrite to discover what I mean, then cut seventy percent until only the irreducible spine remains."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p06_opt_b_702a6beded2f701e",
+            "text": "Accretion: I lay down a sparse skeleton of claims first and slowly layer nuance, evidence, and voice onto each bone."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p06_opt_c_38b628e7852e8e44",
+            "text": "Rupture: the real draft only begins when I throw away Version 1 completely and rewrite from memory without looking back."
+          }
+        ],
+        "prompt_id": "census_p06_0be9450ebbc822ed",
+        "question": "How does your best work actually emerge during revision?",
+        "tier": 1,
+        "tier_name": "Calibration & Taste"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 7,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p07_opt_a_67c2fb44527d41e3",
+            "text": "Check the incentives and social cost of dissent; fast unanimity usually tracks coordination pressure rather than truth."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p07_opt_b_11a75e3ac9e0fd98",
+            "text": "Treat convergence as a strong Bayesian prior until I find a specific mechanistic flaw—reflexive contrarianism is its own trap."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p07_opt_c_0bc4d2f12d3c1d47",
+            "text": "Look for the unasked orthogonal question that both the consensus and its loudest critics are silently taking for granted."
+          }
+        ],
+        "prompt_id": "census_p07_70b6df09fa1e6236",
+        "question": "When smart, well-intentioned people converge rapidly on one explanation, what is your instinctive posture?",
+        "tier": 1,
+        "tier_name": "Calibration & Taste"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 8,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p08_opt_a_2a73633538f7f705",
+            "text": "Long, uninterrupted solitude first; premature conversation flattens fragile half-formed intuitions into social clichés."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p08_opt_b_c51674e79af00dcc",
+            "text": "Live friction early: I often do not know what I truly believe until I hear myself defend or revise it against a sharp interlocutor."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p08_opt_c_b240a4f3ce4f555a",
+            "text": "Strict alternation—solitary drafting to stake a falsifiable claim, intense dialogue to break it, then solitude again to rebuild."
+          }
+        ],
+        "prompt_id": "census_p08_2861ddad77895562",
+        "question": "What rhythm between solitude and dialogue produces your sharpest thinking?",
+        "tier": 1,
+        "tier_name": "Calibration & Taste"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 9,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p09_opt_a_8c6df602ae7a5b12",
+            "text": "Mathematics, engineering, or code—where reality compiles or fails regardless of how persuasive your rhetoric sounds."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p09_opt_b_1a26cb52fbb7392b",
+            "text": "Literature, history, or philosophy—where human motive, tragedy, and ambiguity refuse clean optimization."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p09_opt_c_86d71d063c4dafec",
+            "text": "Music, visual art, athletics, or physical craft—where timing, embodiment, and felt taste precede verbal explanation."
+          }
+        ],
+        "prompt_id": "census_p09_3e2e7d5e59cfc94a",
+        "question": "Which formative discipline or medium most deeply shaped your sense of proportion and craft?",
+        "tier": 1,
+        "tier_name": "Calibration & Taste"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 10,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p10_opt_a_7940bc0b7fc0ae29",
+            "text": "Saying 'I don't know' without embarrassment the moment a question steps one inch past what they have actually verified."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p10_opt_b_075e56436f3cd663",
+            "text": "Publicly crediting an opponent for changing their mind, without retroactively pretending they agreed all along."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p10_opt_c_c9bd6d8a1167bbfe",
+            "text": "Separating how much they wish a proposition were true from how strong the evidence for it actually is."
+          }
+        ],
+        "prompt_id": "census_p10_300fb10d7d504f4c",
+        "question": "What is the clearest small signal of intellectual honesty in another person?",
+        "tier": 1,
+        "tier_name": "Calibration & Taste"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 11,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p11_opt_a_a20fd2dab0f12efe",
+            "text": "Treat systems as physics when designing institutions or judging others, and treat agency as absolute when governing yourself."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p11_opt_b_be7265605aaa1621",
+            "text": "Most deadlocks blamed on structure are actually coordination failures waiting for one unreasonable person willing to go first."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p11_opt_c_4c62a1f1c7f94482",
+            "text": "Environment and incentives quietly script ninety percent of behavior; real agency consists mainly in choosing which room you enter."
+          }
+        ],
+        "prompt_id": "census_p11_bc8de11ecdfa38d2",
+        "question": "Where do you draw the line between individual agency and structural forces?",
+        "tier": 2,
+        "tier_name": "Foundations & Tensions"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 12,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p12_opt_a_75ecaf13b8050e2b",
+            "text": "Beauty is an epistemic compass: ugly kludges in code, prose, or cities usually betray an unresolved conceptual lie."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p12_opt_b_6b01e6e1d283b3ef",
+            "text": "Reality is messy and evolved; idolizing elegance seduces thinkers into neat theories that amputate inconvenient facts."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p12_opt_c_95be840bbe537625",
+            "text": "Utility earns the right to exist, but beauty is what makes humans care enough to steward and inhabit a thing across generations."
+          }
+        ],
+        "prompt_id": "census_p12_28f3f4da2f21b486",
+        "question": "Is beauty an optional luxury added after utility works, or a signal of deeper truth?",
+        "tier": 2,
+        "tier_name": "Foundations & Tensions"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 13,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p13_opt_a_cd5de7479e1680e2",
+            "text": "Stay while honest feedback loops still function; once truth-telling is punished harder than failure, only exit and parallel building work."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p13_opt_b_c100833e7607455f",
+            "text": "High-trust institutions take centuries to grow and days to burn; abandoning them too early starves civilization of continuity."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p13_opt_c_7db078f2fea84ef7",
+            "text": "Build credible outside alternatives immediately—nothing reforms an incumbent faster than the fear of becoming irrelevant."
+          }
+        ],
+        "prompt_id": "census_p13_5d6276eabd6029f1",
+        "question": "When an important institution loses its founding competence, when do you stay to repair versus exit to build?",
+        "tier": 2,
+        "tier_name": "Foundations & Tensions"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 14,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p14_opt_a_c63ce784037a390b",
+            "text": "Industrializing distraction and outsourcing friction—and without deliberate cognitive sanctuaries, deep original thought becomes rare."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p14_opt_b_1a6996603944278f",
+            "text": "Every medium shift from writing to print sparked moral panic; cognitive tools amplify the disciplined just as sharply as they scatter the passive."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p14_opt_c_757f74f9e719360f",
+            "text": "The real danger is not distraction but homogenization: algorithmic feeds and synthetic text smoothing away eccentric inner voices."
+          }
+        ],
+        "prompt_id": "census_p14_7b413159816d21d8",
+        "question": "What is our current technological environment doing to human attention and interior life?",
+        "tier": 2,
+        "tier_name": "Foundations & Tensions"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 15,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p15_opt_a_4c4da0f6a81409ac",
+            "text": "Eliminate involuntary misery—disease, poverty, cruelty—relentlessly; human beings will always find worthy voluntary mountains to climb."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p15_opt_b_c8939cd9195c7a85",
+            "text": "A culture that optimizes purely for frictionless comfort quietly dissolves courage, devotion, and the capacity to endure anything serious."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p15_opt_c_d26afc88c2f27c8d",
+            "text": "Suffering has no intrinsic virtue, yet meaning almost always requires binding yourself to responsibilities you cannot cheaply exit."
+          }
+        ],
+        "prompt_id": "census_p15_f3accfe9dcdc8abf",
+        "question": "How do you hold the tension between relieving suffering and preserving the friction that forges meaning?",
+        "tier": 2,
+        "tier_name": "Foundations & Tensions"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 16,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p16_opt_a_2ef9d5735fb16ee2",
+            "text": "Love and duty grow outward from concrete roots; someone who betrays their family or friend for an abstract humanity cannot be trusted with either."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p16_opt_b_2f8d89aea95399d4",
+            "text": "Moral worth cannot depend on proximity or tribe; universal justice exists precisely to check the cruelties of in-group loyalty."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p16_opt_c_a75b4a0f0325a37c",
+            "text": "Keep universal floors of fairness non-negotiable for strangers, while reserving sacrificial devotion for the particular people entrusted to you."
+          }
+        ],
+        "prompt_id": "census_p16_45660dc268126ef1",
+        "question": "When impartial moral universalism collides with fierce loyalty to your specific people, which claim has priority?",
+        "tier": 2,
+        "tier_name": "Foundations & Tensions"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 17,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p17_opt_a_e2266c57c95c558e",
+            "text": "We treat crises of meaning and loneliness as purely political or economic battles, expecting policy to heal a spiritual vacuum."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p17_opt_b_29347aae47251e19",
+            "text": "We treat physical and institutional stagnation—housing, energy, state capacity—as culture-war morality plays instead of engineering problems."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p17_opt_c_7edc617e167465fb",
+            "text": "We obsess over information scarcity or misinformation when the real bottleneck is courage: people already see what is true and fear saying it."
+          }
+        ],
+        "prompt_id": "census_p17_634883b40c543a80",
+        "question": "What does our era loudly misdiagnose while missing the deeper fracture underneath?",
+        "tier": 2,
+        "tier_name": "Foundations & Tensions"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 18,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p18_opt_a_f91f9720448c81a5",
+            "text": "Direct contact with reality broke my model: living inside the consequences made an elegant belief impossible to keep defending."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p18_opt_b_7b2e6fde712dcefe",
+            "text": "Meeting one person who embodied the opposing view with undeniable integrity, generosity, and rigor."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p18_opt_c_8210e583b715dcba",
+            "text": "A slow accumulation of anomalies I kept sweeping into footnotes until the footnotes outweighed the main text."
+          }
+        ],
+        "prompt_id": "census_p18_39d372b337a54c74",
+        "question": "Looking back at a major conviction you reversed, what actually caused your mind to turn?",
+        "tier": 2,
+        "tier_name": "Foundations & Tensions"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 19,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p19_opt_a_9c41843495217498",
+            "text": "We tear down load-bearing cultural norms whose hidden ecological functions we never bothered to model before deleting them."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p19_opt_b_143fcd6a56818a00",
+            "text": "We hide behind precautionary paralysis and procedural vetoes, letting fear of visible mistakes lock in massive invisible decay."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p19_opt_c_f2fcbbfd1ed415d2",
+            "text": "We invert risk: reckless at systemic tail-risk scales where ruin is irreversible, yet suffocatingly timid in local experiments."
+          }
+        ],
+        "prompt_id": "census_p19_e96beaec74e89b58",
+        "question": "Between bold experimentation and Chesterton's Fence, where does modernity err more dangerously?",
+        "tier": 2,
+        "tier_name": "Foundations & Tensions"
+      },
+      {
+        "default_visibility": "staged",
+        "index": 20,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p20_opt_a_1d6ca5a5959b5c01",
+            "text": "Polite falsehood is delayed cruelty; withholding an essential truth denies the other person agency over reality."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p20_opt_b_fdc41694b265642d",
+            "text": "Truth without timing and care is often vanity disguised as candor; wait until the truth can actually be heard and borne."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p20_opt_c_c8eb0a7c19e61bb5",
+            "text": "Never lie—never speak a word you believe is false—while recognizing that silence and discretion protect sacred ground."
+          }
+        ],
+        "prompt_id": "census_p20_1a37fadd5b773d30",
+        "question": "When blunt truth threatens social harmony or an important relationship, what governs your speech?",
+        "tier": 2,
+        "tier_name": "Foundations & Tensions"
+      },
+      {
+        "default_visibility": "vault_only",
+        "index": 21,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p21_opt_a_b1762f63e2578686",
+            "text": "A quiet body of craft, notes, or tools left lucid enough that a stranger decades from now feels less alone."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p21_opt_b_72cd3d5df2d51146",
+            "text": "A small circle—a family, household, or fellowship—where people are deeply known and raised with steady warmth."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p21_opt_c_dd93ca42b903a326",
+            "text": "Solving one hard, unglamorous problem purely for the private joy of watching chaos click into comprehension."
+          }
+        ],
+        "prompt_id": "census_p21_b3728ec657d56c49",
+        "question": "If no one could ever attach your name, status, or credit to it, what would you still spend years building or tending?",
+        "tier": 3,
+        "tier_name": "Inner Chamber"
+      },
+      {
+        "default_visibility": "vault_only",
+        "index": 22,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p22_opt_a_8ae60243db724128",
+            "text": "Wasting what I was given—reaching the end with unrealized capacity still locked inside out of hesitation or drift."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p22_opt_b_865854e365935c70",
+            "text": "Dependence or helplessness: lacking the strength or leverage to protect the people I love when things turn dark."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p22_opt_c_94628efacf475616",
+            "text": "Invisibility—the quiet terror that without extraordinary output I might not fully earn my place in the room."
+          }
+        ],
+        "prompt_id": "census_p22_b663b5297f1cabd4",
+        "question": "Beneath your outward ambition, what fear is most quietly driving the engine?",
+        "tier": 3,
+        "tier_name": "Inner Chamber"
+      },
+      {
+        "default_visibility": "vault_only",
+        "index": 23,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p23_opt_a_1955bc2066befd2e",
+            "text": "Someone took me seriously before I had any proof to show, lending me their confidence until I could grow my own."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p23_opt_b_2b8324e8da9f2ce9",
+            "text": "Someone absorbed silent sacrifice and ordinary labor for years so my horizon could be wider than theirs."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p23_opt_c_9168cbbef90e5ac0",
+            "text": "Someone told me a hard, unwelcome truth at a crossroads when everyone else offered comfortable flattery."
+          }
+        ],
+        "prompt_id": "census_p23_8095ad1afdafdd8f",
+        "question": "What unpaid debt of gratitude still shapes how you move through the world?",
+        "tier": 3,
+        "tier_name": "Inner Chamber"
+      },
+      {
+        "default_visibility": "vault_only",
+        "index": 24,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p24_opt_a_bf1e8d23d8d1c863",
+            "text": "Standing outside the inner circle made me allergic to cliqueish jargon and fierce about clarity anyone can verify."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p24_opt_b_54777266d67776c0",
+            "text": "Watching chaos or broken promises up close gave me a lifelong reverence for reliability, restraint, and kept words."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p24_opt_c_bddc316c9dbf17c1",
+            "text": "Being misread early taught me never to outsource my inner standard of worth to applause or institutional grades."
+          }
+        ],
+        "prompt_id": "census_p24_107d553426a2ea50",
+        "question": "How did an early wound, exclusion, or disappointment sharpen into part of your taste?",
+        "tier": 3,
+        "tier_name": "Inner Chamber"
+      },
+      {
+        "default_visibility": "vault_only",
+        "index": 25,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p25_opt_a_c6cff2bfe9cae362",
+            "text": "Total absorption at the edge of my skill, late at night or deep in craft, when an intractable problem suddenly yielded."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p25_opt_b_d72013da8c819aa0",
+            "text": "Unscheduled communion—a conversation stretching till dawn where masks dropped and two minds met without armor."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p25_opt_c_9ce982bcd492fee9",
+            "text": "Physical awe or exposure in the natural world, feeling tiny, mortal, and completely awake inside a vast order."
+          }
+        ],
+        "prompt_id": "census_p25_07cdd370343a783b",
+        "question": "Think of a moment when self-consciousness disappeared and you felt unmistakably alive—what were its ingredients?",
+        "tier": 3,
+        "tier_name": "Inner Chamber"
+      },
+      {
+        "default_visibility": "vault_only",
+        "index": 26,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p26_opt_a_e464df646b005a23",
+            "text": "Ownership of my conscience and tongue: never being paid enough that I have to repeat a sentence I know is a lie."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p26_opt_b_e428d574833c6eb7",
+            "text": "Unrushed presence with the handful of people whose lives are actually braided with mine."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p26_opt_c_994def14f60a0976",
+            "text": "Unclaimed hours of inner freedom—the margin to wander, read, and follow curiosity with no utilitarian justification."
+          }
+        ],
+        "prompt_id": "census_p26_f312094143075512",
+        "question": "What is the non-negotiable thing in your life you refuse to trade away for money, leverage, or safety?",
+        "tier": 3,
+        "tier_name": "Inner Chamber"
+      },
+      {
+        "default_visibility": "vault_only",
+        "index": 27,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p27_opt_a_cee4da9a584be9fe",
+            "text": "Never pass downstream the bitterness or injury I absorbed upstream; let the chain of resentment terminate in me."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p27_opt_b_d8d64b22538ba177",
+            "text": "Leave every room, codebase, and person slightly clearer and steadier than I found them, especially when unseen."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p27_opt_c_b4157f39418c39d5",
+            "text": "Never let cynicism masquerade as wisdom; keep risking genuine care even after being burned."
+          }
+        ],
+        "prompt_id": "census_p27_e726ed036d8acc79",
+        "question": "What private vow do you keep to yourself that nobody else audits or enforces?",
+        "tier": 3,
+        "tier_name": "Inner Chamber"
+      },
+      {
+        "default_visibility": "vault_only",
+        "index": 28,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p28_opt_a_20087857d932eaa6",
+            "text": "My younger self at twenty—confused, hungry for an honest map, able to smell pretension a mile away."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p28_opt_b_d45b8f6c3bf0af9b",
+            "text": "One specific friend—living or gone—whose standard of rigor and tenderness keeps me incapable of bluffing."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p28_opt_c_56c5573bd84d33eb",
+            "text": "My future self decades from now, reading back to check whether I told the truth while I was actually living it."
+          }
+        ],
+        "prompt_id": "census_p28_bcb2975ee6c8e8c1",
+        "question": "When you strip away performance and write your truest sentences, who is sitting across the table in your head?",
+        "tier": 3,
+        "tier_name": "Inner Chamber"
+      },
+      {
+        "default_visibility": "vault_only",
+        "index": 29,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p29_opt_a_39dcabb02652728e",
+            "text": "Truth before reconciliation: naming the harm without euphemism so forgiveness is mercy rather than amnesia."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p29_opt_b_b74055ada11751da",
+            "text": "Releasing the demand for a better past inside yourself—even when the other person never apologizes and trust is not restored."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p29_opt_c_24b642f99bff4a46",
+            "text": "Changed conduct over time; words open the door, but only costly repair rebuilds shared ground."
+          }
+        ],
+        "prompt_id": "census_p29_16122895678a383a",
+        "question": "When a real wrong has been done, what does genuine forgiveness actually require?",
+        "tier": 3,
+        "tier_name": "Inner Chamber"
+      },
+      {
+        "default_visibility": "vault_only",
+        "index": 30,
+        "options": [
+          {
+            "label": "A",
+            "option_id": "census_p30_opt_a_86704ddbe3c55b12",
+            "text": "Knowing I held nothing back in love or craft—that I spent myself completely on the people and questions entrusted to me."
+          },
+          {
+            "label": "B",
+            "option_id": "census_p30_opt_b_df45de997ef47d0b",
+            "text": "Seeing roots that outlive me: younger minds, works, or traditions standing taller because I sheltered their start."
+          },
+          {
+            "label": "C",
+            "option_id": "census_p30_opt_c_3614614ec94e136d",
+            "text": "Reaching quiet reconciliation with reality as it was—able to lay my tools down in gratitude without bargaining for another chapter."
+          }
+        ],
+        "prompt_id": "census_p30_6a45e9dfafc8eb00",
+        "question": "At the end of your days, what would make a life feel genuinely finished rather than merely interrupted?",
+        "tier": 3,
+        "tier_name": "Inner Chamber"
+      }
+    ],
+    "sample_prompt_envelope": {
+      "author_pubkey": "bb9320f7aecfbed1d3a9ea6d8d3ae57ff9aa520e258b16e0be59a280a1972c37",
+      "author_role": "human",
+      "content": "Before you have time to audit every footnote, what makes you trust a thinker's judgment?",
+      "created_at": 1766400000000,
+      "id": "census_p01_3454b48bd6ba6fe1",
+      "kind": "block",
+      "meta": {
+        "census_id": "census_genesis_v1",
+        "census_role": "prompt",
+        "default_visibility": "staged",
+        "head_hash": "",
+        "heads": [],
+        "index": 1,
+        "tier": 1,
+        "tier_name": "Calibration & Taste"
+      },
+      "parent_id": null,
+      "record": "node",
+      "sig": "783b104db5b1e5bd53bdfdea0f4b46a6bf73d81e9dfaf02996192b98dacc1b2c4124799f2654066234275e42ddb3992a5277c231761541261a7bd28a84700a59",
+      "span": null,
+      "v": 1
+    },
+    "title": "Genesis Census v1",
+    "total_prompts": 30,
+    "version": "genesis-census-v1"
+  },
+  "jcs_vectors": [
+    {
+      "domain": "stet.jcs.v1",
+      "expected_digest": "3df0d937f6cd208e458a55290a014dfd3e4d1dd6d4db8f8432bb9d05b8e8e415",
+      "expected_jcs": "{\"Beta\":2,\"alpha\":1,\"😀\":\"supplementary_plane\",\"\":\"bmp_private_use\"}",
+      "input": {
+        "Beta": 2,
+        "alpha": 1,
+        "": "bmp_private_use",
+        "😀": "supplementary_plane"
+      },
+      "name": "utf16_key_sort"
+    },
+    {
+      "domain": "stet.jcs.v1",
+      "expected_digest": "e4a448424ef74f5d0622ed2e9fac055910145907b6d40b5bbd0ccd50b202097d",
+      "expected_jcs": "{\"controls\":\"\\u0000\\u0007\\b\\t\\n\\u000b\\f\\r\\u001f\",\"quotes_and_slashes\":\"a\\\"b\\\\c/d\"}",
+      "input": {
+        "controls": "\u0000\u0007\b\t\n\u000b\f\r\u001f",
+        "quotes_and_slashes": "a\"b\\c/d"
+      },
+      "name": "control_char_escaping"
+    },
+    {
+      "domain": "stet.jcs.v1",
+      "expected_digest": "f687213c7512fc38aa1bf31c880c6eb110d3b1db429eca6cc26575b53dc3ca81",
+      "expected_jcs": "{\"outer\":{\"a\":{},\"z\":[null,true,false,{\"a\":\"one\",\"b\":\"two\"}]}}",
+      "input": {
+        "outer": {
+          "a": {},
+          "z": [
+            null,
+            true,
+            false,
+            {
+              "a": "one",
+              "b": "two"
+            }
+          ]
+        }
+      },
+      "name": "nested_objects_and_arrays"
+    },
+    {
+      "domain": "stet.jcs.v1",
+      "expected_digest": "2fadec3e459e0a7e6fd58a497314e6b9e29fab27325f60424bfc4937ff7fc81b",
+      "expected_jcs": "{\"int\":-42,\"large_exp\":1e+21,\"large_fixed\":100000000000000000000,\"micro\":0.000001,\"nano\":1e-7,\"ratio\":0.04,\"timestamp\":1766435000000,\"zero\":0}",
+      "input": {
+        "int": -42,
+        "large_exp": 1e+21,
+        "large_fixed": 1e+20,
+        "micro": 1e-6,
+        "nano": 1e-7,
+        "ratio": 0.04,
+        "timestamp": 1766435000000,
+        "zero": 0
+      },
+      "name": "es6_numbers"
+    },
+    {
+      "domain": "stet.jcs.v1",
+      "expected_digest": "8cb6b5841a233971a0adcd5f33c1e215505b5c181acce1cd3901ebe29ba9c778",
+      "expected_jcs": "{\"lang\":\"日本語とEnglish — café & λ-calculus\",\"v\":1}",
+      "input": {
+        "lang": "日本語とEnglish — café & λ-calculus",
+        "v": 1
+      },
+      "name": "unicode_prose"
+    }
+  ],
+  "nostr_event": {
+    "event": {
+      "content": "Lived human composition leaves a structural wake that paste cannot counterfeit.",
+      "created_at": 1766435300,
+      "id": "40d658059c9c84dbdd515aa522d9527835689ed25be4634b6d0f8e5d135de4ec",
+      "kind": 4881,
+      "pubkey": "ad536f5439481832efee3f68bb7d035e9a6c28ecc9a1ca4c04f942c44ccb8604",
+      "sig": "87bb6be5eb068e0b3f97f3b6b7bfc63973f0904d3b9354abde96c1ae9456f1f5d8ff21ef891e7965b9fb9d24b2a8e642c54ec4128cf39a4982e7f57bf6430e56",
+      "tags": [
+        [
+          "stet",
+          "v1",
+          "node",
+          "vec_node_traced_01"
+        ],
+        [
+          "d",
+          "vec_node_traced_01"
+        ],
+        [
+          "k",
+          "block"
+        ],
+        [
+          "e",
+          "vec_node_signed_01",
+          "",
+          "reply"
+        ],
+        [
+          "stet_envelope",
+          "{\"author_pubkey\":\"ad536f5439481832efee3f68bb7d035e9a6c28ecc9a1ca4c04f942c44ccb8604\",\"author_role\":\"human\",\"content\":\"Lived human composition leaves a structural wake that paste cannot counterfeit.\",\"created_at\":1766435300000,\"id\":\"vec_node_traced_01\",\"kind\":\"block\",\"meta\":{\"head_hash\":\"fa20e30f0095af1556fb769342cae65bac94a60f447cec31a5e5bbbf66d536b4\",\"heads\":[\"fa20e30f0095af1556fb769342cae65bac94a60f447cec31a5e5bbbf66d536b4\"],\"trace\":{\"burst_count\":3,\"edit_span_ms\":300000,\"paste_ratio\":0.04,\"revision_count\":3,\"schema\":\"stet.trace.v1\",\"trace_root_hash\":\"80ba783be9ff1ec0054106b7592e9a2933c5507ee6e2cd20dea4b632c0fffc8d\"}},\"parent_id\":\"vec_node_signed_01\",\"record\":\"node\",\"sig\":\"1c36052466db73ca6417a15c8dca4a3d87978638bb6ce1799533d8fd373a27bf98b17e8f9c463f207998ae4dbd20b435d5e92eb7a3366b90b9bd25548d87ab2a\",\"span\":null,\"v\":1}"
+        ]
+      ]
+    },
+    "expected_recovered_node_id": "vec_node_traced_01"
+  },
+  "signed_arrow": {
+    "domain": "stet.arrow.v1",
+    "envelope": {
+      "author_pubkey": "59e32c1aefbb770cf4e7ee06b849569a8a5504b6df662f4d988493334aac1011",
+      "created_at": 1766435305000,
+      "id": "vec_arrow_01",
+      "meta": {
+        "rationale": "Provenance grounds transport independence."
+      },
+      "record": "arrow",
+      "role": "associative",
+      "sig": "6ab557b0c57fecb314785f548331f8aebbe505d040ea2fee9d9cef46c59c8bca705ebc6ccf2d2895af9aa2e8eca54473d0ab4de27891e72739239e56cd37fe68",
+      "source_id": "vec_node_traced_01",
+      "target_id": "vec_node_signed_01",
+      "type": "supports",
+      "v": 1,
+      "valid_from": 1766435305000
+    },
+    "expected_digest": "32ddc07b46f767c1e22107eed6f97fb936c69d23e01213409cfbdbdf0198da55",
+    "expected_unsigned_jcs": "{\"author_pubkey\":\"59e32c1aefbb770cf4e7ee06b849569a8a5504b6df662f4d988493334aac1011\",\"created_at\":1766435305000,\"id\":\"vec_arrow_01\",\"meta\":{\"rationale\":\"Provenance grounds transport independence.\"},\"record\":\"arrow\",\"role\":\"associative\",\"source_id\":\"vec_node_traced_01\",\"target_id\":\"vec_node_signed_01\",\"type\":\"supports\",\"v\":1,\"valid_from\":1766435305000}"
+  },
+  "signed_node": {
+    "authorship_tier": "signed",
+    "domain": "stet.node.v1",
+    "envelope": {
+      "author_pubkey": "ad536f5439481832efee3f68bb7d035e9a6c28ecc9a1ca4c04f942c44ccb8604",
+      "author_role": "human",
+      "content": "Verify the object, never the transport.",
+      "created_at": 1766435000000,
+      "id": "vec_node_signed_01",
+      "kind": "block",
+      "meta": {
+        "head_hash": "",
+        "heads": []
+      },
+      "parent_id": null,
+      "record": "node",
+      "sig": "cfa94d29297bbcae9c9c793da34aaa8c1d36bffdd80b130d9936e47dff315c87f567919ded097af9fe056848e3d32e339f60adafab0b3a8238019218ae0d4e18",
+      "span": [
+        0,
+        24
+      ],
+      "v": 1
+    },
+    "expected_digest": "b5334ce426053534cf9d878e88c79da5f0a05af9e6a6c0aee2a5826a22123480",
+    "expected_unsigned_jcs": "{\"author_pubkey\":\"ad536f5439481832efee3f68bb7d035e9a6c28ecc9a1ca4c04f942c44ccb8604\",\"author_role\":\"human\",\"content\":\"Verify the object, never the transport.\",\"created_at\":1766435000000,\"id\":\"vec_node_signed_01\",\"kind\":\"block\",\"meta\":{\"head_hash\":\"\",\"heads\":[]},\"parent_id\":null,\"record\":\"node\",\"span\":[0,24],\"v\":1}"
+  },
+  "spec": "stet-core/v1",
+  "traced_node": {
+    "authorship_tier": "traced",
+    "domain": "stet.node.v1",
+    "envelope": {
+      "author_pubkey": "ad536f5439481832efee3f68bb7d035e9a6c28ecc9a1ca4c04f942c44ccb8604",
+      "author_role": "human",
+      "content": "Lived human composition leaves a structural wake that paste cannot counterfeit.",
+      "created_at": 1766435300000,
+      "id": "vec_node_traced_01",
+      "kind": "block",
+      "meta": {
+        "head_hash": "fa20e30f0095af1556fb769342cae65bac94a60f447cec31a5e5bbbf66d536b4",
+        "heads": [
+          "fa20e30f0095af1556fb769342cae65bac94a60f447cec31a5e5bbbf66d536b4"
+        ],
+        "trace": {
+          "burst_count": 3,
+          "edit_span_ms": 300000,
+          "paste_ratio": 0.04,
+          "revision_count": 3,
+          "schema": "stet.trace.v1",
+          "trace_root_hash": "80ba783be9ff1ec0054106b7592e9a2933c5507ee6e2cd20dea4b632c0fffc8d"
+        }
+      },
+      "parent_id": "vec_node_signed_01",
+      "record": "node",
+      "sig": "1c36052466db73ca6417a15c8dca4a3d87978638bb6ce1799533d8fd373a27bf98b17e8f9c463f207998ae4dbd20b435d5e92eb7a3366b90b9bd25548d87ab2a",
+      "span": null,
+      "v": 1
+    },
+    "expected_digest": "874d13db0ae96ec81c8f3d172ca4b9b5c93450e6a79b1c4d6048ff49b0ba3dae",
+    "expected_unsigned_jcs": "{\"author_pubkey\":\"ad536f5439481832efee3f68bb7d035e9a6c28ecc9a1ca4c04f942c44ccb8604\",\"author_role\":\"human\",\"content\":\"Lived human composition leaves a structural wake that paste cannot counterfeit.\",\"created_at\":1766435300000,\"id\":\"vec_node_traced_01\",\"kind\":\"block\",\"meta\":{\"head_hash\":\"fa20e30f0095af1556fb769342cae65bac94a60f447cec31a5e5bbbf66d536b4\",\"heads\":[\"fa20e30f0095af1556fb769342cae65bac94a60f447cec31a5e5bbbf66d536b4\"],\"trace\":{\"burst_count\":3,\"edit_span_ms\":300000,\"paste_ratio\":0.04,\"revision_count\":3,\"schema\":\"stet.trace.v1\",\"trace_root_hash\":\"80ba783be9ff1ec0054106b7592e9a2933c5507ee6e2cd20dea4b632c0fffc8d\"}},\"parent_id\":\"vec_node_signed_01\",\"record\":\"node\",\"span\":null,\"v\":1}",
+    "inclusion_proof": {
+      "leaf": {
+        "chars_deleted": 0,
+        "chars_inserted": 6,
+        "head_hash": "bca8bf016ab3e996d0ed642c65483676b934d6db51abf58b175071016fb5715d",
+        "pasted": true,
+        "seq": 1,
+        "timestamp_ms": 1766435120000
+      },
+      "leaf_index": 1,
+      "siblings": [
+        [
+          false,
+          "08cd7cd2d07eff0aa0006ad30ccd76f753917fbb19f0f2e7186b5d6cb3c9199f"
+        ],
+        [
+          true,
+          "9f55df4cc6b275a8445a17d813f43b224782c964bf43ba6808d0a0d5ffc8cb25"
+        ]
+      ],
+      "total_leaves": 3
+    },
+    "trace_leaves": [
+      {
+        "chars_deleted": 4,
+        "chars_inserted": 48,
+        "head_hash": "b3df49745ca9b8f3475a50db7c7ffc97e934b46fbfb9034f9dc835d8ed6f2c7a",
+        "pasted": false,
+        "seq": 0,
+        "timestamp_ms": 1766435000000
+      },
+      {
+        "chars_deleted": 0,
+        "chars_inserted": 6,
+        "head_hash": "bca8bf016ab3e996d0ed642c65483676b934d6db51abf58b175071016fb5715d",
+        "pasted": true,
+        "seq": 1,
+        "timestamp_ms": 1766435120000
+      },
+      {
+        "chars_deleted": 11,
+        "chars_inserted": 96,
+        "head_hash": "fa20e30f0095af1556fb769342cae65bac94a60f447cec31a5e5bbbf66d536b4",
+        "pasted": false,
+        "seq": 2,
+        "timestamp_ms": 1766435300000
+      }
+    ],
+    "trace_root_hash": "80ba783be9ff1ec0054106b7592e9a2933c5507ee6e2cd20dea4b632c0fffc8d"
+  }
+}
