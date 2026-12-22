@@ -5,6 +5,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
+use super::dsh_import::DSH_BOARD;
 use super::edges;
 use super::error::StoreError;
 use super::key::Key;
@@ -1419,8 +1420,11 @@ impl Vault {
     /// Load the current node projection for a full-corpus taste pass.
     ///
     /// Every non-pruned post outside the recursive `vault_only` closure is eligible. `global`
-    /// includes every board; `project` matches `posts.board`; `document` matches one post id.
-    /// Ordering is stable (post id, ordinal, node id), so the analyzer's watermark is reproducible.
+    /// includes every board except the DSH import board ([`DSH_BOARD`]): imported DSH prompts and
+    /// responses are the model's conversation, not the author's writing, so they never enter the
+    /// taste corpus by default. An explicit `project` scope matching `posts.board`, or a
+    /// `document` scope matching one post id, still reaches them. Ordering is stable (post id,
+    /// ordinal, node id), so the analyzer's watermark is reproducible.
     pub fn load_taste_corpus(
         &self,
         scope: &str,
@@ -1460,7 +1464,7 @@ impl Vault {
             for row in rows {
                 let (document, board) = row?;
                 let include = match scope.as_str() {
-                    "global" => true,
+                    "global" => board != DSH_BOARD,
                     "project" => board == scope_ref,
                     "document" => document.post_id == scope_ref,
                     _ => false,

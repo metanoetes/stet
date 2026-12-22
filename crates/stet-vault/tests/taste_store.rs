@@ -526,3 +526,89 @@ fn full_corpus_loader_excludes_private_and_pruned_and_honours_scope() {
     assert_eq!(global_profile.rules[0].rule_id, "r_global");
     vault.close().unwrap();
 }
+
+#[test]
+fn global_taste_corpus_excludes_the_dsh_import_board_unless_asked_for_explicitly() {
+    let vault = Vault::open_in_memory(key()).unwrap();
+    vault.create_actor(human_actor()).unwrap();
+    seed_post(
+        &vault,
+        "p_mine",
+        "general",
+        None,
+        Visibility::Canon,
+        false,
+        "n_mine",
+        "The author's own sentence.",
+        11,
+    );
+    seed_post(
+        &vault,
+        "p_dsh_prompt",
+        DSH_BOARD,
+        None,
+        Visibility::Canon,
+        false,
+        "n_dsh_prompt",
+        "A prompt the author typed to the model.",
+        12,
+    );
+    seed_post(
+        &vault,
+        "p_dsh_response",
+        DSH_BOARD,
+        Some("p_dsh_prompt"),
+        Visibility::Canon,
+        false,
+        "n_dsh_response",
+        "The model's answer, which is not the author's voice.",
+        13,
+    );
+    // A board that merely shares the prefix is NOT the import board.
+    seed_post(
+        &vault,
+        "p_dshnotes",
+        "dshnotes",
+        None,
+        Visibility::Canon,
+        false,
+        "n_dshnotes",
+        "An unrelated board that happens to start with dsh.",
+        14,
+    );
+
+    let global = vault.load_taste_corpus("global", "").unwrap();
+    let node_ids: Vec<&str> = global.iter().map(|doc| doc.node_id.as_str()).collect();
+    assert_eq!(node_ids, vec!["n_dshnotes", "n_mine"]);
+    assert!(
+        global
+            .iter()
+            .all(|doc| doc.post_id != "p_dsh_prompt" && doc.post_id != "p_dsh_response"),
+        "imported DSH messages never enter the global taste corpus"
+    );
+    let profile = vault.analyze_taste_corpus("global", "").unwrap();
+    assert_eq!(profile.corpus.document_count, 2);
+
+    // Explicit scopes still reach the import board and its documents.
+    let project = vault.load_taste_corpus("project", DSH_BOARD).unwrap();
+    assert_eq!(project.len(), 2);
+    assert!(project.iter().all(|doc| doc.post_id.starts_with("p_dsh_")));
+    let document = vault
+        .load_taste_corpus("document", "p_dsh_response")
+        .unwrap();
+    assert_eq!(document.len(), 1);
+    assert_eq!(document[0].node_id, "n_dsh_response");
+
+    // The board isolation is a taste-corpus rule only: every post stays readable, including
+    // through the export projection the agent tools use.
+    assert_eq!(vault.list_posts().unwrap().len(), 4);
+    let exported: Vec<String> = vault
+        .list_posts_for_export()
+        .unwrap()
+        .into_iter()
+        .map(|post| post.post_id)
+        .collect();
+    assert!(exported.iter().any(|id| id == "p_dsh_prompt"));
+    assert!(exported.iter().any(|id| id == "p_dsh_response"));
+    vault.close().unwrap();
+}

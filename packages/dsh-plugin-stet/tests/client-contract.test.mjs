@@ -266,6 +266,32 @@ test('normalizeState tolerates missing collections and rejects junk', () => {
   assert.throws(() => plugin.__test.normalizeState([]), /unexpected state/i)
 })
 
+test('board isolation: only the exact dsh board is kept out of the main thread', () => {
+  const { plugin } = loadPlugin()
+  const { isDshBoardPost, threadPosts } = plugin.__test
+  assert.equal(isDshBoardPost({ post_id: 'p_dsh', board: 'dsh' }), true)
+  assert.equal(isDshBoardPost({ post_id: 'p', board: 'local' }), false)
+  assert.equal(isDshBoardPost({ post_id: 'p', board: 'dshnotes' }), false, 'a board that merely shares the prefix is not the import board')
+  assert.equal(isDshBoardPost({ post_id: 'p' }), false)
+  assert.equal(isDshBoardPost(null), false)
+  assert.equal(isDshBoardPost(undefined), false)
+
+  const posts = [
+    { post_id: 'p_root', board: 'local' },
+    { post_id: 'p_dsh_q', board: 'dsh', role: 'dsh_prompt' },
+    { post_id: 'p_child', parent_post_id: 'p_root', board: 'local' },
+    { post_id: 'p_dsh_a', board: 'dsh', role: 'dsh_response' },
+  ]
+  // The plugin runs inside a vm realm, so copy its arrays into this one before deep-comparing.
+  assert.deepEqual(
+    Array.from(threadPosts(posts), (post) => post.post_id),
+    ['p_root', 'p_child'],
+    'a dsh post never renders in the default thread; everything else is untouched and in order',
+  )
+  assert.equal(threadPosts([]).length, 0)
+  assert.equal(threadPosts(undefined).length, 0)
+})
+
 test('safeHref accepts only http(s), mailto, root-relative and fragment links', () => {
   const { plugin } = loadPlugin()
   assert.equal(plugin.__test.safeHref('https://example.com'), 'https://example.com')

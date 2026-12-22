@@ -66,7 +66,10 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
   taste-evidence row.
 - `reanalyzeTaste` — params `{ scope?: "global" | "project" | "document", scope_ref?: string,
   manual?: boolean }`. With no scope it checks global, every project board, and every document;
-  with a scope it checks that one (non-global scopes need `scope_ref`). Each check applies the
+  with a scope it checks that one (non-global scopes need `scope_ref`). The DSH import board
+  (`board = "dsh"`) is left out of the default enumeration and of the `global` corpus: imported
+  prompts and responses are the model's conversation, not the author's writing, so they never
+  enter taste unless a caller names that board or document explicitly. Each check applies the
   deterministic 5-minute debounce / 24-hour re-check policy, runs the full-corpus analyzer only when
   due, saves immutable snapshots, and returns `{ checked, manual, snapshots: [...] }` with the
   resulting snapshot identities. `manual: true` bypasses the elapsed gate; unchanged content still
@@ -118,6 +121,23 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
   `forked`); `ended_at_ms` defaults to `started_at_ms`; the arrays default to empty; blank
   optional strings are stored as absent; a missing `extractor_version` is recorded as `unknown`.
   Malformed params fail `invalid_params` before anything is written.
+  The plugin's session hook (`host/dsh-import.js`) calls it from `ctx.on('session/event')`: on
+  every `turn/end` it reads the turn's own events (`session.readEvents(session.inheritedEventCount,
+  event.seq + 1)`, never the inherited prefix of a fork), builds the prompt from `user/message`
+  events whose `source.kind === 'user'` (injected context, skills and notices are excluded; several
+  human messages are joined with blank lines into one prompt) and the response from every
+  non-empty `assistant/message` across the turn's steps (reasoning, tool calls and system content
+  stay in DSH; the last message's provider/model is recorded), then calls `importDshTurn` with
+  `extractor_version = "dsh-turn-v1"`, `started_at_ms = turn/start.time`,
+  `ended_at_ms = turn/end.time` and `outcome = turn/end.reason.kind`. A turn with no human prompt
+  text or no visible response text is skipped (logged at info). Imports are serialized per
+  session so the store's `next` chain sees turns in order; `subagent` sessions (`origin` or
+  `delegationDepth > 0`) are never imported, while ordinary, `side` and `rewind` sessions are
+  (own events only). A refused import is logged at warn with the store's code; the listener
+  never throws into DSH. `config.dshImportEnabled = false` removes the hook. **Board
+  isolation:** `state` and `agentState` still return the `dsh` posts (the DSH read tools can find
+  them for retrieval), the browser keeps them out of the main Stet thread (`threadPosts` in
+  `src/plugin.js`) until a DSH lens exists, and the taste corpus excludes them by default.
 - `prunePost` — params `{ post_id }`. Sets visibility to `pruned` without changing its parent,
   children, or edges; returns `{ post_id, visibility: "pruned" }`.
 - `ingestPulse` — params `{ post_id, batch }`, where `batch` is the canonical `stet.pulse.batch.v1`

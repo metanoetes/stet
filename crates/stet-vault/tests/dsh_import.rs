@@ -848,3 +848,55 @@ fn invalid_input_and_wrong_actor_kinds_are_refused_before_any_write() {
     );
     vault.close().unwrap();
 }
+
+// ---------------------------------------------------------------------------------------------
+// Board isolation (Step 2B)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn imported_turns_stay_out_of_the_global_taste_corpus_but_remain_exported_to_the_agent() {
+    let vault = seeded();
+    let imported = vault
+        .import_dsh_turn(turn("sess_a", 0, "What is grace?", "Grace is unearned."))
+        .unwrap();
+
+    // The pair sits on the dsh board with paragraph nodes, so a naive global pass would see it.
+    for post_id in [&imported.prompt_post_id, &imported.response_post_id] {
+        let post = vault.get_post(post_id).unwrap().unwrap();
+        assert_eq!(post.board, DSH_BOARD);
+        assert!(!vault.list_nodes(post_id).unwrap().is_empty());
+    }
+    let global = vault.load_taste_corpus("global", "").unwrap();
+    assert!(
+        global
+            .iter()
+            .all(|doc| doc.post_id != imported.prompt_post_id
+                && doc.post_id != imported.response_post_id),
+        "the model's conversation never enters the author's taste corpus"
+    );
+    assert_eq!(
+        vault
+            .analyze_taste_corpus("global", "")
+            .unwrap()
+            .corpus
+            .document_count,
+        0
+    );
+
+    // An explicit project scope for the import board is the opt-in.
+    let dsh_board = vault.load_taste_corpus("project", DSH_BOARD).unwrap();
+    assert_eq!(dsh_board.len(), 2);
+
+    // The export projection (what `agentState` serves to the DSH read tools) keeps the pair, so
+    // later retrieval can find it.
+    let exported: Vec<String> = vault
+        .list_posts_for_export()
+        .unwrap()
+        .into_iter()
+        .map(|post| post.post_id)
+        .collect();
+    assert!(exported.contains(&imported.prompt_post_id));
+    assert!(exported.contains(&imported.response_post_id));
+    assert_eq!(vault.list_edges_for_export().unwrap().len(), 2);
+    vault.close().unwrap();
+}

@@ -3,11 +3,16 @@
 // No `inject` list: the plugin only needs the optional webServer service, read with ctx.get so a
 // profile without the web GUI still loads. The browser half (client.js) talks exclusively to
 // POST /api/stet and never receives the vault key.
+//
+// The DSH turn import (`host/dsh-import.js`) listens to `session/event` and, on `turn/end`, hands the
+// turn's visible text to the Host-only `importDshTurn` RPC through `route.hostCall`. It is wired only
+// when the context has an event bus and `config.dshImportEnabled !== false`.
 
 import { createStetRoute } from './host/route.js'
 import { createStetArrowTools, createStetReadTools } from './host/arrow-tools.js'
 import { STALL_RECHECK_MS, createActiveOrchestrator } from './host/active-orchestrator.js'
 import { createLineageOrchestrator } from './host/lineage-orchestrator.js'
+import { registerDshImportHook } from './host/dsh-import.js'
 
 export const TASTE_REANALYSIS_INTERVAL_MS = 5 * 60 * 1000
 export const TASTE_REANALYSIS_START_DELAY_MS = 1000
@@ -75,6 +80,7 @@ export function apply(ctx, config = {}) {
 
   const profile = ctx.get('profileContext')
   const profileDir = typeof profile?.dir === 'string' && profile.dir.length > 0 ? profile.dir : undefined
+  const logger = ctx.logger && typeof ctx.logger.warn === 'function' ? ctx.logger : console
   let orchestrator = null
   let lineageOrchestrator = null
   const route = createStetRoute({
@@ -98,10 +104,15 @@ export function apply(ctx, config = {}) {
     config: config ?? {},
   })
 
+  // The DSH turn import. Registered before the route effect so that effect can drain its
+  // per-session queues before the sidecar is shut down.
+  const dshImport = registerDshImportHook(ctx, { hostCall: route.hostCall, logger, config: config ?? {} })
+
   ctx.effect(() => () => {
     const stopped = Promise.allSettled([
       orchestrator ? orchestrator.dispose() : Promise.resolve(),
       lineageOrchestrator ? lineageOrchestrator.dispose() : Promise.resolve(),
+      dshImport ? dshImport.unregister() : Promise.resolve(),
     ])
     return stopped.finally(() => route.dispose())
   }, 'stet: HTTP route')

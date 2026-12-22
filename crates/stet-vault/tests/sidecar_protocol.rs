@@ -522,6 +522,77 @@ fn sidecar_rejects_bad_keys_bad_methods_and_malformed_lines() {
 }
 
 #[test]
+fn sidecar_keeps_the_dsh_board_out_of_default_taste_passes_but_in_state_and_agent_state() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("dsh_board.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x72));
+
+    let imported = sidecar.value(
+        "importDshTurn",
+        json!({
+            "session_id": "sess_taste",
+            "turn": 0,
+            "prompt_text": "Explain the lighthouse keepers.",
+            "response_text": "They kept the light burning through the storm.",
+            "started_at_ms": 1_700_000_000_000_i64,
+            "ended_at_ms": 1_700_000_001_000_i64,
+            "outcome": "completed",
+            "extractor_version": "dsh-turn-v1",
+        }),
+    );
+    assert_eq!(imported["already_imported"], json!(false));
+    let created = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "The author's own lighthouse sentence."}),
+    );
+    let post_id = created["post_id"].as_str().unwrap().to_string();
+
+    // The default pass enumerates global, the one ordinary board, and the one ordinary document;
+    // the dsh board and its two documents are never visited.
+    let routine = sidecar.value("reanalyzeTaste", json!({}));
+    assert_eq!(routine["checked"], json!(3));
+    let scopes: Vec<Value> = routine["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|snapshot| json!([snapshot["scope"], snapshot["scope_ref"]]))
+        .collect();
+    assert_eq!(
+        scopes,
+        vec![
+            json!(["global", ""]),
+            json!(["project", "stet"]),
+            json!(["document", post_id]),
+        ]
+    );
+
+    // Explicit scopes are the opt-in for the import board.
+    let explicit = sidecar.value(
+        "reanalyzeTaste",
+        json!({"scope": "project", "scope_ref": "dsh", "manual": true}),
+    );
+    assert_eq!(explicit["checked"], json!(1));
+    assert_eq!(explicit["snapshots"].as_array().unwrap().len(), 1);
+    assert_eq!(explicit["snapshots"][0]["scope_ref"], json!("dsh"));
+
+    // Board isolation is not visibility: both the local view and the agent projection keep the
+    // pair, so the UI hides the board client-side and later retrieval can still find it.
+    let state = sidecar.value("state", json!({}));
+    assert_eq!(state["posts"].as_array().unwrap().len(), 3);
+    let agent_state = sidecar.value("agentState", json!({}));
+    let exported = agent_state["posts"].as_array().unwrap();
+    assert_eq!(exported.len(), 3);
+    let prompt = find_post(&agent_state, imported["prompt_post_id"].as_str().unwrap());
+    let response = find_post(&agent_state, imported["response_post_id"].as_str().unwrap());
+    assert_eq!(prompt["board"], json!("dsh"));
+    assert_eq!(response["board"], json!("dsh"));
+    assert_eq!(agent_state["edges"].as_array().unwrap().len(), 2);
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+}
+
+#[test]
 fn sidecar_accept_modify_dismiss_margin_cards_and_records_taste_evidence() {
     let directory = tempfile::tempdir().expect("tempdir");
     let db = directory.path().join("vault.sqlite");

@@ -43,7 +43,7 @@ use stet_vault::store::{
     ActorKind, ApplyMarginCard, BurstRow, CloseReason, DshTurnImport, EdgeStatus, EdgeVoteTally,
     EdgeWalkTally, Key, MarginCard, MarginCardStatus, NewActor, NewBurst, NewChange, NewEdge,
     NewMarginCard, NewPost, NewPulseBatch, NodeInput, NodeKind, Post, PostEdge, PostNode,
-    StoreError, Vault, Visibility,
+    StoreError, Vault, Visibility, DSH_BOARD,
 };
 
 const LOCAL_ACTOR_LABEL: &str = "Stet local author";
@@ -434,9 +434,10 @@ fn ensure_local_bot_actor(vault: &Vault, parent: &[u8; 32]) -> Result<[u8; 32], 
 /// Run the deterministic full-corpus taste pass where the schedule policy says due.
 ///
 /// With no `scope`, checks global, every project board, and every document. With `scope`, also pass
-/// `scope_ref` (global needs an empty ref, project a board, document a post id). `manual: true`
-/// re-checks the same scopes immediately (an unchanged profile returns its existing immutable
-/// snapshot). This method never calls a model.
+/// `scope_ref` (global needs an empty ref, project a board, document a post id). The default
+/// enumeration skips the DSH import board (`DSH_BOARD`), which the global corpus also excludes;
+/// an explicit scope still reaches it. `manual: true` re-checks the same scopes immediately (an
+/// unchanged profile returns its existing immutable snapshot). This method never calls a model.
 fn reanalyze_taste(vault: &Vault, params: &Map<String, Value>) -> Result<Value, HostError> {
     let manual = match params.get("manual") {
         None | Some(Value::Null) => false,
@@ -461,14 +462,21 @@ fn reanalyze_taste(vault: &Vault, params: &Map<String, Value>) -> Result<Value, 
         };
         vec![(scope.to_string(), scope_ref)]
     } else {
+        // The routine pass skips the DSH import board: imported prompts and responses are the
+        // model's conversation, not the author's writing. An explicit `scope`/`scope_ref` still
+        // analyses that board or one of its documents on request.
         let posts = vault.list_posts()?;
+        let posts: Vec<&Post> = posts
+            .iter()
+            .filter(|post| post.board != DSH_BOARD)
+            .collect();
         let mut scopes = vec![("global".to_string(), String::new())];
         let boards: BTreeSet<String> = posts.iter().map(|post| post.board.clone()).collect();
         for board in boards {
             scopes.push(("project".to_string(), board));
         }
-        for post in posts {
-            scopes.push(("document".to_string(), post.post_id));
+        for post in &posts {
+            scopes.push(("document".to_string(), post.post_id.clone()));
         }
         scopes
     };

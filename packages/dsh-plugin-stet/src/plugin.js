@@ -10,6 +10,8 @@ export function createPlugin(React) {
     const API_URL = '/api/stet'
     const ROOT_KEY = '\u0000new-thread'
     const EDIT_KEY_PREFIX = '\u0000edit:'
+    // The board every imported DSH prompt/response lives on (store `DSH_BOARD`, `host/dsh-import.js`).
+    const DSH_BOARD = 'dsh'
     const EMPTY = []
     const EMPTY_SET = new Set()
     const ACTIVE_PROFILE_OPTIONS = [
@@ -77,6 +79,20 @@ export function createPlugin(React) {
 
     function asArray(value) {
       return Array.isArray(value) ? value : EMPTY
+    }
+
+    /** Whether a post belongs to the DSH import board. */
+    function isDshBoardPost(post) {
+      return !!post && typeof post === 'object' && post.board === DSH_BOARD
+    }
+
+    /**
+     * The posts shown in the main Stet thread: everything except the DSH import board. Imported DSH
+     * prompts/responses are the model's conversation; they stay in `state` (and the lenses) and will
+     * get their own lens later, but must not clutter the author's thread now.
+     */
+    function threadPosts(posts) {
+      return asArray(posts).filter((post) => !isDshBoardPost(post))
     }
 
     function normalizeState(value) {
@@ -1494,7 +1510,8 @@ export function createPlugin(React) {
 
       const handlePulseIngested = useCallback(() => { void loadState(true) }, [loadState])
 
-      const posts = state ? state.posts : EMPTY
+      const allPosts = state ? state.posts : EMPTY
+      const posts = useMemo(() => threadPosts(allPosts), [allPosts])
       const edges = state ? state.edges : EMPTY
       const bursts = state ? state.bursts : EMPTY
       const cards = state ? state.cards : EMPTY
@@ -1567,7 +1584,7 @@ export function createPlugin(React) {
         }
       } else if (view === 'arrows') {
         content = h(ArrowsLens, {
-          posts: posts,
+          posts: allPosts,
           edges: edges,
           onCreateEdge: createEdge,
           onSetEdgeStatus: setEdgeStatus,
@@ -1577,7 +1594,7 @@ export function createPlugin(React) {
         })
       } else if (view === 'threads') {
         content = h(ThreadsLens, {
-          posts: posts,
+          posts: allPosts,
           edges: edges,
           onCreateEdge: createEdge,
           pending: pending,
@@ -2026,6 +2043,8 @@ export function createPlugin(React) {
         groupEdges: groupEdges,
         collectFlairs: collectFlairs,
         normalizeState: normalizeState,
+        isDshBoardPost: isDshBoardPost,
+        threadPosts: threadPosts,
         firstNodeId: firstNodeId,
         postMarkdown: postMarkdown,
         lastBurst: lastBurst,

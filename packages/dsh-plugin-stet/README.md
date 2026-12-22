@@ -33,6 +33,17 @@ By default the vault is `<profile>/stet/vault.db` and the key is a generated 32-
 `STET_VAULT_HOST_BIN`. The sidecar binary is built at `target/debug/stet-vault-host` for the workspace
 install (not committed); a packaged host should build or carry it.
 
+## DSH turn import
+
+The Host half listens to `ctx.on('session/event')` (`host/dsh-import.js`). On every `turn/end` of a
+non-subagent session it reads the turn's own events, extracts the human prompt (`user/message`
+events with `source.kind === 'user'`; injected context is excluded) and the visible response text
+across the tool-loop steps, and hands both to the Host-only `importDshTurn` RPC. Imports are
+serialized per session, failures are logged with the store's code, and `config.dshImportEnabled =
+false` removes the hook. Imported posts live on board `dsh`: the browser keeps that board out of
+the main Stet thread, the taste corpus excludes it by default, and `agentState` still returns it so
+the DSH read tools can find it.
+
 ## Build
 
 `client.js` is generated from `src/client.js` by:
@@ -61,6 +72,6 @@ about 5.46 MB. The build prints one `import.meta` warning from an unused Automer
 ## Tests
 
 ```sh
-node --test packages/dsh-plugin-stet/tests/*.test.mjs   # 31 tests
+node --test packages/dsh-plugin-stet/tests/*.test.mjs   # 94 tests
 cargo test --workspace                                 # includes the sidecar binary/protocol gate
 ```

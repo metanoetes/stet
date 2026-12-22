@@ -1303,3 +1303,82 @@ test('the Active Mode selector changes the host profile and refreshes state', as
   assert.equal(host.state.active_profile, 'revising')
   await waitFor(() => /Active Mode: Revising/.test(container.textContent))
 })
+
+/** A state holding one ordinary thread plus an imported DSH prompt/response pair on board `dsh`. */
+function stateWithDshPosts() {
+  const state = initialState()
+  state.posts.push(
+    {
+      post_id: 'p_dsh_q', parent_post_id: null, visibility: 'canon', vault_only: false, board: 'dsh',
+      role: 'dsh_prompt', created_at: 4000, author_pubkey: 'a'.repeat(64), tx_id: 5,
+      source_ref: 'dsh:v1:sess_1:t0:prompt', source_meta_json: '{}',
+      nodes: [{ node_id: 'n_dsh_q', ordinal: 0, kind: 'paragraph', text: 'DSH prompt text: what is grace?' }],
+    },
+    {
+      post_id: 'p_dsh_a', parent_post_id: null, visibility: 'canon', vault_only: false, board: 'dsh',
+      role: 'dsh_response', created_at: 4500, author_pubkey: 'b'.repeat(64), tx_id: 6,
+      source_ref: 'dsh:v1:sess_1:t0:response', source_meta_json: '{}',
+      nodes: [
+        { node_id: 'n_dsh_a1', ordinal: 0, kind: 'paragraph', text: 'DSH response text: grace is unearned.' },
+        { node_id: 'n_dsh_a2', ordinal: 1, kind: 'paragraph', text: 'It precedes merit.' },
+      ],
+    },
+  )
+  state.edges.push(
+    {
+      edge_id: 'e_dsh_next', source_post_id: 'p_dsh_q', target_post_id: 'p_dsh_a', edge_type: 'next', status: 'canon', rationale: '',
+      votes: { up: 0, down: 0, score: 0, mine: 0 }, walks: { out: 0, in: 0, total: 0 },
+    },
+    {
+      edge_id: 'e_dsh_answers', source_post_id: 'p_dsh_a', target_post_id: 'p_dsh_q', edge_type: 'answers', status: 'canon', rationale: '',
+      votes: { up: 0, down: 0, score: 0, mine: 0 }, walks: { out: 0, in: 0, total: 0 },
+    },
+  )
+  return state
+}
+
+test('DSH board posts never render in the main thread, while the lenses still see them', async (t) => {
+  const app = await createApp({ state: stateWithDshPosts() })
+  t.after(() => app.cleanup())
+  const { container, click, button, flush } = app
+
+  const thread = container.querySelector('.stet-thread')
+  assert.ok(thread, 'the thread is the initial view')
+  assert.match(thread.textContent, /Grandchild stays visible/, 'ordinary posts render as before')
+  assert.doesNotMatch(thread.textContent, /DSH prompt text/, 'the imported prompt is not in the main stream')
+  assert.doesNotMatch(thread.textContent, /DSH response text/, 'the imported response is not in the main stream')
+  assert.doesNotMatch(thread.textContent, /It precedes merit/)
+  assert.equal(thread.querySelector('[data-post-id="p_dsh_q"]'), null)
+  assert.equal(thread.querySelector('[data-post-id="p_dsh_a"]'), null)
+  assert.equal(thread.querySelectorAll('.stet-postItem').length, 4, 'only the four ordinary posts are in the thread')
+
+  // The host still delivered every post; the isolation is purely a thread-view rule, so the
+  // Arrows lens (unchanged lens data) still lists the DSH structural arrows.
+  assert.equal(app.host.state.posts.length, 6)
+  await act(async () => { click(button(container, 'Arrows')) })
+  await flush()
+  const lens = container.querySelector('[data-stet-arrows-lens]')
+  assert.ok(lens)
+  assert.match(lens.textContent, /DSH prompt text/, 'the lens resolves the DSH posts from the unfiltered list')
+  assert.match(lens.textContent, /DSH response text/)
+  assert.ok(lens.querySelector('[data-edge-id="e_dsh_answers"]'), 'the answers arrow is listed')
+  assert.ok(lens.querySelector('[data-edge-id="e_dsh_next"]'), 'the next arrow is listed')
+
+  await act(async () => { click(button(container, 'Thread')) })
+  await flush()
+  assert.ok(container.querySelector('.stet-thread'))
+  assert.doesNotMatch(container.querySelector('.stet-thread').textContent, /DSH/)
+})
+
+test('a vault holding only DSH posts shows the empty thread, not the imports', async (t) => {
+  const state = stateWithDshPosts()
+  state.posts = state.posts.filter((post) => post.board === 'dsh')
+  state.edges = state.edges.filter((edge) => edge.edge_id.startsWith('e_dsh_'))
+  const app = await createApp({ state })
+  t.after(() => app.cleanup())
+  const { container } = app
+
+  assert.equal(container.querySelector('.stet-thread'), null, 'no thread is rendered')
+  assert.match(container.textContent, /No posts yet/)
+  assert.doesNotMatch(container.textContent, /DSH/)
+})
