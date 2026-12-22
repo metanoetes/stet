@@ -109,6 +109,52 @@ impl EdgeStatus {
     }
 }
 
+/// Post role from the v6 `posts.role` CHECK.
+///
+/// Every post is a node in the `subtag_of` filing DAG; the role is the facet that keeps concept,
+/// DSH message, and skill posts apart from ordinary claims. The store only reads it back this
+/// slice; `create_post` writes the `Post` default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostRole {
+    /// An ordinary claim or document post.
+    Post,
+    /// A short concept post that other posts are filed under.
+    Concept,
+    /// The user's turn, imported from DSH.
+    DshPrompt,
+    /// The model's turn, imported from DSH.
+    DshResponse,
+    /// A skill card pointing at a real `SKILL.md`.
+    Skill,
+}
+
+impl PostRole {
+    /// The locked TEXT value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PostRole::Post => "post",
+            PostRole::Concept => "concept",
+            PostRole::DshPrompt => "dsh_prompt",
+            PostRole::DshResponse => "dsh_response",
+            PostRole::Skill => "skill",
+        }
+    }
+
+    /// Parse a locked TEXT value.
+    pub fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "post" => Ok(PostRole::Post),
+            "concept" => Ok(PostRole::Concept),
+            "dsh_prompt" => Ok(PostRole::DshPrompt),
+            "dsh_response" => Ok(PostRole::DshResponse),
+            "skill" => Ok(PostRole::Skill),
+            other => Err(StoreError::InvalidStoredValue(format!(
+                "post role {other:?}"
+            ))),
+        }
+    }
+}
+
 /// Projected node kind from the locked `post_nodes.kind` CHECK.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeKind {
@@ -220,6 +266,10 @@ pub struct Actor {
 }
 
 /// Input for `create_post`.
+///
+/// The v6 facet columns (`role`, `canonical_key`, `data_json`, `source_ref`, `source_meta_json`)
+/// take their schema defaults here (`post`, NULL, `{}`, NULL, `{}`); they are read back on [`Post`].
+/// A dedicated metadata setter arrives with the DSH turn-import slice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewPost {
     /// Opaque non-empty post id.
@@ -255,6 +305,16 @@ pub struct Post {
     pub vault_only: bool,
     /// Unix epoch milliseconds.
     pub created_at: i64,
+    /// The v6 role facet (`post` for everything created through `create_post`).
+    pub role: PostRole,
+    /// Normalised concept label; unique among non-pruned `concept` posts when set.
+    pub canonical_key: Option<String>,
+    /// JSON object with post-local metadata (skill path/hash, import details, ...).
+    pub data_json: String,
+    /// Stable external origin (`dsh:v1:<session>:t<turn>:prompt|response`, ...); unique when set.
+    pub source_ref: Option<String>,
+    /// JSON object describing the origin (session id, fork parent, ...).
+    pub source_meta_json: String,
 }
 
 /// Input for `create_edge`.
@@ -262,6 +322,9 @@ pub struct Post {
 /// `status` is a request, not an authorization: the store looks up the author's `actors.kind`.
 /// `None` becomes `canon` for a human and `proposed` for a bot. A bot requesting any other status
 /// is rejected.
+///
+/// `anchor_node_id` must be `None` or a non-empty node id; `data_json` must serialise as a JSON
+/// object (`"{}"` when there is no evidence). Both are enforced by the `post_edges` CHECKs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewEdge {
     /// Opaque non-empty edge id.
@@ -278,6 +341,10 @@ pub struct NewEdge {
     pub rationale: String,
     /// Requested status, or `None` for the role default described above.
     pub status: Option<EdgeStatus>,
+    /// Source-side node the Arrow is anchored to, if any. No foreign key: node rows are rewritten.
+    pub anchor_node_id: Option<String>,
+    /// JSON object with the Arrow's evidence (quote, hash, confidence, recipe, ...).
+    pub data_json: String,
     /// Unix epoch milliseconds.
     pub created_at: i64,
 }
@@ -299,6 +366,10 @@ pub struct PostEdge {
     pub rationale: String,
     /// Current status.
     pub status: EdgeStatus,
+    /// Source-side node anchor, if any.
+    pub anchor_node_id: Option<String>,
+    /// JSON object with the Arrow's evidence.
+    pub data_json: String,
     /// Unix epoch milliseconds.
     pub created_at: i64,
 }

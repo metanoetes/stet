@@ -232,6 +232,8 @@ test('sidecar errors and unknown methods become ok:false envelopes, not exceptio
   assert.equal(unknown.error.code, 'unknown_method')
   assert.equal(STET_METHODS.includes('shutdown'), false)
   assert.equal(STET_METHODS.includes('updatePost'), true)
+  assert.equal(STET_METHODS.includes('state'), true)
+  assert.equal(STET_METHODS.includes('agentState'), true, 'the DSH read tools need the export projection')
   assert.equal(STET_METHODS.includes('createEdge'), true)
   assert.equal(STET_METHODS.includes('proposeEdge'), true)
   assert.equal(STET_METHODS.includes('setEdgeStatus'), true)

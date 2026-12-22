@@ -12,9 +12,13 @@ export const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024
 
 // Browser-callable operations. `shutdown` is deliberately Host-only: disposing the plugin sends
 // it directly to the sidecar rather than letting a request take the vault offline.
+// `agentState` is the export projection the DSH read tools use: it omits posts inside a
+// `vault_only` closure, pruned posts, and every Arrow touching either. `state` stays the local
+// UI's unfiltered view.
 export const STET_METHODS = Object.freeze([
   'ping',
   'state',
+  'agentState',
   'createPost',
   'createEdge',
   'proposeEdge',

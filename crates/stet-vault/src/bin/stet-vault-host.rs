@@ -113,11 +113,18 @@ impl From<StoreError> for HostError {
             StoreError::StaleBase { .. } => "stale_base",
             StoreError::DuplicateChange { .. } => "duplicate_change",
             StoreError::VaultOnly(_) => "vault_only",
+            // Graph invariants are decided by the store inside the writer transaction; the host
+            // only forwards the code the Stet UI and the DSH tools already know.
+            StoreError::EdgeConflict(_) => "edge_conflict",
+            StoreError::EdgeTypeRejected(_) => "invalid_input",
             StoreError::ReparentRequiresHuman
             | StoreError::VisibilityRequiresHuman
             | StoreError::BotCannotAuthorChange
             | StoreError::BotEdgeStatusForbidden { .. }
-            | StoreError::BotCannotChangeEdgeStatus => "forbidden",
+            | StoreError::BotCannotChangeEdgeStatus
+            | StoreError::BotSnapshotRequiresBot
+            | StoreError::BotSnapshotAuthorMismatch(_)
+            | StoreError::BotSnapshotNotFirst { .. } => "forbidden",
             StoreError::WrongKey
             | StoreError::NotSqlcipher
             | StoreError::KeyLength
@@ -125,6 +132,7 @@ impl From<StoreError> for HostError {
             | StoreError::SchemaVersion { .. }
             | StoreError::UnversionedSchema
             | StoreError::SchemaIncomplete(_)
+            | StoreError::MigrationBlocked { .. }
             | StoreError::Pragma { .. } => "vault_error",
             StoreError::QueueClosed | StoreError::WriterPanicked => "vault_closed",
             StoreError::TxPostMismatch { .. } | StoreError::BurstSnapshotMismatch { .. } => {
@@ -281,6 +289,7 @@ fn dispatch(
     match method {
         "ping" => Ok(json!({"pong": true})),
         "state" => state(vault, actor, actor_hex, active.runner.profile()),
+        "agentState" => agent_state(vault, actor, actor_hex, active.runner.profile()),
         "createPost" => create_post(vault, actor, actor_hex, object),
         "createEdge" => create_edge(vault, actor, actor_hex, object),
         "proposeEdge" => propose_edge(vault, actor, actor_hex, object),
@@ -1011,6 +1020,39 @@ fn state(
     }))
 }
 
+/// The agent-facing projection of [`state`]: the same `posts` / `edges` shapes, but only rows the
+/// store's export gate releases.
+///
+/// `state` is the local human UI's view and shows everything, including posts inside a recursive
+/// `vault_only` closure and pruned posts. A model must never see those, so the DSH read tools
+/// (`stet_posts`, `stet_arrows`) call this method instead: posts come from
+/// `Vault::list_posts_for_export` (no private closure, nothing pruned) and Arrows from
+/// `Vault::list_edges_for_export` (dropped when either endpoint is hidden). Bursts and margin
+/// cards are not part of the agent surface and are omitted.
+fn agent_state(
+    vault: &Vault,
+    actor: &[u8; 32],
+    actor_hex: &str,
+    profile: ActiveProfile,
+) -> Result<Value, HostError> {
+    let posts: Vec<Value> = vault
+        .list_posts_for_export()?
+        .iter()
+        .map(|post| post_json(vault, post))
+        .collect::<Result<Vec<_>, _>>()?;
+    let edges: Vec<Value> = vault
+        .list_edges_for_export()?
+        .iter()
+        .map(|edge| edge_json_with_stats(vault, actor, edge))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(json!({
+        "author_pubkey": actor_hex,
+        "active_profile": profile.as_str(),
+        "posts": posts,
+        "edges": edges
+    }))
+}
+
 fn post_json(vault: &Vault, post: &Post) -> Result<Value, HostError> {
     let changes = vault.list_changes(&post.post_id, None)?;
     let tx_id = changes.last().map(|change| change.tx_id);
@@ -1038,6 +1080,11 @@ fn post_json(vault: &Vault, post: &Post) -> Result<Value, HostError> {
         "created_at": post.created_at,
         "author_pubkey": hex::encode(post.author_pubkey),
         "tx_id": tx_id,
+        "role": post.role.as_str(),
+        "canonical_key": post.canonical_key,
+        "data_json": post.data_json,
+        "source_ref": post.source_ref,
+        "source_meta_json": post.source_meta_json,
         "nodes": nodes
     }))
 }
@@ -1052,6 +1099,8 @@ fn edge_json(edge: &PostEdge, votes: &EdgeVoteTally, walks: &EdgeWalkTally) -> V
         "rationale": edge.rationale,
         "status": edge.status.as_str(),
         "created_at": edge.created_at,
+        "anchor_node_id": edge.anchor_node_id,
+        "data_json": edge.data_json,
         "votes": {
             "up": votes.up,
             "down": votes.down,
@@ -1154,12 +1203,49 @@ struct EdgeSpec {
     target_post_id: String,
     edge_type: String,
     rationale: String,
+    /// Optional source-side node anchor (stored verbatim; no foreign key).
+    anchor_node_id: Option<String>,
+    /// Serialized JSON object with the Arrow's evidence; `"{}"` when none was supplied.
+    data_json: String,
+}
+
+/// `params.data_json`: absent or `null` means `{}`; otherwise it must be a JSON object, which is
+/// serialized for the `post_edges.data_json` column.
+fn optional_json_object(params: &Map<String, Value>, key: &str) -> Result<String, HostError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok("{}".to_string()),
+        Some(value @ Value::Object(_)) => serde_json::to_string(value).map_err(|error| {
+            HostError::new(
+                "internal",
+                format!("serializing params.{key} failed: {error}"),
+            )
+        }),
+        Some(_) => Err(HostError::invalid(format!(
+            "params.{key} must be a JSON object or null"
+        ))),
+    }
+}
+
+/// `params.anchor_node_id`: absent or `null` means no anchor; otherwise a non-blank node id.
+fn optional_anchor_node_id(params: &Map<String, Value>) -> Result<Option<String>, HostError> {
+    match params.get("anchor_node_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(anchor)) if !anchor.trim().is_empty() => Ok(Some(anchor.clone())),
+        Some(Value::String(_)) => Err(HostError::invalid(
+            "params.anchor_node_id must be a non-empty node id or null",
+        )),
+        Some(_) => Err(HostError::invalid(
+            "params.anchor_node_id must be a string or null",
+        )),
+    }
 }
 
 fn parse_edge_spec(vault: &Vault, params: &Map<String, Value>) -> Result<EdgeSpec, HostError> {
     let source_post_id = required_string(params, "source_post_id")?;
     let target_post_id = required_string(params, "target_post_id")?;
     let edge_type = required_string(params, "edge_type")?.trim();
+    let anchor_node_id = optional_anchor_node_id(params)?;
+    let data_json = optional_json_object(params, "data_json")?;
     let rationale = match params.get("rationale") {
         None | Some(Value::Null) => "",
         Some(Value::String(value)) => value.as_str(),
@@ -1192,69 +1278,9 @@ fn parse_edge_spec(vault: &Vault, params: &Map<String, Value>) -> Result<EdgeSpe
         target_post_id: target_post_id.to_string(),
         edge_type: edge_type.to_string(),
         rationale: rationale.to_string(),
+        anchor_node_id,
+        data_json,
     })
-}
-
-/// Validate the canonical thread-shape constraints for one Arrow.
-///
-/// `excluding_edge_id` lets a human canonize a proposed row by testing the graph as if
-/// that row were the only canonical candidate, not counting its old status.
-fn validate_canonical_edge_shape(
-    edges: &[PostEdge],
-    source_post_id: &str,
-    target_post_id: &str,
-    edge_type: &str,
-    excluding_edge_id: Option<&str>,
-) -> Result<(), HostError> {
-    let is_other = |edge: &PostEdge| Some(edge.edge_id.as_str()) != excluding_edge_id;
-    let is_other_canon = |edge: &PostEdge| edge.status == EdgeStatus::Canon && is_other(edge);
-    match edge_type {
-        "next" => {
-            if edges.iter().any(|edge| {
-                is_other_canon(edge)
-                    && edge.edge_type == "next"
-                    && edge.source_post_id == source_post_id
-            }) {
-                return Err(HostError::new(
-                    "edge_conflict",
-                    "source already has a canonical outgoing next arrow",
-                ));
-            }
-            // Adding source -> target closes a cycle iff source is reachable from target.
-            let mut cursor = target_post_id;
-            let mut visited = HashSet::new();
-            while visited.insert(cursor) {
-                if cursor == source_post_id {
-                    return Err(HostError::new(
-                        "edge_conflict",
-                        "this next arrow would create a thread cycle",
-                    ));
-                }
-                match edges.iter().find(|edge| {
-                    is_other_canon(edge)
-                        && edge.edge_type == "next"
-                        && edge.source_post_id == cursor
-                }) {
-                    Some(edge) => cursor = edge.target_post_id.as_str(),
-                    None => break,
-                }
-            }
-        }
-        "starts" => {
-            if edges.iter().any(|edge| {
-                is_other_canon(edge)
-                    && edge.edge_type == "starts"
-                    && edge.source_post_id == source_post_id
-            }) {
-                return Err(HostError::new(
-                    "edge_conflict",
-                    "source already has a canonical starts arrow",
-                ));
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 fn insert_edge(vault: &Vault, actor: &[u8; 32], spec: &EdgeSpec) -> Result<PostEdge, HostError> {
@@ -1268,6 +1294,8 @@ fn insert_edge(vault: &Vault, actor: &[u8; 32], spec: &EdgeSpec) -> Result<PostE
         author_pubkey: *actor,
         rationale: spec.rationale.clone(),
         status: None,
+        anchor_node_id: spec.anchor_node_id.clone(),
+        data_json: spec.data_json.clone(),
         created_at: now,
     })?;
     let edge = vault.get_edge(&edge_id)?.ok_or_else(|| {
@@ -1281,9 +1309,13 @@ fn insert_edge(vault: &Vault, actor: &[u8; 32], spec: &EdgeSpec) -> Result<PostE
 
 /// Create a first-class human Arrow: a row in `post_edges` addressed by its own edge id.
 ///
-/// `next` is the thread reading order: a canonical source can have only one outgoing
-/// `next`, and the new chain must not cycle. `starts` is the thread head pointer and is
-/// likewise unique per source. Other edge types (including `tag`) may be repeated.
+/// Every graph rule is decided by [`Vault::create_edge`] inside the writer transaction, so this
+/// function only parses params and checks that both posts exist for a friendly `post_not_found`:
+/// `tag` is refused (`invalid_input`); one active Arrow per `(source, target, type, anchor)` slot;
+/// one active `alias_of` / `next` / `starts` / `answers` per source; acyclic `subtag_of` (+ `alias_of`),
+/// `next`, `answers`. A violation comes back as `edge_conflict` naming the Arrow to prune. Optional
+/// `anchor_node_id` (node id or null) and `data_json` (JSON object or null) ride along and come back
+/// on every edge read.
 fn create_edge(
     vault: &Vault,
     actor: &[u8; 32],
@@ -1291,20 +1323,15 @@ fn create_edge(
     params: &Map<String, Value>,
 ) -> Result<Value, HostError> {
     let spec = parse_edge_spec(vault, params)?;
-    let edges = vault.list_edges()?;
-    validate_canonical_edge_shape(
-        &edges,
-        &spec.source_post_id,
-        &spec.target_post_id,
-        &spec.edge_type,
-        None,
-    )?;
     let edge = insert_edge(vault, actor, &spec)?;
-    Ok(edge_json_with_stats(vault, actor, &edge)?)
+    edge_json_with_stats(vault, actor, &edge)
 }
 
 /// Create an Arrow as the local bot actor. The store therefore records it as `proposed`;
 /// only a human action in the Stet UI can canonize or prune it.
+///
+/// The same store invariants apply (`edge_conflict`), and the store additionally refuses a bot
+/// Arrow whose either endpoint lies inside a recursive `vault_only` closure (`vault_only`).
 fn propose_edge(
     vault: &Vault,
     actor: &[u8; 32],
@@ -1314,9 +1341,12 @@ fn propose_edge(
     let spec = parse_edge_spec(vault, params)?;
     let bot = ensure_local_bot_actor(vault, actor)?;
     let edge = insert_edge(vault, &bot, &spec)?;
-    Ok(edge_json_with_stats(vault, actor, &edge)?)
+    edge_json_with_stats(vault, actor, &edge)
 }
 
+/// Set an Arrow's standing as the human actor. Pruning is always allowed; canonizing re-runs the
+/// store's active-graph invariants (un-pruning an Arrow that would now collide, or re-activating
+/// a `tag` row, is refused with `edge_conflict` / `invalid_input`).
 fn set_edge_status(
     vault: &Vault,
     actor: &[u8; 32],
@@ -1332,24 +1362,17 @@ fn set_edge_status(
             ))
         }
     };
-    let edge = vault
-        .get_edge(edge_id)?
-        .ok_or_else(|| HostError::new("edge_not_found", format!("edge not found: {edge_id}")))?;
-    if status == EdgeStatus::Canon {
-        let edges = vault.list_edges()?;
-        validate_canonical_edge_shape(
-            &edges,
-            &edge.source_post_id,
-            &edge.target_post_id,
-            &edge.edge_type,
-            Some(edge_id),
-        )?;
+    if vault.get_edge(edge_id)?.is_none() {
+        return Err(HostError::new(
+            "edge_not_found",
+            format!("edge not found: {edge_id}"),
+        ));
     }
     vault.set_edge_status(edge_id, actor, status)?;
     let edge = vault
         .get_edge(edge_id)?
         .ok_or_else(|| HostError::new("edge_not_found", format!("edge not found: {edge_id}")))?;
-    Ok(edge_json_with_stats(vault, actor, &edge)?)
+    edge_json_with_stats(vault, actor, &edge)
 }
 
 fn vote_edge(

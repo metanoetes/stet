@@ -5,17 +5,101 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::error::StoreError;
 use super::model::{
     Actor, ActorKind, BurstRow, CloseReason, EdgeStatus, EdgeVoteTally, EdgeWalkTally, NodeKind,
-    Post, PostChange, PostEdge, PostNode, PostSnapshot, PulseBatchRow, Visibility,
+    Post, PostChange, PostEdge, PostNode, PostRole, PostSnapshot, PulseBatchRow, Visibility,
 };
 
 type ActorRaw = (Vec<u8>, String, String, Option<Vec<u8>>, i64);
-type PostRaw = (String, Option<String>, Vec<u8>, String, String, i64, i64);
-type EdgeRaw = (String, String, String, String, Vec<u8>, String, String, i64);
+type PostRaw = (
+    String,
+    Option<String>,
+    Vec<u8>,
+    String,
+    String,
+    i64,
+    i64,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    String,
+);
+type EdgeRaw = (
+    String,
+    String,
+    String,
+    String,
+    Vec<u8>,
+    String,
+    String,
+    i64,
+    Option<String>,
+    String,
+);
 
 fn array32(blob: Vec<u8>, what: &str) -> Result<[u8; 32], StoreError> {
     let len = blob.len();
     blob.try_into()
         .map_err(|_| StoreError::InvalidStoredValue(format!("{what} must be 32 bytes, got {len}")))
+}
+
+/// Build a [`Post`] from the `posts` column order every query below selects.
+fn post_from_raw(raw: PostRaw) -> Result<Post, StoreError> {
+    let (
+        post_id,
+        parent,
+        author,
+        board,
+        visibility,
+        vault_only,
+        created_at,
+        role,
+        canonical_key,
+        data_json,
+        source_ref,
+        source_meta_json,
+    ) = raw;
+    Ok(Post {
+        post_id,
+        parent_post_id: parent,
+        author_pubkey: array32(author, "posts.author_pubkey")?,
+        board,
+        visibility: Visibility::parse(&visibility)?,
+        vault_only: vault_only != 0,
+        created_at,
+        role: PostRole::parse(&role)?,
+        canonical_key,
+        data_json,
+        source_ref,
+        source_meta_json,
+    })
+}
+
+/// Build a [`PostEdge`] from the `post_edges` column order every query below selects.
+fn edge_from_raw(raw: EdgeRaw) -> Result<PostEdge, StoreError> {
+    let (
+        edge_id,
+        source,
+        target,
+        edge_type,
+        author,
+        rationale,
+        status,
+        created_at,
+        anchor_node_id,
+        data_json,
+    ) = raw;
+    Ok(PostEdge {
+        edge_id,
+        source_post_id: source,
+        target_post_id: target,
+        edge_type,
+        author_pubkey: array32(author, "post_edges.author_pubkey")?,
+        rationale,
+        status: EdgeStatus::parse(&status)?,
+        anchor_node_id,
+        data_json,
+        created_at,
+    })
 }
 
 pub(crate) fn get_actor(conn: &Connection, pubkey: &[u8; 32]) -> Result<Option<Actor>, StoreError> {
@@ -97,7 +181,8 @@ pub(crate) fn list_actors(conn: &Connection) -> Result<Vec<Actor>, StoreError> {
 pub(crate) fn get_post(conn: &Connection, post_id: &str) -> Result<Option<Post>, StoreError> {
     let raw: Option<PostRaw> = conn
         .query_row(
-            "SELECT post_id, parent_post_id, author_pubkey, board, visibility, vault_only, created_at \
+            "SELECT post_id, parent_post_id, author_pubkey, board, visibility, vault_only, created_at, \
+                    role, canonical_key, data_json, source_ref, source_meta_json \
              FROM posts WHERE post_id = ?1",
             params![post_id],
             |row| {
@@ -109,29 +194,22 @@ pub(crate) fn get_post(conn: &Connection, post_id: &str) -> Result<Option<Post>,
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
                 ))
             },
         )
         .optional()?;
-    match raw {
-        None => Ok(None),
-        Some((post_id, parent, author, board, visibility, vault_only, created_at)) => {
-            Ok(Some(Post {
-                post_id,
-                parent_post_id: parent,
-                author_pubkey: array32(author, "posts.author_pubkey")?,
-                board,
-                visibility: Visibility::parse(&visibility)?,
-                vault_only: vault_only != 0,
-                created_at,
-            }))
-        }
-    }
+    raw.map(post_from_raw).transpose()
 }
 
 pub(crate) fn list_posts(conn: &Connection) -> Result<Vec<Post>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT post_id, parent_post_id, author_pubkey, board, visibility, vault_only, created_at \
+        "SELECT post_id, parent_post_id, author_pubkey, board, visibility, vault_only, created_at, \
+                role, canonical_key, data_json, source_ref, source_meta_json \
          FROM posts ORDER BY created_at, post_id",
     )?;
     let raws = stmt
@@ -144,24 +222,15 @@ pub(crate) fn list_posts(conn: &Connection) -> Result<Vec<Post>, StoreError> {
                 row.get::<_, String>(4)?,
                 row.get::<_, i64>(5)?,
                 row.get::<_, i64>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, String>(11)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    raws.into_iter()
-        .map(
-            |(post_id, parent, author, board, visibility, vault_only, created_at)| {
-                Ok(Post {
-                    post_id,
-                    parent_post_id: parent,
-                    author_pubkey: array32(author, "posts.author_pubkey")?,
-                    board,
-                    visibility: Visibility::parse(&visibility)?,
-                    vault_only: vault_only != 0,
-                    created_at,
-                })
-            },
-        )
-        .collect()
+    raws.into_iter().map(post_from_raw).collect()
 }
 
 pub(crate) fn post_exists(conn: &Connection, post_id: &str) -> Result<bool, StoreError> {
@@ -178,7 +247,8 @@ pub(crate) fn post_exists(conn: &Connection, post_id: &str) -> Result<bool, Stor
 pub(crate) fn get_edge(conn: &Connection, edge_id: &str) -> Result<Option<PostEdge>, StoreError> {
     let raw: Option<EdgeRaw> = conn
         .query_row(
-            "SELECT edge_id, source_post_id, target_post_id, edge_type, author_pubkey, rationale, status, created_at \
+            "SELECT edge_id, source_post_id, target_post_id, edge_type, author_pubkey, rationale, status, \
+                    created_at, anchor_node_id, data_json \
              FROM post_edges WHERE edge_id = ?1",
             params![edge_id],
             |row| {
@@ -191,30 +261,19 @@ pub(crate) fn get_edge(conn: &Connection, edge_id: &str) -> Result<Option<PostEd
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
                 ))
             },
         )
         .optional()?;
-    match raw {
-        None => Ok(None),
-        Some((edge_id, source, target, edge_type, author, rationale, status, created_at)) => {
-            Ok(Some(PostEdge {
-                edge_id,
-                source_post_id: source,
-                target_post_id: target,
-                edge_type,
-                author_pubkey: array32(author, "post_edges.author_pubkey")?,
-                rationale,
-                status: EdgeStatus::parse(&status)?,
-                created_at,
-            }))
-        }
-    }
+    raw.map(edge_from_raw).transpose()
 }
 
 pub(crate) fn list_edges(conn: &Connection) -> Result<Vec<PostEdge>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT edge_id, source_post_id, target_post_id, edge_type, author_pubkey, rationale, status, created_at \
+        "SELECT edge_id, source_post_id, target_post_id, edge_type, author_pubkey, rationale, status, \
+                created_at, anchor_node_id, data_json \
          FROM post_edges ORDER BY created_at, edge_id",
     )?;
     let raws = stmt
@@ -228,26 +287,95 @@ pub(crate) fn list_edges(conn: &Connection) -> Result<Vec<PostEdge>, StoreError>
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, i64>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, String>(9)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    raws.into_iter()
-        .map(
-            |(edge_id, source, target, edge_type, author, rationale, status, created_at)| {
-                Ok(PostEdge {
-                    edge_id,
-                    source_post_id: source,
-                    target_post_id: target,
-                    edge_type,
-                    author_pubkey: array32(author, "post_edges.author_pubkey")?,
-                    rationale,
-                    status: EdgeStatus::parse(&status)?,
-                    created_at,
-                })
-            },
-        )
-        .collect()
+    raws.into_iter().map(edge_from_raw).collect()
 }
+
+/// The posts an export or agent surface may see, in creation order.
+///
+/// `private_post` is the recursive `vault_only` closure walked downwards (every private root and
+/// every descendant); a post is exportable when it is neither in that set nor pruned. This is the
+/// list form of `get_post_for_export` and the gate the agent-facing `agentState` RPC uses.
+pub(crate) fn list_posts_for_export(conn: &Connection) -> Result<Vec<Post>, StoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "{PRIVATE_POST_CTE} \
+         SELECT post_id, parent_post_id, author_pubkey, board, visibility, vault_only, created_at, \
+                role, canonical_key, data_json, source_ref, source_meta_json \
+         FROM posts p \
+         WHERE p.visibility <> 'pruned' \
+           AND NOT EXISTS (SELECT 1 FROM private_post private WHERE private.post_id = p.post_id) \
+         ORDER BY p.created_at, p.post_id"
+    ))?;
+    let raws = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, String>(11)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    raws.into_iter().map(post_from_raw).collect()
+}
+
+/// The Arrows an export or agent surface may see, in creation order.
+///
+/// Both endpoints must be exportable posts ([`list_posts_for_export`]); an Arrow touching a
+/// private or pruned post is dropped entirely so its id, rationale, and anchor cannot be used to
+/// reach hidden content. The Arrow's own `status` is kept as stored.
+pub(crate) fn list_edges_for_export(conn: &Connection) -> Result<Vec<PostEdge>, StoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "{PRIVATE_POST_CTE}, \
+         exportable(post_id) AS ( \
+           SELECT p.post_id FROM posts p \
+           WHERE p.visibility <> 'pruned' \
+             AND NOT EXISTS (SELECT 1 FROM private_post private WHERE private.post_id = p.post_id) \
+         ) \
+         SELECT e.edge_id, e.source_post_id, e.target_post_id, e.edge_type, e.author_pubkey, \
+                e.rationale, e.status, e.created_at, e.anchor_node_id, e.data_json \
+         FROM post_edges e \
+         WHERE EXISTS (SELECT 1 FROM exportable x WHERE x.post_id = e.source_post_id) \
+           AND EXISTS (SELECT 1 FROM exportable x WHERE x.post_id = e.target_post_id) \
+         ORDER BY e.created_at, e.edge_id"
+    ))?;
+    let raws = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, String>(9)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    raws.into_iter().map(edge_from_raw).collect()
+}
+
+/// `WITH RECURSIVE private_post(...)`: every post that is `vault_only` or descends from one.
+const PRIVATE_POST_CTE: &str = "WITH RECURSIVE private_post(post_id) AS ( \
+     SELECT post_id FROM posts WHERE vault_only = 1 \
+     UNION \
+     SELECT p.post_id FROM posts p JOIN private_post private ON p.parent_post_id = private.post_id \
+   )";
 
 pub(crate) fn edge_vote_tally(
     conn: &Connection,

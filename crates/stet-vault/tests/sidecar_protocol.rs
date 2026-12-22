@@ -1266,6 +1266,8 @@ fn set_post_visibility_is_human_only_and_leaves_parent_children_and_edges_untouc
             author_pubkey: human,
             rationale: "kept".into(),
             status: None,
+            anchor_node_id: None,
+            data_json: "{}".into(),
             created_at: 20,
         })
         .expect("create edge");
@@ -1493,26 +1495,45 @@ fn sidecar_create_edge_is_first_class_and_enforces_thread_shape() {
     assert_eq!(second_starts["ok"], json!(false));
     assert_eq!(second_starts["error"]["code"], json!("edge_conflict"));
 
-    // The tag itself is a trivial post; the tag arrow points into it and may repeat.
+    // `tag` was dissolved into `subtag_of` in v6: the store refuses it for every status.
+    let retired = sidecar.request(
+        "createEdge",
+        json!({"source_post_id": a_id, "target_post_id": tag_id, "edge_type": "tag"}),
+    );
+    assert_eq!(retired["ok"], json!(false));
+    assert_eq!(retired["error"]["code"], json!("invalid_input"));
+    assert!(retired["error"]["message"]
+        .as_str()
+        .expect("message")
+        .contains("subtag_of"));
+
+    // The concept itself is a trivial post; a filing arrow points into it and may repeat from
+    // other posts (several parents are fine, only cycles are not).
     let tagged = sidecar.value(
         "createEdge",
-        json!({"source_post_id": a_id, "target_post_id": tag_id, "edge_type": "tag", "rationale": "topic"}),
+        json!({"source_post_id": a_id, "target_post_id": tag_id, "edge_type": "subtag_of", "rationale": "topic"}),
     );
-    assert_eq!(tagged["edge_type"], json!("tag"));
+    assert_eq!(tagged["edge_type"], json!("subtag_of"));
     let tagged_again = sidecar.value(
         "createEdge",
-        json!({"source_post_id": b_id, "target_post_id": tag_id, "edge_type": "tag"}),
+        json!({"source_post_id": b_id, "target_post_id": tag_id, "edge_type": "subtag_of"}),
     );
     assert_ne!(tagged["edge_id"], tagged_again["edge_id"]);
+    let filed_back = sidecar.request(
+        "createEdge",
+        json!({"source_post_id": tag_id, "target_post_id": b_id, "edge_type": "subtag_of"}),
+    );
+    assert_eq!(filed_back["ok"], json!(false));
+    assert_eq!(filed_back["error"]["code"], json!("edge_conflict"));
 
     let missing = sidecar.request(
         "createEdge",
-        json!({"source_post_id": a_id, "target_post_id": "p_missing", "edge_type": "tag"}),
+        json!({"source_post_id": a_id, "target_post_id": "p_missing", "edge_type": "subtag_of"}),
     );
     assert_eq!(missing["error"]["code"], json!("post_not_found"));
     let self_edge = sidecar.request(
         "createEdge",
-        json!({"source_post_id": a_id, "target_post_id": a_id, "edge_type": "tag"}),
+        json!({"source_post_id": a_id, "target_post_id": a_id, "edge_type": "subtag_of"}),
     );
     assert_eq!(self_edge["error"]["code"], json!("invalid_params"));
 
@@ -1554,82 +1575,88 @@ fn sidecar_propose_edge_is_proposed_and_human_sets_standing() {
     let c_id = c["post_id"].as_str().expect("c id");
     let tag_id = tag["post_id"].as_str().expect("tag id");
 
-    let tag_arrow = sidecar.value(
+    let filed_arrow = sidecar.value(
         "proposeEdge",
-        json!({"source_post_id": a_id, "target_post_id": tag_id, "edge_type": "tag", "rationale": "agent's reading"}),
+        json!({"source_post_id": a_id, "target_post_id": tag_id, "edge_type": "subtag_of", "rationale": "agent's reading"}),
     );
-    assert_eq!(tag_arrow["status"], json!("proposed"));
-    assert_eq!(tag_arrow["rationale"], json!("agent's reading"));
+    assert_eq!(filed_arrow["status"], json!("proposed"));
+    assert_eq!(filed_arrow["rationale"], json!("agent's reading"));
     assert_ne!(
-        tag_arrow["author_pubkey"],
+        filed_arrow["author_pubkey"],
         json!(human),
         "a proposal is bot-authored"
     );
-    let bot = tag_arrow["author_pubkey"]
+    let bot = filed_arrow["author_pubkey"]
         .as_str()
         .expect("bot pubkey")
         .to_string();
 
     let canon = sidecar.value(
         "setEdgeStatus",
-        json!({"edge_id": tag_arrow["edge_id"], "status": "canon"}),
+        json!({"edge_id": filed_arrow["edge_id"], "status": "canon"}),
     );
     assert_eq!(canon["status"], json!("canon"));
 
-    // A proposal does not consume the canonical next slot. Two can await the human;
-    // canonizing one makes the other conflict until the first is pruned.
+    // A proposal is active and holds the source's one `next` slot until a human prunes it.
     let next_b = sidecar.value(
         "proposeEdge",
         json!({"source_post_id": a_id, "target_post_id": b_id, "edge_type": "next"}),
     );
-    let next_c = sidecar.value(
+    let early_next_c = sidecar.request(
         "proposeEdge",
         json!({"source_post_id": a_id, "target_post_id": c_id, "edge_type": "next"}),
     );
     assert_eq!(next_b["status"], json!("proposed"));
-    assert_eq!(next_c["status"], json!("proposed"));
+    assert_eq!(early_next_c["ok"], json!(false));
+    assert_eq!(early_next_c["error"]["code"], json!("edge_conflict"));
     assert_eq!(
         next_b["author_pubkey"],
         json!(bot),
         "the local bot actor is stable"
     );
-    assert_eq!(next_c["author_pubkey"], json!(bot));
 
     let first = sidecar.value(
         "setEdgeStatus",
         json!({"edge_id": next_b["edge_id"], "status": "canon"}),
     );
     assert_eq!(first["status"], json!("canon"));
-    let conflict = sidecar.request(
-        "setEdgeStatus",
-        json!({"edge_id": next_c["edge_id"], "status": "canon"}),
-    );
-    assert_eq!(conflict["ok"], json!(false));
-    assert_eq!(conflict["error"]["code"], json!("edge_conflict"));
-    let state = sidecar.value("state", json!({}));
-    assert_eq!(
-        state["edges"]
-            .as_array()
-            .expect("edges array")
-            .iter()
-            .find(|edge| edge["edge_id"] == next_c["edge_id"])
-            .expect("next_c in state")["status"],
-        json!("proposed")
-    );
-
     sidecar.value(
         "setEdgeStatus",
         json!({"edge_id": next_b["edge_id"], "status": "pruned"}),
+    );
+    let next_c = sidecar.value(
+        "proposeEdge",
+        json!({"source_post_id": a_id, "target_post_id": c_id, "edge_type": "next"}),
+    );
+    assert_eq!(
+        next_c["status"],
+        json!("proposed"),
+        "pruning frees the next slot"
     );
     let second = sidecar.value(
         "setEdgeStatus",
         json!({"edge_id": next_c["edge_id"], "status": "canon"}),
     );
-    assert_eq!(
-        second["status"],
-        json!("canon"),
-        "pruning frees the next slot"
+    assert_eq!(second["status"], json!("canon"));
+    // Re-lighting the pruned Arrow now collides with the live one; it stays pruned.
+    let relit = sidecar.request(
+        "setEdgeStatus",
+        json!({"edge_id": next_b["edge_id"], "status": "canon"}),
     );
+    assert_eq!(relit["ok"], json!(false));
+    assert_eq!(relit["error"]["code"], json!("edge_conflict"));
+    let state = sidecar.value("state", json!({}));
+    let status_of = |edge_id: &Value| -> Value {
+        state["edges"]
+            .as_array()
+            .expect("edges array")
+            .iter()
+            .find(|edge| edge["edge_id"] == *edge_id)
+            .expect("edge in state")["status"]
+            .clone()
+    };
+    assert_eq!(status_of(&next_b["edge_id"]), json!("pruned"));
+    assert_eq!(status_of(&next_c["edge_id"]), json!("canon"));
 
     let invalid = sidecar.request(
         "setEdgeStatus",
@@ -1659,7 +1686,7 @@ fn sidecar_edge_votes_and_walks_are_aggregated_in_state() {
     let b_id = b["post_id"].as_str().expect("b id");
     let created = sidecar.value(
         "createEdge",
-        json!({"source_post_id": a_id, "target_post_id": b_id, "edge_type": "tag"}),
+        json!({"source_post_id": a_id, "target_post_id": b_id, "edge_type": "subtag_of"}),
     );
     let edge_id = created["edge_id"].as_str().expect("edge id");
     assert_eq!(created["votes"]["score"], json!(0));
@@ -1714,6 +1741,279 @@ fn sidecar_edge_votes_and_walks_are_aggregated_in_state() {
     assert_eq!(bad_direction["error"]["code"], json!("invalid_params"));
     let missing = sidecar.request("voteEdge", json!({"edge_id": "e_missing", "value": 1}));
     assert_eq!(missing["error"]["code"], json!("edge_not_found"));
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+}
+
+#[test]
+fn sidecar_agent_state_hides_private_and_pruned_rows_and_refuses_bot_arrows_into_private_posts() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("vault.sqlite");
+    // Seed a private subtree before the sidecar owns the file: `p_secret` is vault_only and
+    // `p_secret_child` inherits the closure through its parent.
+    let seed_human = [0x11; 32];
+    {
+        let vault = Vault::open(&db, Key::from_bytes([0x71; 32])).expect("open vault");
+        vault
+            .create_actor(NewActor {
+                pubkey: seed_human,
+                kind: ActorKind::Human,
+                label: "seeded human".into(),
+                parent_pubkey: None,
+                created_at: 1,
+            })
+            .expect("seed actor");
+        for (post_id, parent, vault_only) in [
+            ("p_secret", None, true),
+            ("p_secret_child", Some("p_secret"), false),
+        ] {
+            vault
+                .create_post(NewPost {
+                    post_id: post_id.into(),
+                    parent_post_id: parent.map(str::to_string),
+                    author_pubkey: seed_human,
+                    board: "stet".into(),
+                    visibility: Visibility::Canon,
+                    vault_only,
+                    created_at: 10,
+                })
+                .expect("seed post");
+        }
+        vault.close().expect("close seed vault");
+    }
+
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x71));
+    let a = sidecar.value("createPost", json!({"parent_post_id": null, "text": "A"}));
+    let b = sidecar.value("createPost", json!({"parent_post_id": null, "text": "B"}));
+    let c = sidecar.value("createPost", json!({"parent_post_id": null, "text": "C"}));
+    let a_id = a["post_id"].as_str().expect("a id").to_string();
+    let b_id = b["post_id"].as_str().expect("b id").to_string();
+    let c_id = c["post_id"].as_str().expect("c id").to_string();
+
+    // The human's local UI may still draw an Arrow into a private post ...
+    let human_edge = sidecar.value(
+        "createEdge",
+        json!({"source_post_id": a_id, "target_post_id": "p_secret", "edge_type": "subtag_of"}),
+    );
+    assert_eq!(human_edge["status"], json!("canon"));
+    // ... but the agent's bot may not touch either end of a vault_only closure.
+    for (source, target) in [
+        (b_id.as_str(), "p_secret"),
+        (b_id.as_str(), "p_secret_child"),
+        ("p_secret_child", c_id.as_str()),
+    ] {
+        let refused = sidecar.request(
+            "proposeEdge",
+            json!({"source_post_id": source, "target_post_id": target, "edge_type": "subtag_of"}),
+        );
+        assert_eq!(refused["ok"], json!(false), "{source} -> {target}");
+        assert_eq!(
+            refused["error"]["code"],
+            json!("vault_only"),
+            "{source} -> {target}"
+        );
+    }
+    // Pruned is not private: a bot Arrow into a pruned post is stored, and a public Arrow
+    // between two visible posts survives the agent view.
+    sidecar.value("prunePost", json!({"post_id": b_id}));
+    let into_pruned = sidecar.value(
+        "proposeEdge",
+        json!({"source_post_id": a_id, "target_post_id": b_id, "edge_type": "supports"}),
+    );
+    assert_eq!(into_pruned["status"], json!("proposed"));
+    let public = sidecar.value(
+        "proposeEdge",
+        json!({"source_post_id": a_id, "target_post_id": c_id, "edge_type": "next", "rationale": "read a then c"}),
+    );
+    assert_eq!(public["status"], json!("proposed"));
+
+    // `state` is the local UI's view and shows everything.
+    let state = sidecar.value("state", json!({}));
+    let post_ids = |value: &Value| -> Vec<String> {
+        value["posts"]
+            .as_array()
+            .expect("posts array")
+            .iter()
+            .filter_map(|post| post["post_id"].as_str().map(str::to_string))
+            .collect()
+    };
+    let mut local_ids = post_ids(&state);
+    local_ids.sort();
+    let mut expected_local = vec![
+        a_id.clone(),
+        b_id.clone(),
+        c_id.clone(),
+        "p_secret".into(),
+        "p_secret_child".into(),
+    ];
+    expected_local.sort();
+    assert_eq!(local_ids, expected_local);
+    assert_eq!(state["edges"].as_array().expect("edges").len(), 3);
+    assert_eq!(state["bursts"].as_array().expect("bursts").len(), 0);
+
+    // `agentState` is what the DSH read tools see: only exportable posts, and only Arrows whose
+    // both endpoints are exportable. The private subtree, the pruned post, and every Arrow that
+    // touches either are gone; bursts and cards are not part of the agent surface.
+    let agent = sidecar.value("agentState", json!({}));
+    let mut agent_ids = post_ids(&agent);
+    agent_ids.sort();
+    let mut expected_agent = vec![a_id.clone(), c_id.clone()];
+    expected_agent.sort();
+    assert_eq!(agent_ids, expected_agent);
+    let agent_edges = agent["edges"].as_array().expect("agent edges").clone();
+    assert_eq!(agent_edges.len(), 1);
+    assert_eq!(agent_edges[0]["edge_id"], public["edge_id"]);
+    assert_eq!(agent["author_pubkey"], state["author_pubkey"]);
+    assert!(agent.get("bursts").is_none());
+    assert!(agent.get("cards").is_none());
+    let serialized = agent.to_string();
+    assert!(
+        !serialized.contains("p_secret"),
+        "no private id leaks: {serialized}"
+    );
+    assert!(
+        !serialized.contains(&b_id),
+        "no pruned id leaks: {serialized}"
+    );
+
+    // The local UI keeps full access to its own state; nothing above changed stored rows.
+    let again = sidecar.value("state", json!({}));
+    assert_eq!(post_ids(&again).len(), 5);
+
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+}
+
+#[test]
+fn sidecar_edges_carry_anchor_and_data_json_and_posts_carry_v6_facets() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("vault.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x61));
+
+    let a = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "Grace is unearned."}),
+    );
+    let b = sidecar.value(
+        "createPost",
+        json!({"parent_post_id": null, "text": "Virtue."}),
+    );
+    let a_id = a["post_id"].as_str().expect("a id").to_string();
+    let b_id = b["post_id"].as_str().expect("b id").to_string();
+
+    // createPost is untouched; the state read reports the v6 facet columns with their defaults.
+    let state = sidecar.value("state", json!({}));
+    let post_a = state["posts"]
+        .as_array()
+        .expect("posts array")
+        .iter()
+        .find(|post| post["post_id"] == json!(a_id))
+        .expect("post a in state")
+        .clone();
+    assert_eq!(post_a["role"], json!("post"));
+    assert_eq!(post_a["canonical_key"], json!(null));
+    assert_eq!(post_a["data_json"], json!("{}"));
+    assert_eq!(post_a["source_ref"], json!(null));
+    assert_eq!(post_a["source_meta_json"], json!("{}"));
+    let node_id = post_a["nodes"][0]["node_id"]
+        .as_str()
+        .expect("a first node")
+        .to_string();
+
+    // Defaults: no anchor, empty evidence object.
+    let plain = sidecar.value(
+        "createEdge",
+        json!({"source_post_id": a_id, "target_post_id": b_id, "edge_type": "subtag_of"}),
+    );
+    assert_eq!(plain["anchor_node_id"], json!(null));
+    assert_eq!(plain["data_json"], json!("{}"));
+
+    // An anchored proposal with a JSON-object payload round-trips through the sidecar and state.
+    let data = json!({"quote": "Grace is unearned.", "confidence": 0.82, "anchor": "source"});
+    let anchored = sidecar.value(
+        "proposeEdge",
+        json!({
+            "source_post_id": a_id,
+            "target_post_id": b_id,
+            "edge_type": "subtag_of",
+            "rationale": "filed under virtue",
+            "anchor_node_id": node_id,
+            "data_json": data,
+        }),
+    );
+    assert_eq!(anchored["status"], json!("proposed"));
+    assert_eq!(anchored["anchor_node_id"], json!(node_id));
+    assert_eq!(anchored["data_json"], json!(data.to_string()));
+    assert_eq!(anchored["rationale"], json!("filed under virtue"));
+    // Explicit nulls mean the same as omitting the fields.
+    let nulled = sidecar.value(
+        "createEdge",
+        json!({"source_post_id": b_id, "target_post_id": a_id, "edge_type": "echoes",
+               "anchor_node_id": null, "data_json": null}),
+    );
+    assert_eq!(nulled["anchor_node_id"], json!(null));
+    assert_eq!(nulled["data_json"], json!("{}"));
+
+    let state = sidecar.value("state", json!({}));
+    let edges = state["edges"].as_array().expect("edges array");
+    let stored = edges
+        .iter()
+        .find(|edge| edge["edge_id"] == anchored["edge_id"])
+        .expect("anchored edge in state");
+    assert_eq!(stored["anchor_node_id"], json!(node_id));
+    assert_eq!(stored["data_json"], json!(data.to_string()));
+    let posts = state["posts"].as_array().expect("posts array");
+    let post = posts
+        .iter()
+        .find(|post| post["post_id"] == json!(a_id))
+        .expect("post a in state");
+    assert_eq!(post["role"], json!("post"));
+    assert_eq!(post["source_ref"], json!(null));
+    assert_eq!(post["source_meta_json"], json!("{}"));
+
+    // Malformed params are rejected before anything is written.
+    for (params, why) in [
+        (
+            json!({"source_post_id": a_id, "target_post_id": b_id, "edge_type": "echoes", "data_json": [1, 2]}),
+            "array data_json",
+        ),
+        (
+            json!({"source_post_id": a_id, "target_post_id": b_id, "edge_type": "echoes", "data_json": "text"}),
+            "string data_json",
+        ),
+        (
+            json!({"source_post_id": a_id, "target_post_id": b_id, "edge_type": "echoes", "anchor_node_id": "   "}),
+            "blank anchor",
+        ),
+        (
+            json!({"source_post_id": a_id, "target_post_id": b_id, "edge_type": "echoes", "anchor_node_id": 7}),
+            "numeric anchor",
+        ),
+    ] {
+        let refused = sidecar.request("createEdge", params);
+        assert_eq!(refused["ok"], json!(false), "{why}");
+        assert_eq!(refused["error"]["code"], json!("invalid_params"), "{why}");
+    }
+    // The same slot may not hold a second active Arrow: the store answers `edge_conflict` and
+    // names the occupant (the unique index is only the backstop).
+    let duplicate = sidecar.request(
+        "createEdge",
+        json!({"source_post_id": a_id, "target_post_id": b_id, "edge_type": "subtag_of", "anchor_node_id": node_id}),
+    );
+    assert_eq!(duplicate["ok"], json!(false));
+    assert_eq!(duplicate["error"]["code"], json!("edge_conflict"));
+    assert!(duplicate["error"]["message"]
+        .as_str()
+        .expect("message")
+        .contains(
+            &anchored["edge_id"]
+                .as_str()
+                .expect("anchored id")
+                .to_string()
+        ));
+    let after = sidecar.value("state", json!({}));
+    assert_eq!(after["edges"].as_array().unwrap().len(), 3);
 
     assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
     assert!(sidecar.exit_status().success());

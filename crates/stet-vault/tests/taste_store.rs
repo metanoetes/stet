@@ -1,6 +1,8 @@
 //! WP4 taste-foundation storage tests: schema v1→v2 migration, explicit pinned rules, append-only
 //! evidence, coherent immutable snapshots, and the full-corpus privacy/visibility filters.
 
+mod common;
+
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -145,9 +147,10 @@ fn v1_vault_migrates_to_v3_and_keeps_authored_data() {
     );
     vault.close().unwrap();
 
-    // Simulate a live v1 file: the core tables/rows remain, the v2 taste tables are absent and
-    // user_version is exactly the old WP2 value.
+    // Simulate a live v1 file: the core tables/rows remain, the v2 taste tables are absent, the
+    // v6 facet columns are gone, and user_version is exactly the old WP2 value.
     let raw = raw_conn(&path);
+    common::strip_v6(&raw).unwrap();
     raw.execute_batch(
         "DROP TABLE taste_evidence; DROP TABLE taste_snapshots; DROP TABLE taste_rules; \
          DROP TABLE lineage_nodes; DROP TABLE margin_cards; \
@@ -159,8 +162,12 @@ fn v1_vault_migrates_to_v3_and_keeps_authored_data() {
 
     let vault = Vault::open(&path, key()).unwrap();
     assert_eq!(vault.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(SCHEMA_VERSION, 6);
     assert_eq!(vault.get_post("p_keep").unwrap().unwrap().post_id, "p_keep");
+    assert_eq!(
+        vault.get_post("p_keep").unwrap().unwrap().role,
+        PostRole::Post
+    );
     assert_eq!(vault.list_nodes("p_keep").unwrap().len(), 1);
     assert_eq!(vault.list_taste_rules().unwrap(), Vec::new());
     assert_eq!(vault.list_taste_evidence().unwrap(), Vec::new());

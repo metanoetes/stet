@@ -5,10 +5,16 @@
 //! matching immutability triggers on `bursts` (the PULSE contract says persisted burst rows are
 //! immutable). `PRAGMA user_version` is the schema version: zero means "fresh and safe to
 //! initialize", the expected value means "verified and reusable", anything else fails closed.
+//!
+//! v6 (the Arrow graph slice) adds the `posts.role` / `canonical_key` / `data_json` / `source_ref`
+//! / `source_meta_json` facet columns, the `post_edges.anchor_node_id` / `data_json` columns, the
+//! typed traversal and active-dedupe indexes, the `scaffold_runs` ledger, and renames the dissolved
+//! `tag` Arrow to `subtag_of` while migrating. A fresh vault gets the columns inline; an existing
+//! v5 file gets them through [`ARROW_V6_MIGRATION_DDL`] in the same ordered transaction.
 
 use std::time::Duration;
 
-use rusqlite::{Connection, ErrorCode, OptionalExtension};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction};
 
 use super::error::StoreError;
 use super::key::Key;
@@ -16,8 +22,10 @@ use super::key::Key;
 /// The schema version written to `PRAGMA user_version`.
 ///
 /// v1 is the WP2 core. v2 appends the WP4 taste ledger. v3 appends immutable semantic lineage
-/// nodes. v4 appends persistent Active Mode margin cards. v5 appends Arrow votes and walks.
-pub const SCHEMA_VERSION: i64 = 5;
+/// nodes. v4 appends persistent Active Mode margin cards. v5 appends Arrow votes and walks. v6 adds
+/// the Arrow graph facet columns, typed/unique edge indexes, the `scaffold_runs` ledger, and the
+/// `tag` → `subtag_of` vocabulary migration.
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// The user-visible tables the locked schema must contain.
 pub(crate) const REQUIRED_TABLES: &[&str] = &[
@@ -36,6 +44,7 @@ pub(crate) const REQUIRED_TABLES: &[&str] = &[
     "margin_cards",
     "edge_votes",
     "edge_walks",
+    "scaffold_runs",
 ];
 
 /// The named indexes the locked schema must contain.
@@ -56,6 +65,14 @@ pub(crate) const REQUIRED_INDEXES: &[&str] = &[
     "margin_cards_post_status",
     "edge_votes_edge",
     "edge_walks_edge",
+    "posts_source_ref",
+    "posts_canonical_key",
+    "post_edges_type_source_status",
+    "post_edges_type_target_status",
+    "post_edges_active_dedupe",
+    "post_edges_alias_of_unique",
+    "scaffold_runs_post_content",
+    "scaffold_runs_status",
 ];
 
 /// Every trigger the store expects after setup.
@@ -76,6 +93,21 @@ pub(crate) const REQUIRED_TRIGGERS: &[&str] = &[
     "margin_cards_no_delete",
     "edge_walks_no_update",
     "edge_walks_no_delete",
+    "scaffold_runs_content_immutable",
+    "scaffold_runs_terminal_immutable",
+    "scaffold_runs_no_delete",
+];
+
+/// The v6 facet columns that must be present on their table (checked through
+/// `PRAGMA table_info`). A v5 file that was merely re-stamped `user_version = 6` fails closed here.
+pub(crate) const REQUIRED_COLUMNS: &[(&str, &str)] = &[
+    ("posts", "role"),
+    ("posts", "canonical_key"),
+    ("posts", "data_json"),
+    ("posts", "source_ref"),
+    ("posts", "source_meta_json"),
+    ("post_edges", "anchor_node_id"),
+    ("post_edges", "data_json"),
 ];
 
 /// The complete locked schema. `execute_batch` runs this inside one transaction on a fresh vault.
@@ -90,13 +122,23 @@ CREATE TABLE actors (
 ) STRICT;
 
 CREATE TABLE posts (
-  post_id         TEXT PRIMARY KEY CHECK (length(post_id) > 0),
-  parent_post_id  TEXT REFERENCES posts(post_id) ON DELETE RESTRICT,
-  author_pubkey   BLOB NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
-  board           TEXT NOT NULL CHECK (length(trim(board)) > 0),
-  visibility      TEXT NOT NULL CHECK (visibility IN ('canon','open','collapsed','pruned')),
-  vault_only      INTEGER NOT NULL DEFAULT 0 CHECK (vault_only IN (0,1)),
-  created_at      INTEGER NOT NULL CHECK (created_at >= 0),
+  post_id          TEXT PRIMARY KEY CHECK (length(post_id) > 0),
+  parent_post_id   TEXT REFERENCES posts(post_id) ON DELETE RESTRICT,
+  author_pubkey    BLOB NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
+  board            TEXT NOT NULL CHECK (length(trim(board)) > 0),
+  visibility       TEXT NOT NULL CHECK (visibility IN ('canon','open','collapsed','pruned')),
+  vault_only       INTEGER NOT NULL DEFAULT 0 CHECK (vault_only IN (0,1)),
+  created_at       INTEGER NOT NULL CHECK (created_at >= 0),
+  -- v6 Arrow graph facet. The role separates concept / DSH message / skill posts from ordinary
+  -- claims; the unique indexes on source_ref and canonical_key live in ARROW_GRAPH_DDL.
+  role             TEXT NOT NULL DEFAULT 'post'
+                     CHECK (role IN ('post','concept','dsh_prompt','dsh_response','skill')),
+  canonical_key    TEXT,
+  data_json        TEXT NOT NULL DEFAULT '{}'
+                     CHECK (json_valid(data_json) AND json_type(data_json) = 'object'),
+  source_ref       TEXT,
+  source_meta_json TEXT NOT NULL DEFAULT '{}'
+                     CHECK (json_valid(source_meta_json) AND json_type(source_meta_json) = 'object'),
   CHECK (parent_post_id IS NULL OR parent_post_id <> post_id)
 ) STRICT;
 
@@ -145,6 +187,12 @@ CREATE TABLE post_edges (
   rationale         TEXT NOT NULL DEFAULT '',
   status            TEXT NOT NULL CHECK (status IN ('proposed','canon','pruned')),
   created_at        INTEGER NOT NULL CHECK (created_at >= 0),
+  -- v6 Arrow anchor and evidence. anchor_node_id points at a source-side node but carries no FK
+  -- (node rows are rewritten); the quote/hash/confidence payload goes inside data_json. The two
+  -- columns sit after created_at so a fresh vault and a migrated v5 vault share one layout.
+  anchor_node_id    TEXT CHECK (anchor_node_id IS NULL OR length(trim(anchor_node_id)) > 0),
+  data_json         TEXT NOT NULL DEFAULT '{}'
+                       CHECK (json_valid(data_json) AND json_type(data_json) = 'object'),
   CHECK (source_post_id <> target_post_id)
 ) STRICT;
 
@@ -439,6 +487,104 @@ BEGIN
 END;
 "#;
 
+/// v5 → v6 for an existing vault: the facet columns with the same definitions as the fresh DDL
+/// (ALTER TABLE fills them with their defaults, so every old row keeps its data and reads back as
+/// `role = 'post'` with empty JSON objects), then the dissolved `tag` Arrow becomes `subtag_of`
+/// with the same source → target direction. No row is deleted; `edge_votes` / `edge_walks` keep
+/// pointing at the same `edge_id`. The unique indexes that could reject the result are created
+/// afterwards by [`ARROW_GRAPH_DDL`], behind the duplicate pre-check in `setup_schema`.
+const ARROW_V6_MIGRATION_DDL: &str = r#"
+ALTER TABLE posts ADD COLUMN role TEXT NOT NULL DEFAULT 'post'
+  CHECK (role IN ('post','concept','dsh_prompt','dsh_response','skill'));
+ALTER TABLE posts ADD COLUMN canonical_key TEXT;
+ALTER TABLE posts ADD COLUMN data_json TEXT NOT NULL DEFAULT '{}'
+  CHECK (json_valid(data_json) AND json_type(data_json) = 'object');
+ALTER TABLE posts ADD COLUMN source_ref TEXT;
+ALTER TABLE posts ADD COLUMN source_meta_json TEXT NOT NULL DEFAULT '{}'
+  CHECK (json_valid(source_meta_json) AND json_type(source_meta_json) = 'object');
+
+ALTER TABLE post_edges ADD COLUMN anchor_node_id TEXT
+  CHECK (anchor_node_id IS NULL OR length(trim(anchor_node_id)) > 0);
+ALTER TABLE post_edges ADD COLUMN data_json TEXT NOT NULL DEFAULT '{}'
+  CHECK (json_valid(data_json) AND json_type(data_json) = 'object');
+
+UPDATE post_edges SET edge_type = 'subtag_of' WHERE edge_type = 'tag';
+"#;
+
+/// v6 graph objects shared by the fresh and the migrated path (one definition, applied once):
+/// the post facet indexes, the typed traversal indexes, the active-edge dedupe and functional
+/// `alias_of` indexes, and the (not yet written) `scaffold_runs` ledger.
+///
+/// `post_edges_active_dedupe` keys an active Arrow by `(source, target, edge_type, anchor)`; a
+/// pruned row never occupies a slot, so a pruned Arrow can be re-proposed. `anchor_node_id` has no
+/// foreign key on purpose: node rows are rewritten by edits, and an orphaned anchor is handled by
+/// the host, not by the schema.
+const ARROW_GRAPH_DDL: &str = r#"
+CREATE UNIQUE INDEX posts_source_ref ON posts(source_ref) WHERE source_ref IS NOT NULL;
+CREATE UNIQUE INDEX posts_canonical_key ON posts(canonical_key)
+  WHERE role = 'concept' AND visibility <> 'pruned' AND canonical_key IS NOT NULL;
+
+CREATE INDEX post_edges_type_source_status ON post_edges(edge_type, source_post_id, status);
+CREATE INDEX post_edges_type_target_status ON post_edges(edge_type, target_post_id, status);
+CREATE UNIQUE INDEX post_edges_active_dedupe
+  ON post_edges(source_post_id, target_post_id, edge_type, COALESCE(anchor_node_id, ''))
+  WHERE status <> 'pruned';
+CREATE UNIQUE INDEX post_edges_alias_of_unique ON post_edges(source_post_id)
+  WHERE edge_type = 'alias_of' AND status <> 'pruned';
+
+-- Scaffolder ledger (unused until the scaffolder slice). One row per LLM run over one post:
+-- inserted as running when the run starts, finished exactly once as committed / failed / skipped.
+-- content_tx_id + content_hash pin the post revision the run read; a retry is a new row with
+-- attempt + 1. pair_post_id is the read-only context (the other half of a prompt/response pair).
+CREATE TABLE scaffold_runs (
+  run_id          TEXT PRIMARY KEY CHECK (length(run_id) > 0),
+  post_id         TEXT NOT NULL REFERENCES posts(post_id) ON DELETE RESTRICT,
+  content_tx_id   INTEGER NOT NULL REFERENCES post_changes(tx_id) ON DELETE RESTRICT,
+  content_hash    BLOB NOT NULL CHECK (length(content_hash) = 32),
+  pair_post_id    TEXT REFERENCES posts(post_id) ON DELETE RESTRICT,
+  trigger_kind    TEXT NOT NULL CHECK (length(trim(trigger_kind)) > 0),
+  status          TEXT NOT NULL CHECK (status IN ('running','committed','failed','skipped')),
+  attempt         INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
+  model           TEXT CHECK (model IS NULL OR length(trim(model)) > 0),
+  tokens_in       INTEGER CHECK (tokens_in IS NULL OR tokens_in >= 0),
+  tokens_out      INTEGER CHECK (tokens_out IS NULL OR tokens_out >= 0),
+  result_json     TEXT NOT NULL DEFAULT '{}'
+                    CHECK (json_valid(result_json) AND json_type(result_json) = 'object'),
+  error_code      TEXT CHECK (error_code IS NULL OR length(trim(error_code)) > 0),
+  created_at      INTEGER NOT NULL CHECK (created_at >= 0),
+  finished_at     INTEGER,
+  CHECK (pair_post_id IS NULL OR pair_post_id <> post_id),
+  CHECK (finished_at IS NULL OR finished_at >= created_at),
+  CHECK ((status = 'running' AND finished_at IS NULL) OR
+         (status <> 'running' AND finished_at IS NOT NULL)),
+  CHECK ((status = 'failed') = (error_code IS NOT NULL)),
+  CHECK (status <> 'skipped' OR (COALESCE(tokens_in, 0) = 0 AND COALESCE(tokens_out, 0) = 0))
+) STRICT;
+
+CREATE INDEX scaffold_runs_post_content ON scaffold_runs(post_id, content_hash, created_at);
+CREATE INDEX scaffold_runs_status ON scaffold_runs(status, created_at);
+
+CREATE TRIGGER scaffold_runs_content_immutable
+BEFORE UPDATE OF run_id, post_id, content_tx_id, content_hash, pair_post_id, trigger_kind,
+  attempt, model, created_at ON scaffold_runs
+BEGIN
+  SELECT RAISE(ABORT, 'scaffold-run content is immutable');
+END;
+
+CREATE TRIGGER scaffold_runs_terminal_immutable
+BEFORE UPDATE ON scaffold_runs
+WHEN OLD.status <> 'running'
+BEGIN
+  SELECT RAISE(ABORT, 'a finished scaffold run is immutable');
+END;
+
+CREATE TRIGGER scaffold_runs_no_delete
+BEFORE DELETE ON scaffold_runs
+BEGIN
+  SELECT RAISE(ABORT, 'scaffold_runs is append-only');
+END;
+"#;
+
 /// `PRAGMA key`, the SQLCipher presence check, and the first real read that fails closed on a
 /// wrong key. Returns [`StoreError::WrongKey`] when the file cannot be decrypted with `key`.
 pub(crate) fn unlock(conn: &Connection, key: &Key) -> Result<(), StoreError> {
@@ -518,9 +664,10 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
     }
     if (1..SCHEMA_VERSION).contains(&version) {
         // Ordered additive migrations: v1 -> v2 (taste ledger), v3 (semantic lineage), v4
-        // (persistent margin cards), v5 (Arrow votes and walks). The existing tables and rows are
-        // never touched. verify_schema still runs before commit, so an incomplete old vault fails
-        // closed and rolls back.
+        // (persistent margin cards), v5 (Arrow votes and walks), v6 (Arrow graph facet columns,
+        // typed/unique indexes, the scaffold_runs ledger, and `tag` -> `subtag_of`). The existing
+        // tables and rows are never dropped or rewritten. verify_schema still runs before commit,
+        // so an incomplete old vault fails closed and rolls back.
         let tx = conn.transaction()?;
         if version == 1 {
             tx.execute_batch(TASTE_DDL)?;
@@ -531,7 +678,14 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
         if version <= 3 {
             tx.execute_batch(MARGIN_DDL)?;
         }
-        tx.execute_batch(ARROW_STATS_DDL)?;
+        if version <= 4 {
+            tx.execute_batch(ARROW_STATS_DDL)?;
+        }
+        if version <= 5 {
+            tx.execute_batch(ARROW_V6_MIGRATION_DDL)?;
+            check_active_edge_unique(&tx, version)?;
+        }
+        tx.execute_batch(ARROW_GRAPH_DDL)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         verify_schema(&tx)?;
         tx.commit()?;
@@ -562,14 +716,89 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
     tx.execute_batch(LINEAGE_DDL)?;
     tx.execute_batch(MARGIN_DDL)?;
     tx.execute_batch(ARROW_STATS_DDL)?;
+    tx.execute_batch(ARROW_GRAPH_DDL)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
 
     verify_schema(conn)
 }
 
+/// Refuse the v5 → v6 migration before its unique indexes exist when the converted rows would
+/// violate them: two active Arrows on one `(source, target, edge_type, anchor)` slot, or a source
+/// with two active `alias_of` targets. Nothing is pruned or merged automatically (standing is a
+/// human decision); the transaction rolls back, so the vault stays at `from` with its rows
+/// untouched and the human prunes the redundant Arrow before reopening.
+fn check_active_edge_unique(tx: &Transaction<'_>, from: i64) -> Result<(), StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT source_post_id, target_post_id, edge_type, COUNT(*) \
+         FROM post_edges WHERE status <> 'pruned' \
+         GROUP BY source_post_id, target_post_id, edge_type, COALESCE(anchor_node_id, '') \
+         HAVING COUNT(*) > 1 \
+         ORDER BY source_post_id, target_post_id, edge_type",
+    )?;
+    let duplicates = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !duplicates.is_empty() {
+        let shown = duplicates
+            .iter()
+            .take(5)
+            .map(|(source, target, edge_type, count)| {
+                format!("{source} -> {target} {edge_type} x{count}")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(StoreError::MigrationBlocked {
+            from,
+            to: SCHEMA_VERSION,
+            reason: format!(
+                "{} arrow group(s) have more than one active row on one \
+                 (source, target, edge_type, anchor) slot; prune the redundant arrow(s) first: {shown}",
+                duplicates.len()
+            ),
+        });
+    }
+
+    let mut stmt = tx.prepare(
+        "SELECT source_post_id, COUNT(*) FROM post_edges \
+         WHERE edge_type = 'alias_of' AND status <> 'pruned' \
+         GROUP BY source_post_id HAVING COUNT(*) > 1 ORDER BY source_post_id",
+    )?;
+    let aliases = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !aliases.is_empty() {
+        let shown = aliases
+            .iter()
+            .take(5)
+            .map(|(source, count)| format!("{source} x{count}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(StoreError::MigrationBlocked {
+            from,
+            to: SCHEMA_VERSION,
+            reason: format!(
+                "{} source post(s) keep more than one active alias_of arrow; \
+                 prune the redundant arrow(s) first: {shown}",
+                aliases.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Verify that `user_version` is the expected value and every required table, index, and trigger
-/// exists. Missing objects are a fail-closed [`StoreError::SchemaIncomplete`].
+/// exists, and that every column added after v1 is present on its table. Missing objects are a
+/// fail-closed [`StoreError::SchemaIncomplete`].
 pub(crate) fn verify_schema(conn: &Connection) -> Result<(), StoreError> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version != SCHEMA_VERSION {
@@ -595,6 +824,20 @@ pub(crate) fn verify_schema(conn: &Connection) -> Result<(), StoreError> {
             if found.is_none() {
                 return Err(StoreError::SchemaIncomplete(format!("{kind} {name}")));
             }
+        }
+    }
+    for (table, column) in REQUIRED_COLUMNS {
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
+                rusqlite::params![table, column],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if found.is_none() {
+            return Err(StoreError::SchemaIncomplete(format!(
+                "column {table}.{column}"
+            )));
         }
     }
     Ok(())

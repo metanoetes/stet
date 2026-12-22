@@ -15,10 +15,17 @@
 //!   second writer.
 //! - **Authorization lives in the store.** Actor kind is looked up by pubkey from `actors`; it is
 //!   never trusted from a caller. Bots may create only `proposed` edges, cannot change any edge's
-//!   status, cannot reparent, and cannot author body changes. Humans decide edge status.
+//!   status, cannot reparent, and cannot author body changes (beyond one initial snapshot of a
+//!   post they authored). Humans decide edge status.
+//! - **Graph invariants live in the store.** `create_edge` / `set_edge_status` check the active
+//!   (`proposed` + `canon`) graph inside the writer transaction: one Arrow per
+//!   `(source, target, type, anchor)` slot, functional `alias_of` / `next` / `starts` / `answers`,
+//!   acyclic `subtag_of` (+ `alias_of`) / `next` / `answers`, and no new `tag`. A violation is
+//!   [`StoreError::EdgeConflict`]; pruning is always allowed.
 //!
 //! See `docs/CORE_SCHEMA.md` for the binding table, trigger, and privacy contract.
 
+mod edges;
 mod error;
 mod key;
 mod model;
@@ -34,7 +41,7 @@ pub use model::{
     Actor, ActorKind, ApplyMarginCard, BurstRow, CloseReason, EdgeStatus, EdgeVoteTally,
     EdgeWalkTally, LoadedPost, MarginCard, MarginCardStatus, NewActor, NewBurst, NewChange,
     NewEdge, NewMarginCard, NewPost, NewPulseBatch, NewSnapshot, NodeInput, NodeKind, Post,
-    PostChange, PostEdge, PostNode, PostSnapshot, PulseBatchRow, Visibility,
+    PostChange, PostEdge, PostNode, PostRole, PostSnapshot, PulseBatchRow, Visibility,
 };
 pub use schema::{PragmaState, SCHEMA_VERSION};
 pub use validate::{BURST_SNAPSHOT_SCHEMA, PULSE_BATCH_SCHEMA};

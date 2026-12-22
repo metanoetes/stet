@@ -767,7 +767,7 @@ export function createPlugin(React) {
         .map((post) => ({ id: post.post_id, label: docTitle(post) })), [posts])
       const [sourceId, setSourceId] = useState('')
       const [targetId, setTargetId] = useState('')
-      const [edgeType, setEdgeType] = useState('tag')
+      const [edgeType, setEdgeType] = useState('subtag_of')
       const [rationale, setRationale] = useState('')
       const [submitting, setSubmitting] = useState(false)
       const endsValid = sourceId !== '' && targetId !== '' && sourceId !== targetId
@@ -830,7 +830,7 @@ export function createPlugin(React) {
                 value: edgeType,
                 onChange: (event) => setEdgeType(event.target.value),
               },
-                h('option', { value: 'tag' }, 'tag'),
+                h('option', { value: 'subtag_of' }, 'subtag_of'),
                 h('option', { value: 'next' }, 'next'),
                 h('option', { value: 'starts' }, 'starts'))),
             h('label', { className: 'stet-arrowField stet-arrowFieldWide' },

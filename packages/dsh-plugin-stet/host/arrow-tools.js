@@ -4,6 +4,12 @@
 // method, which uses the local bot actor: the vault therefore stores the edge as
 // `proposed`. A human canonizes or prunes it in the Stet panel (the HTTP route is the
 // human's path). There is deliberately no agent-facing status tool.
+//
+// The read tools call `agentState`, never `state`: `state` is the local UI's unfiltered view
+// (it includes posts inside a `vault_only` closure and pruned posts), while `agentState` is the
+// store's export projection with those rows, and every Arrow touching them, already removed.
+// The same store refuses a bot Arrow into a private post (`vault_only`), so the model can
+// neither see nor attach to private content.
 
 const VOTES_SCHEMA = {
   type: 'object',
@@ -130,7 +136,7 @@ export function createStetArrowTools(call) {
     name: 'stet_link',
     host: 'independent',
     description:
-      'Propose a typed Arrow (a relation between two Stet posts). The edge is bot-authored and starts as proposed; a human must click Canonize in the Stet panel for it to count. Use tag to point at a trivial tag post, next for the thread reading order (current -> next post), or starts for a thread post -> its first post. Always give a short rationale.',
+      'Propose a typed Arrow (a relation between two Stet posts). The edge is bot-authored and starts as proposed; a human must click Canonize in the Stet panel for it to count. Use subtag_of to file a post under a concept post (post -> concept; several parents are fine, no loops), next for the thread reading order (current -> next post, one per source, no loops), or starts for a thread post -> its first post (one per source). The store refuses a conflicting or looping Arrow (edge_conflict) and any Arrow touching a vault_only post (vault_only). Always give a short rationale.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -140,8 +146,8 @@ export function createStetArrowTools(call) {
         target_post_id: { type: 'string', description: 'The Stet post id the Arrow points to.' },
         edge_type: {
           type: 'string',
-          enum: ['tag', 'next', 'starts'],
-          description: 'The relation: tag (post -> tag post), next (thread reading order), or starts (thread post -> first post).',
+          enum: ['subtag_of', 'next', 'starts'],
+          description: 'The relation: subtag_of (post -> concept post it is filed under), next (thread reading order), or starts (thread post -> first post).',
         },
         rationale: { type: 'string', description: 'One short sentence saying why this relation exists.' },
       },
@@ -179,6 +185,10 @@ function optionalLimit(value, fallback, maximum) {
 
 /**
  * Read-only list/search tools for finding Stet posts and Arrows.
+ *
+ * Both read `agentState`: the host's export projection. Posts inside a `vault_only` closure
+ * and pruned posts are never in it, and neither is an Arrow touching either, so the model
+ * cannot reach private or hidden content through a post id, an excerpt, or an Arrow rationale.
  * @param {(method: string, params: object) => Promise<{ok: true, value: unknown} | {ok: false, error: {code?: string, message?: string}}>} call
  */
 export function createStetReadTools(call) {
@@ -189,7 +199,7 @@ export function createStetReadTools(call) {
       name: 'stet_posts',
       host: 'independent',
       description:
-        'List Stet posts so you can find ids for stet_link or stet_arrows. Returns short excerpts, not full bodies. Optional query is a case-insensitive substring over the excerpt and post id; limit defaults to 100 (max 500).',
+        'List Stet posts so you can find ids for stet_link or stet_arrows. Returns short excerpts, not full bodies. Optional query is a case-insensitive substring over the excerpt and post id; limit defaults to 100 (max 500). vault_only and pruned posts are never listed.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -201,7 +211,7 @@ export function createStetReadTools(call) {
       output: POSTS_OUTPUT,
       async execute(args) {
         const limit = optionalLimit(args.limit, 100, 500)
-        const state = unwrapEnvelope(await call('state', {}))
+        const state = unwrapEnvelope(await call('agentState', {}))
         const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : ''
         const rows = (Array.isArray(state && state.posts) ? state.posts : [])
           .filter((post) => post && typeof post.post_id === 'string')
@@ -227,12 +237,12 @@ export function createStetReadTools(call) {
       name: 'stet_arrows',
       host: 'independent',
       description:
-        'List Stet Arrows (post_edges) after optional filters: edge_type, status, or post_id (matches either endpoint). Returns the arrows with votes and walks; limit defaults to 200 (max 1000). Read-only.',
+        'List Stet Arrows (post_edges) after optional filters: edge_type, status, or post_id (matches either endpoint). Returns the arrows with votes and walks; limit defaults to 200 (max 1000). Read-only. Arrows touching a vault_only or pruned post are never listed.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          edge_type: { type: 'string', description: 'Exact relation type, e.g. tag, next, starts, supports.' },
+          edge_type: { type: 'string', description: 'Exact relation type, e.g. subtag_of, next, starts, supports.' },
           status: { type: 'string', enum: ['proposed', 'canon', 'pruned'], description: 'Exact standing filter.' },
           post_id: { type: 'string', description: 'Only arrows incident to this post id.' },
           limit: { type: 'integer', description: 'Maximum arrows to return, 1 through 1000. Defaults to 200.' },
@@ -241,7 +251,7 @@ export function createStetReadTools(call) {
       output: ARROWS_OUTPUT,
       async execute(args) {
         const limit = optionalLimit(args.limit, 200, 1000)
-        const state = unwrapEnvelope(await call('state', {}))
+        const state = unwrapEnvelope(await call('agentState', {}))
         const rows = (Array.isArray(state && state.edges) ? state.edges : [])
           .filter((edge) => edge && typeof edge === 'object')
           .filter((edge) => args.edge_type === undefined || edge.edge_type === args.edge_type)

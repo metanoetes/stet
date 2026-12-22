@@ -1,6 +1,8 @@
 //! WP4 persistent margin-card store tests: bot proposal, human resolution, guardrail budget, privacy,
 //! immutability, and the v3→v4 schema migration.
 
+mod common;
+
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -294,6 +296,7 @@ fn v3_vault_migrates_to_v4_and_keeps_existing_data() {
     vault.close().unwrap();
 
     let raw = raw_conn(&path);
+    common::strip_v6(&raw).unwrap();
     raw.execute_batch(
         "DROP TABLE margin_cards; DROP TABLE edge_votes; DROP TABLE edge_walks; \
          PRAGMA user_version = 3;",
@@ -302,8 +305,8 @@ fn v3_vault_migrates_to_v4_and_keeps_existing_data() {
     drop(raw);
 
     let vault = Vault::open(&path, key()).unwrap();
-    assert_eq!(SCHEMA_VERSION, 5);
-    assert_eq!(vault.schema_version().unwrap(), 5);
+    assert_eq!(SCHEMA_VERSION, 6);
+    assert_eq!(vault.schema_version().unwrap(), 6);
     assert_eq!(vault.list_margin_cards("p_keep").unwrap(), Vec::new());
     assert_eq!(vault.get_post("p_keep").unwrap().unwrap().post_id, "p_keep");
     assert_eq!(vault.list_nodes("p_keep").unwrap().len(), 1);
@@ -311,7 +314,7 @@ fn v3_vault_migrates_to_v4_and_keeps_existing_data() {
 
     // Reopening v4 is an idempotent verify, not a second migration.
     let vault = Vault::open(&path, key()).unwrap();
-    assert_eq!(vault.schema_version().unwrap(), 5);
+    assert_eq!(vault.schema_version().unwrap(), 6);
     vault.close().unwrap();
 }
 

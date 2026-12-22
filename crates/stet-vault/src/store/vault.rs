@@ -5,6 +5,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
+use super::edges;
 use super::error::StoreError;
 use super::key::Key;
 use super::model::{
@@ -46,10 +47,14 @@ fn actor_not_found(pubkey: &[u8; 32]) -> StoreError {
     StoreError::ActorNotFound(hex::encode(pubkey))
 }
 
-/// Insert one human-authored change and optional complete node projection inside the caller's
-/// transaction. All authorship, base-tx, duplicate-hash, and projection checks stay here so
-/// `append_change` and atomic card acceptance cannot drift.
-fn append_change_in_tx(tx: &Transaction<'_>, change: NewChange) -> Result<i64, StoreError> {
+/// Insert one change and its optional complete node projection inside the caller's transaction.
+///
+/// The caller has already decided who may write (human `append_change`, or the one-off bot initial
+/// snapshot) and that the base is current; this is the part the two paths share so the
+/// duplicate-hash rule and the projection replacement cannot drift: a duplicate `(post_id,
+/// change_hash)` is [`StoreError::DuplicateChange`], `nodes: Some(list)` replaces every
+/// `post_nodes` row of the post at the new `tx_id`.
+fn insert_change_in_tx(tx: &Transaction<'_>, change: NewChange) -> Result<i64, StoreError> {
     let NewChange {
         post_id,
         author_pubkey,
@@ -57,26 +62,9 @@ fn append_change_in_tx(tx: &Transaction<'_>, change: NewChange) -> Result<i64, S
         heads,
         change_bytes,
         created_at,
-        base_tx_id,
+        base_tx_id: _,
         nodes,
     } = change;
-    match queries::actor_kind(tx, &author_pubkey)? {
-        None => return Err(actor_not_found(&author_pubkey)),
-        Some(ActorKind::Bot) => return Err(StoreError::BotCannotAuthorChange),
-        Some(ActorKind::Human) => {}
-    }
-    if !queries::post_exists(tx, &post_id)? {
-        return Err(StoreError::PostNotFound(post_id));
-    }
-
-    let current = queries::max_tx_id(tx, &post_id)?;
-    if current != base_tx_id {
-        return Err(StoreError::StaleBase {
-            post_id,
-            expected: base_tx_id,
-            actual: current,
-        });
-    }
 
     let duplicate: Option<i64> = tx
         .query_row(
@@ -132,6 +120,63 @@ fn append_change_in_tx(tx: &Transaction<'_>, change: NewChange) -> Result<i64, S
     Ok(tx_id)
 }
 
+/// Insert one human-authored change inside the caller's transaction. Every later edit of a post
+/// body goes through here: the author must be a stored human actor, the post must exist, and
+/// `base_tx_id` must equal the post's current `MAX(tx_id)` (`None` on a post without changes).
+fn append_change_in_tx(tx: &Transaction<'_>, change: NewChange) -> Result<i64, StoreError> {
+    match queries::actor_kind(tx, &change.author_pubkey)? {
+        None => return Err(actor_not_found(&change.author_pubkey)),
+        Some(ActorKind::Bot) => return Err(StoreError::BotCannotAuthorChange),
+        Some(ActorKind::Human) => {}
+    }
+    if !queries::post_exists(tx, &change.post_id)? {
+        return Err(StoreError::PostNotFound(change.post_id.clone()));
+    }
+    let current = queries::max_tx_id(tx, &change.post_id)?;
+    if current != change.base_tx_id {
+        return Err(StoreError::StaleBase {
+            post_id: change.post_id.clone(),
+            expected: change.base_tx_id,
+            actual: current,
+        });
+    }
+    insert_change_in_tx(tx, change)
+}
+
+/// Insert the one change a bot may ever write: the initial snapshot of a post it authored itself.
+///
+/// This is the DSH turn-import path (an assistant response or concept post arrives whole, not
+/// through a human edit). It succeeds only when the author is a stored bot actor, the post's
+/// `author_pubkey` is that same bot, and the post has no changes yet with `base_tx_id == None`.
+/// Every later bot edit stays impossible (`append_change` refuses bots, and a second call here
+/// meets [`StoreError::BotSnapshotNotFirst`]); a human keeps editing through `append_change`.
+fn append_bot_initial_change_in_tx(
+    tx: &Transaction<'_>,
+    change: NewChange,
+) -> Result<i64, StoreError> {
+    match queries::actor_kind(tx, &change.author_pubkey)? {
+        None => return Err(actor_not_found(&change.author_pubkey)),
+        Some(ActorKind::Human) => return Err(StoreError::BotSnapshotRequiresBot),
+        Some(ActorKind::Bot) => {}
+    }
+    let post = queries::get_post(tx, &change.post_id)?
+        .ok_or_else(|| StoreError::PostNotFound(change.post_id.clone()))?;
+    if post.author_pubkey != change.author_pubkey {
+        return Err(StoreError::BotSnapshotAuthorMismatch(
+            change.post_id.clone(),
+        ));
+    }
+    let current = queries::max_tx_id(tx, &change.post_id)?;
+    if change.base_tx_id.is_some() || current.is_some() {
+        return Err(StoreError::BotSnapshotNotFirst {
+            post_id: change.post_id.clone(),
+            base_tx_id: change.base_tx_id,
+            current_tx_id: current,
+        });
+    }
+    insert_change_in_tx(tx, change)
+}
+
 /// An open encrypted vault. Dropping it drains queued writes, stops the writer thread, and closes
 /// the SQLCipher connection. [`Vault::close`] does the same with an explicit error.
 pub struct Vault {
@@ -141,10 +186,11 @@ pub struct Vault {
 impl Vault {
     /// Open (creating if absent) the encrypted database at `path` with the injected 32-byte `key`.
     ///
-    /// On a fresh file this emits the locked schema and sets `PRAGMA user_version = 1`. On an
-    /// initialized file it verifies the version and required objects (idempotent setup). A wrong
-    /// key, a non-SQLCipher build, a mismatched `user_version`, or an unversioned non-empty
-    /// database all fail closed. No OS keychain or keyring crate is touched.
+    /// On a fresh file this emits the locked schema and sets `PRAGMA user_version = SCHEMA_VERSION`.
+    /// On an initialized file it migrates in order to [`SCHEMA_VERSION`], then verifies the version
+    /// and required objects (idempotent setup). A wrong key, a non-SQLCipher build, a `user_version`
+    /// newer than this build, or an unversioned non-empty database all fail closed. No OS keychain
+    /// or keyring crate is touched.
     pub fn open(path: impl AsRef<Path>, key: Key) -> Result<Self, StoreError> {
         let mut conn = Connection::open(path.as_ref())?;
         configure(&mut conn, &key, true)?;
@@ -223,6 +269,9 @@ impl Vault {
     // ---- posts and the strict causal tree -----------------------------------------------------
 
     /// Create a post. The parent foreign key and both cycle triggers run in the write transaction.
+    ///
+    /// The v6 facet columns (`role`, `canonical_key`, `data_json`, `source_ref`, `source_meta_json`)
+    /// are left to their schema defaults (`post`, NULL, `{}`, NULL, `{}`); see [`NewPost`].
     pub fn create_post(&self, post: NewPost) -> Result<DurableAck, StoreError> {
         let NewPost {
             post_id,
@@ -350,11 +399,39 @@ impl Vault {
         })
     }
 
-    // ---- associative edges (cycles allowed) ---------------------------------------------------
+    /// List the posts an export or agent surface may read, in creation order.
+    ///
+    /// Two groups are left out: every post inside a recursive `vault_only` closure (itself or an
+    /// ancestor private), and every pruned post (pruning is the human's "hide this" and the
+    /// retrieval contract never leaks it). The local UI keeps using [`Vault::list_posts`].
+    pub fn list_posts_for_export(&self) -> Result<Vec<Post>, StoreError> {
+        self.writer.read(queries::list_posts_for_export)
+    }
+
+    // ---- associative edges (untyped cycles allowed; typed invariants enforced) -----------------
 
     /// Create an associative edge. The author's stored `actors.kind` decides status rules:
     /// a human defaults to `canon` (and may request a status), a bot may only be `proposed`.
-    /// Unknown author pubkeys are rejected. Edge cycles are legal and never treated as ancestry.
+    /// Unknown author pubkeys are rejected.
+    ///
+    /// Everything below runs inside the one writer transaction, so there is no check/write gap:
+    ///
+    /// - Both posts must exist ([`StoreError::PostNotFound`], never a raw foreign-key error).
+    /// - **Privacy:** a bot may not attach an Arrow to a post inside a recursive `vault_only`
+    ///   closure, on either end ([`StoreError::VaultOnly`]). A human's local UI may; export and
+    ///   agent reads drop those rows instead ([`Vault::list_edges_for_export`]).
+    /// - **Vocabulary:** `tag` is refused for every new row, whatever the status
+    ///   ([`StoreError::EdgeTypeRejected`]).
+    /// - **Graph invariants** over the active (`proposed` + `canon`) edges, for every status
+    ///   except `pruned`: one Arrow per `(source, target, edge_type, anchor)` slot; one active
+    ///   `alias_of` / `next` / `starts` / `answers` per source; acyclic `subtag_of` (walked together
+    ///   with `alias_of`), `next`, and `answers`. A violation is [`StoreError::EdgeConflict`]
+    ///   naming the Arrow to prune. The partial unique indexes remain the schema backstop.
+    /// - `anchor_node_id` / `data_json` are stored as supplied (the `post_edges` CHECKs reject an
+    ///   empty anchor or a non-object `data_json`).
+    ///
+    /// Other edge types keep the historical contract: they may repeat (per slot) and cycle, and
+    /// are never treated as ancestry.
     pub fn create_edge(&self, edge: NewEdge) -> Result<DurableAck, StoreError> {
         let NewEdge {
             edge_id,
@@ -364,6 +441,8 @@ impl Vault {
             author_pubkey,
             rationale,
             status,
+            anchor_node_id,
+            data_json,
             created_at,
         } = edge;
         self.writer.write(move |tx| {
@@ -380,10 +459,30 @@ impl Vault {
                     }
                 },
             };
+            edges::reject_retired_type(&edge_type)?;
+            for post_id in [&source_post_id, &target_post_id] {
+                if !queries::post_exists(tx, post_id)? {
+                    return Err(StoreError::PostNotFound(post_id.clone()));
+                }
+                if kind == ActorKind::Bot && has_vault_only_ancestor(tx, post_id)? {
+                    return Err(StoreError::VaultOnly(post_id.clone()));
+                }
+            }
+            if status != EdgeStatus::Pruned {
+                edges::check_active_arrow(
+                    tx,
+                    &source_post_id,
+                    &target_post_id,
+                    &edge_type,
+                    anchor_node_id.as_deref(),
+                    None,
+                )?;
+            }
             tx.execute(
                 "INSERT INTO post_edges \
-                   (edge_id, source_post_id, target_post_id, edge_type, author_pubkey, rationale, status, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                   (edge_id, source_post_id, target_post_id, edge_type, author_pubkey, rationale, status, \
+                    created_at, anchor_node_id, data_json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     edge_id,
                     source_post_id,
@@ -392,7 +491,9 @@ impl Vault {
                     author_pubkey.as_slice(),
                     rationale,
                     status.as_str(),
-                    created_at
+                    created_at,
+                    anchor_node_id,
+                    data_json
                 ],
             )?;
             Ok(None)
@@ -406,14 +507,29 @@ impl Vault {
             .read(move |conn| queries::get_edge(conn, &edge_id))
     }
 
-    /// List all edges in creation order.
+    /// List all edges in creation order (the local UI's view; nothing is filtered).
     pub fn list_edges(&self) -> Result<Vec<PostEdge>, StoreError> {
         self.writer.read(queries::list_edges)
+    }
+
+    /// List the Arrows an export or agent surface may read, in creation order.
+    ///
+    /// An Arrow is dropped when either endpoint is not exportable ([`Vault::list_posts_for_export`]:
+    /// inside a recursive `vault_only` closure, or pruned), so a private or hidden post cannot be
+    /// reached through an Arrow id or its rationale. The Arrow's own standing is left intact so a
+    /// caller can still tell canon from proposed; pruned posts never appear.
+    pub fn list_edges_for_export(&self) -> Result<Vec<PostEdge>, StoreError> {
+        self.writer.read(queries::list_edges_for_export)
     }
 
     /// Decide an edge's status as a human actor. The actor kind is looked up from `actors`;
     /// a bot is refused for every edge (its own and every other bot's). Human decisions on
     /// proposed bot edges are recorded here and remain the edge's provenance.
+    ///
+    /// Pruning is always allowed. Any other status re-runs the same invariants as
+    /// [`Vault::create_edge`] over the active edges with this row's old status excluded: a `tag`
+    /// row cannot be re-activated, and un-pruning or canonizing an Arrow that would collide with
+    /// its slot, a functional sibling, or close a cycle is [`StoreError::EdgeConflict`].
     pub fn set_edge_status(
         &self,
         edge_id: &str,
@@ -428,8 +544,17 @@ impl Vault {
                 Some(ActorKind::Bot) => return Err(StoreError::BotCannotChangeEdgeStatus),
                 Some(ActorKind::Human) => {}
             }
-            if queries::get_edge(tx, &edge_id)?.is_none() {
-                return Err(StoreError::EdgeNotFound(edge_id));
+            let edge = queries::get_edge(tx, &edge_id)?
+                .ok_or_else(|| StoreError::EdgeNotFound(edge_id.clone()))?;
+            if status != EdgeStatus::Pruned {
+                edges::check_active_arrow(
+                    tx,
+                    &edge.source_post_id,
+                    &edge.target_post_id,
+                    &edge.edge_type,
+                    edge.anchor_node_id.as_deref(),
+                    Some(&edge.edge_id),
+                )?;
             }
             tx.execute(
                 "UPDATE post_edges SET status = ?1 WHERE edge_id = ?2",
@@ -561,6 +686,27 @@ impl Vault {
     pub fn append_change(&self, change: NewChange) -> Result<DurableAck, StoreError> {
         self.writer
             .write(move |tx| append_change_in_tx(tx, change).map(Some))
+    }
+
+    /// Write the one change a bot may author: the initial snapshot of a post it authored itself.
+    ///
+    /// This is the DSH turn-import path (an imported assistant response or concept post arrives
+    /// whole; nothing of it is a human edit). Inside one transaction it requires
+    ///
+    /// - a stored **bot** actor (`Human` is [`StoreError::BotSnapshotRequiresBot`], unknown is
+    ///   `ActorNotFound`),
+    /// - a post whose `author_pubkey` is that same bot ([`StoreError::BotSnapshotAuthorMismatch`]
+    ///   otherwise: a bot never writes into a human's or another bot's post),
+    /// - `base_tx_id == None` **and** zero existing changes ([`StoreError::BotSnapshotNotFirst`]
+    ///   otherwise), and
+    /// - a change hash new to the post ([`StoreError::DuplicateChange`]).
+    ///
+    /// Afterwards the post has a history like any other: a second call is `BotSnapshotNotFirst`,
+    /// `append_change` still refuses the bot, and a human edits on top with `append_change` using
+    /// `base_tx_id = Some(tx_id)`. `nodes` replaces the projection exactly as in `append_change`.
+    pub fn append_bot_initial_change(&self, change: NewChange) -> Result<DurableAck, StoreError> {
+        self.writer
+            .write(move |tx| append_bot_initial_change_in_tx(tx, change).map(Some))
     }
 
     /// List a post's changes in `tx_id` order. `after_tx_id` is exclusive; `None` returns every

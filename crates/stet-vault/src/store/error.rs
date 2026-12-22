@@ -45,6 +45,18 @@ pub enum StoreError {
     #[error("vault schema is incomplete: missing {0}")]
     SchemaIncomplete(String),
 
+    /// A schema migration was refused because existing rows would violate a constraint the new
+    /// version adds. The transaction rolled back: the vault is unchanged and still at `from`.
+    #[error("schema migration v{from} -> v{to} refused: {reason}")]
+    MigrationBlocked {
+        /// The `user_version` the vault still carries.
+        from: i64,
+        /// The version the migration was moving to.
+        to: i64,
+        /// Which rows conflict and what to do about it.
+        reason: String,
+    },
+
     /// A required connection pragma did not take the locked value.
     #[error("pragma {pragma} did not take the locked value (expected {expected}, got {got})")]
     Pragma {
@@ -110,6 +122,38 @@ pub enum StoreError {
     /// A bot may not change any edge's status (not its own and not another bot's).
     #[error("a bot may not change an edge's status")]
     BotCannotChangeEdgeStatus,
+
+    /// The Arrow would break a graph invariant over the active (`proposed` + `canon`) edges: a
+    /// occupied `(source, target, edge_type, anchor)` slot, a second functional Arrow on one
+    /// source (`alias_of` / `next` / `starts` / `answers`), or a cycle (`subtag_of` ∪ `alias_of`,
+    /// `next`, `answers`). The message names the Arrow and the rule.
+    #[error("edge conflict: {0}")]
+    EdgeConflict(String),
+
+    /// The edge type is no longer part of the vocabulary (`tag` was dissolved into `subtag_of`
+    /// in v6). No new row may carry it, whatever its status.
+    #[error("edge type {0} is not accepted; file the post under a concept with subtag_of")]
+    EdgeTypeRejected(String),
+
+    /// Only a stored bot actor may write a bot initial snapshot.
+    #[error("only a bot actor may write an initial snapshot")]
+    BotSnapshotRequiresBot,
+
+    /// A bot may write the initial snapshot only of a post it authored itself.
+    #[error("post {0} was authored by another actor; a bot may snapshot only its own post")]
+    BotSnapshotAuthorMismatch(String),
+
+    /// The post already has changes (or the caller named a base), so this is not the first
+    /// snapshot. Later bot edits stay impossible; a human edits through `append_change`.
+    #[error("post {post_id} is past its first change (latest tx {current_tx_id:?}, base_tx_id {base_tx_id:?}); a bot may write only the initial snapshot")]
+    BotSnapshotNotFirst {
+        /// The post that already has a history.
+        post_id: String,
+        /// The `base_tx_id` the caller supplied; the initial snapshot requires `None`.
+        base_tx_id: Option<i64>,
+        /// The post's current `MAX(tx_id)`; the initial snapshot requires `None`.
+        current_tx_id: Option<i64>,
+    },
 
     /// Every change to main post text must be authored by a human actor.
     #[error("a bot may not author a post change")]

@@ -27,7 +27,9 @@ test('stet_link is the only agent Arrow writer and calls proposeEdge', async () 
   const [tool] = tools
   assert.equal(tool.host, 'independent')
   assert.deepEqual(tool.parameters.required, ['source_post_id', 'target_post_id', 'edge_type'])
-  assert.deepEqual(tool.parameters.properties.edge_type.enum, ['tag', 'next', 'starts'])
+  assert.deepEqual(tool.parameters.properties.edge_type.enum, ['subtag_of', 'next', 'starts'])
+  assert.doesNotMatch(tool.description, /\btag\b/, 'the dissolved tag Arrow is not offered')
+  assert.match(tool.description, /subtag_of/)
   assert.equal(tool.output.schema.type, 'object')
 
   const value = await tool.execute({
@@ -55,16 +57,33 @@ test('stet_link omits an absent rationale and surfaces the host error code', asy
     return { ok: false, error: { code: 'post_not_found', message: 'post not found: p_missing' } }
   })
   await assert.rejects(
-    () => tools[0].execute({ source_post_id: 'p_a', target_post_id: 'p_missing', edge_type: 'tag' }),
+    () => tools[0].execute({ source_post_id: 'p_a', target_post_id: 'p_missing', edge_type: 'subtag_of' }),
     (error) => error.code === 'post_not_found' && /post not found/.test(error.message),
   )
   assert.deepEqual(calls[0], {
     method: 'proposeEdge',
-    params: { source_post_id: 'p_a', target_post_id: 'p_missing', edge_type: 'tag' },
+    params: { source_post_id: 'p_a', target_post_id: 'p_missing', edge_type: 'subtag_of' },
   })
 })
 
-const readState = {
+test('stet_link surfaces the store conflict and privacy codes unchanged', async () => {
+  for (const code of ['edge_conflict', 'vault_only']) {
+    const tools = createStetArrowTools(async () => ({
+      ok: false,
+      error: { code, message: 'refused: ' + code },
+    }))
+    await assert.rejects(
+      () => tools[0].execute({ source_post_id: 'p_a', target_post_id: 'p_b', edge_type: 'next' }),
+      (error) => error.code === code && error.message === 'refused: ' + code,
+    )
+  }
+})
+
+// What the host's `agentState` returns: the store already dropped the private subtree and the
+// pruned post, and the Arrows touching them. The read tools must never go around it via `state`.
+const agentState = {
+  author_pubkey: 'a'.repeat(64),
+  active_profile: 'summoned',
   posts: [
     {
       post_id: 'p_a', parent_post_id: null, visibility: 'canon', created_at: 20,
@@ -74,26 +93,37 @@ const readState = {
       post_id: 'p_b', parent_post_id: 'p_a', visibility: 'canon', created_at: 10,
       nodes: [{ text: 'Beta\nsecond line' }],
     },
-    { post_id: 'p_c', parent_post_id: null, visibility: 'pruned', created_at: 30, nodes: [] },
   ],
   edges: [
     proposed,
-    { ...proposed, edge_id: 'e_2', source_post_id: 'p_b', target_post_id: 'p_c', edge_type: 'tag', status: 'canon' },
-    { ...proposed, edge_id: 'e_3', source_post_id: 'p_c', target_post_id: 'p_a', edge_type: 'next', status: 'proposed' },
+    { ...proposed, edge_id: 'e_2', source_post_id: 'p_b', target_post_id: 'p_a', edge_type: 'subtag_of', status: 'canon' },
   ],
 }
 
-test('stet_posts filters excerpts and limit without returning node bodies', async () => {
+const readState = {
+  posts: [
+    ...agentState.posts,
+    { post_id: 'p_c', parent_post_id: null, visibility: 'pruned', created_at: 30, nodes: [] },
+    { post_id: 'p_secret', parent_post_id: null, visibility: 'canon', vault_only: true, created_at: 40, nodes: [{ text: 'private' }] },
+  ],
+  edges: [
+    ...agentState.edges,
+    { ...proposed, edge_id: 'e_3', source_post_id: 'p_c', target_post_id: 'p_a', edge_type: 'next', status: 'proposed' },
+    { ...proposed, edge_id: 'e_4', source_post_id: 'p_a', target_post_id: 'p_secret', edge_type: 'subtag_of', status: 'canon', rationale: 'private rationale' },
+  ],
+}
+
+test('stet_posts reads agentState, never the unfiltered state', async () => {
   const calls = []
   const tools = createStetReadTools(async (method, params) => {
     calls.push({ method, params })
-    return { ok: true, value: readState }
+    return { ok: true, value: method === 'agentState' ? agentState : readState }
   })
   const posts = tools.find((tool) => tool.name === 'stet_posts')
   assert.ok(posts)
 
   const found = await posts.execute({ query: 'alpha' })
-  assert.deepEqual(calls[0], { method: 'state', params: {} })
+  assert.deepEqual(calls[0], { method: 'agentState', params: {} })
   assert.equal(found.total, 1)
   assert.equal(found.truncated, false)
   assert.equal(found.posts[0].post_id, 'p_a')
@@ -102,24 +132,30 @@ test('stet_posts filters excerpts and limit without returning node bodies', asyn
   assert.equal('nodes' in found.posts[0], false)
 
   const limited = await posts.execute({ limit: 1 })
-  assert.equal(limited.total, 3)
+  assert.equal(limited.total, 2)
   assert.equal(limited.truncated, true)
   assert.equal(limited.posts.length, 1)
   assert.equal(limited.posts[0].post_id, 'p_b', 'creation order puts p_b first')
   await assert.rejects(() => posts.execute({ limit: 0 }), /limit/)
+
+  // The tool is a pass-through over the export projection: nothing private or pruned can appear
+  // because it never asks for `state`.
+  const all = await posts.execute({})
+  assert.deepEqual(all.posts.map((post) => post.post_id), ['p_b', 'p_a'])
+  assert.ok(calls.every((call) => call.method === 'agentState'))
 })
 
-test('stet_arrows filters by status and endpoint and reports truncation', async () => {
+test('stet_arrows reads agentState, filters by status and endpoint, and reports truncation', async () => {
   const calls = []
   const tools = createStetReadTools(async (method, params) => {
     calls.push({ method, params })
-    return { ok: true, value: readState }
+    return { ok: true, value: method === 'agentState' ? agentState : readState }
   })
   const arrows = tools.find((tool) => tool.name === 'stet_arrows')
   assert.ok(arrows)
 
   const byPost = await arrows.execute({ post_id: 'p_b' })
-  assert.deepEqual(calls[0], { method: 'state', params: {} })
+  assert.deepEqual(calls[0], { method: 'agentState', params: {} })
   assert.equal(byPost.total, 2)
   assert.equal(byPost.truncated, false)
   assert.deepEqual(byPost.edges.map((edge) => edge.edge_id), ['e_1', 'e_2'])
@@ -127,12 +163,19 @@ test('stet_arrows filters by status and endpoint and reports truncation', async 
   assert.deepEqual(byPost.edges[0].walks, proposed.walks)
 
   const proposedEdges = await arrows.execute({ status: 'proposed' })
-  assert.deepEqual(proposedEdges.edges.map((edge) => edge.edge_id), ['e_1', 'e_3'])
-  assert.equal(proposedEdges.total, 2)
+  assert.deepEqual(proposedEdges.edges.map((edge) => edge.edge_id), ['e_1'])
+  assert.equal(proposedEdges.total, 1)
 
   const one = await arrows.execute({ limit: 1 })
-  assert.equal(one.total, 3)
+  assert.equal(one.total, 2)
   assert.equal(one.truncated, true)
   assert.equal(one.edges.length, 1)
   await assert.rejects(() => arrows.execute({ limit: 1001 }), /limit/)
+
+  // Asking for a private or pruned endpoint yields nothing: those Arrows are not in agentState.
+  const secret = await arrows.execute({ post_id: 'p_secret' })
+  assert.deepEqual(secret, { total: 0, truncated: false, edges: [] })
+  const prunedPost = await arrows.execute({ post_id: 'p_c' })
+  assert.deepEqual(prunedPost.edges, [])
+  assert.ok(calls.every((call) => call.method === 'agentState'))
 })

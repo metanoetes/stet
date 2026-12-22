@@ -412,7 +412,7 @@ test('the Arrows lens reads post_edges and toggles back to the thread', async (t
   assert.equal(container.querySelector('[data-stet-arrows-lens]'), null)
 })
 
-test('the Arrows lens creates a tag Arrow through createEdge and reloads state', async (t) => {
+test('the Arrows lens defaults to subtag_of and creates it through createEdge, then reloads state', async (t) => {
   const app = await createApp()
   t.after(() => app.cleanup())
   const { container, dom, host, click, button, flush, waitFor } = app
@@ -429,9 +429,15 @@ test('the Arrows lens creates a tag Arrow through createEdge and reloads state',
     })
   }
 
+  const typeSelect = container.querySelector('[data-stet-edge-type]')
+  assert.equal(typeSelect.value, 'subtag_of', 'subtag_of is the default relation')
+  assert.deepEqual(
+    Array.from(typeSelect.options).map((option) => option.value),
+    ['subtag_of', 'next', 'starts'],
+    'the dissolved tag relation is not offered')
+
   await setValue(container.querySelector('[data-stet-edge-source]'), 'p_root')
   await setValue(container.querySelector('[data-stet-edge-target]'), 'p_open')
-  await setValue(container.querySelector('[data-stet-edge-type]'), 'tag')
   await setValue(container.querySelector('[data-stet-edge-rationale]'), 'classified')
 
   const submit = container.querySelector('[data-stet-edge-submit]')
@@ -443,9 +449,9 @@ test('the Arrows lens creates a tag Arrow through createEdge and reloads state',
 
   assert.deepEqual(
     host.calls.find((call) => call.method === 'createEdge').params,
-    { source_post_id: 'p_root', target_post_id: 'p_open', edge_type: 'tag', rationale: 'classified' })
-  const added = host.state.edges.find((edge) => edge.edge_type === 'tag')
-  assert.ok(added, 'the mock host received the tag arrow')
+    { source_post_id: 'p_root', target_post_id: 'p_open', edge_type: 'subtag_of', rationale: 'classified' })
+  const added = host.state.edges.find((edge) => edge.edge_type === 'subtag_of')
+  assert.ok(added, 'the mock host received the subtag_of arrow')
   assert.match(container.querySelector('[data-stet-arrows-lens]').textContent, /3 arrows/)
   assert.ok(container.querySelector('[data-edge-id="' + added.edge_id + '"]'), 'the new Arrow is rendered')
   assert.equal(container.querySelector('[data-stet-edge-source]').value, '', 'the form clears after success')

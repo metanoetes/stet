@@ -240,7 +240,7 @@ test('edge flairs are collected for both endpoints and labelled when not canon',
   const edges = [
     { edge_id: 'e1', source_post_id: 'a', target_post_id: 'b', edge_type: 'supports', status: 'canon' },
     { edge_id: 'e2', source_post_id: 'c', target_post_id: 'a', edge_type: 'echoes', status: 'proposed' },
-    { edge_id: 'e3', source_post_id: 'a', target_post_id: 'z', edge_type: 'tag', status: 'pruned' },
+    { edge_id: 'e3', source_post_id: 'a', target_post_id: 'z', edge_type: 'subtag_of', status: 'pruned' },
   ]
   const about = plugin.__test.groupEdges(edges).get('a')
   const flairs = plugin.__test.collectFlairs(about, 'a')
@@ -248,7 +248,7 @@ test('edge flairs are collected for both endpoints and labelled when not canon',
   assert.deepEqual(JSON.parse(JSON.stringify(flairs.map((flair) => [flair.type, flair.status, flair.glyph]))), [
     ['supports', 'canon', '\u2192'],
     ['echoes', 'proposed', '\u2190'],
-    ['tag', 'pruned', '\u2192'],
+    ['subtag_of', 'pruned', '\u2192'],
   ])
   assert.equal(plugin.__test.groupEdges(edges).has('b'), true)
   assert.equal(plugin.__test.groupEdges(edges).has('c'), true)

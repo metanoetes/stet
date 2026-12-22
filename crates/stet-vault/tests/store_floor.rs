@@ -3,6 +3,8 @@
 //! Raw `rusqlite` connections are used only as an external observer/attacker to prove schema
 //! constraints and append-only triggers that the typed public API cannot express.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
@@ -21,7 +23,7 @@ const HUMAN: [u8; 32] = [0x11; 32];
 const BOT: [u8; 32] = [0x21; 32];
 const BOT2: [u8; 32] = [0x22; 32];
 
-const REQUIRED_TABLES: [&str; 15] = [
+const REQUIRED_TABLES: [&str; 16] = [
     "actors",
     "posts",
     "post_edges",
@@ -37,9 +39,10 @@ const REQUIRED_TABLES: [&str; 15] = [
     "margin_cards",
     "edge_votes",
     "edge_walks",
+    "scaffold_runs",
 ];
 
-const REQUIRED_INDEXES: [&str; 16] = [
+const REQUIRED_INDEXES: [&str; 24] = [
     "posts_parent",
     "posts_board_visibility",
     "posts_author",
@@ -56,9 +59,17 @@ const REQUIRED_INDEXES: [&str; 16] = [
     "margin_cards_post_status",
     "edge_votes_edge",
     "edge_walks_edge",
+    "posts_source_ref",
+    "posts_canonical_key",
+    "post_edges_type_source_status",
+    "post_edges_type_target_status",
+    "post_edges_active_dedupe",
+    "post_edges_alias_of_unique",
+    "scaffold_runs_post_content",
+    "scaffold_runs_status",
 ];
 
-const REQUIRED_TRIGGERS: [&str; 16] = [
+const REQUIRED_TRIGGERS: [&str; 19] = [
     "posts_no_cycle_on_insert",
     "posts_no_cycle_on_parent_update",
     "post_changes_no_update",
@@ -75,6 +86,9 @@ const REQUIRED_TRIGGERS: [&str; 16] = [
     "margin_cards_no_delete",
     "edge_walks_no_update",
     "edge_walks_no_delete",
+    "scaffold_runs_content_immutable",
+    "scaffold_runs_terminal_immutable",
+    "scaffold_runs_no_delete",
 ];
 
 fn key() -> Key {
@@ -151,6 +165,8 @@ fn edge(
         author_pubkey: author,
         rationale: String::new(),
         status,
+        anchor_node_id: None,
+        data_json: "{}".into(),
         created_at: 20,
     }
 }
@@ -867,9 +883,10 @@ fn bot_edges_start_proposed_and_bots_cannot_change_edge_status() {
         EdgeStatus::Canon
     );
 
-    // A bot-created edge with no status is proposed.
+    // A bot-created edge with no status is proposed. (It takes a different slot than the human
+    // canon edge: since v6 one active Arrow per (source, target, edge_type, anchor).)
     vault
-        .create_edge(edge("e_bot", "p_a", "p_b", BOT, None))
+        .create_edge(edge("e_bot", "p_a", "p_c", BOT, None))
         .unwrap();
     assert_eq!(
         vault.get_edge("e_bot").unwrap().unwrap().status,
@@ -2003,6 +2020,7 @@ fn v2_vault_migrates_to_v4_and_lineage_rows_are_immutable() {
     vault.close().unwrap();
 
     let raw = raw_conn(&path);
+    common::strip_v6(&raw).unwrap();
     raw.execute_batch(
         "DROP TABLE lineage_nodes; DROP TABLE margin_cards; \
          DROP TABLE edge_votes; DROP TABLE edge_walks; PRAGMA user_version = 2;",
@@ -2011,8 +2029,8 @@ fn v2_vault_migrates_to_v4_and_lineage_rows_are_immutable() {
     drop(raw);
 
     let vault = Vault::open(&path, key()).unwrap();
-    assert_eq!(SCHEMA_VERSION, 5);
-    assert_eq!(vault.schema_version().unwrap(), 5);
+    assert_eq!(SCHEMA_VERSION, 6);
+    assert_eq!(vault.schema_version().unwrap(), 6);
     assert_eq!(vault.list_lineage_nodes("p_migrate").unwrap(), Vec::new());
     vault
         .add_lineage_node(NewLineageNode {
@@ -2045,6 +2063,385 @@ fn v2_vault_migrates_to_v4_and_lineage_rows_are_immutable() {
             [],
         )
         .is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// v6 Arrow anchor / evidence columns and the active-slot indexes
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn edge_anchor_and_data_json_round_trip_and_are_checked() {
+    let dir = tempdir().unwrap();
+    let path = vault_path(&dir);
+    let vault = Vault::open(&path, key()).unwrap();
+    vault.create_actor(human_actor()).unwrap();
+    vault.create_actor(bot_actor(BOT)).unwrap();
+    vault.create_post(post("p_src", None, false)).unwrap();
+    vault.create_post(post("p_dst", None, false)).unwrap();
+
+    let data = r#"{"quote":"grace is unearned","confidence":0.82,"hash":"ab12"}"#;
+    vault
+        .create_edge(NewEdge {
+            anchor_node_id: Some("n_7".into()),
+            data_json: data.to_string(),
+            ..edge("e_anchored", "p_src", "p_dst", HUMAN, None)
+        })
+        .unwrap();
+    // A bot proposal may carry anchor and evidence as well.
+    vault
+        .create_edge(NewEdge {
+            anchor_node_id: Some("n_1".into()),
+            data_json: "{\"quote\":\"other\"}".into(),
+            ..edge("e_bot_anchored", "p_src", "p_dst", BOT, None)
+        })
+        .unwrap();
+    vault
+        .create_edge(edge("e_plain", "p_dst", "p_src", HUMAN, None))
+        .unwrap();
+    vault.close().unwrap();
+
+    // Reopen: anchor and data survive close/reopen byte for byte, on point reads and lists.
+    let vault = Vault::open(&path, key()).unwrap();
+    let anchored = vault.get_edge("e_anchored").unwrap().unwrap();
+    assert_eq!(anchored.anchor_node_id.as_deref(), Some("n_7"));
+    assert_eq!(anchored.data_json, data);
+    let bot_anchored = vault.get_edge("e_bot_anchored").unwrap().unwrap();
+    assert_eq!(bot_anchored.anchor_node_id.as_deref(), Some("n_1"));
+    assert_eq!(bot_anchored.data_json, "{\"quote\":\"other\"}");
+    assert_eq!(bot_anchored.status, EdgeStatus::Proposed);
+    let plain = vault.get_edge("e_plain").unwrap().unwrap();
+    assert_eq!(plain.anchor_node_id, None);
+    assert_eq!(plain.data_json, "{}");
+    let listed = vault.list_edges().unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .find(|edge| edge.edge_id == "e_anchored")
+            .map(|edge| (edge.anchor_node_id.clone(), edge.data_json.clone())),
+        Some((Some("n_7".into()), data.to_string()))
+    );
+
+    // Schema CHECKs: a blank anchor and a non-object data_json are refused by the store.
+    let blank_anchor = vault
+        .create_edge(NewEdge {
+            anchor_node_id: Some("   ".into()),
+            ..edge(
+                "e_blank_anchor",
+                "p_src",
+                "p_dst",
+                HUMAN,
+                Some(EdgeStatus::Pruned),
+            )
+        })
+        .unwrap_err();
+    assert!(
+        matches!(blank_anchor, StoreError::Sqlite(_)),
+        "got {blank_anchor}"
+    );
+    for (edge_id, bad) in [
+        ("e_array", "[]"),
+        ("e_scalar", "42"),
+        ("e_text", "not json"),
+    ] {
+        let err = vault
+            .create_edge(NewEdge {
+                data_json: bad.to_string(),
+                ..edge(edge_id, "p_src", "p_dst", HUMAN, Some(EdgeStatus::Pruned))
+            })
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Sqlite(_)), "{bad}: got {err}");
+        assert!(vault.get_edge(edge_id).unwrap().is_none());
+    }
+    assert!(vault.get_edge("e_blank_anchor").unwrap().is_none());
+    vault.close().unwrap();
+}
+
+#[test]
+fn active_edge_slot_is_unique_per_anchor_and_pruning_frees_it() {
+    let vault = Vault::open_in_memory(key()).unwrap();
+    vault.create_actor(human_actor()).unwrap();
+    vault.create_actor(bot_actor(BOT)).unwrap();
+    vault.create_post(post("p_a", None, false)).unwrap();
+    vault.create_post(post("p_b", None, false)).unwrap();
+
+    vault
+        .create_edge(edge("e_first", "p_a", "p_b", HUMAN, None))
+        .unwrap();
+    // The same (source, target, edge_type, anchor) slot cannot hold a second active Arrow, no
+    // matter who asks (a bot's proposal collides just like a human's canon row). The store names
+    // the occupant; the partial unique index is only the schema backstop.
+    for (edge_id, author) in [("e_dup_human", HUMAN), ("e_dup_bot", BOT)] {
+        let err = vault
+            .create_edge(edge(edge_id, "p_a", "p_b", author, None))
+            .unwrap_err();
+        match err {
+            StoreError::EdgeConflict(reason) => {
+                assert!(reason.contains("e_first"), "names the occupant: {reason}")
+            }
+            other => panic!("{edge_id}: expected EdgeConflict, got {other}"),
+        }
+        assert!(vault.get_edge(edge_id).unwrap().is_none());
+    }
+    // A human may file a row straight into `pruned`; pruned rows never occupy a slot.
+    vault
+        .create_edge(edge(
+            "e_pruned_direct",
+            "p_a",
+            "p_b",
+            HUMAN,
+            Some(EdgeStatus::Pruned),
+        ))
+        .unwrap();
+    assert_eq!(
+        vault.get_edge("e_pruned_direct").unwrap().unwrap().status,
+        EdgeStatus::Pruned
+    );
+    // A different anchor or edge type is a different slot.
+    vault
+        .create_edge(NewEdge {
+            anchor_node_id: Some("n_1".into()),
+            ..edge("e_anchored", "p_a", "p_b", HUMAN, None)
+        })
+        .unwrap();
+    vault
+        .create_edge(NewEdge {
+            edge_type: "echoes".into(),
+            ..edge("e_other_type", "p_a", "p_b", HUMAN, None)
+        })
+        .unwrap();
+    // Reversed direction is a different slot too.
+    vault
+        .create_edge(edge("e_reverse", "p_b", "p_a", HUMAN, None))
+        .unwrap();
+
+    // Pruning frees the slot; the old row stays (pruned rows never occupy a slot).
+    vault
+        .set_edge_status("e_first", &HUMAN, EdgeStatus::Pruned)
+        .unwrap();
+    vault
+        .create_edge(edge("e_again", "p_a", "p_b", HUMAN, None))
+        .unwrap();
+    assert_eq!(
+        vault.get_edge("e_again").unwrap().unwrap().status,
+        EdgeStatus::Canon
+    );
+    // Un-pruning the retired Arrow would collide with the live one; the store rechecks and
+    // refuses, leaving the row pruned.
+    match vault.set_edge_status("e_first", &HUMAN, EdgeStatus::Canon) {
+        Err(StoreError::EdgeConflict(reason)) => {
+            assert!(reason.contains("e_again"), "names the occupant: {reason}")
+        }
+        other => panic!("expected EdgeConflict, got {other:?}"),
+    }
+    assert_eq!(
+        vault.get_edge("e_first").unwrap().unwrap().status,
+        EdgeStatus::Pruned
+    );
+    // Several pruned rows may share a slot.
+    vault
+        .set_edge_status("e_again", &HUMAN, EdgeStatus::Pruned)
+        .unwrap();
+    vault
+        .create_edge(edge(
+            "e_third",
+            "p_a",
+            "p_b",
+            HUMAN,
+            Some(EdgeStatus::Pruned),
+        ))
+        .unwrap();
+    let slot: Vec<EdgeStatus> = vault
+        .list_edges()
+        .unwrap()
+        .iter()
+        .filter(|edge| {
+            edge.source_post_id == "p_a"
+                && edge.target_post_id == "p_b"
+                && edge.edge_type == "supports"
+                && edge.anchor_node_id.is_none()
+        })
+        .map(|edge| edge.status)
+        .collect();
+    assert_eq!(slot.len(), 4);
+    assert!(slot.iter().all(|status| *status == EdgeStatus::Pruned));
+    // The anchored Arrow on the same pair is untouched and still active.
+    assert_eq!(
+        vault.get_edge("e_anchored").unwrap().unwrap().status,
+        EdgeStatus::Canon
+    );
+    vault.close().unwrap();
+}
+
+#[test]
+fn alias_of_keeps_one_active_target_per_source() {
+    let vault = Vault::open_in_memory(key()).unwrap();
+    vault.create_actor(human_actor()).unwrap();
+    vault.create_post(post("variant", None, false)).unwrap();
+    vault.create_post(post("canonical", None, false)).unwrap();
+    vault.create_post(post("canonical_2", None, false)).unwrap();
+    let alias = |edge_id: &str, target: &str| NewEdge {
+        edge_type: "alias_of".into(),
+        ..edge(edge_id, "variant", target, HUMAN, None)
+    };
+
+    vault.create_edge(alias("e_alias", "canonical")).unwrap();
+    let second = vault
+        .create_edge(alias("e_alias_2", "canonical_2"))
+        .unwrap_err();
+    match second {
+        StoreError::EdgeConflict(reason) => {
+            assert!(reason.contains("e_alias"), "names the occupant: {reason}")
+        }
+        other => panic!("expected EdgeConflict, got {other:?}"),
+    }
+    assert!(vault.get_edge("e_alias_2").unwrap().is_none());
+
+    // The constraint is per source: another variant may point at the same canonical post.
+    vault.create_post(post("variant_2", None, false)).unwrap();
+    vault
+        .create_edge(NewEdge {
+            edge_type: "alias_of".into(),
+            ..edge("e_alias_other", "variant_2", "canonical", HUMAN, None)
+        })
+        .unwrap();
+    // Non-alias types on the same source are unaffected.
+    vault
+        .create_edge(edge("e_supports", "variant", "canonical_2", HUMAN, None))
+        .unwrap();
+
+    // A pruned alias frees the slot for a replacement; un-pruning both is impossible.
+    vault
+        .set_edge_status("e_alias", &HUMAN, EdgeStatus::Pruned)
+        .unwrap();
+    vault
+        .create_edge(alias("e_alias_2", "canonical_2"))
+        .unwrap();
+    assert!(matches!(
+        vault.set_edge_status("e_alias", &HUMAN, EdgeStatus::Canon),
+        Err(StoreError::EdgeConflict(_))
+    ));
+    // The alias is acyclic too: canonical_2 -> variant would walk back to variant.
+    assert!(matches!(
+        vault.create_edge(NewEdge {
+            edge_type: "alias_of".into(),
+            ..edge("e_alias_back", "canonical_2", "variant", HUMAN, None)
+        }),
+        Err(StoreError::EdgeConflict(_))
+    ));
+    vault.close().unwrap();
+}
+
+#[test]
+fn post_facet_columns_default_through_create_post_and_are_unique_when_set() {
+    let dir = tempdir().unwrap();
+    let path = vault_path(&dir);
+    let vault = Vault::open(&path, key()).unwrap();
+    vault.create_actor(human_actor()).unwrap();
+    vault.create_post(post("p_plain", None, false)).unwrap();
+    let created = vault.get_post("p_plain").unwrap().unwrap();
+    assert_eq!(created.role, PostRole::Post);
+    assert_eq!(created.canonical_key, None);
+    assert_eq!(created.data_json, "{}");
+    assert_eq!(created.source_ref, None);
+    assert_eq!(created.source_meta_json, "{}");
+    vault
+        .create_post(post("p_concept", Some("p_plain"), false))
+        .unwrap();
+    vault
+        .create_post(post("p_concept_pruned", Some("p_plain"), false))
+        .unwrap();
+    vault
+        .create_post(post("p_message", Some("p_plain"), false))
+        .unwrap();
+    vault
+        .set_post_visibility("p_concept_pruned", &HUMAN, Visibility::Pruned)
+        .unwrap();
+    vault.close().unwrap();
+
+    // The typed API has no metadata setter yet this slice; raw SQL proves the schema contract.
+    let raw = raw_conn(&path);
+    raw.execute(
+        "UPDATE posts SET role = 'concept', canonical_key = 'grace', data_json = '{\"aliases\":[\"gracia\"]}' \
+         WHERE post_id = 'p_concept'",
+        [],
+    )
+    .unwrap();
+    raw.execute(
+        "UPDATE posts SET role = 'concept', canonical_key = 'grace' WHERE post_id = 'p_concept_pruned'",
+        [],
+    )
+    .unwrap();
+    // A pruned concept does not occupy the canonical key.
+    raw.execute(
+        "UPDATE posts SET role = 'dsh_response', source_ref = 'dsh:v1:s1:t4:response', \
+                source_meta_json = '{\"session\":\"s1\",\"turn\":4}' \
+         WHERE post_id = 'p_message'",
+        [],
+    )
+    .unwrap();
+    // Pruning the pruned duplicate frees nothing: the live concept still owns 'grace'.
+    let second_live = raw.execute(
+        "UPDATE posts SET role = 'concept', canonical_key = 'grace' WHERE post_id = 'p_message'",
+        [],
+    );
+    assert!(
+        second_live.is_err(),
+        "a second live concept may not share a canonical key"
+    );
+    let second_ref = raw.execute(
+        "UPDATE posts SET source_ref = 'dsh:v1:s1:t4:response' WHERE post_id = 'p_concept'",
+        [],
+    );
+    assert!(second_ref.is_err(), "source_ref is unique when set");
+    // CHECKs: the role vocabulary and the JSON-object shape.
+    for (sql, why) in [
+        (
+            "UPDATE posts SET role = 'bogus' WHERE post_id = 'p_message'",
+            "unknown role",
+        ),
+        (
+            "UPDATE posts SET data_json = '[]' WHERE post_id = 'p_message'",
+            "data_json must be an object",
+        ),
+        (
+            "UPDATE posts SET source_meta_json = 'nope' WHERE post_id = 'p_message'",
+            "source_meta_json must be JSON",
+        ),
+        (
+            "UPDATE posts SET source_meta_json = '3' WHERE post_id = 'p_message'",
+            "source_meta_json must be an object",
+        ),
+    ] {
+        assert!(raw.execute(sql, []).is_err(), "{why} must be refused");
+    }
+    // Distinct keys and refs are fine; NULL canonical_key / source_ref never collide.
+    raw.execute(
+        "UPDATE posts SET role = 'skill', canonical_key = 'skill:stet', data_json = '{}' WHERE post_id = 'p_message'",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+
+    let vault = Vault::open(&path, key()).unwrap();
+    let concept = vault.get_post("p_concept").unwrap().unwrap();
+    assert_eq!(concept.role, PostRole::Concept);
+    assert_eq!(concept.canonical_key.as_deref(), Some("grace"));
+    assert_eq!(concept.data_json, "{\"aliases\":[\"gracia\"]}");
+    let skill = vault.get_post("p_message").unwrap().unwrap();
+    assert_eq!(skill.role, PostRole::Skill);
+    assert_eq!(skill.source_ref.as_deref(), Some("dsh:v1:s1:t4:response"));
+    assert_eq!(skill.source_meta_json, "{\"session\":\"s1\",\"turn\":4}");
+    assert_eq!(
+        vault
+            .list_posts()
+            .unwrap()
+            .iter()
+            .find(|p| p.post_id == "p_concept")
+            .unwrap()
+            .role,
+        PostRole::Concept
+    );
+    vault.close().unwrap();
 }
 
 #[test]

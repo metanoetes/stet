@@ -117,13 +117,16 @@ CREATE INDEX post_edges_source_status ON post_edges(source_post_id, status);
 CREATE INDEX post_edges_target_status ON post_edges(target_post_id, status);
 ```
 
-There is deliberately **no cycle trigger** on `post_edges`: `a → b → c → a` is a legal set of
-cross-links. There is no parent column here and no query may use these rows to build conversation
-ancestry. The six canonical `edge_type` values are `synthesizes`, `contradicts`, `supports`, `echoes`,
-`depends_on`, and `tag`; any other non-empty value is freeform and remains text.
+There is deliberately **no cycle trigger** on `post_edges`: an associative cycle such as
+`a —supports→ b —supports→ a` is a legal set of cross-links. There is no parent column here and no
+query may use these rows to build conversation ancestry. The freeform `edge_type` values in use are
+`synthesizes`, `contradicts`, `supports`, `echoes`, and `depends_on`; any other non-empty value is
+freeform and remains text. The structural types (`subtag_of`, `alias_of`, `starts`, `next`,
+`answers`) are the same freeform text at the schema level, but the **store** enforces their
+invariants (§4.6); `tag` was dissolved into `subtag_of` in v6 and is refused.
 
-The host's `createEdge` additionally recognises two structural thread edge types, `starts` and
-`next`, and enforces their chain invariants before inserting the row.
+The host's `createEdge` / `proposeEdge` / `setEdgeStatus` parse params and then rely on the store for
+every structural rule (`starts`, `next`, `subtag_of`, `alias_of`, `answers`); see §4.6.
 
 The writer determines the author from the authenticated actor, not from a caller-supplied field:
 
@@ -432,6 +435,133 @@ Neither changes the Edge's `status`. Tallies are read from these ledgers (no den
 `edge_json` exposes `votes: {up, down, score, mine}` and `walks: {out, in, total}` alongside the
 existing edge fields, with `mine` the requesting human actor's own vote.
 
+## 4.5 Arrow graph facet, typed indexes, and scaffold ledger — schema v6
+
+Schema **v6** is the first Arrow-design slice (synthesis 2026-12-22 §1). The migration path is
+v1 → v2 (taste) → v3 (lineage) → v4 (margin cards) → v5 (Arrow votes/walks) → v6. A v5 file gets
+the new columns through `ALTER TABLE ... ADD COLUMN` (defaults fill every old row), the dissolved
+`tag` Arrow is renamed in place to `subtag_of` (same source → target direction, same `edge_id`, so
+votes and walks keep pointing at it), and the new indexes and ledger are created in the same
+transaction. No row is deleted or rewritten. A fresh vault emits the same layout inline.
+
+```sql
+-- posts (appended after created_at)
+  role             TEXT NOT NULL DEFAULT 'post'
+                     CHECK (role IN ('post','concept','dsh_prompt','dsh_response','skill')),
+  canonical_key    TEXT,
+  data_json        TEXT NOT NULL DEFAULT '{}'
+                     CHECK (json_valid(data_json) AND json_type(data_json) = 'object'),
+  source_ref       TEXT,
+  source_meta_json TEXT NOT NULL DEFAULT '{}'
+                     CHECK (json_valid(source_meta_json) AND json_type(source_meta_json) = 'object'),
+
+-- post_edges (appended after created_at)
+  anchor_node_id   TEXT CHECK (anchor_node_id IS NULL OR length(trim(anchor_node_id)) > 0),
+  data_json        TEXT NOT NULL DEFAULT '{}'
+                     CHECK (json_valid(data_json) AND json_type(data_json) = 'object'),
+
+CREATE UNIQUE INDEX posts_source_ref ON posts(source_ref) WHERE source_ref IS NOT NULL;
+CREATE UNIQUE INDEX posts_canonical_key ON posts(canonical_key)
+  WHERE role = 'concept' AND visibility <> 'pruned' AND canonical_key IS NOT NULL;
+
+CREATE INDEX post_edges_type_source_status ON post_edges(edge_type, source_post_id, status);
+CREATE INDEX post_edges_type_target_status ON post_edges(edge_type, target_post_id, status);
+CREATE UNIQUE INDEX post_edges_active_dedupe
+  ON post_edges(source_post_id, target_post_id, edge_type, COALESCE(anchor_node_id, ''))
+  WHERE status <> 'pruned';
+CREATE UNIQUE INDEX post_edges_alias_of_unique ON post_edges(source_post_id)
+  WHERE edge_type = 'alias_of' AND status <> 'pruned';
+
+CREATE TABLE scaffold_runs (
+  run_id          TEXT PRIMARY KEY CHECK (length(run_id) > 0),
+  post_id         TEXT NOT NULL REFERENCES posts(post_id) ON DELETE RESTRICT,
+  content_tx_id   INTEGER NOT NULL REFERENCES post_changes(tx_id) ON DELETE RESTRICT,
+  content_hash    BLOB NOT NULL CHECK (length(content_hash) = 32),
+  pair_post_id    TEXT REFERENCES posts(post_id) ON DELETE RESTRICT,
+  trigger_kind    TEXT NOT NULL CHECK (length(trim(trigger_kind)) > 0),
+  status          TEXT NOT NULL CHECK (status IN ('running','committed','failed','skipped')),
+  attempt         INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
+  model           TEXT CHECK (model IS NULL OR length(trim(model)) > 0),
+  tokens_in       INTEGER CHECK (tokens_in IS NULL OR tokens_in >= 0),
+  tokens_out      INTEGER CHECK (tokens_out IS NULL OR tokens_out >= 0),
+  result_json     TEXT NOT NULL DEFAULT '{}'
+                    CHECK (json_valid(result_json) AND json_type(result_json) = 'object'),
+  error_code      TEXT CHECK (error_code IS NULL OR length(trim(error_code)) > 0),
+  created_at      INTEGER NOT NULL CHECK (created_at >= 0),
+  finished_at     INTEGER,
+  CHECK (pair_post_id IS NULL OR pair_post_id <> post_id),
+  CHECK (finished_at IS NULL OR finished_at >= created_at),
+  CHECK ((status = 'running' AND finished_at IS NULL) OR
+         (status <> 'running' AND finished_at IS NOT NULL)),
+  CHECK ((status = 'failed') = (error_code IS NOT NULL)),
+  CHECK (status <> 'skipped' OR (COALESCE(tokens_in, 0) = 0 AND COALESCE(tokens_out, 0) = 0))
+) STRICT;
+CREATE INDEX scaffold_runs_post_content ON scaffold_runs(post_id, content_hash, created_at);
+CREATE INDEX scaffold_runs_status ON scaffold_runs(status, created_at);
+```
+
+`anchor_node_id` deliberately has no foreign key: node rows are rewritten by edits, so an
+orphaned anchor is the host's problem, not the schema's. The source-side quote, hash, and
+confidence travel inside `data_json`. `post_edges_active_dedupe` keys an Arrow by
+`(source, target, edge_type, anchor)` among non-pruned rows, so a pruned Arrow frees its slot and
+can be re-proposed; `post_edges_alias_of_unique` keeps `alias_of` functional (one active target per
+source). Both indexes are the schema-level backstop; the store checks the same rules first and
+answers with `StoreError::EdgeConflict` (§4.6).
+
+`scaffold_runs` is the scaffolder ledger and is not written yet. A row starts `running` with the
+revision it read pinned by `content_tx_id` + `content_hash`, is finished exactly once
+(`committed` / `failed` + `error_code` / `skipped` with no tokens), and is then immutable;
+`scaffold_runs_content_immutable`, `scaffold_runs_terminal_immutable`, and
+`scaffold_runs_no_delete` enforce that. A retry is a new row with `attempt + 1`.
+
+The migration refuses, with `StoreError::MigrationBlocked` and the vault left at v5, when the
+converted rows would violate the new unique indexes (two active Arrows in one slot, or a source with
+two active `alias_of` targets). It never prunes or merges on its own; the human retires the
+redundant Arrow and reopens. This slice adds no post metadata setter: `Vault::create_post` writes
+the facet defaults and `Vault::create_edge` / `get_edge` / `list_edges` carry `anchor_node_id` +
+`data_json`; `edge_json` exposes both and `post_json` exposes `role`, `canonical_key`, `data_json`,
+`source_ref`, and `source_meta_json`.
+
+## 4.6 Store-enforced Arrow invariants, privacy, and the bot initial snapshot
+
+**Active = `proposed` + `canon`.** A pruned row is never active. Every rule below runs inside the
+writer transaction of `Vault::create_edge` and `Vault::set_edge_status` (`store/edges.rs`), so there
+is no check/write gap and the host no longer pre-scans the edge list.
+
+| Rule | Types | Result |
+| --- | --- | --- |
+| `tag` is refused for every new row and every activation | `tag` | `EdgeTypeRejected` |
+| one active Arrow per `(source, target, type, anchor)` slot | all | `EdgeConflict` (names the occupant) |
+| one active Arrow per source; incoming degree is never capped | `alias_of`, `next`, `starts`, `answers` | `EdgeConflict` |
+| acyclic over active edges of the same type | `next`, `answers` | `EdgeConflict` |
+| acyclic, many parents allowed, walked together with `alias_of` | `subtag_of`, `alias_of` | `EdgeConflict` |
+| both posts must exist | all | `PostNotFound` (never a raw FK error) |
+| a **bot** may not attach an Arrow whose either endpoint is inside a recursive `vault_only` closure | all | `VaultOnly(post_id)` |
+
+Pruning is always allowed. Un-pruning or canonizing re-runs the same checks with the row's own
+old status excluded, so two Arrows that would collide can both sit pruned but only one can be lit.
+Other edge types (`supports`, `echoes`, ...) keep the historical contract: they may repeat per slot
+and cycle freely. The host maps `EdgeConflict` to `edge_conflict`, `EdgeTypeRejected` to
+`invalid_input`, and `VaultOnly` to `vault_only`; the Stet UI and the DSH tools see the same codes
+whether the Arrow came from `createEdge`, `proposeEdge`, or `setEdgeStatus`.
+
+**Privacy reads.** `Vault::list_posts_for_export` returns every post outside a `vault_only`
+closure that is not pruned; `Vault::list_edges_for_export` returns every Arrow whose **both**
+endpoints are such posts (the Arrow's own standing is kept, so pruned Arrows between visible posts
+are still listed only when asked). The host's `state` RPC stays the local UI's unfiltered view;
+the new `agentState` RPC is the export projection, and the DSH read tools (`stet_posts`,
+`stet_arrows`) call only `agentState`, so a model never receives a private or pruned post id,
+excerpt, or an Arrow rationale touching one. A human's local UI Arrow into a private post is still
+allowed and simply does not reach the agent surface.
+
+**Bot initial snapshot.** `Vault::append_bot_initial_change` is the one change a bot may author:
+the initial snapshot of a post it authored itself (the DSH turn-import path). It requires a stored
+bot actor (`BotSnapshotRequiresBot` otherwise), `posts.author_pubkey == author`
+(`BotSnapshotAuthorMismatch`), and `base_tx_id == None` on a post with zero changes
+(`BotSnapshotNotFirst`); the duplicate-hash and node-projection rules are shared with
+`append_change`. Afterwards a second call is `BotSnapshotNotFirst`, `append_change` still refuses
+the bot, and a human edits on top with the returned `tx_id` as `base_tx_id`.
+
 ## 5. WP2 schema test floor
 
 `cargo test` must prove, on an injected test key and with no OS Keychain call:
@@ -439,10 +569,20 @@ existing edge fields, with `mine` the requesting human actor's own vote.
 - SQLCipher cannot be opened without the key; reopen after close reloads every row/bytes unchanged.
 - `PRAGMA journal_mode=WAL`, `synchronous=FULL`, and the single writer queue produce a `DurableAck`
   only after commit.
-- the tree trigger aborts self-parent and indirect cycles on insert and reparent; an associative cycle
-  in `post_edges` is accepted; reparenting never changes edges;
+- the tree trigger aborts self-parent and indirect cycles on insert and reparent; an untyped
+  associative cycle in `post_edges` is accepted; reparenting never changes edges;
 - all `posts.visibility` and `post_edges.status` constraints reject unknown values; bot-created edges
   cannot start `canon` in the store;
+- over the active (`proposed` + `canon`) edges the store refuses `tag`, a second Arrow in a
+  `(source, target, type, anchor)` slot, a second functional `alias_of` / `next` / `starts` /
+  `answers` per source, and any `subtag_of` (+ `alias_of`) / `next` / `answers` cycle, for a fresh
+  insert and for un-pruning alike (`EdgeConflict`); pruning is always allowed;
+- a bot Arrow whose either endpoint is inside a recursive `vault_only` closure is refused
+  (`VaultOnly`); `list_posts_for_export` / `list_edges_for_export` drop private and pruned rows
+  and every Arrow touching them, while `list_posts` / `list_edges` keep the local UI's full view;
+- `append_bot_initial_change` writes exactly the first change of a post the bot authored, and
+  nothing else: a second call, another author's post, a human caller, or a named base are refused,
+  `append_change` still refuses bots, and the human path is unchanged;
 - a `vault_only` ancestor makes every descendant fail the recursive gate before a probe read;
 - each pulse trigger above produces the exact DiffSnapshot and rebuild equality; the quantile and
   zero-input null cases are tested;
