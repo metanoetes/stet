@@ -1,0 +1,890 @@
+//! `stet-mcp` — the stdio MCP gatekeeper for Stet's v8 vault.
+//!
+//! This process is deliberately thin: it never opens SQLCipher, never reads a vault key, never
+//! talks to the network, and exposes no human-decision operations. It validates the tool
+//! arguments, forwards an allowlisted request over the owner-only Unix socket to `stet-vaultd`,
+//! and wraps the result for the MCP client. Stdout is protocol-only; diagnostics go to stderr.
+
+use std::env;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+const SERVER_NAME: &str = "stet-mcp";
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const LATEST_PROTOCOL: &str = "2025-11-25";
+const SUPPORTED_PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+const NODE_KINDS: &[&str] = &[
+    "turn_user",
+    "turn_assistant",
+    "block",
+    "span",
+    "tool_run",
+    "snapshot",
+    "trace_gloss",
+    "meme",
+    "motif",
+];
+const ARROW_ROLES: &[&str] = &[
+    "causal",
+    "structural",
+    "compilation",
+    "associative",
+    "preference",
+];
+const ARROW_TYPE_PATTERN: &str = "^(replies_to|forks_from|merges|contains|span_of|member_of|compiles_from|interprets|distills|tagged_with|aliases|supports|contradicts|synthesizes|abstracts|supersedes|prefers|rejects|[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*)$";
+
+fn tools() -> Value {
+    json!([
+        {
+            "name": "search_field",
+            "description": "3-way hybrid entry (FTS5 BM25 + sqlite-vec KNN + active meme tags) fused with RRF. Returns immutable nodes with route provenance. Applies the vault_only/prune gates and abstains below min_score.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "slice_id": {"type": "string", "default": "solo"},
+                    "kinds": {"type": "array", "minItems": 1, "maxItems": 9, "uniqueItems": true,
+                               "items": {"enum": NODE_KINDS}},
+                    "as_of": {"type": "integer", "minimum": 0},
+                    "min_score": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.20},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "walk_arrows",
+            "description": "Bi-temporal Personalized PageRank over active weighted arrows from content-node seeds. Returns nodes, path provenance and arrow witnesses. Applies the vault_only/prune gates and abstains below an absolute mass floor.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["seed_ids"],
+                "properties": {
+                    "seed_ids": {"type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+                                 "items": {"type": "string", "minLength": 1}},
+                    "roles": {"type": "array", "uniqueItems": true, "items": {"enum": ARROW_ROLES}},
+                    "types": {"type": "array", "maxItems": 64, "uniqueItems": true,
+                              "items": {"type": "string", "maxLength": 128, "pattern": ARROW_TYPE_PATTERN}},
+                    "slice_id": {"type": "string", "default": "solo"},
+                    "as_of": {"type": "integer", "minimum": 0},
+                    "min_score": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.01},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "get_node_subgraph",
+            "description": "Reconstruct one visible node's local directional meme-graph from incident arrows and arrow_witnesses, including witness session days.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["content_node_id"],
+                "properties": {"content_node_id": {"type": "string", "minLength": 1}}
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "propose_arrow",
+            "description": "Create a proposal-only Arrow authored by the local derived bot key. Always writes status=proposed; never canonizes, prunes or edits human text.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["source_id", "target_id", "role", "type", "rationale"],
+                "properties": {
+                    "source_id": {"type": "string", "minLength": 1},
+                    "target_id": {"type": "string", "minLength": 1},
+                    "role": {"enum": ARROW_ROLES},
+                    "type": {"type": "string", "maxLength": 128, "pattern": ARROW_TYPE_PATTERN},
+                    "rationale": {"type": "string", "minLength": 1, "maxLength": 2048}
+                }
+            },
+            "annotations": {"readOnlyHint": false, "openWorldHint": false}
+        },
+        {
+            "name": "replay_node_lineage",
+            "description": "Replay one visible document block's semantic lineage (classified high-friction bursts from the v7 lineage_nodes archive) with its transaction anchors and current write anchor. Returns current_anchor.value for use as propose_margin_card.anchor_tx_id. A vault_only, pruned or unknown document is not_found; its existence is never confirmed.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["doc_id", "block_id"],
+                "properties": {
+                    "doc_id": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "block_id": {"type": "string", "minLength": 1, "maxLength": 4096}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "get_recent_friction_events",
+            "description": "Newest stored writing-friction bursts (stet.burst.v1 snapshots) of one visible document, each with any lineage classification. A vault_only, pruned or unknown document is not_found.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["doc_id"],
+                "properties": {
+                    "doc_id": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "get_taste_profile",
+            "description": "The latest deterministic taste profile snapshot(s), active taste rules and evidence counts. Document-scoped rows and post-linked evidence are cited only when their document is visible; counts are aggregates.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "get_cognitive_profile",
+            "description": "Deterministic, cited metrics about one actor's visible rows (nodes by kind, arrows by status/role/type, witness days). scope=self is the vault owner (omit pubkey); scope=peer requires a 64-hex actor pubkey. vault_only rows are never counted or cited. Stage 1: no P2P slice data.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["scope"],
+                "properties": {
+                    "scope": {"enum": ["self", "peer"]},
+                    "pubkey": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "compute_superposition",
+            "description": "Overlay two slice views of the visible graph (shared/only nodes and arrows, Jaccard interference, witness-cited coherence). Stage 1 has one slice: slice_a and slice_b must be \"solo\" (anything else is slice_unavailable), so both views are the local graph (mode solo_only). Optional seed_meme restricts the view to a bounded neighbourhood; time_window bounds node creation and arrow validity.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["slice_a"],
+                "properties": {
+                    "slice_a": {"type": "string", "minLength": 1},
+                    "slice_b": {"type": "string", "minLength": 1},
+                    "seed_meme": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "time_window": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "since": {"type": "integer", "minimum": 0},
+                            "until": {"type": "integer", "minimum": 0}
+                        }
+                    }
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "propose_margin_card",
+            "description": "Create a proposal-only margin card authored by the local derived bot key. Never alters node text or live projections; a human decides later. node_id is the document, target_block_id its live projection block, anchor_tx_id must equal replay_node_lineage.current_anchor.value (a stale anchor is stale_anchor). A vault_only, pruned or unknown document or block is not_found.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["node_id", "target_block_id", "anchor_tx_id", "action", "rationale", "body"],
+                "properties": {
+                    "node_id": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "target_block_id": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "anchor_tx_id": {"type": "integer", "minimum": 1},
+                    "action": {"enum": ["COMMENT", "INLINE_EDIT"]},
+                    "rationale": {"type": "string", "minLength": 1, "maxLength": 2048},
+                    "body": {"type": "string", "minLength": 1, "maxLength": 16384}
+                }
+            },
+            "annotations": {"readOnlyHint": false, "openWorldHint": false}
+        }
+    ])
+}
+
+fn protocol_version(requested: Option<&str>) -> String {
+    requested
+        .filter(|version| SUPPORTED_PROTOCOLS.contains(version))
+        .unwrap_or(LATEST_PROTOCOL)
+        .to_owned()
+}
+
+fn rpc_error(id: &Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": code, "message": message.into()}
+    })
+}
+
+fn tool_error(id: &Value, message: impl Into<String>, code: &str) -> Value {
+    let message = message.into();
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "isError": true,
+            "content": [{"type": "text", "text": json!({"code": code, "message": message}).to_string()}]
+        }
+    })
+}
+
+fn ok_result(id: &Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn tool_success(id: &Value, value: &Value) -> Value {
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "null".into());
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "isError": false,
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": value
+        }
+    })
+}
+
+fn invalid_params(id: &Value, message: impl Into<String>) -> Value {
+    rpc_error(id, -32602, message)
+}
+
+fn is_string_list(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(Value::is_string))
+}
+
+fn validate_string(value: &Value, name: &str, max_len: usize) -> Result<(), String> {
+    match value.as_str() {
+        Some(text) if !text.trim().is_empty() && text.chars().count() <= max_len => Ok(()),
+        Some(_) => Err(format!(
+            "{name} must be a non-empty string of at most {max_len} characters"
+        )),
+        None => Err(format!("{name} must be a string")),
+    }
+}
+
+fn validate_search(args: &Value) -> Result<(), String> {
+    let object = args.as_object().ok_or("arguments must be an object")?;
+    for key in ["query", "slice_id", "kinds", "as_of", "min_score", "limit"] {
+        let _ = key;
+    }
+    for key in object.keys() {
+        if !["query", "slice_id", "kinds", "as_of", "min_score", "limit"].contains(&key.as_str()) {
+            return Err(format!("unknown argument: {key}"));
+        }
+    }
+    validate_string(
+        object.get("query").ok_or("query is required")?,
+        "query",
+        4096,
+    )?;
+    if let Some(slice) = object.get("slice_id") {
+        let slice = slice.as_str().ok_or("slice_id must be a string")?;
+        if slice != "solo" {
+            return Err("slice_id is only available for \"solo\" in Stage 1".into());
+        }
+    }
+    if let Some(kinds) = object.get("kinds") {
+        let items = kinds.as_array().ok_or("kinds must be an array")?;
+        if items.is_empty()
+            || items.len() > 9
+            || items
+                .iter()
+                .any(|v| v.as_str().map(|s| !NODE_KINDS.contains(&s)).unwrap_or(true))
+        {
+            return Err("kinds contains an unknown node kind".into());
+        }
+    }
+    if let Some(as_of) = object.get("as_of") {
+        if as_of.as_u64().is_none() {
+            return Err("as_of must be a non-negative integer".into());
+        }
+    }
+    if let Some(min_score) = object.get("min_score") {
+        let Some(value) = min_score.as_f64() else {
+            return Err("min_score must be a number".into());
+        };
+        if !(0.0..=1.0).contains(&value) {
+            return Err("min_score must be in [0, 1]".into());
+        }
+    }
+    if let Some(limit) = object.get("limit") {
+        let Some(value) = limit.as_u64() else {
+            return Err("limit must be an integer".into());
+        };
+        if !(1..=100).contains(&value) {
+            return Err("limit must be in 1..=100".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_walk(args: &Value) -> Result<(), String> {
+    let object = args.as_object().ok_or("arguments must be an object")?;
+    for key in object.keys() {
+        if ![
+            "seed_ids",
+            "roles",
+            "types",
+            "slice_id",
+            "as_of",
+            "min_score",
+            "limit",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(format!("unknown argument: {key}"));
+        }
+    }
+    let seeds = object.get("seed_ids").ok_or("seed_ids is required")?;
+    if !is_string_list(seeds) {
+        return Err("seed_ids must be an array of strings".into());
+    }
+    let items = seeds.as_array().unwrap();
+    if items.is_empty() || items.len() > 16 {
+        return Err("seed_ids must contain between 1 and 16 ids".into());
+    }
+    if items
+        .iter()
+        .any(|v| v.as_str().map(str::trim).unwrap_or("").is_empty())
+    {
+        return Err("seed_ids entries must be non-empty".into());
+    }
+    if let Some(roles) = object.get("roles") {
+        let items = roles.as_array().ok_or("roles must be an array")?;
+        if items.iter().any(|v| {
+            v.as_str()
+                .map(|s| !ARROW_ROLES.contains(&s))
+                .unwrap_or(true)
+        }) {
+            return Err("roles contains an unknown role".into());
+        }
+    }
+    if let Some(types) = object.get("types") {
+        if !is_string_list(types) {
+            return Err("types must be an array of strings".into());
+        }
+        if types.as_array().unwrap().len() > 64 {
+            return Err("types may contain at most 64 entries".into());
+        }
+    }
+    if let Some(slice) = object.get("slice_id") {
+        if slice.as_str() != Some("solo") {
+            return Err("slice_id is only available for \"solo\" in Stage 1".into());
+        }
+    }
+    if let Some(as_of) = object.get("as_of") {
+        if as_of.as_u64().is_none() {
+            return Err("as_of must be a non-negative integer".into());
+        }
+    }
+    if let Some(min_score) = object.get("min_score") {
+        let Some(value) = min_score.as_f64() else {
+            return Err("min_score must be a number".into());
+        };
+        if !(0.0..=1.0).contains(&value) {
+            return Err("min_score must be in [0, 1]".into());
+        }
+    }
+    if let Some(limit) = object.get("limit") {
+        let Some(value) = limit.as_u64() else {
+            return Err("limit must be an integer".into());
+        };
+        if !(1..=100).contains(&value) {
+            return Err("limit must be in 1..=100".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_subgraph(args: &Value) -> Result<(), String> {
+    let object = args.as_object().ok_or("arguments must be an object")?;
+    for key in object.keys() {
+        if key != "content_node_id" {
+            return Err(format!("unknown argument: {key}"));
+        }
+    }
+    validate_string(
+        object
+            .get("content_node_id")
+            .ok_or("content_node_id is required")?,
+        "content_node_id",
+        4096,
+    )
+}
+
+fn validate_propose_arrow(args: &Value) -> Result<(), String> {
+    let object = args.as_object().ok_or("arguments must be an object")?;
+    for key in object.keys() {
+        if !["source_id", "target_id", "role", "type", "rationale"].contains(&key.as_str()) {
+            return Err(format!("unknown argument: {key}"));
+        }
+    }
+    for (key, max) in [
+        ("source_id", 4096),
+        ("target_id", 4096),
+        ("rationale", 2048),
+    ] {
+        validate_string(
+            object.get(key).ok_or(format!("{key} is required"))?,
+            key,
+            max,
+        )?;
+    }
+    let role = object
+        .get("role")
+        .and_then(Value::as_str)
+        .ok_or("role is required")?;
+    if !ARROW_ROLES.contains(&role) {
+        return Err("role contains an unknown role".into());
+    }
+    validate_string(object.get("type").ok_or("type is required")?, "type", 128)?;
+    Ok(())
+}
+
+// ---- §10.2 tools: validators return `(code, message)` so a slice refusal keeps its own code ----
+
+type Validation = Result<(), (&'static str, String)>;
+
+fn invalid(message: impl Into<String>) -> (&'static str, String) {
+    ("invalid_params", message.into())
+}
+
+/// Closed-object check shared by the new tools: every key must be advertised.
+fn only_keys(
+    object: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), (&'static str, String)> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(invalid(format!("unknown argument: {key}")));
+        }
+    }
+    Ok(())
+}
+
+fn require_id(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<(), (&'static str, String)> {
+    validate_string(
+        object
+            .get(key)
+            .ok_or(invalid(format!("{key} is required")))?,
+        key,
+        4096,
+    )
+    .map_err(invalid)
+}
+
+fn validate_lineage(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(object, &["doc_id", "block_id"])?;
+    require_id(object, "doc_id")?;
+    require_id(object, "block_id")?;
+    Ok(())
+}
+
+fn validate_friction(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(object, &["doc_id", "limit"])?;
+    require_id(object, "doc_id")?;
+    if let Some(limit) = object.get("limit") {
+        match limit.as_u64() {
+            Some(value) if (1..=100).contains(&value) => {}
+            Some(_) => return Err(invalid("limit must be in 1..=100")),
+            None => return Err(invalid("limit must be an integer in 1..=100")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_taste(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(object, &[])?;
+    Ok(())
+}
+
+fn validate_cognitive(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(object, &["scope", "pubkey"])?;
+    let scope = object
+        .get("scope")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("scope is required and must be \"self\" or \"peer\""))?;
+    if scope != "self" && scope != "peer" {
+        return Err(invalid("scope must be \"self\" or \"peer\""));
+    }
+    match (scope, object.get("pubkey")) {
+        ("peer", None) => return Err(invalid("scope \"peer\" requires pubkey")),
+        ("peer", Some(pubkey)) => {
+            let pubkey = pubkey
+                .as_str()
+                .ok_or_else(|| invalid("pubkey must be a string of 64 lowercase hex characters"))?;
+            if pubkey.len() != 64
+                || !pubkey
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err(invalid("pubkey must be 64 lowercase hex characters"));
+            }
+        }
+        ("self", Some(_)) => return Err(invalid("scope \"self\" must omit pubkey")),
+        ("self", None) => {}
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_superposition(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(object, &["slice_a", "slice_b", "seed_meme", "time_window"])?;
+    let slice_unavailable = |name: &str| -> (&'static str, String) {
+        (
+            "slice_unavailable",
+            format!("{name} is only available for \"solo\" in Stage 1"),
+        )
+    };
+    let slice_a = object
+        .get("slice_a")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("slice_a must be a string"))?;
+    if slice_a != "solo" {
+        return Err(slice_unavailable("slice_a"));
+    }
+    if let Some(slice_b) = object.get("slice_b") {
+        if slice_b.as_str() != Some("solo") {
+            return Err(slice_unavailable("slice_b"));
+        }
+    }
+    if let Some(seed) = object.get("seed_meme") {
+        validate_string(seed, "seed_meme", 4096).map_err(invalid)?;
+    }
+    if let Some(window) = object.get("time_window") {
+        let window = window
+            .as_object()
+            .ok_or_else(|| invalid("time_window must be an object"))?;
+        only_keys(window, &["since", "until"])?;
+        for key in ["since", "until"] {
+            if let Some(bound) = window.get(key) {
+                if bound.as_u64().is_none() {
+                    return Err(invalid(format!(
+                        "time_window.{key} must be a non-negative integer"
+                    )));
+                }
+            }
+        }
+        if let (Some(since), Some(until)) = (
+            window.get("since").and_then(Value::as_u64),
+            window.get("until").and_then(Value::as_u64),
+        ) {
+            if since > until {
+                return Err(invalid("time_window.since must be <= time_window.until"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_margin_card(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(
+        object,
+        &[
+            "node_id",
+            "target_block_id",
+            "anchor_tx_id",
+            "action",
+            "rationale",
+            "body",
+        ],
+    )?;
+    require_id(object, "node_id")?;
+    require_id(object, "target_block_id")?;
+    match object.get("anchor_tx_id").and_then(Value::as_u64) {
+        Some(value) if value >= 1 => {}
+        Some(_) => return Err(invalid("anchor_tx_id must be >= 1")),
+        None => return Err(invalid("anchor_tx_id must be an integer >= 1")),
+    }
+    let action = object
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("action must be \"COMMENT\" or \"INLINE_EDIT\""))?;
+    if action != "COMMENT" && action != "INLINE_EDIT" {
+        return Err(invalid("action must be \"COMMENT\" or \"INLINE_EDIT\""));
+    }
+    validate_string(
+        object
+            .get("rationale")
+            .ok_or(invalid("rationale is required"))?,
+        "rationale",
+        2048,
+    )
+    .map_err(invalid)?;
+    validate_string(
+        object.get("body").ok_or(invalid("body is required"))?,
+        "body",
+        16384,
+    )
+    .map_err(invalid)?;
+    Ok(())
+}
+
+fn socket_path() -> PathBuf {
+    if let Ok(value) = env::var("STET_IPC_SOCKET") {
+        if !value.trim().is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    if let Ok(value) = env::var("STET_VAULT_DB") {
+        if !value.trim().is_empty() {
+            return Path::new(&value)
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("vault.sock");
+        }
+    }
+    let base = env::var("DSH_PROFILE_DIR")
+        .or_else(|_| env::var("DSH_HOME"))
+        .unwrap_or_else(|_| format!("{}/.dsh", env::var("HOME").unwrap_or_else(|_| ".".into())));
+    PathBuf::from(base).join("stet").join("vault.sock")
+}
+
+fn connect_once(socket: &Path) -> Option<UnixStream> {
+    let stream = UnixStream::connect(socket).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    Some(stream)
+}
+
+fn daemon_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("STET_VAULTD_BIN") {
+        if !explicit.trim().is_empty() {
+            let path = PathBuf::from(explicit);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    let exe = env::current_exe().ok()?;
+    let sibling = exe.with_file_name("stet-vaultd");
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    None
+}
+
+fn ensure_daemon(socket: &Path) -> Result<UnixStream, String> {
+    if let Some(stream) = connect_once(socket) {
+        return Ok(stream);
+    }
+    let Some(binary) = daemon_binary() else {
+        return Err("stet-vaultd is not running and no stet-vaultd binary was found".into());
+    };
+    let mut command = Command::new(binary);
+    command
+        .env("STET_IPC_SOCKET", socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _child = command
+        .spawn()
+        .map_err(|error| format!("could not start stet-vaultd: {error}"))?;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        if let Some(stream) = connect_once(socket) {
+            return Ok(stream);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err("stet-vaultd did not start within 5 seconds".into())
+}
+
+fn daemon_call(method: &str, params: Value) -> Result<Value, String> {
+    let socket = socket_path();
+    let stream = ensure_daemon(&socket)?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("daemon socket clone: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let request = json!({"id": 1, "method": method, "params": params});
+    let mut text = serde_json::to_string(&request).map_err(|e| e.to_string())?;
+    text.push('\n');
+    writer
+        .write_all(text.as_bytes())
+        .and_then(|_| writer.flush())
+        .map_err(|error| format!("daemon write failed: {error}"))?;
+    let mut line = String::new();
+    let bytes = reader
+        .read_line(&mut line)
+        .map_err(|error| format!("daemon read failed: {error}"))?;
+    if bytes == 0 {
+        return Err("stet-vaultd closed the connection".into());
+    }
+    let response: Value = serde_json::from_str(&line)
+        .map_err(|error| format!("daemon returned invalid JSON: {error}"))?;
+    if response.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(response.get("value").cloned().unwrap_or(Value::Null))
+    } else {
+        let error = response.get("error").cloned().unwrap_or_else(|| json!({}));
+        let code = error
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("internal");
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("stet-vaultd refused the request");
+        Err(format!("{code}: {message}"))
+    }
+}
+
+fn handle_call(id: &Value, params: &Value) -> Value {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return invalid_params(id, "tools/call needs a tool name");
+    };
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let validation: Result<(), (&'static str, String)> = match name {
+        "search_field" => validate_search(&args).map_err(|message| ("invalid_params", message)),
+        "walk_arrows" => validate_walk(&args).map_err(|message| ("invalid_params", message)),
+        "get_node_subgraph" => {
+            validate_subgraph(&args).map_err(|message| ("invalid_params", message))
+        }
+        "propose_arrow" => {
+            validate_propose_arrow(&args).map_err(|message| ("invalid_params", message))
+        }
+        "replay_node_lineage" => validate_lineage(&args),
+        "get_recent_friction_events" => validate_friction(&args),
+        "get_taste_profile" => validate_taste(&args),
+        "get_cognitive_profile" => validate_cognitive(&args),
+        "compute_superposition" => validate_superposition(&args),
+        "propose_margin_card" => validate_margin_card(&args),
+        _ => return tool_error(id, format!("unknown tool: {name}"), "unknown_tool"),
+    };
+    if let Err((code, message)) = validation {
+        return tool_error(id, message, code);
+    }
+    // The MCP input schema names slice_id but the v8 Stage 1 daemon only knows solo. Strip it
+    // after validation; any non-solo value was already refused above.
+    let mut forwarded = args.clone();
+    if let Some(object) = forwarded.as_object_mut() {
+        if name == "search_field" {
+            if let Some(value) = object.get("slice_id") {
+                if value.as_str() != Some("solo") {
+                    return tool_error(
+                        id,
+                        "slice_id is only available for \"solo\" in Stage 1",
+                        "slice_unavailable",
+                    );
+                }
+                object.remove("slice_id");
+            }
+        }
+        if name == "walk_arrows" {
+            if let Some(value) = object.get("slice_id") {
+                if value.as_str() != Some("solo") {
+                    return tool_error(
+                        id,
+                        "slice_id is only available for \"solo\" in Stage 1",
+                        "slice_unavailable",
+                    );
+                }
+                object.remove("slice_id");
+            }
+        }
+    }
+    match daemon_call(name, forwarded) {
+        Ok(value) => tool_success(id, &value),
+        Err(message) => {
+            let code = message.split(':').next().unwrap_or("internal").to_owned();
+            tool_error(id, message, &code)
+        }
+    }
+}
+
+fn handle_message(message: &Value) -> Option<Value> {
+    let id = message.get("id").cloned();
+    let method = message.get("method").and_then(Value::as_str);
+    // JSON-RPC notifications (notifications/initialized, notifications/cancelled, …) have no id
+    // and never receive a response.
+    let id = id?;
+    let Some(method) = method else {
+        return Some(rpc_error(&id, -32600, "request is missing method"));
+    };
+    match method {
+        "initialize" => {
+            let requested = message
+                .get("params")
+                .and_then(|params| params.get("protocolVersion"))
+                .and_then(Value::as_str);
+            Some(ok_result(
+                &id,
+                json!({
+                    "protocolVersion": protocol_version(requested),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}
+                }),
+            ))
+        }
+        "ping" => Some(ok_result(&id, json!({}))),
+        "tools/list" => Some(ok_result(&id, json!({"tools": tools()}))),
+        "tools/call" => Some(handle_call(
+            &id,
+            message.get("params").unwrap_or(&Value::Null),
+        )),
+        _ => Some(rpc_error(
+            &id,
+            -32601,
+            format!("method not found: {method}"),
+        )),
+    }
+}
+
+fn main() {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<Value>(&line) {
+            Ok(message) => handle_message(&message),
+            Err(error) => Some(rpc_error(
+                &Value::Null,
+                -32700,
+                format!("parse error: {error}"),
+            )),
+        };
+        if let Some(response) = response {
+            if let Ok(mut text) = serde_json::to_string(&response) {
+                text.push('\n');
+                if out.write_all(text.as_bytes()).is_err() || out.flush().is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,1226 @@
+// The v8 Curation & Protocol Console (`src/v8-panel.js`) — Sidebar `Stet` page over `/api/stet-v8`.
+//
+// Three tabs (Surface 2 of the v8 two-surface user journey):
+// 1. **Field & Arrows** — Collapse-safe DAG thread tree (with DSH turn filter toggle, `traced` /
+//    `signed` / `migrated` provenance badges, Visibility selector -> `set_visibility`, "Open in
+//    Palette" -> `paletteStore.openEssay`, Prune/Restore -> `update_local_meta`, scratchpad draft
+//    settle/discard) + Associative & Proposed Bot Arrows (one-click Canonize/Prune -> `attest_arrow`,
+//    Upvote/Downvote -> `vote_arrow`, and Create Arrow bar across 5 roles / 18 core types + `prefix:name`).
+// 2. **Genesis Census v1** — 30 deterministic RFC 8785 JCS content-addressed Tier 1–3 prompts with
+//    1-click Vote (`prefers`/`rejects`), State (`block` + `replies_to`/`supersedes`), Fork (`forks_from`),
+//    and "Craft as Essay in Palette".
+// 3. **Credo & `.stet.jsonl` Wire** — Live `export_jsonl` Living Credo preview (`traced` vs `signed`
+//    counts, Copy/Download `.stet.jsonl`, Copy `Credo.md`) + Verify & Diff Peer `.stet.jsonl`
+//    (`import_jsonl` under explicit `untrusted_peer` trust boundary).
+
+import {
+  CENSUS_TIERS,
+  GENESIS_CENSUS_ID,
+  GENESIS_CENSUS_MANIFEST,
+  GENESIS_CENSUS_PROMPTS,
+  buildLivingCredo,
+  diffPeerImport,
+  indexCensusResponses,
+} from './v8-census.js'
+import {
+  ARROW_ROLES,
+  COMPOSER_DRAFT_BLOCK,
+  CORE_ARROW_TYPES_BY_ROLE,
+  VISIBILITY_OPTIONS,
+  buildFieldThread,
+  draftsByDocument,
+  isValidArrowType,
+  nodeProvenance,
+  nodeTitle,
+  normalizeFieldState,
+  parseArrowMeta,
+  parseLocalMeta,
+  parseNodeMeta,
+  readerNodeBody,
+  splitDshFieldState,
+} from './v8-field.js'
+
+export const FIELD_API = '/api/stet-v8'
+
+export async function callFieldHost(method, params = {}, fetchImpl = globalThis.fetch) {
+  if (typeof fetchImpl !== 'function') throw new Error('fetch is unavailable')
+  const response = await fetchImpl(FIELD_API, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    credentials: 'same-origin',
+    body: JSON.stringify({ method, params }),
+  })
+  let payload = null
+  try { payload = await response.json() } catch { payload = null }
+  if (!response.ok) {
+    throw new Error(`Stet v8 host answered HTTP ${response.status}`)
+  }
+  if (!payload || payload.ok !== true) {
+    const error = payload && payload.error ? payload.error : {}
+    const failure = new Error(error.message || 'The Stet v8 host refused the request.')
+    failure.code = error.code
+    throw failure
+  }
+  return payload.value
+}
+
+/** The node ids a settle outcome minted, for notices and tests. */
+export function settledNodeIds(outcome) {
+  return Array.isArray(outcome?.settled) ? outcome.settled.map((block) => block.node_id) : []
+}
+
+const FIELD_CSS = `
+ .stet-v8-shell { max-width: 980px; margin: 0 auto; padding: 26px 24px 68px; color: var(--dsh-text, var(--dsw-alias-label-primary, #1f2328)); }
+ .stet-v8-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; }
+ .stet-v8-title { font-size: 22px; font-weight: 650; margin: 0 8px 0 0; }
+ .stet-v8-sub { opacity: .68; font-size: 12px; margin-right: auto; }
+ .stet-v8-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1px solid var(--dsh-border, var(--dsw-alias-border-l1, #d0d7de)); }
+ .stet-v8-tab { border: 1px solid var(--dsh-border, #c8cdd1); background: transparent; border-radius: 999px; padding: 5px 13px; cursor: pointer; color: inherit; font: inherit; font-size: 12.5px; font-weight: 500; }
+ .stet-v8-tab[aria-selected="true"] { background: var(--dsh-accent, #1f6feb); border-color: transparent; color: #fff; font-weight: 600; }
+ .stet-v8-btn { border: 1px solid var(--dsh-border, #c8cdd1); background: transparent; border-radius: 6px; padding: 5px 10px; cursor: pointer; color: inherit; font: inherit; font-size: 12.5px; }
+ .stet-v8-btn:disabled { opacity: .5; cursor: default; }
+ .stet-v8-btnPrimary { background: var(--dsh-accent, #1f6feb); border-color: transparent; color: #fff; }
+ .stet-v8-btnSm { padding: 3px 8px; font-size: 11.5px; }
+ .stet-v8-select { border: 1px solid var(--dsh-border, #c8cdd1); background: transparent; border-radius: 6px; padding: 4px 8px; color: inherit; font: inherit; font-size: 12px; }
+ .stet-v8-note { padding: 9px 12px; background: var(--dsh-surface, rgba(127,127,127,.07)); border-radius: 6px; margin-bottom: 14px; font-size: 12.5px; line-height: 1.5; }
+ .stet-v8-error { padding: 10px 12px; border-left: 3px solid #b42318; background: rgba(180,35,24,.06); margin-bottom: 14px; font-size: 13px; }
+ .stet-v8-notice { padding: 9px 12px; border-left: 3px solid #1a7f37; background: rgba(26,127,55,.06); margin-bottom: 14px; font-size: 13px; }
+ .stet-v8-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }
+ .stet-v8-newDoc { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
+ .stet-v8-newDocInput { flex: 1 1 280px; min-width: 0; padding: 7px 10px; border: 1px solid var(--dsh-border, #c8cdd1); border-radius: 6px; font: inherit; font-size: 13.5px; background: transparent; color: inherit; }
+ .stet-v8-card { border-left: 2px solid var(--dsh-border, #d0d5d9); padding: 2px 0 8px 12px; margin: 10px 0 10px 2px; }
+ .stet-v8-body { white-space: pre-wrap; line-height: 1.55; overflow-wrap: anywhere; font-size: 14px; }
+ .stet-v8-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; opacity: .88; margin-bottom: 5px; }
+ .stet-v8-kicker { border: 1px solid var(--dsh-border, #c8cdd1); border-radius: 999px; padding: 1px 7px; font-size: 11px; }
+ .stet-v8-kicker--traced { border-color: #1a7f37; color: #1a7f37; font-weight: 600; }
+ .stet-v8-kicker--signed { border-color: #1f6feb; color: #1f6feb; }
+ .stet-v8-kicker--untrusted { border-color: #9a6700; color: #9a6700; font-weight: 600; }
+ .stet-v8-pruned .stet-v8-body { display: none; }
+ .stet-v8-pruned .stet-v8-meta::after { content: ' pruned · stub'; opacity: .75; }
+ .stet-v8-kids { margin-left: 10px; }
+ .stet-v8-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0 0; }
+ .stet-v8-drafts { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+ .stet-v8-draft { padding: 8px 10px; border: 1px dashed var(--dsh-border, #c8cdd1); border-radius: 6px; font-size: 13px; }
+ .stet-v8-draftMeta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; font-size: 11.5px; opacity: .8; }
+ .stet-v8-draftText { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 120px; overflow: hidden; }
+ .stet-v8-composer { margin-top: 8px; }
+ .stet-v8-textarea { box-sizing: border-box; width: 100%; min-height: 92px; padding: 8px 10px; border: 1px solid var(--dsh-border, #c8cdd1); border-radius: 6px; font: inherit; font-size: 13.5px; line-height: 1.5; resize: vertical; background: transparent; color: inherit; }
+ .stet-v8-section { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--dsh-border, #d0d7de); }
+ .stet-v8-sectionTitle { font-size: 15px; font-weight: 650; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+ .stet-v8-arrowForm { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 10px; border: 1px solid var(--dsh-border, #c8cdd1); border-radius: 8px; margin-bottom: 14px; }
+ .stet-v8-arrowList { display: flex; flex-direction: column; gap: 8px; }
+ .stet-v8-arrowRow { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--dsh-border, #d0d7de); border-radius: 8px; font-size: 12.5px; }
+ .stet-v8-arrowRow--proposed { border-color: #1f6feb; background: rgba(31,111,235,.05); }
+ .stet-v8-censusCard { padding: 12px 14px; border: 1px solid var(--dsh-border, #d0d7de); border-radius: 10px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 8px; }
+ .stet-v8-censusOpt { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 9px; border-radius: 6px; background: var(--dsh-surface, rgba(127,127,127,.06)); font-size: 12.5px; }
+ .stet-v8-pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px 14px; border-radius: 8px; border: 1px solid var(--dsh-border, #d0d7de); background: var(--dsh-surface, rgba(127,127,127,.05)); font-family: var(--dsw-font-mono, ui-monospace, monospace); font-size: 12px; line-height: 1.55; max-height: 360px; overflow-y: auto; }
+`
+
+export function createV8FieldPanel(React, panelOptions = {}) {
+  const h = React.createElement
+  const { useCallback, useEffect, useMemo, useState } = React
+  const paletteStore = panelOptions.paletteStore || null
+
+  function errorMessage(err) {
+    return err && err.message ? err.message : String(err)
+  }
+
+  function copyText(text) {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        void navigator.clipboard.writeText(text)
+        return true
+      }
+    } catch { /* ignore */ }
+    return false
+  }
+
+  function downloadFile(filename, content) {
+    try {
+      if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') return false
+      const blob = new Blob([content], { type: 'application/x-ndjson;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = filename
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      URL.revokeObjectURL(url)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  function FieldNode({ node, view, state, depth, collapsed, toggleCollapse, readerMode, composer, actions, pending }) {
+    const children = view.childrenByParent.get(node.id) || []
+    const merges = view.mergeParentsByNode.get(node.id) || []
+    const backlinks = view.backlinksByNode.get(node.id) || []
+    const drafts = view.draftsByDoc.get(node.id) || []
+    const isPruned = view.prunedIds.has(node.id)
+    const isCollapsed = collapsed.has(node.id)
+    const meta = parseNodeMeta(node)
+    const localMeta = parseLocalMeta(node)
+    const prov = nodeProvenance(node)
+    const visibleBody = readerMode ? readerNodeBody(node, state, view.prunedIds) : node.content
+    const openHere = composer.target === node.id
+    const busy = pending !== null
+    const uiState = localMeta.ui_state || meta.ui_state || null
+
+    return h('div', { className: 'stet-v8-card' + (isPruned ? ' stet-v8-pruned' : ''), 'data-node-id': node.id },
+      h('div', { className: 'stet-v8-meta' },
+        children.length > 0
+          ? h('button', {
+            type: 'button', className: 'stet-v8-btn stet-v8-btnSm',
+            'aria-expanded': isCollapsed ? 'false' : 'true',
+            'aria-label': (isCollapsed ? 'Expand ' : 'Collapse ') + nodeTitle(node, 28),
+            onClick: () => toggleCollapse(node.id),
+          }, isCollapsed ? '[+]' : '[-]')
+          : h('span', { 'aria-hidden': 'true' }, '•'),
+        h('strong', null, nodeTitle(node, 72)),
+        h('span', {
+          className: `stet-v8-kicker${prov === 'traced' ? ' stet-v8-kicker--traced' : prov === 'signed' ? ' stet-v8-kicker--signed' : ''}`,
+          'data-stet-v8-provenance': prov,
+        }, prov),
+        h('span', { className: 'stet-v8-kicker' }, node.kind || 'block'),
+        node.author_role ? h('span', { className: 'stet-v8-kicker' }, node.author_role) : null,
+        localMeta.essay ? h('span', { className: 'stet-v8-kicker' }, '✎ essay') : null,
+        localMeta.census_code ? h('span', { className: 'stet-v8-kicker' }, localMeta.census_code) : null,
+        uiState ? h('span', { className: 'stet-v8-kicker' }, uiState) : null,
+        meta.settled_from ? h('span', { className: 'stet-v8-kicker', title: `settled from block ${meta.settled_from.block_id}` }, 'settled') : null,
+        merges.length > 0 ? h('span', { className: 'stet-v8-kicker' }, `merge of ${merges.length}`) : null,
+        ...backlinks.slice(0, 6).map((link) => h('span', {
+          key: `${link.arrow.id}:${link.direction}`, className: 'stet-v8-kicker', title: link.arrow.id,
+        }, `${link.direction === 'out' ? '↗' : '↙'} ${link.type}`)),
+      ),
+      isCollapsed ? null : [
+        h('div', { className: 'stet-v8-body', key: 'body' }, visibleBody),
+        readerMode ? null : h('div', { className: 'stet-v8-actions', key: 'actions' },
+          h('select', {
+            className: 'stet-v8-select',
+            'aria-label': `Visibility for ${nodeTitle(node, 24)}`,
+            'data-stet-v8-visibility': node.id,
+            value: VISIBILITY_OPTIONS.some((o) => o.value === node.visibility) ? node.visibility : 'staged',
+            disabled: busy,
+            onChange: (event) => { void actions.setVisibility(node.id, event.target.value) },
+          }, VISIBILITY_OPTIONS.map((opt) => h('option', { key: opt.value, value: opt.value }, `${opt.icon} ${opt.label}`))),
+          !node.parent_id ? h('button', {
+            type: 'button',
+            className: 'stet-v8-btn stet-v8-btnSm',
+            'data-stet-v8-open-palette': node.id,
+            disabled: busy,
+            onClick: () => actions.openInPalette(node.id),
+          }, 'Open in Palette') : null,
+          h('button', {
+            type: 'button',
+            className: 'stet-v8-btn stet-v8-btnSm',
+            'data-stet-v8-prune': node.id,
+            disabled: busy,
+            onClick: () => { void actions.togglePruneNode(node.id, isPruned) },
+          }, isPruned ? 'Restore' : 'Prune'),
+          h('button', {
+            type: 'button', className: 'stet-v8-btn stet-v8-btnSm', disabled: busy,
+            'aria-expanded': openHere ? 'true' : 'false',
+            onClick: () => composer.toggle(node.id),
+          }, openHere ? 'Close draft' : 'Draft under this node'),
+          h('button', {
+            type: 'button', className: 'stet-v8-btn stet-v8-btnSm', disabled: busy,
+            onClick: () => actions.settle(node.id, drafts.map((draft) => draft.block_id)),
+          }, drafts.length > 0 ? `Settle ${drafts.length} draft${drafts.length === 1 ? '' : 's'}` : 'Settle'),
+        ),
+        openHere ? h('div', { className: 'stet-v8-composer', key: 'composer' },
+          h('label', { className: 'stet-v8-draftMeta' },
+            `Draft block “${COMPOSER_DRAFT_BLOCK}” under ${node.id.slice(0, 12)}… — saved on the scratchpad until you settle it`),
+          h('textarea', {
+            className: 'stet-v8-textarea',
+            'aria-label': 'Draft text',
+            'data-stet-v8-draft-input': node.id,
+            value: composer.text,
+            disabled: busy,
+            onChange: (event) => composer.edit(event.target.value),
+          }),
+          h('div', { className: 'stet-v8-actions' },
+            h('button', {
+              type: 'button', className: 'stet-v8-btn', disabled: busy || composer.text.trim() === '',
+              onClick: () => actions.saveDraft(node.id, composer.text),
+            }, 'Save draft'),
+            h('button', {
+              type: 'button', className: 'stet-v8-btn stet-v8-btnPrimary', disabled: busy || composer.text.trim() === '',
+              onClick: () => actions.settleDraft(node.id, composer.text),
+            }, 'Save & settle'),
+            h('button', {
+              type: 'button', className: 'stet-v8-btn', disabled: busy,
+              onClick: () => composer.close(),
+            }, 'Cancel'),
+          ),
+        ) : null,
+        drafts.length > 0 ? h('div', { className: 'stet-v8-drafts', key: 'drafts' },
+          drafts.map((draft) => h('div', { key: `${draft.doc_id}:${draft.block_id}`, className: 'stet-v8-draft', 'data-stet-v8-draft': `${draft.doc_id}:${draft.block_id}` },
+            h('div', { className: 'stet-v8-draftMeta' },
+              h('span', { className: 'stet-v8-kicker' }, 'live draft'),
+              h('span', null, draft.block_id),
+              h('span', { className: 'stet-v8-kicker' }, draft.kind || 'paragraph'),
+              h('span', { title: draft.head_hash }, `head ${(draft.head_hash || '').slice(0, 10) || '—'}`)),
+            h('div', { className: 'stet-v8-draftText' }, draft.content),
+            readerMode ? null : h('div', { className: 'stet-v8-actions' },
+              h('button', {
+                type: 'button', className: 'stet-v8-btn stet-v8-btnPrimary', disabled: busy,
+                onClick: () => actions.settle(node.id, [draft.block_id]),
+              }, 'Settle'),
+              h('button', {
+                type: 'button', className: 'stet-v8-btn', disabled: busy,
+                onClick: () => actions.discard(node.id, draft.block_id),
+              }, 'Discard'),
+            ),
+          )),
+        ) : null,
+        children.length > 0 ? h('div', { className: 'stet-v8-kids', key: 'kids' },
+          children.map((childId) => {
+            const child = view.nodesById.get(childId)
+            return child
+              ? h(FieldNode, {
+                key: child.id, node: child, view, state, depth: depth + 1,
+                collapsed, toggleCollapse, readerMode, composer, actions, pending,
+              })
+              : null
+          })) : null,
+      ],
+    )
+  }
+
+  function ArrowsSection({ state, readerMode, busy, actions }) {
+    const nodes = state?.nodes || []
+    const arrows = state?.arrows || []
+    const nodesById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
+
+    const [sourceId, setSourceId] = useState('')
+    const [targetId, setTargetId] = useState('')
+    const [role, setRole] = useState('associative')
+    const [type, setType] = useState('supports')
+    const [customType, setCustomType] = useState('')
+    const [rationale, setRationale] = useState('')
+
+    const roleTypes = CORE_ARROW_TYPES_BY_ROLE[role] || []
+    const effectiveType = role === 'associative' && type === '__custom__' ? customType.trim() : type
+    const canSubmit = Boolean(sourceId && targetId && isValidArrowType(role, effectiveType) && !busy)
+
+    const proposedArrows = arrows.filter((a) => a.status === 'proposed')
+    const otherArrows = arrows.filter((a) => a.status !== 'proposed')
+    const orderedArrows = [...proposedArrows, ...otherArrows]
+
+    const labelFor = (id) => {
+      const n = nodesById.get(id)
+      return n ? nodeTitle(n, 38) : `${String(id).slice(0, 12)}…`
+    }
+
+    return h('section', { className: 'stet-v8-section', 'data-stet-v8-arrows-section': '' },
+      h('h2', { className: 'stet-v8-sectionTitle' },
+        `Field Arrows (${arrows.length})`,
+        proposedArrows.length > 0
+          ? h('span', { className: 'stet-v8-kicker stet-v8-kicker--signed' }, `${proposedArrows.length} proposed`)
+          : null),
+
+      !readerMode && nodes.length > 0 ? h('form', {
+        className: 'stet-v8-arrowForm',
+        'data-stet-v8-create-arrow': '',
+        onSubmit: async (event) => {
+          event.preventDefault()
+          if (!canSubmit) return
+          const ok = await actions.createArrow({
+            source_id: sourceId,
+            target_id: targetId,
+            role,
+            type: effectiveType,
+            ...(rationale.trim() ? { rationale: rationale.trim() } : {}),
+          })
+          if (ok) {
+            setRationale('')
+            setCustomType('')
+          }
+        },
+      },
+      h('select', {
+        className: 'stet-v8-select',
+        'aria-label': 'Arrow source node',
+        'data-stet-v8-arrow-source': '',
+        value: sourceId,
+        onChange: (event) => setSourceId(event.target.value),
+      },
+      h('option', { value: '' }, 'Source node…'),
+      nodes.map((n) => h('option', { key: n.id, value: n.id }, nodeTitle(n, 40)))),
+      h('select', {
+        className: 'stet-v8-select',
+        'aria-label': 'Arrow role',
+        'data-stet-v8-arrow-role': '',
+        value: role,
+        onChange: (event) => {
+          const nextRole = event.target.value
+          setRole(nextRole)
+          const nextCore = CORE_ARROW_TYPES_BY_ROLE[nextRole] || []
+          setType(nextCore[0] || '')
+        },
+      }, ARROW_ROLES.map((r) => h('option', { key: r, value: r }, r))),
+      h('select', {
+        className: 'stet-v8-select',
+        'aria-label': 'Arrow type',
+        'data-stet-v8-arrow-type': '',
+        value: type,
+        onChange: (event) => setType(event.target.value),
+      },
+      ...roleTypes.map((t) => h('option', { key: t, value: t }, t)),
+      role === 'associative' ? h('option', { value: '__custom__' }, 'prefix:name…') : null),
+      role === 'associative' && type === '__custom__' ? h('input', {
+        type: 'text',
+        className: 'stet-v8-select',
+        'aria-label': 'Custom namespaced predicate',
+        'data-stet-v8-arrow-custom-type': '',
+        placeholder: 'domain:predicate',
+        value: customType,
+        onChange: (event) => setCustomType(event.target.value),
+      }) : null,
+      h('select', {
+        className: 'stet-v8-select',
+        'aria-label': 'Arrow target node',
+        'data-stet-v8-arrow-target': '',
+        value: targetId,
+        onChange: (event) => setTargetId(event.target.value),
+      },
+      h('option', { value: '' }, 'Target node…'),
+      nodes.map((n) => h('option', { key: n.id, value: n.id }, nodeTitle(n, 40)))),
+      h('input', {
+        type: 'text',
+        className: 'stet-v8-select',
+        'aria-label': 'Arrow rationale',
+        'data-stet-v8-arrow-rationale': '',
+        placeholder: 'Rationale (optional)…',
+        value: rationale,
+        onChange: (event) => setRationale(event.target.value),
+      }),
+      h('button', {
+        type: 'submit',
+        className: 'stet-v8-btn stet-v8-btnPrimary stet-v8-btnSm',
+        'data-stet-v8-arrow-submit': '',
+        disabled: !canSubmit,
+      }, 'Create arrow')) : null,
+
+      orderedArrows.length === 0
+        ? h('p', { style: { fontSize: '12.5px', opacity: 0.72 } }, 'No arrows yet.')
+        : h('div', { className: 'stet-v8-arrowList' },
+          orderedArrows.map((arrow) => {
+            const meta = parseArrowMeta(arrow)
+            const rat = arrow.rationale || meta.rationale || ''
+            const status = arrow.status || 'canon'
+            const votes = Number(arrow.votes) || 0
+            return h('div', {
+              key: arrow.id,
+              className: 'stet-v8-arrowRow' + (status === 'proposed' ? ' stet-v8-arrowRow--proposed' : ''),
+              'data-stet-v8-arrow': arrow.id,
+              'data-stet-v8-arrow-status': status,
+            },
+            h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px' } },
+              h('span', { className: 'stet-v8-kicker' }, `${arrow.role}.${arrow.type}`),
+              h('strong', null, labelFor(arrow.source_id)),
+              h('span', null, '→'),
+              h('strong', null, labelFor(arrow.target_id)),
+              h('span', { className: 'stet-v8-kicker' }, status),
+              h('span', { className: 'stet-v8-kicker', 'data-stet-v8-arrow-votes': arrow.id }, `votes ${votes >= 0 ? `+${votes}` : votes}`),
+              rat ? h('span', { style: { opacity: 0.75 } }, `— ${rat}`) : null,
+            ),
+            readerMode ? null : h('div', { className: 'stet-v8-actions', style: { margin: 0 } },
+              status !== 'canon' ? h('button', {
+                type: 'button',
+                className: 'stet-v8-btn stet-v8-btnPrimary stet-v8-btnSm',
+                'data-stet-v8-arrow-canon': arrow.id,
+                disabled: busy,
+                onClick: () => { void actions.attestArrow(arrow.id, 'canon') },
+              }, 'Canonize') : null,
+              status !== 'pruned' ? h('button', {
+                type: 'button',
+                className: 'stet-v8-btn stet-v8-btnSm',
+                'data-stet-v8-arrow-prune': arrow.id,
+                disabled: busy,
+                onClick: () => { void actions.attestArrow(arrow.id, 'pruned') },
+              }, 'Prune') : null,
+              h('button', {
+                type: 'button',
+                className: 'stet-v8-btn stet-v8-btnSm',
+                'data-stet-v8-arrow-up': arrow.id,
+                disabled: busy,
+                onClick: () => { void actions.voteArrow(arrow.id, 1) },
+              }, '▲'),
+              h('button', {
+                type: 'button',
+                className: 'stet-v8-btn stet-v8-btnSm',
+                'data-stet-v8-arrow-down': arrow.id,
+                disabled: busy,
+                onClick: () => { void actions.voteArrow(arrow.id, -1) },
+              }, '▼'),
+            ))
+          })),
+    )
+  }
+
+  function CensusTab({ state, busy, actions }) {
+    const [tierFilter, setTierFilter] = useState(0) // 0 = all, 1..3 = tier
+    const [openForm, setOpenForm] = useState(null) // { code, kind: 'state'|'fork' }
+    const [formText, setFormText] = useState('')
+
+    const censusIndex = useMemo(() => indexCensusResponses(state), [state])
+    const visiblePrompts = useMemo(
+      () => (tierFilter === 0
+        ? GENESIS_CENSUS_PROMPTS
+        : GENESIS_CENSUS_PROMPTS.filter((p) => p.tier === tierFilter)),
+      [tierFilter],
+    )
+
+    return h('section', { 'data-stet-v8-census': '' },
+      h('div', { className: 'stet-v8-note' },
+        h('strong', null, `${GENESIS_CENSUS_MANIFEST.title}`),
+        ` · manifest ${GENESIS_CENSUS_MANIFEST.id.slice(0, 14)}… · `,
+        `${censusIndex.answeredCount} / ${censusIndex.totalCount} prompts engaged. `,
+        'Every prompt ID is RFC 8785 JCS content-addressed so independent vaults snap together on contact. ',
+        'Tier 1–2 default to staged; Tier 3 Inner Chamber defaults to vault_only.'),
+
+      h('div', { className: 'stet-v8-toolbar' },
+        h('button', {
+          type: 'button',
+          className: 'stet-v8-btn stet-v8-btnSm' + (tierFilter === 0 ? ' stet-v8-btnPrimary' : ''),
+          onClick: () => setTierFilter(0),
+        }, `All (${GENESIS_CENSUS_PROMPTS.length})`),
+        ...CENSUS_TIERS.map((tier) => h('button', {
+          key: tier.tier,
+          type: 'button',
+          className: 'stet-v8-btn stet-v8-btnSm' + (tierFilter === tier.tier ? ' stet-v8-btnPrimary' : ''),
+          'data-stet-census-tier': tier.tier,
+          onClick: () => setTierFilter(tier.tier),
+        }, `${tier.title} (10)`))),
+
+      visiblePrompts.map((prompt) => {
+        const bucket = censusIndex.byCode.get(prompt.code)
+        const isStateOpen = openForm && openForm.code === prompt.code && openForm.kind === 'state'
+        const isForkOpen = openForm && openForm.code === prompt.code && openForm.kind === 'fork'
+        return h('article', {
+          key: prompt.code,
+          className: 'stet-v8-censusCard',
+          'data-stet-census-prompt': prompt.code,
+          'data-stet-census-jcs-id': prompt.id,
+        },
+        h('div', { className: 'stet-v8-meta', style: { marginBottom: 0 } },
+          h('strong', null, `${prompt.code} · ${prompt.topic}`),
+          h('span', { className: 'stet-v8-kicker', title: prompt.id }, `jcs ${prompt.id.slice(0, 10)}…`),
+          h('span', { className: 'stet-v8-kicker' }, prompt.defaultVisibility === 'vault_only' ? '🔒 vault_only' : '📝 staged'),
+          bucket?.answered ? h('span', { className: 'stet-v8-kicker stet-v8-kicker--traced' }, 'engaged') : null,
+        ),
+        h('div', { style: { fontSize: '14px', fontWeight: 500, lineHeight: 1.45 } }, prompt.prompt),
+
+        // Starter options (1-click Vote)
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
+          prompt.options.map((opt) => {
+            const currentVote = bucket?.votes?.[opt.key] || null
+            return h('div', { key: opt.key, className: 'stet-v8-censusOpt' },
+              h('span', null, `${opt.key.toUpperCase()}. ${opt.text}`),
+              h('div', { className: 'stet-v8-actions', style: { margin: 0 } },
+                h('button', {
+                  type: 'button',
+                  className: 'stet-v8-btn stet-v8-btnSm' + (currentVote === 'prefers' ? ' stet-v8-btnPrimary' : ''),
+                  'data-stet-census-vote': `${prompt.code}:${opt.key}:prefers`,
+                  disabled: busy,
+                  onClick: () => { void actions.voteCensus(prompt, opt, 'prefers', bucket) },
+                }, 'Prefer'),
+                h('button', {
+                  type: 'button',
+                  className: 'stet-v8-btn stet-v8-btnSm' + (currentVote === 'rejects' ? ' stet-v8-btnPrimary' : ''),
+                  'data-stet-census-vote': `${prompt.code}:${opt.key}:rejects`,
+                  disabled: busy,
+                  onClick: () => { void actions.voteCensus(prompt, opt, 'rejects', bucket) },
+                }, 'Reject')))
+          })),
+
+        // Existing stated answers or forks
+        bucket?.answers?.length > 0 ? h('div', { style: { fontSize: '12.5px', paddingLeft: '8px', borderLeft: '2px solid #1a7f37' } },
+          h('strong', null, 'Your stated position: '),
+          bucket.answers[0].content) : null,
+        bucket?.forks?.length > 0 ? h('div', { style: { fontSize: '12.5px', paddingLeft: '8px', borderLeft: '2px solid #1f6feb' } },
+          h('strong', null, 'Your fork: '),
+          bucket.forks[0].content) : null,
+
+        // Response speed actions: State / Fork / Craft as Essay in Palette
+        h('div', { className: 'stet-v8-actions' },
+          h('button', {
+            type: 'button',
+            className: 'stet-v8-btn stet-v8-btnSm',
+            'data-stet-census-state-open': prompt.code,
+            disabled: busy,
+            onClick: () => {
+              if (isStateOpen) {
+                setOpenForm(null)
+              } else {
+                setOpenForm({ code: prompt.code, kind: 'state' })
+                setFormText(bucket?.answers?.[0]?.content || '')
+              }
+            },
+          }, isStateOpen ? 'Cancel State' : 'State position'),
+          h('button', {
+            type: 'button',
+            className: 'stet-v8-btn stet-v8-btnSm',
+            'data-stet-census-fork-open': prompt.code,
+            disabled: busy,
+            onClick: () => {
+              if (isForkOpen) {
+                setOpenForm(null)
+              } else {
+                setOpenForm({ code: prompt.code, kind: 'fork' })
+                setFormText('')
+              }
+            },
+          }, isForkOpen ? 'Cancel Fork' : 'Fork prompt'),
+          h('button', {
+            type: 'button',
+            className: 'stet-v8-btn stet-v8-btnSm',
+            'data-stet-census-open-essay': prompt.code,
+            disabled: busy,
+            onClick: () => { void actions.openCensusEssay(prompt, bucket) },
+          }, 'Craft as Essay in Palette'),
+        ),
+
+        (isStateOpen || isForkOpen) ? h('div', { className: 'stet-v8-composer' },
+          h('textarea', {
+            className: 'stet-v8-textarea',
+            'aria-label': isForkOpen ? `Fork ${prompt.code}` : `State position on ${prompt.code}`,
+            'data-stet-census-input': `${prompt.code}:${openForm.kind}`,
+            placeholder: isForkOpen
+              ? 'Split a false dichotomy or reframe the prompt itself…'
+              : 'Write a concise 1–3 sentence position…',
+            value: formText,
+            disabled: busy,
+            onChange: (event) => setFormText(event.target.value),
+          }),
+          h('div', { className: 'stet-v8-actions' },
+            h('button', {
+              type: 'button',
+              className: 'stet-v8-btn stet-v8-btnPrimary stet-v8-btnSm',
+              'data-stet-census-submit': `${prompt.code}:${openForm.kind}`,
+              disabled: busy || formText.trim() === '',
+              onClick: async () => {
+                const ok = isForkOpen
+                  ? await actions.forkCensus(prompt, formText, bucket)
+                  : await actions.stateCensus(prompt, formText, bucket)
+                if (ok) {
+                  setOpenForm(null)
+                  setFormText('')
+                }
+              },
+            }, isForkOpen ? 'Save Fork' : 'Save State'))) : null,
+        )
+      }),
+    )
+  }
+
+  function CredoWireTab({ state, busy, callV8, setError, setNotice }) {
+    const [exportData, setExportData] = useState(null)
+    const [exportLoading, setExportLoading] = useState(false)
+    const [peerJsonl, setPeerJsonl] = useState('')
+    const [peerReport, setPeerReport] = useState(null)
+    const [importing, setImporting] = useState(false)
+
+    const loadExport = useCallback(async () => {
+      setExportLoading(true)
+      try {
+        const res = await callV8('export_jsonl', {})
+        setExportData(res)
+      } catch (err) {
+        setError(errorMessage(err))
+      } finally {
+        setExportLoading(false)
+      }
+    }, [callV8, setError])
+
+    useEffect(() => {
+      void loadExport()
+    }, [loadExport])
+
+    const credo = useMemo(() => buildLivingCredo(state, exportData), [state, exportData])
+
+    const verifyPeer = async () => {
+      const trimmed = peerJsonl.trim()
+      if (!trimmed || importing) return
+      setImporting(true)
+      setError(null)
+      try {
+        const imported = await callV8('import_jsonl', { jsonl: trimmed })
+        const diff = diffPeerImport(state, imported)
+        setPeerReport(diff)
+        setNotice(`Verified ${diff.verifiedCount} BIP-340 record(s) from peer ${diff.peerPubkey.slice(0, 14)}… (untrusted_peer).`)
+      } catch (err) {
+        setError(errorMessage(err))
+      } finally {
+        setImporting(false)
+      }
+    }
+
+    return h('section', { 'data-stet-v8-credo-tab': '' },
+      h('div', { className: 'stet-v8-note' },
+        'Only records marked ', h('code', null, 'visibility = public'),
+        ' cross the ', h('code', null, '.stet.jsonl'),
+        ' wire. ', h('code', null, 'staged'), ' drafts and ', h('code', null, 'vault_only'),
+        ' telemetry never leave your SQLCipher vault.'),
+
+      h('div', { className: 'stet-v8-toolbar' },
+        h('span', { className: 'stet-v8-kicker stet-v8-kicker--traced', 'data-stet-v8-credo-traced': '' },
+          `traced: ${credo.tracedCount}`),
+        h('span', { className: 'stet-v8-kicker stet-v8-kicker--signed', 'data-stet-v8-credo-signed': '' },
+          `signed: ${credo.signedCount}`),
+        h('span', { className: 'stet-v8-kicker' }, `records: ${credo.recordCount}`),
+        h('span', { className: 'stet-v8-kicker' }, `withheld: ${credo.stagedCount} staged · ${credo.vaultOnlyCount} vault_only`),
+        h('button', {
+          type: 'button',
+          className: 'stet-v8-btn stet-v8-btnSm',
+          'data-stet-v8-copy-jsonl': '',
+          disabled: exportLoading || !credo.jsonl,
+          onClick: () => {
+            copyText(credo.jsonl)
+            setNotice('Copied verified .stet.jsonl stream to clipboard.')
+          },
+        }, 'Copy .stet.jsonl'),
+        h('button', {
+          type: 'button',
+          className: 'stet-v8-btn stet-v8-btnSm',
+          'data-stet-v8-download-jsonl': '',
+          disabled: exportLoading || !credo.jsonl,
+          onClick: () => {
+            downloadFile('credo.stet.jsonl', credo.jsonl)
+            setNotice('Downloaded credo.stet.jsonl.')
+          },
+        }, 'Download .stet.jsonl'),
+        h('button', {
+          type: 'button',
+          className: 'stet-v8-btn stet-v8-btnSm',
+          'data-stet-v8-copy-credo': '',
+          disabled: exportLoading,
+          onClick: () => {
+            copyText(credo.markdown)
+            setNotice('Copied Credo.md to clipboard.')
+          },
+        }, 'Copy Credo.md'),
+        h('button', {
+          type: 'button',
+          className: 'stet-v8-btn stet-v8-btnSm',
+          disabled: exportLoading || busy,
+          onClick: () => { void loadExport() },
+        }, exportLoading ? 'Exporting…' : 'Refresh export'),
+      ),
+
+      h('h3', { className: 'stet-v8-sectionTitle' }, 'Living Credo Preview (Credo.md)'),
+      h('pre', { className: 'stet-v8-pre', 'data-stet-v8-credo-preview': '' }, credo.markdown),
+
+      h('div', { className: 'stet-v8-section' },
+        h('h3', { className: 'stet-v8-sectionTitle' },
+          'Verify & Diff Peer .stet.jsonl',
+          h('span', { className: 'stet-v8-kicker stet-v8-kicker--untrusted' }, 'trust="untrusted_peer"')),
+        h('textarea', {
+          className: 'stet-v8-textarea',
+          'aria-label': 'Peer .stet.jsonl input',
+          'data-stet-v8-import-input': '',
+          placeholder: 'Paste a peer’s .stet.jsonl lines to verify BIP-340 Schnorr signatures & JCS IDs and diff against your Credo…',
+          value: peerJsonl,
+          disabled: importing,
+          onChange: (event) => setPeerJsonl(event.target.value),
+        }),
+        h('div', { className: 'stet-v8-actions' },
+          h('button', {
+            type: 'button',
+            className: 'stet-v8-btn stet-v8-btnPrimary',
+            'data-stet-v8-import-submit': '',
+            disabled: importing || peerJsonl.trim() === '',
+            onClick: () => { void verifyPeer() },
+          }, importing ? 'Verifying signatures…' : 'Verify & Diff Peer .stet.jsonl')),
+
+        peerReport ? h('div', {
+          className: 'stet-v8-censusCard',
+          style: { marginTop: '12px' },
+          'data-stet-v8-peer-diff': '',
+        },
+        h('div', { className: 'stet-v8-meta' },
+          h('span', { className: 'stet-v8-kicker stet-v8-kicker--untrusted', 'data-stet-v8-peer-trust': '' },
+            peerReport.trust),
+          h('strong', null, `Peer ${peerReport.peerPubkey.slice(0, 16)}…`),
+          h('span', { className: 'stet-v8-kicker' }, `${peerReport.verifiedCount} verified`),
+          peerReport.invalidLines.length > 0
+            ? h('span', { className: 'stet-v8-kicker', style: { color: '#b42318' } }, `${peerReport.invalidLines.length} invalid rejected`)
+            : null,
+        ),
+        h('div', null,
+          h('strong', null, `Agreements (${peerReport.agreements.length})`),
+          peerReport.agreements.length === 0
+            ? h('p', { style: { margin: '4px 0', opacity: 0.72, fontSize: '12.5px' } }, 'No direct overlaps found yet.')
+            : h('ul', { style: { margin: '4px 0', paddingLeft: '18px', fontSize: '12.5px' } },
+              peerReport.agreements.map((item, idx) => h('li', { key: idx }, item.label)))),
+        h('div', null,
+          h('strong', null, `Tensions & Contradictions (${peerReport.tensions.length})`),
+          peerReport.tensions.length === 0
+            ? h('p', { style: { margin: '4px 0', opacity: 0.72, fontSize: '12.5px' } }, 'No direct contradictions found.')
+            : h('ul', { style: { margin: '4px 0', paddingLeft: '18px', fontSize: '12.5px' } },
+              peerReport.tensions.map((item, idx) => h('li', { key: idx },
+                item.label,
+                item.yours && item.peer ? ` (You: “${item.yours}” vs Peer: “${item.peer}”)` : '')))),
+        h('div', null,
+          h('strong', null, `Peer-Only Claims & Census Answers (${peerReport.peerOnlyAnswers.length})`),
+          peerReport.peerOnlyAnswers.length === 0
+            ? h('p', { style: { margin: '4px 0', opacity: 0.72, fontSize: '12.5px' } }, 'None.')
+            : h('ul', { style: { margin: '4px 0', paddingLeft: '18px', fontSize: '12.5px' } },
+              peerReport.peerOnlyAnswers.slice(0, 15).map((item, idx) => h('li', { key: idx },
+                `[${item.provenance}] ${item.code ? `${item.code} (${item.topic}): ` : ''}${item.content}`)))),
+        ) : null,
+      ),
+    )
+  }
+
+  return function V8FieldPage() {
+    const [rawState, setRawState] = useState(null)
+    const [activeTab, setActiveTab] = useState('field') // 'field' | 'census' | 'credo'
+    const [showDshTurns, setShowDshTurns] = useState(false)
+    const [error, setError] = useState(null)
+    const [notice, setNotice] = useState(null)
+    const [loading, setLoading] = useState(true)
+    const [readerMode, setReaderMode] = useState(false)
+    const [collapsed, setCollapsed] = useState(() => new Set())
+    const [pending, setPending] = useState(null)
+    const [newDocText, setNewDocText] = useState('')
+    const [draftTarget, setDraftTarget] = useState(null)
+    const [draftText, setDraftText] = useState('')
+
+    const fetchImpl = panelOptions.fetchImpl
+    const callV8 = useCallback(
+      (method, params = {}) => callFieldHost(method, params, fetchImpl === undefined ? globalThis.fetch : fetchImpl),
+      [fetchImpl],
+    )
+
+    const refresh = useCallback(async () => {
+      setLoading(true)
+      try {
+        const raw = await callV8('field_state', {})
+        setRawState(raw)
+        paletteStore?.setFieldState(raw)
+        setError(null)
+      } catch (err) {
+        setError(errorMessage(err))
+      } finally {
+        setLoading(false)
+      }
+    }, [callV8])
+
+    useEffect(() => { void refresh() }, [refresh])
+
+    const normalizedState = useMemo(() => (rawState ? normalizeFieldState(rawState) : null), [rawState])
+    const { state: filteredState, dshTurnCount } = useMemo(
+      () => (normalizedState ? splitDshFieldState(normalizedState, showDshTurns) : { state: null, dshTurnCount: 0 }),
+      [normalizedState, showDshTurns],
+    )
+
+    const view = useMemo(() => (filteredState ? buildFieldThread(filteredState) : null), [filteredState])
+    const draftsByDoc = useMemo(() => (filteredState ? draftsByDocument(filteredState) : new Map()), [filteredState])
+    const fieldView = useMemo(() => (view ? { ...view, draftsByDoc } : null), [view, draftsByDoc])
+
+    const toggleCollapse = useCallback((id) => {
+      setCollapsed((previous) => {
+        const next = new Set(previous)
+        if (next.has(id)) next.delete(id)
+        else next.add(id)
+        return next
+      })
+    }, [])
+
+    /** Run one host mutation, then refresh; failures surface in the error box, never throw. */
+    const run = useCallback(async (label, work) => {
+      setPending(label)
+      setNotice(null)
+      try {
+        const result = await work()
+        await refresh()
+        return result === undefined ? true : result
+      } catch (err) {
+        setError(errorMessage(err))
+        return false
+      } finally {
+        setPending(null)
+      }
+    }, [refresh])
+
+    const composer = useMemo(() => ({
+      target: draftTarget,
+      text: draftText,
+      edit: setDraftText,
+      toggle(nodeId) {
+        if (draftTarget === nodeId) {
+          setDraftTarget(null)
+          setDraftText('')
+          return
+        }
+        const existing = (draftsByDoc.get(nodeId) || []).find((draft) => draft.block_id === COMPOSER_DRAFT_BLOCK)
+        setDraftTarget(nodeId)
+        setDraftText(existing ? existing.content : '')
+      },
+      close() {
+        setDraftTarget(null)
+        setDraftText('')
+      },
+    }), [draftTarget, draftText, draftsByDoc])
+
+    const ensureCensusPromptNode = useCallback(async (prompt, bucket) => {
+      if (bucket?.promptNode) return bucket.promptNode
+      const censusMeta = {
+        census_id: GENESIS_CENSUS_ID,
+        census_code: prompt.code,
+        census_role: 'prompt',
+        census_prompt_jcs_id: prompt.id,
+      }
+      return callV8('create_document', {
+        text: prompt.prompt,
+        kind: 'block',
+        visibility: prompt.defaultVisibility,
+        meta: censusMeta,
+        local_meta: censusMeta,
+      })
+    }, [callV8])
+
+    const actions = useMemo(() => ({
+      async createDocument(text) {
+        const trimmed = text.trim()
+        if (trimmed === '') return false
+        const node = await run('create_document', () => callV8('create_document', { text: trimmed }))
+        if (!node) return false
+        setNewDocText('')
+        setNotice(`Created document ${node.id.slice(0, 14)}… as an immutable node.`)
+        return true
+      },
+      async setVisibility(nodeId, visibility) {
+        const updated = await run('set_visibility', () => callV8('set_visibility', { node_id: nodeId, visibility }))
+        if (!updated) return false
+        setNotice(`Updated visibility on ${nodeId.slice(0, 12)}… to ${visibility}.`)
+        return true
+      },
+      async togglePruneNode(nodeId, currentlyPruned) {
+        const nextUiState = currentlyPruned ? 'canon' : 'pruned'
+        const updated = await run('update_local_meta', () => callV8('update_local_meta', {
+          node_id: nodeId,
+          patch: { ui_state: nextUiState },
+        }))
+        if (!updated) return false
+        setNotice(currentlyPruned ? `Restored node ${nodeId.slice(0, 12)}….` : `Pruned node ${nodeId.slice(0, 12)}….`)
+        return true
+      },
+      openInPalette(nodeId) {
+        paletteStore?.openEssay(nodeId)
+        if (typeof panelOptions.onOpenInPalette === 'function') panelOptions.onOpenInPalette(nodeId)
+        setNotice(`Opened ${nodeId.slice(0, 14)}… in the Bottom-Left Essay Palette.`)
+      },
+      async createArrow(params) {
+        const arrow = await run('create_arrow', () => callV8('create_arrow', params))
+        if (!arrow) return false
+        setNotice(`Created ${params.role}.${params.type} arrow ${String(arrow.id || '').slice(0, 12)}….`)
+        return true
+      },
+      async attestArrow(arrowId, standing) {
+        const res = await run('attest_arrow', () => callV8('attest_arrow', { arrow_id: arrowId, standing }))
+        if (!res) return false
+        setNotice(`Attested arrow ${arrowId.slice(0, 12)}… as ${standing}.`)
+        return true
+      },
+      async voteArrow(arrowId, delta) {
+        const res = await run('vote_arrow', () => callV8('vote_arrow', { arrow_id: arrowId, delta }))
+        if (!res) return false
+        setNotice(`Recorded vote (${delta > 0 ? '+1' : delta}) on arrow ${arrowId.slice(0, 12)}….`)
+        return true
+      },
+      async voteCensus(prompt, option, voteType, bucket) {
+        const arrow = await run('census_vote', async () => {
+          const promptNode = await ensureCensusPromptNode(prompt, bucket)
+          let optNode = bucket?.optionNodes?.[option.key] || null
+          if (!optNode) {
+            const optMeta = {
+              census_id: GENESIS_CENSUS_ID,
+              census_code: prompt.code,
+              census_role: 'option',
+              census_option_key: option.key,
+              census_prompt_jcs_id: prompt.id,
+            }
+            optNode = await callV8('create_document', {
+              text: option.text,
+              kind: 'block',
+              visibility: prompt.defaultVisibility,
+              meta: optMeta,
+              local_meta: optMeta,
+            })
+          }
+          return callV8('create_arrow', {
+            source_id: promptNode.id,
+            target_id: optNode.id,
+            role: 'preference',
+            type: voteType,
+            rationale: `Genesis Census ${prompt.code} option ${option.key.toUpperCase()}`,
+          })
+        })
+        if (!arrow) return false
+        setNotice(`Recorded ${voteType} on ${prompt.code} Option ${option.key.toUpperCase()}.`)
+        return true
+      },
+      async stateCensus(prompt, text, bucket) {
+        const trimmed = text.trim()
+        if (!trimmed) return false
+        const answer = await run('census_state', async () => {
+          const promptNode = await ensureCensusPromptNode(prompt, bucket)
+          const ansMeta = {
+            census_id: GENESIS_CENSUS_ID,
+            census_code: prompt.code,
+            census_role: 'answer',
+            census_prompt_jcs_id: prompt.id,
+          }
+          const created = await callV8('create_document', {
+            text: trimmed,
+            kind: 'block',
+            visibility: prompt.defaultVisibility,
+            meta: ansMeta,
+            local_meta: ansMeta,
+          })
+          await callV8('create_arrow', {
+            source_id: created.id,
+            target_id: promptNode.id,
+            role: 'causal',
+            type: 'replies_to',
+            rationale: `Genesis Census ${prompt.code} stated position`,
+          })
+          const prev = bucket?.answers?.[0]
+          if (prev && prev.id !== created.id) {
+            await callV8('create_arrow', {
+              source_id: created.id,
+              target_id: prev.id,
+              role: 'associative',
+              type: 'supersedes',
+              rationale: `Updated position on ${prompt.code}`,
+            })
+          }
+          return created
+        })
+        if (!answer) return false
+        setNotice(`Saved stated position on ${prompt.code} (${prompt.topic}).`)
+        return true
+      },
+      async forkCensus(prompt, text, bucket) {
+        const trimmed = text.trim()
+        if (!trimmed) return false
+        const forked = await run('census_fork', async () => {
+          const promptNode = await ensureCensusPromptNode(prompt, bucket)
+          const forkMeta = {
+            census_id: GENESIS_CENSUS_ID,
+            census_code: prompt.code,
+            census_role: 'fork',
+            census_prompt_jcs_id: prompt.id,
+          }
+          const created = await callV8('create_document', {
+            text: trimmed,
+            kind: 'block',
+            visibility: prompt.defaultVisibility,
+            meta: forkMeta,
+            local_meta: forkMeta,
+          })
+          await callV8('create_arrow', {
+            source_id: created.id,
+            target_id: promptNode.id,
+            role: 'causal',
+            type: 'forks_from',
+            rationale: `Genesis Census ${prompt.code} prompt fork`,
+          })
+          return created
+        })
+        if (!forked) return false
+        setNotice(`Forked Census prompt ${prompt.code}.`)
+        return true
+      },
+      async openCensusEssay(prompt, bucket) {
+        if (bucket?.essays?.length > 0) {
+          const existing = bucket.essays[0]
+          paletteStore?.openEssay(existing.id)
+          setNotice(`Opened existing essay for ${prompt.code} in Palette.`)
+          return true
+        }
+        const created = await run('census_essay', async () => {
+          const meta = {
+            essay: true,
+            pinned: true,
+            title: `${prompt.code}: ${prompt.topic}`,
+            census_id: GENESIS_CENSUS_ID,
+            census_code: prompt.code,
+            census_prompt_jcs_id: prompt.id,
+          }
+          const heading = `# ${prompt.topic}`
+          const quote = `> ${prompt.prompt}`
+          const doc = await callV8('create_document', {
+            text: `${heading}\n\n${quote}`,
+            kind: 'motif',
+            visibility: prompt.defaultVisibility,
+            meta: {
+              census_id: GENESIS_CENSUS_ID,
+              census_code: prompt.code,
+              census_prompt_jcs_id: prompt.id,
+            },
+            local_meta: meta,
+          })
+          await callV8('save_essay_draft', {
+            doc_id: doc.id,
+            blocks: [
+              { block_id: 'b_0', ordinal: 0, kind: 'heading', content: heading },
+              { block_id: 'b_1', ordinal: 1, kind: 'paragraph', content: quote },
+              { block_id: 'b_2', ordinal: 2, kind: 'paragraph', content: '' },
+            ],
+            local_meta: meta,
+          })
+          return doc
+        })
+        if (!created) return false
+        paletteStore?.openEssay(created.id)
+        setNotice(`Created & opened essay for ${prompt.code} in the Essay Palette.`)
+        return true
+      },
+      async saveDraft(nodeId, text) {
+        const saved = await run('upsert_live_projection', () => callV8('upsert_live_projection', {
+          doc_id: nodeId, block_id: COMPOSER_DRAFT_BLOCK, kind: 'paragraph', content: text,
+        }))
+        if (!saved) return false
+        setNotice(`Saved the draft under ${nodeId.slice(0, 14)}… (head ${String(saved.head_hash || '').slice(0, 10)}).`)
+        return true
+      },
+      async settleDraft(nodeId, text) {
+        const saved = await actions.saveDraft(nodeId, text)
+        if (!saved) return false
+        return actions.settle(nodeId, [COMPOSER_DRAFT_BLOCK], { closeComposer: true })
+      },
+      async settle(nodeId, blockIds, options = {}) {
+        const outcome = await run('settle_live_projections', () => callV8('settle_live_projections', {
+          doc_id: nodeId, block_ids: blockIds,
+        }))
+        if (!outcome) return false
+        if (options.closeComposer) composer.close()
+        const minted = settledNodeIds(outcome)
+        setNotice(minted.length === 0
+          ? 'Nothing to settle: that node has no live draft.'
+          : `Settled ${minted.length} block${minted.length === 1 ? '' : 's'} into immutable node${minted.length === 1 ? '' : 's'} ${minted.map((id) => id.slice(0, 14) + '…').join(', ')}.`)
+        return true
+      },
+      async discard(nodeId, blockId) {
+        const gone = await run('delete_live_projection', () => callV8('delete_live_projection', {
+          doc_id: nodeId, block_id: blockId,
+        }))
+        if (!gone) return false
+        if (blockId === COMPOSER_DRAFT_BLOCK) composer.close()
+        setNotice(gone.deleted ? `Discarded draft ${blockId}.` : `Draft ${blockId} was already gone.`)
+        return true
+      },
+    }), [run, callV8, composer, ensureCensusPromptNode])
+
+    if (loading && !rawState) {
+      return h('div', { className: 'stet-v8-shell', 'data-stet-v8-field': '', 'data-stet-v8-loading': '' },
+        h('style', null, FIELD_CSS), 'Loading the v8 Field…')
+    }
+    const busy = pending !== null
+
+    return h('main', { className: 'stet-v8-shell', 'data-stet-v8-field': '' },
+      h('style', null, FIELD_CSS),
+      h('header', { className: 'stet-v8-head' },
+        h('h1', { className: 'stet-v8-title' }, 'Stet Field'),
+        h('span', { className: 'stet-v8-sub' }, 'v8 · single live vault · immutable nodes, weighted arrows & traced provenance'),
+        h('button', { type: 'button', className: 'stet-v8-btn', onClick: () => { void refresh() }, disabled: loading || busy },
+          loading ? 'Refreshing…' : 'Refresh'),
+        activeTab === 'field' ? h('button', {
+          type: 'button', className: 'stet-v8-btn', 'aria-pressed': readerMode,
+          onClick: () => setReaderMode((value) => !value),
+        }, readerMode ? 'Reader Mode on' : 'Reader Mode') : null,
+      ),
+
+      // 3-Tab Console Bar
+      h('nav', { className: 'stet-v8-tabs', role: 'tablist', 'aria-label': 'Stet v8 Console tabs' },
+        [
+          ['field', 'Field & Arrows'],
+          ['census', 'Genesis Census'],
+          ['credo', 'Credo & Wire'],
+        ].map(([id, label]) => h('button', {
+          key: id,
+          type: 'button',
+          role: 'tab',
+          className: 'stet-v8-tab',
+          'aria-selected': activeTab === id ? 'true' : 'false',
+          'data-stet-v8-tab': id,
+          onClick: () => setActiveTab(id),
+        }, label))),
+
+      error ? h('div', { className: 'stet-v8-error', role: 'alert' }, error) : null,
+      notice ? h('div', { className: 'stet-v8-notice', role: 'status' }, notice) : null,
+
+      // TAB 1: Field & Arrows
+      activeTab === 'field' ? h(React.Fragment, null,
+        h('div', { className: 'stet-v8-toolbar' },
+          h('button', {
+            type: 'button',
+            className: 'stet-v8-btn stet-v8-btnSm' + (showDshTurns ? ' stet-v8-btnPrimary' : ''),
+            'aria-pressed': showDshTurns ? 'true' : 'false',
+            'data-stet-v8-toggle-dsh': '',
+            onClick: () => setShowDshTurns((prev) => !prev),
+          }, showDshTurns ? `Hide DSH turns (${dshTurnCount})` : `Show DSH turns (${dshTurnCount})`),
+          h('span', { style: { fontSize: '12px', opacity: 0.72 } },
+            `${filteredState?.nodes.length || 0} visible node(s) · ${filteredState?.arrows.length || 0} arrow(s)`),
+        ),
+        readerMode ? null : h('form', {
+          className: 'stet-v8-newDoc',
+          onSubmit: (event) => { event.preventDefault(); void actions.createDocument(newDocText) },
+        },
+        h('input', {
+          className: 'stet-v8-newDocInput',
+          type: 'text',
+          'aria-label': 'New document text',
+          'data-stet-v8-new-document': '',
+          placeholder: 'New claim or document: title or opening block…',
+          value: newDocText,
+          disabled: busy,
+          onChange: (event) => setNewDocText(event.target.value),
+        }),
+        h('button', {
+          type: 'submit', className: 'stet-v8-btn stet-v8-btnPrimary',
+          disabled: busy || newDocText.trim() === '',
+        }, pending === 'create_document' ? 'Creating…' : 'Create document')),
+
+        view && view.roots.length === 0
+          ? h('p', null, dshTurnCount > 0 && !showDshTurns
+            ? `No crafted essays or claims yet (${dshTurnCount} imported DSH turn node(s) hidden). Create a document above or open the Essay Palette.`
+            : 'No nodes yet. Create a document above; imported v7 posts and new v8 nodes appear here.')
+          : null,
+        fieldView ? h('div', { className: 'stet-v8-thread' },
+          fieldView.roots.map((node) => h(FieldNode, {
+            key: node.id, node, view: fieldView, state: filteredState, depth: 0, collapsed, toggleCollapse, readerMode,
+            composer, actions, pending,
+          }))) : null,
+        filteredState ? h(ArrowsSection, {
+          state: filteredState,
+          readerMode,
+          busy,
+          actions,
+        }) : null,
+      ) : null,
+
+      // TAB 2: Genesis Census v1
+      activeTab === 'census' && normalizedState
+        ? h(CensusTab, { state: normalizedState, busy, actions })
+        : null,
+
+      // TAB 3: Credo & .stet.jsonl Wire
+      activeTab === 'credo' && normalizedState
+        ? h(CredoWireTab, {
+          state: normalizedState,
+          busy,
+          callV8,
+          setError,
+          setNotice,
+        })
+        : null,
+    )
+  }
+}

@@ -1,3 +1,4 @@
+node_modules
 node_modules/
 dist/
 *.local
@@ -8,3 +9,6 @@ target/
 src-tauri/target/
 src-tauri/gen/
 .agent-runs/
+apps/desktop/dist-bundle/
+packages/stet-bin/*/bin/stet*
+!packages/stet-bin/*/bin/.gitkeep

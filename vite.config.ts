@@ -8,5 +8,12 @@ export default defineConfig({
   plugins: [react()],
   server: { port: 5174, strictPort: true, open: false },
   build: { target: "es2022" },
-  test: { environment: "node", include: ["src/**/*.test.ts", "packages/pulse/**/*.test.ts"] },
+  test: {
+    environment: "node",
+    include: [
+      "src/**/*.test.ts",
+      "packages/pulse/**/*.test.ts",
+      "packages/dsh-plugin-stet/src/**/*.test.mjs",
+    ],
+  },
 });

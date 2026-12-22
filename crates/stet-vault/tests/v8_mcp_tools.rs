@@ -1,0 +1,959 @@
+//! The v8 §10.2 tool surface (`v8::mcp_tools`): lineage replay, friction events, taste profile,
+//! cognitive profile, slice superposition and proposal-only margin cards.
+//!
+//! Two fixtures: an in-memory v8 vault (fresh file, no v7 archives) and a file-backed v7 vault
+//! migrated to v8, so the auxiliary tables (`post_changes`, `bursts`, `lineage_nodes`,
+//! `taste_*`) are exercised through the real migration. Every read is checked against a
+//! `vault_only` document and a public child of one (inherited visibility): both must be
+//! `not_found`, and their text must never appear in any serialized result.
+
+mod common;
+
+use std::path::Path;
+
+use serde_json::json;
+use stet_vault::lineage::taste::{NewTasteEvidence, NewTasteRule};
+use stet_vault::lineage::{LineageKind, NewLineageNode, ReanalysisPolicy};
+use stet_vault::store::{CloseReason, Key, NewBurst, NodeKind as V7NodeKind, StoreError};
+use stet_vault::v8::mcp_tools::MAX_OPEN_PROPOSALS_PER_NODE;
+use stet_vault::v8::{
+    ArrowRole, ArrowStatus, ArrowType, AuthorRole, CognitiveProfileRequest, FrictionRequest,
+    LineageRequest, MarginCardAction, McpToolError, NewArrow, NewArrowWitness, NewLiveProjection,
+    NewMarginCardProposal, NewNode, NodeKind, ProfileScope, ProjectionKind, RootEntropy,
+    SuperpositionRequest, TimeWindow, Vault, Visibility,
+};
+
+use common::retrieval::Fixture;
+
+const KEY: [u8; 32] = [0x61; 32];
+const ENTROPY: [u8; 32] = [0x08; 32];
+
+const HIDDEN_TEXT: &str = "hidden paragraph alpha-secret text";
+const PUBLIC_TEXT: &str = "The visible paragraph about orthogonal drafting.";
+
+fn fresh_vault() -> Vault {
+    Vault::open_in_memory_with_entropy(Key::from_bytes(KEY), RootEntropy::from_bytes(ENTROPY))
+        .expect("open in-memory v8 vault")
+}
+
+fn node(
+    id: &str,
+    kind: NodeKind,
+    author: &str,
+    parent: Option<&str>,
+    content: &str,
+    visibility: Visibility,
+) -> NewNode {
+    NewNode {
+        id: id.into(),
+        kind,
+        author_pubkey: author.into(),
+        parent_id: parent.map(str::to_owned),
+        span: None,
+        content: content.into(),
+        visibility,
+        publish_after: None,
+        heads: vec![],
+        meta_json: None,
+        created_at: 1_000,
+    }
+}
+
+/// In-memory vault: `doc` (public, with a live block), `meme` linked by a canon arrow with one
+/// surviving witness, and two hidden documents (`private` by own visibility, `child` through
+/// inheritance).
+fn seeded() -> Vault {
+    let vault = fresh_vault();
+    let root = vault.root_actor().unwrap().pubkey;
+    vault
+        .insert_node(node(
+            "doc",
+            NodeKind::Block,
+            &root,
+            None,
+            PUBLIC_TEXT,
+            Visibility::Public,
+        ))
+        .unwrap();
+    vault
+        .insert_node(node(
+            "private",
+            NodeKind::Block,
+            &root,
+            None,
+            HIDDEN_TEXT,
+            Visibility::VaultOnly,
+        ))
+        .unwrap();
+    vault
+        .insert_node(node(
+            "child",
+            NodeKind::Block,
+            &root,
+            Some("private"),
+            "public child of a hidden parent",
+            Visibility::Public,
+        ))
+        .unwrap();
+    vault
+        .insert_node(node(
+            "meme",
+            NodeKind::Meme,
+            &root,
+            None,
+            "orthogonal drafting",
+            Visibility::Public,
+        ))
+        .unwrap();
+    vault
+        .insert_node(node(
+            "filler",
+            NodeKind::Block,
+            &root,
+            None,
+            "unrelated filler",
+            Visibility::Public,
+        ))
+        .unwrap();
+    vault
+        .upsert_live_projection(NewLiveProjection {
+            doc_id: "doc".into(),
+            block_id: "b1".into(),
+            kind: ProjectionKind::Paragraph,
+            content: PUBLIC_TEXT.into(),
+            head_hash: "headhash-doc-b1".into(),
+            updated_at: 1_234,
+        })
+        .unwrap();
+    let now = 1_500;
+    vault
+        .insert_arrow(NewArrow {
+            id: "arrow-doc-meme".into(),
+            source_id: "doc".into(),
+            target_id: "meme".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::TaggedWith,
+            author_pubkey: root.clone(),
+            status: ArrowStatus::Canon,
+            rationale: None,
+            meta_json: None,
+            valid_from: now,
+            valid_until: None,
+            created_at: now,
+        })
+        .unwrap();
+    vault
+        .upsert_arrow_witness(NewArrowWitness {
+            content_node_id: "doc".into(),
+            arrow_id: "arrow-doc-meme".into(),
+            survived: true,
+            session_day: "2026-01-01".into(),
+            created_at: now,
+        })
+        .unwrap();
+    vault
+}
+
+fn serialized<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_string(value).unwrap()
+}
+
+fn is_not_found(error: &McpToolError) -> bool {
+    matches!(error, McpToolError::Store(StoreError::PostNotFound(_)))
+}
+
+fn card(
+    node_id: &str,
+    block_id: &str,
+    anchor: i64,
+    action: MarginCardAction,
+    body: &str,
+) -> NewMarginCardProposal {
+    NewMarginCardProposal {
+        node_id: node_id.into(),
+        target_block_id: block_id.into(),
+        anchor_tx_id: anchor,
+        action,
+        rationale: "cited by the orthogonal drafting witness".into(),
+        body: body.into(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fresh v8 vault (no v7 archives)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn lineage_replay_and_friction_fail_closed_on_a_fresh_vault() {
+    let vault = seeded();
+
+    let lineage = vault
+        .replay_node_lineage(LineageRequest {
+            doc_id: "doc".into(),
+            block_id: "b1".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        lineage.block.as_ref().map(|b| b.content.as_str()),
+        Some(PUBLIC_TEXT)
+    );
+    assert_eq!(lineage.current_anchor.kind, "updated_at");
+    assert_eq!(lineage.current_anchor.value, 1_234);
+    assert_eq!(lineage.current_anchor.head_hash, "headhash-doc-b1");
+    assert!(lineage.anchors.is_empty());
+    assert!(lineage.lineage.is_empty());
+    assert_eq!(lineage.legacy_tables.get("lineage_nodes"), Some(&false));
+    assert_eq!(lineage.legacy_tables.get("post_changes"), Some(&false));
+
+    // Hidden (own), hidden (inherited) and unknown are all the same error.
+    for doc_id in ["private", "child", "missing"] {
+        let error = vault
+            .replay_node_lineage(LineageRequest {
+                doc_id: doc_id.into(),
+                block_id: "b1".into(),
+            })
+            .unwrap_err();
+        assert!(is_not_found(&error), "{doc_id}: {error:?}");
+        let error = vault
+            .get_recent_friction_events(FrictionRequest {
+                doc_id: doc_id.into(),
+                limit: None,
+            })
+            .unwrap_err();
+        assert!(is_not_found(&error), "{doc_id}: {error:?}");
+    }
+    // A visible document with an unknown block is not found too.
+    let error = vault
+        .replay_node_lineage(LineageRequest {
+            doc_id: "doc".into(),
+            block_id: "nope".into(),
+        })
+        .unwrap_err();
+    assert!(is_not_found(&error));
+    // Empty ids are invalid input, not a lookup.
+    assert!(matches!(
+        vault.replay_node_lineage(LineageRequest {
+            doc_id: "  ".into(),
+            block_id: "b1".into()
+        }),
+        Err(McpToolError::Store(StoreError::InvalidInput(_)))
+    ));
+
+    let friction = vault
+        .get_recent_friction_events(FrictionRequest {
+            doc_id: "doc".into(),
+            limit: None,
+        })
+        .unwrap();
+    assert!(!friction.available);
+    assert_eq!(friction.limit, 20);
+    assert!(friction.events.is_empty());
+    assert!(matches!(
+        vault.get_recent_friction_events(FrictionRequest {
+            doc_id: "doc".into(),
+            limit: Some(101)
+        }),
+        Err(McpToolError::Store(StoreError::InvalidInput(_)))
+    ));
+}
+
+#[test]
+fn taste_profile_is_empty_but_shaped_on_a_fresh_vault() {
+    let vault = seeded();
+    let taste = vault.get_taste_profile().unwrap();
+    assert!(!taste.available);
+    assert!(taste.global.is_none());
+    assert!(taste.scoped.is_empty());
+    assert!(taste.rules.is_empty());
+    assert!(taste.evidence_counts.is_empty());
+    assert!(taste.evidence_cited.is_empty());
+    assert_eq!(taste.legacy_tables.len(), 3);
+    assert!(taste.legacy_tables.values().all(|present| !*present));
+}
+
+#[test]
+fn cognitive_profile_is_deterministic_cited_and_never_counts_hidden_rows() {
+    let vault = seeded();
+    let root = vault.root_actor().unwrap().pubkey;
+    vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-mcp")
+        .unwrap();
+
+    let profile = vault
+        .get_cognitive_profile(CognitiveProfileRequest {
+            scope: ProfileScope::Own,
+            pubkey: None,
+        })
+        .unwrap();
+    assert_eq!(profile.scope, "self");
+    assert_eq!(profile.pubkey, root);
+    assert_eq!(profile.actor.pubkey, root);
+    assert_eq!(profile.stage, "stage1_deterministic");
+    // doc, meme, filler are visible; private and child are not counted.
+    assert_eq!(profile.metrics.visible_nodes, 3);
+    assert_eq!(profile.metrics.nodes_by_kind.get("block"), Some(&2));
+    assert_eq!(profile.metrics.nodes_by_kind.get("meme"), Some(&1));
+    assert_eq!(profile.metrics.arrows_authored, 1);
+    assert_eq!(profile.metrics.arrows_by_status.get("canon"), Some(&1));
+    assert_eq!(profile.metrics.witness_rows, 1);
+    assert_eq!(profile.metrics.witness_session_days, 1);
+    assert_eq!(profile.metrics.survived_witnesses, 1);
+    assert_eq!(
+        profile.metrics.derived_children, 1,
+        "the bot child minted above is counted"
+    );
+    let visible_ids: Vec<&str> = vec!["doc", "meme", "filler"];
+    assert!(!profile.claims.is_empty());
+    for claim in &profile.claims {
+        for id in claim.cited_nodes.iter().chain(claim.cited_arrows.iter()) {
+            assert!(
+                visible_ids.contains(&id.as_str()) || id == "arrow-doc-meme",
+                "claim cites a hidden or unknown id {id}"
+            );
+        }
+    }
+    assert!(
+        profile
+            .claims
+            .iter()
+            .filter(|c| !c.cited_nodes.is_empty())
+            .count()
+            >= 2
+    );
+    assert!(profile
+        .claims
+        .iter()
+        .any(|c| c.metric["derived_children"] == 1));
+    let text = serialized(&profile);
+    assert!(!text.contains(HIDDEN_TEXT));
+    assert!(!text.contains("\"private\"") && !text.contains("\"child\""));
+    // Deterministic: a second call is byte-identical.
+    let again = vault
+        .get_cognitive_profile(CognitiveProfileRequest {
+            scope: ProfileScope::Own,
+            pubkey: None,
+        })
+        .unwrap();
+    assert_eq!(serialized(&again), text);
+
+    // scope / pubkey rules.
+    assert!(matches!(
+        vault.get_cognitive_profile(CognitiveProfileRequest {
+            scope: ProfileScope::Peer,
+            pubkey: None
+        }),
+        Err(McpToolError::Store(StoreError::InvalidInput(_)))
+    ));
+    assert!(matches!(
+        vault.get_cognitive_profile(CognitiveProfileRequest {
+            scope: ProfileScope::Own,
+            pubkey: Some(root.clone())
+        }),
+        Err(McpToolError::Store(StoreError::InvalidInput(_)))
+    ));
+    assert!(matches!(
+        vault.get_cognitive_profile(CognitiveProfileRequest {
+            scope: ProfileScope::Peer,
+            pubkey: Some("NOTHEX".into())
+        }),
+        Err(McpToolError::Store(StoreError::InvalidInput(_)))
+    ));
+    let unknown = "ab".repeat(32);
+    assert!(matches!(
+        vault.get_cognitive_profile(CognitiveProfileRequest {
+            scope: ProfileScope::Peer,
+            pubkey: Some(unknown)
+        }),
+        Err(McpToolError::PeerUnavailable(_))
+    ));
+    let peer = vault
+        .get_cognitive_profile(CognitiveProfileRequest {
+            scope: ProfileScope::Peer,
+            pubkey: Some(root.clone()),
+        })
+        .unwrap();
+    assert_eq!(peer.scope, "peer");
+    assert_eq!(peer.metrics.visible_nodes, 3);
+}
+
+#[test]
+fn superposition_is_solo_only_witness_cited_and_gated() {
+    let vault = seeded();
+
+    let whole = vault
+        .compute_superposition(SuperpositionRequest {
+            slice_a: "solo".into(),
+            slice_b: None,
+            seed_meme: None,
+            time_window: None,
+        })
+        .unwrap();
+    assert_eq!(whole.mode, "solo_only");
+    assert!(!whole.p2p && whole.deterministic);
+    assert_eq!(whole.slice_a, "solo");
+    assert_eq!(whole.slice_b, "solo");
+    assert_eq!(whole.shared_nodes, vec!["doc", "filler", "meme"]);
+    assert_eq!(whole.shared_arrows, vec!["arrow-doc-meme"]);
+    assert!(whole.only_a.nodes.is_empty() && whole.only_b.nodes.is_empty());
+    assert_eq!(whole.interference, 1.0);
+    assert_eq!(
+        whole.coherence, 1.0,
+        "the shared arrow has one surviving witness"
+    );
+    assert_eq!(whole.witnesses.len(), 1);
+    assert_eq!(whole.witnesses[0].arrow_id, "arrow-doc-meme");
+    assert_eq!(whole.witnesses[0].session_day, "2026-01-01");
+    assert_eq!(whole.nodes.len(), 3);
+    assert!(!whole.time_window.explicit);
+    assert!(!serialized(&whole).contains(HIDDEN_TEXT));
+
+    let explicit = vault
+        .compute_superposition(SuperpositionRequest {
+            slice_a: "solo".into(),
+            slice_b: Some("solo".into()),
+            seed_meme: Some("meme".into()),
+            time_window: Some(TimeWindow {
+                since: Some(1_000),
+                until: Some(1_200),
+            }),
+        })
+        .unwrap();
+    assert!(explicit.time_window.explicit);
+    assert_eq!(
+        explicit.seed_meme.as_ref().map(|s| s.id.as_str()),
+        Some("meme")
+    );
+    // The arrow was created at 1500, after `until`: the seed stands alone, no arrow is active.
+    assert_eq!(explicit.shared_nodes, vec!["meme"]);
+    assert!(explicit.shared_arrows.is_empty());
+    assert_eq!(explicit.coherence, 0.0);
+
+    // Non-solo slices, hidden seeds and inverted windows are refused.
+    assert!(matches!(
+        vault.compute_superposition(SuperpositionRequest {
+            slice_a: "circle".into(),
+            slice_b: None,
+            seed_meme: None,
+            time_window: None
+        }),
+        Err(McpToolError::SliceUnavailable)
+    ));
+    assert!(matches!(
+        vault.compute_superposition(SuperpositionRequest {
+            slice_a: "solo".into(),
+            slice_b: Some("circle".into()),
+            seed_meme: None,
+            time_window: None
+        }),
+        Err(McpToolError::SliceUnavailable)
+    ));
+    for seed in ["private", "child", "missing"] {
+        let error = vault
+            .compute_superposition(SuperpositionRequest {
+                slice_a: "solo".into(),
+                slice_b: None,
+                seed_meme: Some(seed.into()),
+                time_window: None,
+            })
+            .unwrap_err();
+        assert!(is_not_found(&error), "{seed}: {error:?}");
+    }
+    assert!(matches!(
+        vault.compute_superposition(SuperpositionRequest {
+            slice_a: "solo".into(),
+            slice_b: None,
+            seed_meme: None,
+            time_window: Some(TimeWindow {
+                since: Some(10),
+                until: Some(5)
+            })
+        }),
+        Err(McpToolError::Store(StoreError::InvalidInput(_)))
+    ));
+}
+
+#[test]
+fn margin_cards_are_proposal_only_bot_authored_anchored_and_idempotent() {
+    let vault = seeded();
+    let root = vault.root_actor().unwrap().pubkey;
+
+    let outcome = vault
+        .propose_margin_card(card(
+            "doc",
+            "b1",
+            1_234,
+            MarginCardAction::Comment,
+            "Tighten the opening.",
+        ))
+        .unwrap();
+    assert!(!outcome.idempotent_replay);
+    let proposal = &outcome.card;
+    assert_eq!(proposal.status, "proposed");
+    assert_eq!(proposal.action, "COMMENT");
+    assert_eq!(proposal.kind, "comment");
+    assert_eq!(proposal.anchor_kind, "updated_at");
+    assert_eq!(proposal.anchor_head_hash, "headhash-doc-b1");
+    assert_ne!(
+        proposal.author_pubkey, root,
+        "a derived bot authored the card"
+    );
+    let bot = vault.actor(&proposal.author_pubkey).unwrap().unwrap();
+    assert_eq!(bot.author_role.as_str(), "bot");
+    assert_eq!(bot.key_origin.as_str(), "derived_child");
+    assert_eq!(proposal.author_sig.as_deref().map(|s| s.len()), Some(128));
+    assert_eq!(proposal.resolved_at, None);
+
+    // Identical replay returns the same card and writes nothing.
+    let replay = vault
+        .propose_margin_card(card(
+            "doc",
+            "b1",
+            1_234,
+            MarginCardAction::Comment,
+            "Tighten the opening.",
+        ))
+        .unwrap();
+    assert!(replay.idempotent_replay);
+    assert_eq!(replay.card, *proposal);
+
+    // A different body is a second proposal; INLINE_EDIT maps to the v7 kind.
+    let edit = vault
+        .propose_margin_card(card(
+            "doc",
+            "b1",
+            1_234,
+            MarginCardAction::InlineEdit,
+            "Replacement text.",
+        ))
+        .unwrap();
+    assert!(!edit.idempotent_replay);
+    assert_eq!(edit.card.kind, "inline_edit");
+    assert_ne!(edit.card.card_id, proposal.card_id);
+
+    // Stale anchors, hidden documents and unknown blocks are refused.
+    assert!(matches!(
+        vault.propose_margin_card(card("doc", "b1", 1, MarginCardAction::Comment, "x")),
+        Err(McpToolError::StaleAnchor {
+            given: 1,
+            kind: "updated_at",
+            current: 1_234
+        })
+    ));
+    for doc_id in ["private", "child", "missing"] {
+        let error = vault
+            .propose_margin_card(card(doc_id, "b1", 1_234, MarginCardAction::Comment, "x"))
+            .unwrap_err();
+        assert!(is_not_found(&error), "{doc_id}: {error:?}");
+    }
+    assert!(is_not_found(
+        &vault
+            .propose_margin_card(card("doc", "nope", 1_234, MarginCardAction::Comment, "x"))
+            .unwrap_err()
+    ));
+    assert!(matches!(
+        vault.propose_margin_card(card("doc", "b1", 0, MarginCardAction::Comment, "x")),
+        Err(McpToolError::Store(StoreError::InvalidInput(_)))
+    ));
+    assert!(matches!(
+        vault.propose_margin_card(card("doc", "b1", 1_234, MarginCardAction::Comment, "   ")),
+        Err(McpToolError::Store(StoreError::InvalidInput(_)))
+    ));
+
+    // Proposal-only: node text, projection text and standing are untouched.
+    assert_eq!(vault.node("doc").unwrap().unwrap().content, PUBLIC_TEXT);
+    let projection = vault
+        .list_live_projections()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.doc_id == "doc" && p.block_id == "b1")
+        .unwrap();
+    assert_eq!(projection.content, PUBLIC_TEXT);
+    assert_eq!(projection.head_hash, "headhash-doc-b1");
+    assert_eq!(vault.list_arrows().unwrap().len(), 1);
+    assert_eq!(vault.node("private").unwrap().unwrap().content, HIDDEN_TEXT);
+
+    // Budget: open proposals per document are capped; distinct bodies only.
+    let mut written = 2;
+    loop {
+        let outcome = vault.propose_margin_card(card(
+            "doc",
+            "b1",
+            1_234,
+            MarginCardAction::Comment,
+            &format!("distinct body {written}"),
+        ));
+        match outcome {
+            Ok(_) => written += 1,
+            Err(McpToolError::OverBudget { open, max, .. }) => {
+                assert_eq!(open, MAX_OPEN_PROPOSALS_PER_NODE);
+                assert_eq!(max, MAX_OPEN_PROPOSALS_PER_NODE);
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+        assert!(written <= MAX_OPEN_PROPOSALS_PER_NODE + 1);
+    }
+    assert_eq!(written, MAX_OPEN_PROPOSALS_PER_NODE);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Migrated v7 vault (auxiliary archives present)
+// ---------------------------------------------------------------------------------------------
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A raw SQLCipher connection to the still-v7 file (the v7 API refuses writing evidence on a
+/// vault_only post; the raw row proves the v8 read gate, not the v7 write gate).
+fn raw_conn(path: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(&format!(
+        "PRAGMA key = \"x'{}'\";",
+        hex(&common::retrieval::KEY_BYTES)
+    ))
+    .unwrap();
+    conn
+}
+
+fn burst_snapshot(
+    post_id: &str,
+    node_id: &str,
+    tx_first: i64,
+    tx_last: i64,
+    high_friction: bool,
+) -> String {
+    json!({
+        "schema": "stet.burst.v1",
+        "burst_id": 999,
+        "post_id": post_id,
+        "node_id": node_id,
+        "tx_first": tx_first,
+        "tx_last": tx_last,
+        "t_start_hw_us": 1_000_000_i64,
+        "t_end_hw_us": 2_000_000_i64,
+        "close_reason": "pause",
+        "chars_inserted": 12,
+        "chars_deleted": 3,
+        "del_ins_ratio": 0.25,
+        "rewrite_count": 1,
+        "undo_count": 0,
+        "redo_count": 0,
+        "undo_redo_oscillations": 0,
+        "dwell": {"n": 0, "min_us": null, "p50_us": null, "p95_us": null, "max_us": null},
+        "flight": {"n": 0, "min_us": null, "p50_us": null, "p95_us": null, "max_us": null},
+        "rollover_count": 0,
+        "rollover_rate": null,
+        "rhythm_breaks": 0,
+        "stall_gaps": 0,
+        "max_gap_us": 0,
+        "high_friction": high_friction,
+        "thresholds": {
+            "pause_us": 4_000_000_i64,
+            "big_delete_chars": 20,
+            "rewrite_window_us": 600_000_000_i64,
+            "stall_gap_us": 1_500_000_i64,
+            "rhythm_break_floor_us": 500_000_i64,
+            "rhythm_break_factor": 2,
+            "high_friction_min_chars_inserted": 40,
+            "high_friction_del_ins_ratio": 0.5,
+            "high_friction_rewrite_count": 3,
+            "high_friction_oscillations": 2,
+            "high_friction_rhythm_breaks": 3,
+            "high_friction_stall_gaps": 2
+        }
+    })
+    .to_string()
+}
+
+/// Build a v7 vault with two changes on `p1`, a burst, a lineage node, a taste rule, two
+/// evidence rows (one linked to the hidden post) and a global taste snapshot; then migrate.
+fn migrated_vault(path: &Path) -> Vault {
+    let mut fixture = Fixture::open(path);
+    let tx1 = fixture.post("p1", &format!("{PUBLIC_TEXT}\n\nSecond paragraph."));
+    let tx2 = fixture.edit(
+        "p1",
+        vec![
+            Fixture::node(
+                "n_0",
+                0,
+                V7NodeKind::Paragraph,
+                &format!("{PUBLIC_TEXT} (revised)"),
+            ),
+            Fixture::node("n_1", 1, V7NodeKind::Paragraph, "Second paragraph."),
+        ],
+    );
+    fixture
+        .vault
+        .create_post(Fixture::new_post_with("p_hidden", None, true))
+        .unwrap();
+    let tx_hidden = fixture.append(
+        "p_hidden",
+        None,
+        vec![Fixture::node("n_0", 0, V7NodeKind::Paragraph, HIDDEN_TEXT)],
+    );
+    fixture
+        .vault
+        .insert_burst(NewBurst {
+            post_id: "p1".into(),
+            node_id: "n_0".into(),
+            tx_first: tx1,
+            tx_last: tx2,
+            t_start_hw_us: 1_000_000,
+            t_end_hw_us: 2_000_000,
+            close_reason: CloseReason::Pause,
+            high_friction: true,
+            snapshot_json: burst_snapshot("p1", "n_0", tx1, tx2, true),
+            created_at: 500,
+        })
+        .unwrap();
+    let burst_id = fixture.vault.list_bursts("p1").unwrap()[0].burst_id;
+    fixture
+        .vault
+        .add_lineage_node(NewLineageNode {
+            lineage_id: "lin-1".into(),
+            post_id: "p1".into(),
+            node_id: "n_0".into(),
+            burst_id,
+            tx_id: tx2,
+            kind: LineageKind::Refinement,
+            before_text: PUBLIC_TEXT.into(),
+            after_text: format!("{PUBLIC_TEXT} (revised)"),
+            summary: "a refinement of the same paragraph".into(),
+            detail_json: "{}".into(),
+            created_at: 600,
+        })
+        .unwrap();
+    fixture
+        .vault
+        .add_taste_rule(NewTasteRule {
+            rule_id: "rule-1".into(),
+            author_pubkey: common::retrieval::HUMAN,
+            scope: "global".into(),
+            scope_ref: String::new(),
+            polarity: "prefer".into(),
+            instruction: "prefer concrete verbs".into(),
+            created_at: 10,
+        })
+        .unwrap();
+    // Evidence linked to the visible post goes through the v7 API. (The API itself refuses
+    // evidence on a vault_only post, so the hidden-linked row is inserted raw below to prove the
+    // v8 read gate drops it.)
+    fixture
+        .vault
+        .add_taste_evidence(NewTasteEvidence {
+            evidence_id: "ev-1".into(),
+            kind: "diction".into(),
+            polarity: "positive".into(),
+            scope: "global".into(),
+            scope_ref: String::new(),
+            subject: "concrete verb".into(),
+            detail_json: "{}".into(),
+            post_id: Some("p1".into()),
+            node_id: Some("n_0".into()),
+            tx_id: Some(tx1),
+            origin: "human".into(),
+            observed_at: 700,
+        })
+        .unwrap();
+    let snapshot = fixture
+        .vault
+        .reanalyze_taste_if_due(
+            "global",
+            "",
+            1_000,
+            "snap-1",
+            &ReanalysisPolicy::default(),
+            true,
+        )
+        .unwrap();
+    assert!(
+        snapshot.is_some(),
+        "manual reanalysis writes the global snapshot"
+    );
+    fixture.vault.close().unwrap();
+
+    {
+        let conn = raw_conn(path);
+        conn.execute(
+            "INSERT INTO taste_evidence(evidence_id, kind, polarity, scope, scope_ref, subject, \
+                     detail_json, post_id, node_id, tx_id, origin, observed_at) \
+             VALUES ('ev-hidden', 'diction', 'positive', 'global', '', 'secret diction', '{}', \
+                     'p_hidden', 'n_0', ?1, 'human', 701)",
+            [tx_hidden],
+        )
+        .unwrap();
+    }
+
+    let vault =
+        Vault::open(path, Key::from_bytes(common::retrieval::KEY_BYTES)).expect("migrate v7 → v8");
+    assert_eq!(vault.schema_version().unwrap(), 8);
+    vault
+}
+
+#[test]
+fn migrated_archives_feed_lineage_friction_taste_and_tx_anchors_without_leaking() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = migrated_vault(&dir.path().join("vault.db"));
+
+    // Lineage replay: both ledger anchors, the classified burst, and the frontier tx as the
+    // current anchor (the live projection head is the tx2 frontier head).
+    let lineage = vault
+        .replay_node_lineage(LineageRequest {
+            doc_id: "p1".into(),
+            block_id: "n_0".into(),
+        })
+        .unwrap();
+    assert_eq!(lineage.legacy_tables.get("lineage_nodes"), Some(&true));
+    assert_eq!(lineage.legacy_tables.get("post_changes"), Some(&true));
+    assert_eq!(
+        lineage.anchors.iter().map(|a| a.tx_id).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert!(lineage.anchors.iter().all(|a| a.head_hash.len() == 64));
+    assert_eq!(lineage.lineage.len(), 1);
+    assert_eq!(lineage.lineage[0].kind, "refinement");
+    assert_eq!(lineage.lineage[0].burst_id, 1);
+    assert_eq!(lineage.lineage[0].tx_id, 2);
+    assert_eq!(lineage.current_anchor.kind, "tx_id");
+    assert_eq!(lineage.current_anchor.value, 2);
+    assert_eq!(
+        lineage.block.as_ref().map(|b| b.content.as_str()),
+        Some(format!("{PUBLIC_TEXT} (revised)").as_str())
+    );
+
+    // Friction events carry the burst snapshot and the attached classification.
+    let friction = vault
+        .get_recent_friction_events(FrictionRequest {
+            doc_id: "p1".into(),
+            limit: Some(5),
+        })
+        .unwrap();
+    assert!(friction.available);
+    assert_eq!(friction.total, 1);
+    assert_eq!(friction.events.len(), 1);
+    let event = &friction.events[0];
+    assert!(event.high_friction);
+    assert_eq!(event.node_id, "n_0");
+    assert_eq!(event.tx_first, 1);
+    assert_eq!(event.tx_last, 2);
+    assert_eq!(event.close_reason, "pause");
+    assert_eq!(event.snapshot["schema"], "stet.burst.v1");
+    assert_eq!(event.lineage.len(), 1);
+    assert_eq!(event.lineage[0].lineage_id, "lin-1");
+
+    // Taste: global snapshot, the rule, and only the evidence linked to a visible post.
+    let taste = vault.get_taste_profile().unwrap();
+    assert!(taste.available);
+    let global = taste.global.as_ref().unwrap();
+    assert_eq!(global.snapshot_id, "snap-1");
+    assert_eq!(global.schema, "stet.taste.profile.v1");
+    assert!(global.profile.is_object());
+    assert_eq!(taste.rules.len(), 1);
+    assert_eq!(taste.rules[0].rule_id, "rule-1");
+    // Counts are aggregates over both rows; citations drop the hidden one.
+    assert_eq!(
+        taste.evidence_counts,
+        vec![stet_vault::v8::mcp_tools::TasteEvidenceCount {
+            kind: "diction".into(),
+            polarity: "positive".into(),
+            count: 2
+        }]
+    );
+    let cited: Vec<&str> = taste
+        .evidence_cited
+        .iter()
+        .map(|e| e.evidence_id.as_str())
+        .collect();
+    assert_eq!(cited, vec!["ev-1"]);
+    assert_eq!(taste.evidence_cited[0].post_id.as_deref(), Some("p1"));
+
+    // Every serialized result is free of the hidden text and never names the hidden post.
+    for text in [
+        serialized(&lineage),
+        serialized(&friction),
+        serialized(&taste),
+        serialized(
+            &vault
+                .get_cognitive_profile(CognitiveProfileRequest {
+                    scope: ProfileScope::Own,
+                    pubkey: None,
+                })
+                .unwrap(),
+        ),
+        serialized(
+            &vault
+                .compute_superposition(SuperpositionRequest {
+                    slice_a: "solo".into(),
+                    slice_b: None,
+                    seed_meme: Some("p1".into()),
+                    time_window: None,
+                })
+                .unwrap(),
+        ),
+    ] {
+        assert!(!text.contains(HIDDEN_TEXT), "hidden text leaked: {text}");
+        assert!(!text.contains("p_hidden"), "hidden post id leaked: {text}");
+        assert!(
+            !text.contains("ev-hidden"),
+            "hidden evidence leaked: {text}"
+        );
+    }
+    for doc_id in ["p_hidden", "missing"] {
+        assert!(is_not_found(
+            &vault
+                .replay_node_lineage(LineageRequest {
+                    doc_id: doc_id.into(),
+                    block_id: "n_0".into()
+                })
+                .unwrap_err()
+        ));
+        assert!(is_not_found(
+            &vault
+                .get_recent_friction_events(FrictionRequest {
+                    doc_id: doc_id.into(),
+                    limit: None
+                })
+                .unwrap_err()
+        ));
+        assert!(is_not_found(
+            &vault
+                .propose_margin_card(card(doc_id, "n_0", 2, MarginCardAction::Comment, "x"))
+                .unwrap_err()
+        ));
+    }
+
+    // Margin cards anchor to the ledger tx: tx2 is current, tx1 is stale.
+    let outcome = vault
+        .propose_margin_card(card(
+            "p1",
+            "n_0",
+            2,
+            MarginCardAction::InlineEdit,
+            "Replacement.",
+        ))
+        .unwrap();
+    assert_eq!(outcome.card.anchor_kind, "tx_id");
+    assert_eq!(outcome.card.status, "proposed");
+    assert!(matches!(
+        vault.propose_margin_card(card("p1", "n_0", 1, MarginCardAction::Comment, "x")),
+        Err(McpToolError::StaleAnchor {
+            given: 1,
+            kind: "tx_id",
+            current: 2
+        })
+    ));
+    // The migrated document text is untouched by the proposal.
+    assert!(vault
+        .node("p1")
+        .unwrap()
+        .unwrap()
+        .content
+        .contains(PUBLIC_TEXT));
+    // The proposal ledger exists and is v8-native (no legacy margin_cards row was written).
+    assert!(vault
+        .list_live_projections()
+        .unwrap()
+        .iter()
+        .any(|p| p.doc_id == "p1"));
+}

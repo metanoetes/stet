@@ -6,5 +6,7 @@
 //! The pre-core-first implementation in `src-tauri/` is migration material only.
 
 pub mod burst;
+pub mod field;
 pub mod lineage;
 pub mod store;
+pub mod v8;

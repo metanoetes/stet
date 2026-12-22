@@ -1,3 +1,5 @@
 - insert:
     - id: stet
       name: '@stet/dsh-plugin-stet'
+      config:
+        v8Field: true

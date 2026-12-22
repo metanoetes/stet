@@ -1,5 +1,9 @@
 # CORE_SCHEMA — locked vault schema for the DSH-first build
 
+> **Historical v7 — superseded 2026-12-22.** The active v8 store schema is in `SPEC.md` §4,
+> `docs/STAGE1_PROPOSAL.md`, and `crates/stet-vault/src/v8/schema.rs`.
+> This document is kept for migration reference only.
+
 **Status:** binding for WP2 and the v2/v3/v4 WP4 taste, lineage and margin-card ledgers, plus the v5 Arrow vote/walk ledgers. These tables replace the pre-core-first
 `docs`, nodes, and thread tables.
 They are SQLite `STRICT` tables in the SQLCipher database. Connections set `PRAGMA foreign_keys=ON`;

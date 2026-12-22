@@ -1,0 +1,614 @@
+// Tests for Surface 1: Bottom-Left Workbench Portal & Vault-Global Essay Palette (`src/v8-palette.js`).
+//
+// Exercises:
+// - Vault-global essay creation (`+ New` -> `create_document` + `save_essay_draft`, zero path prompt),
+//   tab switching, unpinning (`×`) without deleting from vault, and reopening from `▾ All (N)`.
+// - Real CodeMirror 6 + Automerge 3.5.0 + `@stet/pulse` editor via the built `client.js` bundle in
+//   `v8` mode, debounced autosave (`save_essay_draft` preserving `block_id`), `@stet/pulse` batch
+//   flushing to `ingest_v8_pulse`, Visibility pill (`set_visibility`), optional `.md ⇄` file mirror
+//   (`/api/stet-essay` with `file_changed` protection), and non-destructive `Settle` (`settle_edition`)
+//   keeping the editor mounted and editable!
+// - Inline `v8` Margin Cards (`resolve_margin_card` Accept / Modify / Dismiss updating live CM6 blocks).
+// - Explicit Seam Bridge (`↑ Quote selection to prompt` & `📎 Attach essay to prompt`) formatting
+//   with `doc_id`, `block_id`, `anchor_tx_id` (`projection.updated_at`), and inserting into
+//   `[data-composer-seat] [data-composer-input]`.
+// - Portal into `[data-stet-workbench-host]` with zero `conversation.composer` takeover, plus
+//   fallback `[✎ Palette (N)]` inline dock when `[data-stet-workbench-host]` is absent.
+
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
+
+import {
+  HEAD_PROMPTER_GUARDRAIL,
+  createPaletteStore,
+  formatHeadPrompterRef,
+  insertIntoHeadPrompter,
+} from '../src/v8-palette.js'
+
+const require = createRequire(import.meta.url)
+const { JSDOM } = require('jsdom')
+const React = require('react')
+const ReactDOM = require('react-dom')
+const { act } = React
+
+const clientPath = fileURLToPath(new URL('../client.js', import.meta.url))
+const bundleSource = readFileSync(clientPath, 'utf8')
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const sha256 = (text) => createHash('sha256').update(text).digest('hex')
+
+function createMockV8Vault() {
+  let seq = 100
+  const tick = () => (seq += 1)
+  const state = {
+    author_pubkey: 'aa'.repeat(32),
+    schema_version: 8,
+    nodes: [],
+    arrows: [],
+    live_projections: [],
+    margin_cards: [],
+    delegations: [],
+    attestations: [],
+  }
+  const calls = []
+  const pulseBatches = []
+  const files = new Map([
+    ['/Users/me/notes/essay.md', '# Linked File\n\nBody on disk.\n'],
+  ])
+
+  const methods = {
+    field_state: () => JSON.parse(JSON.stringify(state)),
+    create_document({ text, kind = 'block', visibility = 'staged', local_meta = {} }) {
+      const id = `doc_${tick()}`
+      const node = {
+        id,
+        kind,
+        author_pubkey: state.author_pubkey,
+        author_role: 'human',
+        parent_id: null,
+        span_start: null,
+        span_end: null,
+        content: text,
+        visibility,
+        publish_after: null,
+        meta_json: JSON.stringify({}),
+        local_meta_json: JSON.stringify(local_meta),
+        created_at: 1700000000000 + tick(),
+        author_sig: 'bb'.repeat(64),
+      }
+      state.nodes.push(node)
+      return JSON.parse(JSON.stringify(node))
+    },
+    save_essay_draft({ doc_id, blocks = [], head_hash, local_meta }) {
+      const doc = state.nodes.find((n) => n.id === doc_id)
+      if (!doc) throw Object.assign(new Error(`doc not found: ${doc_id}`), { code: 'not_found' })
+      const updatedAt = 1700000000000 + tick()
+      const computedHead = head_hash || sha256(JSON.stringify(blocks))
+      state.live_projections = state.live_projections.filter((p) => p.doc_id !== doc_id)
+      const savedBlocks = blocks.map((b, index) => ({
+        doc_id,
+        block_id: b.block_id || `b_${index}`,
+        ordinal: b.ordinal ?? index,
+        kind: b.kind || 'paragraph',
+        content: b.content ?? '',
+        head_hash: computedHead,
+        updated_at: updatedAt,
+      }))
+      state.live_projections.push(...savedBlocks)
+      doc.content = savedBlocks.map((b) => b.content).join('\n\n')
+      if (local_meta && typeof local_meta === 'object') {
+        const prev = JSON.parse(doc.local_meta_json || '{}')
+        doc.local_meta_json = JSON.stringify({ ...prev, ...local_meta })
+      }
+      return {
+        doc_id,
+        head_hash: computedHead,
+        updated_at: updatedAt,
+        blocks: JSON.parse(JSON.stringify(savedBlocks)),
+      }
+    },
+    ingest_v8_pulse({ batch }) {
+      pulseBatches.push(batch)
+      return {
+        doc_id: batch.doc_id,
+        accepted_events: (batch.events || []).length,
+        burst_count: pulseBatches.length,
+        trace_summary: { schema: 'stet.trace.v1', burst_count: pulseBatches.length },
+      }
+    },
+    settle_edition({ doc_id }) {
+      const doc = state.nodes.find((n) => n.id === doc_id)
+      if (!doc) throw Object.assign(new Error(`doc not found: ${doc_id}`), { code: 'not_found' })
+      const prevMeta = JSON.parse(doc.meta_json || '{}')
+      const edition = (Number(prevMeta.edition) || 0) + 1
+      const trace = { schema: 'stet.trace.v1', burst_count: Math.max(1, pulseBatches.length), revision_count: edition }
+      doc.meta_json = JSON.stringify({ ...prevMeta, edition, trace })
+      const docBlocks = state.live_projections.filter((p) => p.doc_id === doc_id)
+      const minted = docBlocks.map((b) => {
+        const child = {
+          id: `blk_${doc_id}_e${edition}_${b.block_id}`,
+          kind: 'block',
+          author_pubkey: state.author_pubkey,
+          author_role: 'human',
+          parent_id: doc_id,
+          content: b.content,
+          visibility: doc.visibility,
+          meta_json: JSON.stringify({ trace }),
+          local_meta_json: '{}',
+          created_at: 1700000000000 + tick(),
+          author_sig: 'cc'.repeat(64),
+        }
+        state.nodes.push(child)
+        return child
+      })
+      return {
+        doc_id,
+        edition,
+        snapshot_id: `snap_${edition}`,
+        minted_blocks: minted,
+        reused_block_ids: [],
+        superseded_arrow_ids: [],
+        trace,
+      }
+    },
+    set_visibility({ node_id, visibility }) {
+      const doc = state.nodes.find((n) => n.id === node_id)
+      if (!doc) throw Object.assign(new Error(`node not found: ${node_id}`), { code: 'not_found' })
+      doc.visibility = visibility
+      return JSON.parse(JSON.stringify(doc))
+    },
+    update_local_meta({ node_id, patch }) {
+      const doc = state.nodes.find((n) => n.id === node_id)
+      if (!doc) throw Object.assign(new Error(`node not found: ${node_id}`), { code: 'not_found' })
+      const prev = JSON.parse(doc.local_meta_json || '{}')
+      doc.local_meta_json = JSON.stringify({ ...prev, ...patch })
+      return JSON.parse(JSON.stringify(doc))
+    },
+    resolve_margin_card({ card_id, decision, modified_text }) {
+      const card = state.margin_cards.find((c) => c.card_id === card_id)
+      if (!card) throw Object.assign(new Error(`card not found: ${card_id}`), { code: 'not_found' })
+      card.status = decision === 'dismiss' ? 'dismissed' : 'accepted'
+      card.resolved_at = 1700000000000 + tick()
+      let projection = null
+      if (card.action === 'INLINE_EDIT' && decision !== 'dismiss') {
+        const nextContent = decision === 'modify' ? modified_text : card.body
+        projection = state.live_projections.find(
+          (p) => p.doc_id === card.node_id && p.block_id === card.target_block_id,
+        )
+        if (projection) {
+          projection.content = nextContent
+          projection.updated_at = 1700000000000 + tick()
+        }
+      }
+      return {
+        card: JSON.parse(JSON.stringify(card)),
+        projection: projection ? JSON.parse(JSON.stringify(projection)) : null,
+        dpo_pair_id: decision === 'dismiss' || decision === 'modify' ? `dpo_${tick()}` : null,
+      }
+    },
+  }
+
+  const fetchImpl = async (url, init) => {
+    const req = JSON.parse(init.body)
+    if (url === '/api/stet-essay') {
+      calls.push({ route: 'essay', method: req.method, params: req.params })
+      if (req.method === 'read') {
+        if (!files.has(req.params.path)) {
+          return {
+            ok: true, status: 200,
+            json: async () => ({ ok: false, error: { code: 'file_not_found', message: 'not found' } }),
+          }
+        }
+        const text = files.get(req.params.path)
+        return {
+          ok: true, status: 200,
+          json: async () => ({ ok: true, value: { path: req.params.path, text, sha256: sha256(text) } }),
+        }
+      }
+      if (req.method === 'write') {
+        const existing = files.get(req.params.path)
+        if (existing !== undefined && req.params.expectedHash !== sha256(existing)) {
+          return {
+            ok: true, status: 200,
+            json: async () => ({ ok: false, error: { code: 'file_changed', message: 'changed outside Stet' } }),
+          }
+        }
+        files.set(req.params.path, req.params.text)
+        return {
+          ok: true, status: 200,
+          json: async () => ({ ok: true, value: { path: req.params.path, sha256: sha256(req.params.text) } }),
+        }
+      }
+    }
+    assert.equal(url, '/api/stet-v8')
+    calls.push({ route: 'v8', method: req.method, params: req.params })
+    const handler = methods[req.method]
+    if (!handler) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({ ok: false, error: { code: 'unknown_method', message: `unknown ${req.method}` } }),
+      }
+    }
+    try {
+      const value = handler(req.params || {})
+      return { ok: true, status: 200, json: async () => ({ ok: true, value }) }
+    } catch (err) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({ ok: false, error: { code: err.code || 'internal', message: err.message } }),
+      }
+    }
+  }
+
+  return { state, calls, pulseBatches, files, fetchImpl }
+}
+
+async function mountV8Bundle({ withWorkbenchHost = true } = {}) {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', {
+    url: 'http://127.0.0.1:3080/',
+    pretendToBeVisual: true,
+  })
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true })
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  for (const key of Object.getOwnPropertyNames(dom.window)) {
+    if (key in globalThis) continue
+    try { globalThis[key] = dom.window[key] } catch { /* skip */ }
+  }
+  const { createRoot } = require('react-dom/client')
+
+  // Build simulated Left Column: Head Prompter `[data-composer-seat] [data-composer-input]`
+  // and optional `[data-stet-workbench-host]` beneath it!
+  const seat = dom.window.document.createElement('div')
+  seat.setAttribute('data-composer-seat', '')
+  const prompterInput = dom.window.document.createElement('div')
+  prompterInput.setAttribute('data-composer-input', '')
+  prompterInput.setAttribute('contenteditable', 'true')
+  seat.appendChild(prompterInput)
+
+  let workbenchHost = null
+  if (withWorkbenchHost) {
+    workbenchHost = dom.window.document.createElement('div')
+    workbenchHost.setAttribute('data-stet-workbench-host', '')
+    seat.appendChild(workbenchHost)
+    dom.window.__DSH_WORKBENCH_HOST__ = workbenchHost
+  }
+  dom.window.document.body.appendChild(seat)
+
+  const vault = createMockV8Vault()
+  let entry = null
+  dom.window.__ModuleLoader__ = { load(spec) { entry = spec } }
+  dom.window.__DSH_STET_TEST__ = true
+
+  const sandbox = {
+    window: dom.window,
+    document: dom.window.document,
+    performance: globalThis.performance,
+    crypto: globalThis.crypto,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    fetch: vault.fetchImpl,
+    navigator: dom.window.navigator,
+    TextEncoder,
+    TextDecoder,
+    atob,
+    btoa,
+    queueMicrotask,
+  }
+  const vmIntrinsics = new Set(vm.runInNewContext('Object.getOwnPropertyNames(globalThis)', {}))
+  for (const key of Object.getOwnPropertyNames(dom.window)) {
+    if (key in sandbox || vmIntrinsics.has(key)) continue
+    try { sandbox[key] = dom.window[key] } catch { /* skip */ }
+  }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(bundleSource, sandbox, { filename: clientPath })
+
+  const plugin = entry.factory((mod) => {
+    if (mod === 'react') return React
+    if (mod === 'react-dom') return ReactDOM
+    throw new Error(`unexpected require(${mod})`)
+  })
+
+  const registrations = []
+  const injects = []
+  plugin.apply({
+    slots: {
+      inject(name, cb) { injects.push(name); return cb() },
+      register(meta, component) { registrations.push({ meta, component }); return () => {} },
+    },
+    uiSession: {
+      registerPendingInteraction() { return () => () => {} },
+    },
+  }, { v8Field: true })
+
+  const AsideAnchor = registrations.find((r) => r.meta.name === 'conversation.chat.aside')?.component
+  const InputLeft = registrations.find((r) => r.meta.name === 'conversation.input.left')?.component
+  const MainPage = registrations.find((r) => r.meta.name === 'main')?.component
+
+  const mountRootEl = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(mountRootEl)
+  const root = createRoot(mountRootEl)
+
+  await act(async () => {
+    root.render(
+      React.createElement(React.Fragment, null,
+        AsideAnchor ? React.createElement(AsideAnchor) : null,
+        InputLeft ? React.createElement(InputLeft, { sessionId: 'sess_alpha' }) : null),
+    )
+    await sleep(30)
+  })
+
+  const flush = async (ms = 20) => { await act(async () => { await sleep(ms) }) }
+  const waitFor = async (predicate, timeoutMs = 6000) => {
+    const deadline = Date.now() + timeoutMs
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for v8-palette condition')
+      await flush(40)
+    }
+  }
+  const click = (el) => {
+    assert.ok(el, 'expected element to click')
+    el.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+  }
+
+  return {
+    dom,
+    vault,
+    plugin,
+    registrations,
+    injects,
+    seat,
+    prompterInput,
+    workbenchHost,
+    mountRootEl,
+    AsideAnchor,
+    InputLeft,
+    MainPage,
+    root,
+    flush,
+    waitFor,
+    click,
+    async cleanup() {
+      await act(async () => { root.unmount() })
+      dom.window.close()
+    },
+  }
+}
+
+test('formatHeadPrompterRef and insertIntoHeadPrompter include exact anchor_tx_id and propose_margin_card guardrail', () => {
+  const formatted = formatHeadPrompterRef({
+    mode: 'quote',
+    docId: 'doc_42',
+    title: 'On Sovereignty',
+    blockId: 'b_7',
+    anchorTxId: 1766435123456,
+    text: 'Every canon character is deliberately written.',
+  })
+  assert.ok(formatted.includes(HEAD_PROMPTER_GUARDRAIL))
+  assert.match(formatted, /doc_id=doc_42/)
+  assert.match(formatted, /block_id=b_7/)
+  assert.match(formatted, /target_block_id=b_7/)
+  assert.match(formatted, /anchor_tx_id=1766435123456/)
+  assert.match(formatted, /Every canon character is deliberately written\./)
+
+  const dom = new JSDOM('<div data-composer-seat=""><div data-composer-input="" contenteditable="true"></div></div>')
+  const res = insertIntoHeadPrompter(formatted, dom.window.document, dom.window)
+  assert.equal(res.ok, true)
+  const input = dom.window.document.querySelector('[data-composer-input]')
+  assert.ok(input.textContent.includes(HEAD_PROMPTER_GUARDRAIL))
+  assert.ok(input.textContent.includes('anchor_tx_id=1766435123456'))
+  dom.window.close()
+})
+
+test('createPaletteStore is vault-global, pins open tabs, unpins without deleting, and communicates Open in Palette', () => {
+  const mem = new Map()
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, v),
+  }
+  const store = createPaletteStore({ storage })
+  store.setFieldState({
+    nodes: [
+      { id: 'e1', content: '# First', local_meta_json: JSON.stringify({ essay: true, pinned: true, title: 'First' }), created_at: 10 },
+      { id: 'e2', content: '# Second', local_meta_json: JSON.stringify({ essay: true, pinned: true, title: 'Second' }), created_at: 20 },
+      { id: 'claim_1', content: 'A standalone field claim', local_meta_json: '{}', created_at: 30 },
+    ],
+    arrows: [],
+    live_projections: [],
+  })
+
+  let snap = store.getSnapshot()
+  assert.equal(snap.essayCount, 2)
+  assert.deepEqual(snap.openTabIds, ['e1', 'e2'])
+  assert.equal(snap.activeDocId, 'e1')
+
+  // Unpin e1: stays in essays list (`▾ All (2)`), removed from tab bar, e2 becomes active
+  store.unpinTab('e1')
+  snap = store.getSnapshot()
+  assert.equal(snap.essayCount, 2)
+  assert.deepEqual(snap.openTabIds, ['e2'])
+  assert.equal(snap.activeDocId, 'e2')
+
+  // Clicking "Open in Palette" on a Field claim node opens it in the Workbench immediately
+  store.openEssay('claim_1')
+  snap = store.getSnapshot()
+  assert.equal(snap.activeDocId, 'claim_1')
+  assert.ok(snap.openTabIds.includes('claim_1'))
+  assert.equal(snap.essayCount, 3)
+})
+
+test('v8 Workbench portals into [data-stet-workbench-host] with NO composer takeover, runs CM6+Automerge+pulse, autosaves, settles non-destructively, resolves Margin Cards, and bridges ↑ Quote / 📎 Attach', async (t) => {
+  const app = await mountV8Bundle({ withWorkbenchHost: true })
+  t.after(() => app.cleanup())
+  const { dom, vault, plugin, injects, workbenchHost, prompterInput, click, flush, waitFor } = app
+
+  // In explicit v8 mode, conversation.composer takeover is NOT registered — Head Prompter & Body Essay stay side-by-side!
+  assert.equal(injects.includes('conversation.composer'), false, 'no composer takeover in v8 mode')
+  assert.ok(workbenchHost.querySelector('[data-stet-v8-workbench]'), 'EssayWorkbench is portalled into [data-stet-workbench-host]')
+
+  // 1. Click `+ New` -> zero path prompt, creates motif essay + initial draft, mounts real CM6 + Automerge + pulse
+  click(workbenchHost.querySelector('[data-stet-palette-new]'))
+  await waitFor(() => vault.state.nodes.length === 1 && Boolean(workbenchHost.querySelector('.cm-editor')))
+  await waitFor(() => plugin.__test.getActiveComposer() !== null)
+
+  const docId = vault.state.nodes[0].id
+  assert.equal(workbenchHost.querySelector('[data-stet-v8-workbench]').getAttribute('data-stet-active-doc'), docId)
+  assert.equal(vault.state.nodes[0].kind, 'motif')
+  assert.equal(vault.state.nodes[0].visibility, 'staged')
+
+  const active = plugin.__test.getActiveComposer()
+  assert.ok(active && active.editor, 'live CM6 + Automerge editor is mounted')
+
+  // 2. Edit in CM6 + emit @stet/pulse keystrokes -> 1.2s debounced autosave (`save_essay_draft`) + `ingest_v8_pulse`
+  await act(async () => {
+    active.editor.view.dispatch({
+      changes: {
+        from: 0,
+        to: active.editor.view.state.doc.length,
+        insert: '# Essay on Craft\n\nFirst anchored paragraph.\n\nSecond paragraph for margin review.',
+      },
+      userEvent: 'input.type',
+    })
+    const now = performance.now() + 10
+    active.attachment.session.captureKeyDown({ key: 'a', code: 'KeyA', timeStamp: now })
+    active.attachment.session.captureKeyUp({ key: 'a', code: 'KeyA', timeStamp: now + 45 })
+  })
+
+  // Wait for 1.2s debounced autosave and 1.0s pulse flush
+  await waitFor(() => vault.calls.filter((c) => c.method === 'save_essay_draft').length >= 2, 4000)
+  await waitFor(() => vault.pulseBatches.length >= 1, 4000)
+
+  const savedProjections = vault.state.live_projections.filter((p) => p.doc_id === docId)
+  assert.equal(savedProjections.length, 3)
+  assert.equal(savedProjections[0].block_id, 'b_0', 'existing block_id anchor b_0 is preserved across edits!')
+  assert.equal(savedProjections[0].kind, 'heading')
+  assert.equal(savedProjections[0].content, '# Essay on Craft')
+  assert.equal(savedProjections[1].content, 'First anchored paragraph.')
+  const thirdBlockId = savedProjections[2].block_id
+
+  // 3. Visibility pill (`🌐 Public` -> `set_visibility`)
+  click(workbenchHost.querySelector('[data-stet-palette-vis="public"]'))
+  await waitFor(() => vault.state.nodes[0].visibility === 'public')
+
+  // 4. Optional `.md ⇄` file mirror + graceful `file_changed` protection
+  click(workbenchHost.querySelector('[data-stet-palette-md-toggle]'))
+  await flush()
+  const mdInput = workbenchHost.querySelector('[data-stet-palette-md-input]')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')
+      .set.call(mdInput, '/Users/me/notes/craft.md')
+    mdInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+  })
+  click(workbenchHost.querySelector('[data-stet-palette-md-sync]'))
+  await waitFor(() => vault.files.has('/Users/me/notes/craft.md'))
+  assert.match(vault.files.get('/Users/me/notes/craft.md'), /# Essay on Craft/)
+
+  // Simulate external edit on disk -> next save keeps vault draft safe and does NOT clobber disk!
+  vault.files.set('/Users/me/notes/craft.md', '# External Disk Edit\n')
+  click(workbenchHost.querySelector('[data-stet-palette-save]'))
+  await waitFor(() => Boolean(workbenchHost.querySelector('[role="alert"]')))
+  assert.equal(vault.files.get('/Users/me/notes/craft.md'), '# External Disk Edit\n', 'disk file was never clobbered')
+  assert.match(workbenchHost.querySelector('[role="alert"]').textContent, /changed on disk/)
+
+  // 5. Explicit Seam Bridge (`↑ Quote selection to prompt` & `📎 Attach essay to prompt`)
+  const fullDocText = active.editor.view.state.doc.toString()
+  const selStart = fullDocText.indexOf('First anchored paragraph.')
+  const selEnd = selStart + 'First anchored paragraph.'.length
+  await act(async () => {
+    active.editor.view.dispatch({ selection: { anchor: selStart, head: selEnd } })
+  })
+  click(workbenchHost.querySelector('[data-stet-palette-quote]'))
+  await waitFor(() => prompterInput.textContent.includes('First anchored paragraph.'))
+  const latestProjections = vault.state.live_projections.filter((p) => p.doc_id === docId)
+  assert.ok(prompterInput.textContent.includes(HEAD_PROMPTER_GUARDRAIL))
+  assert.ok(prompterInput.textContent.includes(`doc_id=${docId}`))
+  assert.ok(prompterInput.textContent.includes(`anchor_tx_id=${latestProjections[1].updated_at}`))
+
+  prompterInput.textContent = ''
+  click(workbenchHost.querySelector('[data-stet-palette-attach]'))
+  await waitFor(() => prompterInput.textContent.includes('Second paragraph for margin review.'))
+  assert.ok(prompterInput.textContent.includes('kind=essay_snapshot'))
+
+  // 6. Inline v8 Margin Card (`INLINE_EDIT` -> Modify updates live CM6 block & calls `resolve_margin_card`)
+  vault.state.margin_cards.push({
+    card_id: 'mc_1',
+    node_id: docId,
+    target_block_id: thirdBlockId,
+    anchor_tx_id: latestProjections[2].updated_at,
+    action: 'INLINE_EDIT',
+    kind: 'voice_drift',
+    author_pubkey: 'dd'.repeat(32),
+    body: 'Tightened third paragraph.',
+    rationale: 'Cut filler noun.',
+    status: 'proposed',
+    created_at: 1700000009999,
+  })
+  // Trigger refresh via paletteStore
+  await act(async () => {
+    plugin.__test.paletteStore.setFieldState(vault.state)
+  })
+  await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-v8-margin-card="mc_1"]')))
+
+  click(workbenchHost.querySelector('[data-stet-v8-card-modify="mc_1"]'))
+  await flush()
+  const cardTextarea = workbenchHost.querySelector('[data-stet-v8-card-textarea="mc_1"]')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value')
+      .set.call(cardTextarea, 'Author-refined third paragraph.')
+    cardTextarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+  })
+  click(workbenchHost.querySelector('[data-stet-v8-card-apply-modify="mc_1"]'))
+  await waitFor(() => !workbenchHost.querySelector('[data-stet-v8-margin-card="mc_1"]'))
+  const resolveCall = vault.calls.find((c) => c.method === 'resolve_margin_card')
+  assert.deepEqual(resolveCall.params, {
+    card_id: 'mc_1',
+    decision: 'modify',
+    modified_text: 'Author-refined third paragraph.',
+  })
+  assert.match(active.editor.view.state.doc.toString(), /Author-refined third paragraph\./)
+
+  // 7. Non-destructive `Settle` Edition Checkpoint keeps editor mounted, live, and editable!
+  click(workbenchHost.querySelector('[data-stet-palette-settle]'))
+  await waitFor(() => vault.calls.some((c) => c.method === 'settle_edition'))
+  await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-palette-notice]')))
+  assert.match(workbenchHost.querySelector('[data-stet-palette-notice]').textContent, /Settled Edition 1 · 3 blocks · traced/)
+  assert.ok(workbenchHost.querySelector('.cm-editor'), 'CM6 editor stays mounted and live after Settle!')
+  assert.equal(plugin.__test.getActiveComposer().editor, active.editor, 'exact same live CM6 instance remains active')
+})
+
+test('narrow fallback (no [data-stet-workbench-host]): renders [✎ Palette (N)] pill in conversation.input.left and toggles inline dock across sessions', async (t) => {
+  const app = await mountV8Bundle({ withWorkbenchHost: false })
+  t.after(() => app.cleanup())
+  const { vault, mountRootEl, InputLeft, root, click, waitFor } = app
+
+  await waitFor(() => Boolean(mountRootEl.querySelector('[data-stet-v8-palette-pill]')))
+  const pill = mountRootEl.querySelector('[data-stet-v8-palette-pill]')
+  assert.match(pill.textContent, /Palette \(0\)/)
+  assert.equal(mountRootEl.querySelector('[data-stet-v8-workbench]'), null)
+
+  // Toggle inline dock open and create an essay
+  click(pill)
+  await waitFor(() => Boolean(mountRootEl.querySelector('[data-stet-v8-workbench]')))
+  click(mountRootEl.querySelector('[data-stet-palette-new]'))
+  await waitFor(() => /Palette \(1\)/.test(mountRootEl.querySelector('[data-stet-v8-palette-pill]')?.textContent || ''))
+  const createdId = vault.state.nodes[0].id
+
+  // Switch DSH chat session (`sess_alpha` -> `sess_beta`): the vault-global Essay stays active!
+  await act(async () => {
+    root.render(React.createElement(InputLeft, { sessionId: 'sess_beta' }))
+    await sleep(30)
+  })
+  assert.equal(
+    mountRootEl.querySelector('[data-stet-v8-workbench]').getAttribute('data-stet-active-doc'),
+    createdId,
+    'active essay persists globally across DSH chat session switches',
+  )
+})

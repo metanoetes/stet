@@ -1,10 +1,27 @@
-import { createComposer } from './composer.js'
+import { createComposer, mountV8EssayEditor } from './composer.js'
+import { createEssayController, selectEssayComposer } from './essay-model.js'
+import { createEssayUi } from './essay-ui.js'
+import { createHeadModeStore, HEAD_MODE_V8, HEAD_MODE_V7 } from './head-mode.js'
+import { createV8Palette } from './v8-palette.js'
+import { createV8FieldPanel } from './v8-panel.js'
 
 // The Stet UI plugin factory. The build wraps this in the DSH browser module-loader envelope;
 // React is always the Host's own require('react') instance (see src/client.js).
-export function createPlugin(React) {
+export function createPlugin(React, runtimeOptions = {}) {
   const h = React.createElement
   const { useState, useEffect, useCallback, useMemo, useRef, useContext } = React
+  // Which head this plugin shows (see head-mode.js). `unknown` until the synced Config or the
+  // /api/stet-v8 probe decides; the root panel renders a neutral shell meanwhile so neither
+  // head ever fires its first request against the other head's vault file.
+  const headMode = createHeadModeStore()
+  const v8Palette = createV8Palette(React, {
+    mountEditor: mountV8EssayEditor,
+    resolveReactDom: runtimeOptions.resolveReactDom,
+    createPortal: runtimeOptions.createPortal,
+  })
+  const V8FieldPage = createV8FieldPanel(React, {
+    paletteStore: v8Palette.paletteStore,
+  })
 
     const PANEL_ID = 'stet'
     const API_URL = '/api/stet'
@@ -506,6 +523,15 @@ export function createPlugin(React) {
     })
     const Composer = composerBridge.Composer
 
+    /* ----------------------------------------------------------------- essay */
+
+    // Essay mode: one Stet post per Markdown file, edited in place through a composer takeover.
+    // The pending-interaction precedence sits BELOW the built-in approvals (0) and questions
+    // (1, 2): larger values win, so those still take the column over this one.
+    const ESSAY_PENDING_PRECEDENCE = -1
+    // Chain entries are tried in ascending priority; this sits before the approval (1) entry and
+    // elects only while the session's own pending interaction is the Essay one.
+    const ESSAY_CHAIN_PRIORITY = 0
     /* ------------------------------------------------------------------- post */
 
     function PostNode({ post, depth, path }) {
@@ -2019,20 +2045,123 @@ export function createPlugin(React) {
 
     /* --------------------------------------------------------------- lifetime */
 
+    /**
+     * The one Stet panel. In v8 mode it is the v8 Field (the single live vault, `/api/stet-v8`);
+     * otherwise the legacy v7 thread page. Until the mode is decided it renders a neutral shell
+     * with the same `data-stet-page` marker, so a legacy page never requests `/api/stet` against
+     * a v8 file and the v8 Field never waits on a route the Host did not register.
+     */
+    function StetRoot() {
+      const [mode, setMode] = useState(headMode.mode)
+      useEffect(() => {
+        const unsubscribe = headMode.subscribe(setMode)
+        // Probe once, on first mount; a Config that already decided makes this a no-op.
+        void headMode.decide(typeof fetch === 'function' ? fetch : undefined)
+        return unsubscribe
+      }, [])
+      if (mode === HEAD_MODE_V8) return h(V8FieldPage)
+      if (mode === HEAD_MODE_V7) return h(StetPage)
+      return h('section', {
+        className: 'stet-page',
+        'data-stet-page': '',
+        'data-stet-head': 'unknown',
+        'aria-label': 'Stet',
+      },
+      h('style', null, CSS),
+      h('div', { className: 'stet-shell' },
+        h('div', { className: 'stet-empty', 'data-stet-loading': '' },
+          h('p', { className: 'stet-emptyTitle' }, 'Loading Stet\u2026'),
+          h('p', { className: 'stet-emptyText' }, 'Checking which vault head this DSH host serves.'))))
+    }
+
     const plugin = {
       inject: ['slots'],
-      apply(ctx) {
+      apply(ctx, config) {
+        // The synced Config, when DSH delivers it, decides the head without any network.
+        headMode.configure(config)
         ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main',
           key: PANEL_ID,
-        }, StetPage))
+        }, StetRoot))
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist',
           id: PANEL_ID,
           order: 60,
           label: 'Stet',
         }, StetNavIcon))
+        registerEssayMode(ctx, config)
       },
+    }
+
+    /**
+     * Register Essay mode's entry button, v8 Workbench portal, and v7 composer takeover.
+     * In v8 mode (`config.v8Field === true`), `[data-stet-workbench-host]` receives the portalled
+     * `<EssayWorkbench />` below the Head Prompter with zero `conversation.composer` takeover!
+     */
+    function registerEssayMode(ctx, config) {
+      const has = (name) => ctx && typeof ctx.get === 'function' && ctx.get(name) !== undefined && ctx.get(name) !== null
+      const uiSession = has('uiSession') ? ctx.get('uiSession') : ctx.uiSession
+      const sessions = has('sessions') ? ctx.get('sessions') : ctx.sessions
+      const slots = has('slots') ? ctx.get('slots') : ctx.slots
+      if (!slots || typeof slots.inject !== 'function') return null
+
+      const explicitV8 = Boolean(config && config.v8Field === true)
+      if (explicitV8) {
+        slots.inject('conversation.chat.aside', () => slots.register({
+          name: 'conversation.chat.aside',
+          priority: 95,
+        }, v8Palette.WorkbenchPortalAnchor))
+      }
+
+      // Without `uiSession`, v7 Essay takeover cannot elect; in explicit v8 mode we still mount the
+      // `conversation.input.left` Palette pill fallback even if `uiSession` is absent.
+      if (!uiSession || typeof uiSession.registerPendingInteraction !== 'function') {
+        if (explicitV8) {
+          const V8OnlyLeft = v8Palette.createInputLeftSlot({ headMode, LegacyEssayButton: null })
+          slots.inject('conversation.input.left', () => slots.register({
+            name: 'conversation.input.left',
+            id: 'stet-essay',
+            order: 90,
+          }, V8OnlyLeft))
+        }
+        return null
+      }
+
+      const publish = uiSession.registerPendingInteraction(() => ESSAY_PENDING_PRECEDENCE)
+      const controller = createEssayController({ publish })
+      const ui = createEssayUi(React, {
+        callHost: callHost,
+        Composer: Composer,
+        postNodes: postNodes,
+        postMarkdown: postMarkdown,
+        normalizeState: normalizeState,
+        controller: controller,
+        sessions: sessions,
+      })
+
+      const InputLeftSlot = v8Palette.createInputLeftSlot({
+        headMode,
+        LegacyEssayButton: ui.EssayButton,
+      })
+
+      slots.inject('conversation.input.left', () => slots.register({
+        name: 'conversation.input.left',
+        id: 'stet-essay',
+        order: 90,
+      }, InputLeftSlot))
+
+      if (!explicitV8) {
+        slots.inject('conversation.composer', () => slots.register({
+          name: 'conversation.composer',
+          priority: ESSAY_CHAIN_PRIORITY,
+          select: selectEssayComposer,
+        }, ui.EssayPanel))
+      }
+
+      if (typeof ctx.effect === 'function') {
+        ctx.effect(() => () => controller.dispose(), 'stet: essay mode')
+      }
+      return { controller, ui }
     }
 
     if (typeof window !== 'undefined' && window.__DSH_STET_TEST__ === true) {
@@ -2052,6 +2181,14 @@ export function createPlugin(React) {
         callHost: callHost,
         getActiveComposer: composerBridge.getActive,
         createPulseBridge: composerBridge.bridge,
+        registerEssayMode: registerEssayMode,
+        selectEssayComposer: selectEssayComposer,
+        StetRoot: StetRoot,
+        StetPage: StetPage,
+        V8FieldPage: V8FieldPage,
+        EssayWorkbench: v8Palette.EssayWorkbench,
+        paletteStore: v8Palette.paletteStore,
+        headMode: headMode,
       }
     }
   return plugin

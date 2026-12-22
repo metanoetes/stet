@@ -12,7 +12,25 @@ is **core-first, DSH-first**:
 
 The head can be swapped without changing the data layer. `@stet/pulse` never uses OS-wide key capture;
 `stet-vault` is the only owner of SQLCipher, the signing key, and the files; the DSH plugin never opens
-the database. Hermes and the MCP bridge are deferred and are not part of this build.
+the database. Hermes is deferred; the v8 `stet-mcp` stdio gatekeeper is active.
+
+> **Unified `v8` Protocol & 2-Column Workbench update (2026-12-22).** `v8` (`v8Field: true`) is now
+> the full primary head and protocol engine:
+> - **Protocol (`stet-core/v1` + `stet-trace/v1`):** NIP-06 (`m/44'/1237'/0'/0/0`) 24-word BIP-39
+>   root identity, RFC 8785 (JCS) content-addressed `Node` / `Arrow` / `Delegation` / `Attestation`
+>   IDs with BIP-340 Schnorr signatures, unsigned `local_meta_json` UI split, non-destructive Essay
+>   Edition `Settle` (`snapshot` + reused unchanged `block`s + `associative.supersedes` +
+>   `stet.trace.v1` commitment), Margin Card resolution (`dpo_pairs`), `v8` DSH turn import, and
+>   `.stet.jsonl` public export / peer verification.
+> - **Two-Surface DSH GUI:**
+>   1. **Always-Split Left Column** (`@local/dsh-chat-columns` + `packages/dsh-plugin-stet/src/v8-palette.js`):
+>      Head 1-off Lexical Prompter + horizontal drag-splitter/collapse seam + vault-global **Essay
+>      Palette** (CM6 + Automerge 3.5.0 + `@stet/pulse`, 1.2s autosave, optional `.md` sync,
+>      `📎 Attach` / `↑ Quote` seam bridge, inline Margin Cards, and Edition `Settle`).
+>   2. **3-Tab Sidebar `Stet` Console** (`src/v8-panel.js`, `src/v8-census.js`): **Field & Arrows**,
+>      **Genesis Census v1** (30 Tier 1–3 prompts), and **Credo & `.stet.jsonl` Wire**.
+> - Read [docs/STATUS.md](docs/STATUS.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md) for the exact
+>   measured test gates and wire specification.
 
 ## Status (2026-12-20)
 
@@ -70,7 +88,7 @@ The root package is the pnpm workspace root (`packages/pulse`, `packages/dsh-plu
 
 | file | what it is |
 |---|---|
-| [`SPEC.md`](SPEC.md) | binding DSH-first architecture, data model, layers, invariants, work packages |
+| [`SPEC.md`](SPEC.md) | binding v8 architecture, data model, layers, invariants, work packages |
 | [`docs/PULSE_SCHEMA.md`](docs/PULSE_SCHEMA.md) | exact L0 envelope, timing, ring buffer, DiffSnapshot and biometric metrics |
 | [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md) | locked SQL schema: posts tree, post_edges, Automerge changes, pulse/burst rows, v2 taste ledger |
 | [`docs/TASTE.md`](docs/TASTE.md) | WP4 Author Taste Profile: positive diction/style evidence, explicit pinned rules, full-corpus reanalysis |

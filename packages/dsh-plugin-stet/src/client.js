@@ -5,7 +5,19 @@ import { createPlugin } from './plugin.js'
 window.__ModuleLoader__.load({
   id: '@stet/dsh-plugin-stet',
   factory(require) {
-    // The Host module table owns React; the bundle must never carry a second copy of it.
-    return createPlugin(require('react'))
+    // The Host module table owns React and ReactDOM; the bundle must never carry a second copy.
+    // `react-dom` is resolved lazily only when portalling into `[data-stet-workbench-host]` so
+    // baseline factory contract tests that assert only `require('react')` at init stay green.
+    let cachedReactDom
+    const resolveReactDom = () => {
+      if (cachedReactDom !== undefined) return cachedReactDom
+      try {
+        cachedReactDom = require('react-dom')
+      } catch {
+        cachedReactDom = null
+      }
+      return cachedReactDom
+    }
+    return createPlugin(require('react'), { resolveReactDom })
   },
 })

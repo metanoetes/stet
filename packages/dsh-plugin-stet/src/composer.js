@@ -429,7 +429,9 @@ export function createComposer(React, helpers) {
             ? updated.tx_id
             : null
           if (newTxId === null) throw new Error('The Stet host did not return the new transaction id.')
-          if (typeof latest.current.onSaved === 'function') latest.current.onSaved(editPostId, newTxId)
+          // Await the caller's follow-up (for example Essay mode writing the Markdown file) before
+          // clearing busy: otherwise a second Save can overlap it with the same base tx/file hash.
+          if (typeof latest.current.onSaved === 'function') await latest.current.onSaved(editPostId, newTxId)
           return
         }
 
@@ -455,7 +457,9 @@ export function createComposer(React, helpers) {
       } catch (err) {
         if (mountedRef.current) {
           if (isEdit && err && err.code === 'stale_base') {
-            setError('This post changed elsewhere since you opened this tab. Your edit was not saved \u2014 refresh the thread and reopen this document tab to load the latest version.')
+            setError(typeof latest.current.staleBaseMessage === 'string' && latest.current.staleBaseMessage
+              ? latest.current.staleBaseMessage
+              : 'This post changed elsewhere since you opened this tab. Your edit was not saved \u2014 refresh the thread and reopen this document tab to load the latest version.')
           } else {
             setError(errorMessage(err))
           }
@@ -602,5 +606,304 @@ export function createComposer(React, helpers) {
     Composer: Composer,
     getActive: () => activeComposer,
     bridge: createPulseBridge,
+  }
+}
+
+/* ------------------------------------------------ v8 Essay Workbench Editor */
+
+/**
+ * Outbox for v8 `@stet/pulse` batches -> `callFieldHost('ingest_v8_pulse', { batch })`.
+ */
+export function createV8PulseBridge(callFieldHost, docId) {
+  const queue = []
+  let draining = null
+  let retryTimer = null
+  let disposed = false
+  let onStats = null
+  const stats = {
+    batches: 0,
+    events: 0,
+    sent: 0,
+    pending: 0,
+    acceptedEvents: 0,
+    burstCount: 0,
+    traceSummary: null,
+    error: null,
+  }
+
+  const snapshot = () => ({ ...stats })
+  const notify = () => {
+    if (typeof onStats === 'function') {
+      try { onStats(snapshot()) } catch { /* ignore listener failure */ }
+    }
+  }
+
+  function scheduleRetry() {
+    if (disposed || retryTimer !== null) return
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      void drain()
+    }, RETRY_DELAY_MS)
+  }
+
+  function accept(batch) {
+    if (disposed || !docId) return false
+    const normalized = {
+      ...batch,
+      doc_id: docId,
+      events: (batch.events || []).map((event) => ({
+        ...event,
+        doc_id: docId,
+      })),
+      dropped: (batch.dropped || []).map((range) => ({ ...range })),
+    }
+    queue.push(normalized)
+    stats.batches += 1
+    stats.events += normalized.events.length
+    stats.pending = queue.length
+    notify()
+    Promise.resolve().then(() => { void drain() })
+    return true
+  }
+
+  function drain() {
+    if (draining) return draining
+    draining = (async () => {
+      try {
+        while (queue.length > 0) {
+          if (disposed) return false
+          const batch = queue[0]
+          try {
+            const res = await callFieldHost('ingest_v8_pulse', { batch })
+            queue.shift()
+            stats.sent += 1
+            stats.pending = queue.length
+            stats.error = null
+            if (res && typeof res === 'object') {
+              if (Number.isFinite(Number(res.accepted_events))) {
+                stats.acceptedEvents += Number(res.accepted_events)
+              }
+              if (Number.isFinite(Number(res.burst_count))) {
+                stats.burstCount = Number(res.burst_count)
+              }
+              if (res.trace_summary) stats.traceSummary = res.trace_summary
+            }
+            notify()
+          } catch (err) {
+            stats.error = err && err.message ? err.message : String(err)
+            stats.pending = queue.length
+            notify()
+            scheduleRetry()
+            return false
+          }
+        }
+        return true
+      } finally {
+        draining = null
+      }
+    })()
+    return draining
+  }
+
+  return {
+    accept,
+    drain,
+    snapshot,
+    setStatsListener(fn) { onStats = fn },
+    dispose() {
+      disposed = true
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer)
+        retryTimer = null
+      }
+    },
+  }
+}
+
+export function detectV8BlockKind(blockText) {
+  const raw = typeof blockText === 'string' ? blockText : ''
+  if (/^\s{0,3}(`{3,}|~{3,})/.test(raw)) return 'code'
+  if (/^\s{0,3}#{1,6}(?:\s+|$)/.test(raw)) return 'heading'
+  return 'paragraph'
+}
+
+export function extractV8EditorBlocks(editor, fallbackBlockId = 'b_0') {
+  const text = editor.view.state.doc.toString()
+  const paras = editor.paragraphs()
+  if (!paras || paras.length === 0) {
+    return [{
+      block_id: fallbackBlockId,
+      ordinal: 0,
+      kind: 'paragraph',
+      content: '',
+    }]
+  }
+  return paras.map((entry, index) => {
+    const blockText = text.slice(entry.start, entry.end)
+    return {
+      block_id: String(entry.id),
+      ordinal: index,
+      kind: detectV8BlockKind(blockText),
+      content: blockText,
+    }
+  })
+}
+
+/**
+ * Mount the single active CodeMirror 6 + Automerge 3.5.0 + `@stet/pulse` instance for a v8 Essay.
+ */
+export async function mountV8EssayEditor({
+  parent,
+  docId,
+  initialText = '',
+  anchorIds = [],
+  callFieldHost,
+  onDocChange,
+  onSaveShortcut,
+  onPulseStats,
+  placeholderText = 'Write your essay in Markdown…',
+}) {
+  await ensureReady()
+  const seededIds = Array.isArray(anchorIds) ? anchorIds.filter((id) => typeof id === 'string' && id) : []
+  let mintIndex = 0
+  const mint = () => {
+    const seeded = seededIds[mintIndex]
+    mintIndex += 1
+    return seeded || mintNodeId()
+  }
+
+  const docRef = { doc: initDoc(docId) }
+  const bridge = createV8PulseBridge(callFieldHost, docId)
+  if (typeof onPulseStats === 'function') bridge.setStatsListener(onPulseStats)
+
+  let booting = true
+  const extensions = [
+    stetExtensions({ mint }),
+    history(),
+    markdown(),
+    keymap.of([
+      {
+        key: 'Mod-s',
+        run: () => {
+          if (typeof onSaveShortcut === 'function') onSaveShortcut()
+          return true
+        },
+      },
+      ...defaultKeymap,
+      ...historyKeymap,
+    ]),
+    EditorView.lineWrapping,
+    placeholder(placeholderText),
+    EditorView.editable.of(true),
+    EditorView.contentAttributes.of({
+      'aria-label': 'Essay Markdown editor',
+      spellcheck: 'true',
+      'data-stet-v8-cm-content': docId,
+    }),
+    EditorView.updateListener.of((update) => {
+      if (booting || !update.docChanged) return
+      if (typeof onDocChange === 'function') {
+        onDocChange(update.state.doc.toString())
+      }
+    }),
+  ]
+
+  const view = new EditorView({
+    state: EditorState.create({ extensions }),
+    parent,
+  })
+  const editor = attachStetEditor(docRef, view)
+
+  if (typeof initialText === 'string' && initialText !== '') {
+    view.dispatch({ changes: { from: 0, insert: initialText }, userEvent: 'input.type' })
+  }
+  booting = false
+
+  const attachment = attachPulseToStetEditor(editor, {
+    docId,
+    sink: (batch) => bridge.accept(batch),
+    flushIntervalUs: 1_000_000,
+    captureClipboardText: false,
+  })
+
+  activeComposer = { editor, attachment, bridge, docId }
+
+  let disposed = false
+  return {
+    editor,
+    attachment,
+    bridge,
+    getText() {
+      return editor.view.state.doc.toString()
+    },
+    getBlocks() {
+      return extractV8EditorBlocks(editor, seededIds[0] || 'b_0')
+    },
+    getSelectionContext() {
+      const state = editor.view.state
+      const fullText = state.doc.toString()
+      const sel = state.selection.main
+      const paras = editor.paragraphs()
+      const fallbackId = String(paras[0]?.id || seededIds[0] || 'b_0')
+
+      if (sel.from !== sel.to) {
+        const pt = editor.anchorPointAt(sel.from) || editor.anchorPointAt(sel.to)
+        const blockId = pt?.node_id ? String(pt.node_id) : fallbackId
+        const para = paras.find((entry) => String(entry.id) === blockId)
+        return {
+          hasSelection: true,
+          selectedText: fullText.slice(sel.from, sel.to),
+          fullText,
+          blockId,
+          blockContent: para ? fullText.slice(para.start, para.end) : fullText.slice(sel.from, sel.to),
+        }
+      }
+
+      const pt = editor.anchorPointAt(sel.head)
+      const ptId = pt?.node_id ? String(pt.node_id) : null
+      const para = (ptId && paras.find((entry) => String(entry.id) === ptId)) || paras[0] || null
+      const blockContent = para ? fullText.slice(para.start, para.end) : fullText
+      return {
+        hasSelection: false,
+        selectedText: blockContent,
+        fullText,
+        blockId: para ? String(para.id) : fallbackId,
+        blockContent,
+      }
+    },
+    replaceBlock(targetBlockId, nextText) {
+      const paras = editor.paragraphs()
+      const targetKey = String(targetBlockId ?? '')
+      const match = paras.find((entry) => String(entry.id) === targetKey)
+        || (paras.length === 1 ? paras[0] : null)
+      if (!match) return false
+      editor.view.dispatch({
+        changes: { from: match.start, to: match.end, insert: String(nextText ?? '') },
+        userEvent: 'input.type',
+      })
+      return true
+    },
+    replaceAll(nextText) {
+      editor.view.dispatch({
+        changes: { from: 0, to: editor.view.state.doc.length, insert: String(nextText ?? '') },
+        userEvent: 'input.type',
+      })
+    },
+    async flushPulse() {
+      try { attachment.session.flush('manual') } catch { /* ignore */ }
+      return bridge.drain()
+    },
+    focus() {
+      try { editor.view.focus() } catch { /* ignore */ }
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      try { attachment.detach() } catch { /* ignore */ }
+      try { editor.dispose() } catch { /* ignore */ }
+      try { void bridge.drain() } catch { /* ignore */ }
+      try { bridge.dispose() } catch { /* ignore */ }
+      if (activeComposer && activeComposer.editor === editor) activeComposer = null
+    },
   }
 }

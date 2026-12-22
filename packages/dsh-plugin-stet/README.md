@@ -56,6 +56,54 @@ Vite bundles CM6, Automerge 3.5.0 and `@stet/pulse` into one ModuleLoader envelo
 the host's `require('react')`. Automerge's WASM is base64-inlined for offline use, so the bundle is
 about 5.46 MB. The build prints one `import.meta` warning from an unused Automerge browser-WASM branch.
 
+## Essay mode
+
+Essay mode edits a Markdown **file in place** in the DSH composer column while Stet records the editing trace.
+It is a composer *takeover*, not a chat draft.
+
+- **Entry.** The small **✎ Essay** button (`#stet-essay`, left of the composer tool row, per session) enters the
+  mode. It reuses the last essay path remembered in `localStorage` (`dsh.stetEssay.lastPath`); if none is
+  remembered it asks for an **absolute** path to a `.md`/`.markdown` file with `window.prompt`. The path is
+  remembered only after the file opened successfully. If the remembered file is missing, the panel offers
+  **Choose another file…**.
+- **One Stet post per path.** `dsh.stetEssay.postByPath` maps the path to a post. The first open creates one
+  root post from the file text; later opens reuse it (never a post per open). The editor is the same live
+  CodeMirror 6 + Automerge + `@stet/pulse` composer as the document tabs, with keystroke pulses ingested into the
+  post.
+- **File ↔ post conflict rule.** On open the **file is the source of truth**: if the file still hashes to what
+  this app last wrote, the post's text is loaded; if the file's sha256 differs (it was edited outside the app,
+  or no hash was recorded yet), the file text is loaded and first written into the post as a new change against
+  the post's current tx, so Stet keeps both versions and nothing on disk is overwritten. A notice says so.
+- **Save.** The built-in **Save** appends a Stet change (`updatePost` against the captured `base_tx_id`;
+  `stale_base` is shown and never retried) and then writes the file through the authenticated
+  `POST /api/stet-essay` bridge: `{method:'write', params:{path, text, expectedHash}}`. The write is atomic
+  (temp file in the same directory, renamed) and refused with `file_changed` if the file's sha256 no longer
+  matches the hash read at open — an edit made outside the app is never silently clobbered. The Stet change is
+  kept; the panel says the file was **not** written; reopen the mode to load the file (which then wins, see
+  above). Save never clears the editor, its selection or undo history. A Stet-only save (file write failed)
+  still asks for confirmation before Close. CRLF/CR files open in the editor as LF (CodeMirror's normal form)
+  without looking edited, and Save restores the line endings the file was read with. Read and write are capped
+  at 8 MiB.
+- **Ask for feedback…** is a separate instruction field and **Request feedback** button. It is enabled only while
+  the editor text equals the fully saved snapshot and no file-write conflict remains (otherwise it asks you to
+  Save first), so the agent sees a real Stet tx. The prompt (built by `buildFeedbackPrompt` in
+  `src/essay-model.js`) contains the optional focus, the essay
+  title/path, the post id and `tx_id`, the full snapshot text, and an explicit *feedback only — do not edit the
+  essay, the file, or the Stet post* boundary. It is sent through the session client
+  (`ctx.sessions.binding(sessionId).session.prompt([...], 'queue')`), never through the chat composer; only the
+  instruction field is cleared, and only after success. The editor stays mounted.
+- **Leaving.** **Close essay** (or the composer's Cancel) returns to the stock composer; unsaved edits are
+  confirmed before being discarded. Closing unpublishes the session's pending interaction. The normal chat
+  draft is never read or written by Essay mode.
+- **Reload / session switch.** Essay mode is memory-only (a `uiSession` pending interaction with precedence
+  `-1`, below approvals and questions, elected through `conversation.composer` with chain priority `0`), so a
+  page reload exits the mode; saved edits survive in the file and in Stet. Switching sessions and coming back,
+  or a higher-precedence approval/question taking the column for a moment, keeps the open essay and its unsaved
+  text until you close it or the plugin is disposed.
+
+The file bridge's Host half is `host/essay-file.js` (`read` → `{path, text, sha256, size, mtimeMs}`); the
+browser-side model is `src/essay-model.js` and the UI `src/essay-ui.js`.
+
 ## Current limits
 
 - The host side derives bursts only from L0 pulse events (no L1 text-diff stream), so characters
@@ -72,6 +120,6 @@ about 5.46 MB. The build prints one `import.meta` warning from an unused Automer
 ## Tests
 
 ```sh
-node --test packages/dsh-plugin-stet/tests/*.test.mjs   # 94 tests
+node --test packages/dsh-plugin-stet/tests/*.test.mjs   # 120 tests
 cargo test --workspace                                 # includes the sidecar binary/protocol gate
 ```

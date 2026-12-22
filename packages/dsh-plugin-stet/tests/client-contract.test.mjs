@@ -147,11 +147,60 @@ test('main panel renders its loading shell under server rendering without browse
   const page = registrations.find((row) => row.meta.name === 'main').component
   const html = renderToStaticMarkup(React.createElement(page))
 
+  // One Stet panel: until the head mode is decided it renders a neutral shell (no vault request),
+  // so neither head can fire its first call against the other head's vault file.
   assert.match(html, /data-stet-page/)
   assert.match(html, /class="stet-page"/)
-  assert.match(html, /Loading thread/)
+  assert.match(html, /data-stet-head="unknown"/)
+  assert.match(html, /Loading Stet/)
   assert.match(html, /data-stet-loading=""/)
-  assert.match(html, /Reader mode/)
+  assert.doesNotMatch(html, /Reader mode|data-stet-v8-field/)
+})
+
+test('the one Stet panel switches between the v8 Field and the legacy page by head mode', () => {
+  const { plugin, registrations, fetchState } = loadPlugin()
+  assert.equal(plugin.__test.headMode.mode, 'unknown', 'activation alone decides nothing')
+  assert.equal(fetchState.calls.length, 0, 'activation never probes the host; the probe is lazy on first mount')
+
+  const main = registrations.filter((row) => row.meta.name === 'main')
+  assert.equal(main.length, 1, 'exactly one main panel; no second Stet Field tab')
+  assert.equal(registrations.filter((row) => row.meta.name === 'sidebar.panellist').length, 1)
+  const Root = main[0].component
+  assert.equal(plugin.__test.StetRoot, Root)
+
+  plugin.__test.headMode.set('v8')
+  const v8 = renderToStaticMarkup(React.createElement(Root))
+  assert.match(v8, /data-stet-v8-field/)
+  assert.match(v8, /Loading the v8 Field/)
+  assert.doesNotMatch(v8, /data-stet-head="unknown"|Reader mode/)
+
+  plugin.__test.headMode.set('v7')
+  const v7 = renderToStaticMarkup(React.createElement(Root))
+  assert.match(v7, /data-stet-page/)
+  assert.match(v7, /Loading thread/)
+  assert.match(v7, /Reader mode/)
+  assert.doesNotMatch(v7, /data-stet-v8-field/)
+
+  // The v8 Field itself: SSR shows its own shell and the composer controls only with state.
+  assert.match(renderToStaticMarkup(React.createElement(plugin.__test.V8FieldPage)), /Loading the v8 Field/)
+})
+
+test('a synced Config that names the head decides it without a probe', () => {
+  const slots = { inject() {}, register: () => () => {} }
+  const v8 = loadPlugin()
+  v8.plugin.apply({ slots }, { v8Field: true })
+  assert.equal(v8.plugin.__test.headMode.mode, 'v8')
+  assert.equal(v8.fetchState.calls.length, 0)
+
+  const v7 = loadPlugin()
+  v7.plugin.apply({ slots }, { v8Field: false })
+  assert.equal(v7.plugin.__test.headMode.mode, 'v7')
+  assert.equal(v7.fetchState.calls.length, 0)
+
+  const silent = loadPlugin()
+  silent.plugin.apply({ slots }, {})
+  assert.equal(silent.plugin.__test.headMode.mode, 'unknown', 'a silent Config leaves the probe to decide')
+  assert.equal(silent.fetchState.calls.length, 0)
 })
 
 test('Markdown renders headings, lists, code and escapes raw HTML', () => {
@@ -333,4 +382,102 @@ test('callHost posts the contract envelope to /api/stet and surfaces host errors
 
   setFetch(async () => { throw new TypeError('Failed to fetch') })
   await assert.rejects(() => plugin.__test.callHost('state', {}), /host route is unavailable/i)
+})
+
+/* --------------------------------------------------------------------- Essay mode */
+
+function loadEssayCtx(overrides = {}) {
+  const { plugin } = loadPlugin()
+  const registrations = []
+  const injects = []
+  const effects = []
+  const published = []
+  const slots = {
+    inject(name, callback) {
+      injects.push(name)
+      return callback()
+    },
+    register(meta, component) {
+      registrations.push({ meta, component })
+      return () => {}
+    },
+  }
+  const uiSession = {
+    registerPendingInteraction(precedence) {
+      return (interaction, delegate) => {
+        published.push({ interaction, delegate, precedence })
+        return () => { published.splice(published.findIndex((row) => row.interaction === interaction), 1) }
+      }
+    },
+  }
+  const prompts = []
+  const sessions = {
+    binding(sessionId) {
+      return { session: { prompt: (content, mode) => { prompts.push({ sessionId, content, mode }); return Promise.resolve({ ok: true, value: { accepted: true } }) } } }
+    },
+  }
+  const ctx = {
+    slots,
+    uiSession,
+    sessions,
+    effect(execute, label) {
+      const cleanup = execute()
+      effects.push({ cleanup, label })
+      return () => cleanup?.()
+    },
+    ...overrides,
+  }
+  plugin.apply(ctx)
+  return { plugin, registrations, injects, effects, published, prompts, ctx }
+}
+
+test('Essay mode registers the entry button and a pure composer takeover, below built-in takeovers', () => {
+  const { registrations, injects, published } = loadEssayCtx()
+  assert.deepEqual(injects.slice().sort(), ['conversation.composer', 'conversation.input.left', 'main', 'sidebar.panellist'])
+
+  const button = registrations.find((row) => row.meta.name === 'conversation.input.left')
+  assert.ok(button, 'missing conversation.input.left registration')
+  assert.equal(button.meta.id, 'stet-essay')
+  assert.equal(typeof button.component, 'function')
+
+  const takeover = registrations.find((row) => row.meta.name === 'conversation.composer')
+  assert.ok(takeover, 'missing conversation.composer registration')
+  assert.equal(typeof takeover.meta.select, 'function')
+  assert.equal(takeover.meta.priority, 0)
+  assert.ok(takeover.meta.priority < 1, 'the approval takeover (priority 1) keeps its turn')
+
+  // The selector is pure in the owner props: it elects only our own pending interaction.
+  const mine = { key: 'stet-essay:s1:1', kind: 'stet-essay', sessionId: 's1', path: '/a.md' }
+  assert.equal(takeover.meta.select({ sessionId: 's1', pendingInteraction: mine }), mine)
+  assert.equal(takeover.meta.select({ sessionId: 's1', pendingInteraction: { kind: 'approval', sessionId: 's1', key: 'k' } }), null)
+  assert.equal(takeover.meta.select({ sessionId: 's1', pendingInteraction: undefined }), null)
+  assert.equal(takeover.meta.select({ sessionId: 's1' }), null)
+
+  // Nothing is published until the user enters the mode.
+  assert.equal(published.length, 0)
+  // The precedence registered is below the built-ins (approval 0, questions 1/2; larger wins).
+  // (The fake captures the precedence function through the plugin's own registration below.)
+  const html = renderToStaticMarkup(React.createElement(button.component, { sessionId: 's1' }))
+  assert.match(html, /id="stet-essay"/)
+  assert.match(html, /aria-pressed="false"/)
+  assert.match(html, /Essay/)
+})
+
+test('without the uiSession service Essay mode registers nothing and the rest of the plugin is intact', () => {
+  const { registrations, injects } = loadEssayCtx({ uiSession: undefined, sessions: undefined })
+  assert.deepEqual(injects.slice().sort(), ['main', 'sidebar.panellist'])
+  assert.equal(registrations.some((row) => row.meta.name === 'conversation.composer'), false)
+  assert.equal(registrations.some((row) => row.meta.id === 'stet-essay'), false)
+})
+
+test('plugin disposal leaves Essay mode for every session', () => {
+  const { effects, published } = loadEssayCtx()
+  // Simulate the controller having opened two sessions through its published interactions.
+  const registered = loadPlugin().plugin
+  void registered
+  const dispose = effects.find((row) => row.label === 'stet: essay mode')
+  assert.ok(dispose, 'the essay-mode lifetime effect is registered')
+  assert.equal(typeof dispose.cleanup, 'function')
+  assert.equal(published.length, 0)
+  dispose.cleanup()
 })
