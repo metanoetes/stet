@@ -14,11 +14,17 @@ export const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024
 // it directly to the sidecar rather than letting a request take the vault offline.
 // `agentState` is the export projection the DSH read tools use: it omits posts inside a
 // `vault_only` closure, pruned posts, and every Arrow touching either. `state` stays the local
-// UI's unfiltered view.
+// UI's unfiltered view. `search`, `walk` and `buildContext` are the schema-v7 retrieval reads the
+// DSH tools `stet_search`, `stet_walk` and `stet_context` pass through; they read the same export
+// projection inside the vault, so they are safe for the browser too. `rebuildSearchIndex` and the
+// phase methods stay Host-only.
 export const STET_METHODS = Object.freeze([
   'ping',
   'state',
   'agentState',
+  'search',
+  'walk',
+  'buildContext',
   'createPost',
   'createEdge',
   'proposeEdge',

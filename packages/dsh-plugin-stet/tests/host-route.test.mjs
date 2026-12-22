@@ -402,9 +402,16 @@ test('apply registers the route and stet_link tool, and its effects dispose both
   assert.equal(webServer.registrations.length, 1)
   assert.equal(webServer.registrations[0].path, '/api/stet')
   assert.equal(webServer.registrations[0].auth, 'required')
-  assert.equal(effects.length, 5)
+  assert.equal(effects.length, 8)
   assert.equal(typeof effects[0].cleanup, 'function')
-  assert.deepEqual(toolDefs.map((tool) => tool.name), ['stet_link', 'stet_posts', 'stet_arrows'])
+  assert.deepEqual(toolDefs.map((tool) => tool.name), [
+    'stet_link',
+    'stet_posts',
+    'stet_arrows',
+    'stet_search',
+    'stet_walk',
+    'stet_context',
+  ])
   assert.equal(toolDefs[0].host, 'independent')
 
   await effects[0].cleanup()
