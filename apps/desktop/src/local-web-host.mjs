@@ -421,6 +421,271 @@ function enrichFieldStateWithOverlay(fieldState, overlay) {
   }
 }
 
+const CENSUS_TIER_LABELS = Object.freeze({
+  1: 'Calibration & Taste',
+  2: 'Foundations & Tensions',
+  3: 'Inner Chamber',
+})
+
+function extractNodeMetaObject(node) {
+  if (!isRecord(node)) return {}
+  let merged = {}
+  if (typeof node.meta_json === 'string' && node.meta_json) {
+    try {
+      const parsed = JSON.parse(node.meta_json)
+      if (isRecord(parsed)) merged = { ...merged, ...parsed }
+    } catch {
+      // Ignore malformed JSON
+    }
+  }
+  if (typeof node.local_meta_json === 'string' && node.local_meta_json) {
+    try {
+      const parsed = JSON.parse(node.local_meta_json)
+      if (isRecord(parsed)) merged = { ...merged, ...parsed }
+    } catch {
+      // Ignore malformed JSON
+    }
+  }
+  if (isRecord(node.meta)) {
+    merged = { ...merged, ...node.meta }
+  }
+  return merged
+}
+
+function hasValidNodeTrace(node) {
+  const meta = extractNodeMetaObject(node)
+  return isRecord(meta.trace) && meta.trace.schema === 'stet.trace.v1'
+}
+
+/**
+ * Normalize unified `stet daemon` Rust `CensusState` (`question`, `prompt_id`, `options[].text`,
+ * `user_votes`, `user_statements`, `user_forks`) and Stage 1 fallback `CensusState` into a single
+ * superset DTO consumed by `desktop-shell.html`.
+ */
+export function normalizeCensusState(raw) {
+  if (!isRecord(raw) || !Array.isArray(raw.prompts)) return raw
+
+  const prompts = raw.prompts.map((p, idx) => {
+    if (!isRecord(p)) return p
+    const tier = typeof p.tier === 'number' ? p.tier : 1
+    const order = typeof p.order === 'number' ? p.order : typeof p.index === 'number' ? p.index : idx + 1
+    const slug =
+      typeof p.slug === 'string' && p.slug
+        ? p.slug
+        : typeof p.code === 'string' && p.code
+          ? p.code.toLowerCase()
+          : `p${String(order).padStart(2, '0')}`
+    const id =
+      typeof p.id === 'string' && p.id
+        ? p.id
+        : typeof p.prompt_id === 'string' && p.prompt_id
+          ? p.prompt_id
+          : slug
+    const promptText =
+      typeof p.prompt === 'string'
+        ? p.prompt
+        : typeof p.question === 'string'
+          ? p.question
+          : ''
+    const defaultVisibility =
+      p.defaultVisibility ||
+      p.default_visibility ||
+      (tier === 3 ? 'vault_only' : 'staged')
+
+    const options = Array.isArray(p.options)
+      ? p.options.map((o, optIdx) => {
+          if (!isRecord(o)) return o
+          const optId = o.id || o.option_id || `${id}:opt:${optIdx}`
+          const optContent = typeof o.content === 'string' ? o.content : typeof o.text === 'string' ? o.text : ''
+          return {
+            ...o,
+            id: optId,
+            option_id: o.option_id || optId,
+            content: optContent,
+            text: o.text ?? optContent,
+          }
+        })
+      : []
+
+    let response = isRecord(p.response) ? p.response : null
+    if (!response) {
+      if (Array.isArray(p.user_forks) && p.user_forks.length > 0 && isRecord(p.user_forks[0])) {
+        const forkNode = p.user_forks[0]
+        response = {
+          node_id: forkNode.id,
+          mode: 'fork',
+          content: forkNode.content || '',
+          visibility: forkNode.visibility || defaultVisibility,
+          traced: hasValidNodeTrace(forkNode),
+        }
+      } else if (
+        Array.isArray(p.user_statements) &&
+        p.user_statements.length > 0 &&
+        isRecord(p.user_statements[0])
+      ) {
+        const stmtNode = p.user_statements[0]
+        response = {
+          node_id: stmtNode.id,
+          mode: 'state',
+          content: stmtNode.content || '',
+          visibility: stmtNode.visibility || defaultVisibility,
+          traced: hasValidNodeTrace(stmtNode),
+        }
+      } else if (Array.isArray(p.user_votes) && p.user_votes.length > 0) {
+        const latestVote = p.user_votes[p.user_votes.length - 1]
+        if (isRecord(latestVote)) {
+          const matchedOpt = options.find(
+            (o) =>
+              (latestVote.option_key && o.key === latestVote.option_key) ||
+              (latestVote.target_node_id && o.id === latestVote.target_node_id),
+          )
+          const pref = String(latestVote.preference || 'prefers').toUpperCase()
+          const labelText = matchedOpt
+            ? matchedOpt.content
+            : `Option ${String(latestVote.option_key || '').toUpperCase()}`
+          response = {
+            node_id: latestVote.target_node_id || null,
+            arrow_id: latestVote.arrow_id || null,
+            mode: 'vote',
+            content: `[${pref}] ${labelText}`.trim(),
+            visibility: defaultVisibility,
+            traced: false,
+          }
+        }
+      }
+    }
+
+    const answered = typeof p.answered === 'boolean' ? p.answered : Boolean(response)
+    return {
+      ...p,
+      tier,
+      order,
+      slug,
+      id,
+      prompt: promptText,
+      defaultVisibility,
+      options,
+      answered,
+      response,
+    }
+  })
+
+  const tiers = Array.isArray(raw.tiers)
+    ? raw.tiers
+    : [1, 2, 3].map((tier) => {
+        const tierPrompts = prompts.filter((p) => isRecord(p) && p.tier === tier)
+        return {
+          tier,
+          label: CENSUS_TIER_LABELS[tier] || `Tier ${tier}`,
+          default_visibility: tier === 3 ? 'vault_only' : 'staged',
+          answered: tierPrompts.filter((p) => p.answered).length,
+          total: tierPrompts.length,
+        }
+      })
+
+  const answeredCount =
+    typeof raw.answered_count === 'number'
+      ? raw.answered_count
+      : prompts.filter((p) => isRecord(p) && p.answered).length
+  const totalCount =
+    typeof raw.total_count === 'number'
+      ? raw.total_count
+      : typeof raw.total_prompts === 'number'
+        ? raw.total_prompts
+        : prompts.length
+
+  return {
+    ...raw,
+    total_count: totalCount,
+    answered_count: answeredCount,
+    tiers,
+    prompts,
+  }
+}
+
+/**
+ * Normalize unified `stet daemon` Rust `CensusDiffReport` and Stage 1 `diffPeerCredo` output into
+ * a single superset DTO consumed by `desktop-shell.html`.
+ */
+export function normalizeCredoDiff(raw, rawPeerJsonl = '') {
+  if (
+    !isRecord(raw) ||
+    (!Array.isArray(raw.agreements) &&
+      !Array.isArray(raw.divergences) &&
+      !Array.isArray(raw.tensions) &&
+      !Array.isArray(raw.forks))
+  ) {
+    return raw
+  }
+
+  let countedPeerNodes = 0
+  if (typeof rawPeerJsonl === 'string' && rawPeerJsonl.trim()) {
+    for (const line of rawPeerJsonl.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (isRecord(parsed) && parsed.record === 'node') countedPeerNodes += 1
+      } catch {
+        // Ignore unparsed lines here
+      }
+    }
+  }
+
+  const mapDiffItem = (item) => {
+    if (!isRecord(item)) return item
+    const promptLabel =
+      typeof item.prompt === 'string' && item.prompt
+        ? item.prompt
+        : item.code && item.topic
+          ? `${item.code} · ${item.topic}`
+          : item.summary || item.code || 'Prompt'
+    const localObj = isRecord(item.local)
+      ? item.local
+      : { content: item.local_value ?? item.summary ?? '' }
+    const peerObj = isRecord(item.peer)
+      ? item.peer
+      : { content: item.peer_value ?? item.summary ?? '' }
+    return {
+      ...item,
+      prompt: promptLabel,
+      local: localObj,
+      peer: peerObj,
+    }
+  }
+
+  const rawTensions = [
+    ...(Array.isArray(raw.tensions) ? raw.tensions : []),
+    ...(Array.isArray(raw.divergences) ? raw.divergences : []),
+  ]
+  const seenTensionKeys = new Set()
+  const mergedTensions = []
+  for (const item of rawTensions) {
+    const key = isRecord(item)
+      ? `${item.code || item.prompt || ''}|${item.summary || ''}|${item.local_value || item.local?.content || ''}|${item.peer_value || item.peer?.content || ''}`
+      : JSON.stringify(item)
+    if (seenTensionKeys.has(key)) continue
+    seenTensionKeys.add(key)
+    mergedTensions.push(mapDiffItem(item))
+  }
+
+  return {
+    ...raw,
+    peer_pubkey: raw.peer_pubkey ?? null,
+    peer_node_count:
+      typeof raw.peer_node_count === 'number' ? raw.peer_node_count : countedPeerNodes,
+    shared_prompt_count:
+      typeof raw.shared_prompt_count === 'number'
+        ? raw.shared_prompt_count
+        : typeof raw.shared_answered_prompts === 'number'
+          ? raw.shared_answered_prompts
+          : 0,
+    agreements: Array.isArray(raw.agreements) ? raw.agreements.map(mapDiffItem) : [],
+    tensions: mergedTensions,
+    forks: Array.isArray(raw.forks) ? raw.forks.map(mapDiffItem) : [],
+  }
+}
+
 /**
  * Create the `/api/stet-v8` method dispatcher with strict allowlisting + seamless Stage 1 fallback.
  */
@@ -755,10 +1020,78 @@ export function createDesktopV8Dispatcher({
     }
 
     try {
-      let value = await daemonRequest(method, normalized)
+      let daemonMethod = method
+      let daemonParams = normalized
+
+      if (
+        method === 'create_node' &&
+        ('parent_id' in normalized || 'relation_type' in normalized)
+      ) {
+        const { parent_id: _parentId, relation_type: _relationType, ...rest } = normalized
+        daemonParams = rest
+      } else if (method === 'create_arrow' && 'status' in normalized) {
+        const { status, rationale, ...rest } = normalized
+        if (status === 'proposed') {
+          daemonMethod = 'propose_arrow'
+          daemonParams = {
+            ...rest,
+            rationale:
+              typeof rationale === 'string' && rationale.trim()
+                ? rationale.trim()
+                : 'Proposed link in Stet.app',
+          }
+        } else {
+          daemonParams = {
+            ...rest,
+            ...(typeof rationale === 'string' && rationale.trim()
+              ? { rationale: rationale.trim() }
+              : {}),
+          }
+        }
+      }
+
+      let value = await daemonRequest(daemonMethod, daemonParams)
+
+      if (
+        method === 'create_node' &&
+        typeof normalized.parent_id === 'string' &&
+        normalized.parent_id.trim() &&
+        isRecord(value) &&
+        typeof value.id === 'string'
+      ) {
+        const parentId = normalized.parent_id.trim()
+        const relType = normalized.relation_type === 'forks_from' ? 'forks_from' : 'replies_to'
+        await daemonRequest('create_arrow', {
+          source_id: value.id,
+          target_id: parentId,
+          role: 'causal',
+          type: relType,
+          rationale: `Human ${relType} authored in Stet.app`,
+        })
+      }
+
       if (method === 'field_state') {
         const overlay = overlayStore.load()
         value = enrichFieldStateWithOverlay(value, overlay)
+      } else if (method === 'census_state' || method === 'seed_census') {
+        value = normalizeCensusState(value)
+      } else if (
+        (method === 'census_respond' || method === 'answer_census') &&
+        isRecord(value) &&
+        isRecord(value.census_state)
+      ) {
+        value = {
+          ...value,
+          census_state: normalizeCensusState(value.census_state),
+        }
+      } else if (method === 'credo_diff' || method === 'diff_census') {
+        const rawPeerJsonl =
+          typeof normalized.jsonl === 'string'
+            ? normalized.jsonl
+            : typeof normalized.peer_jsonl === 'string'
+              ? normalized.peer_jsonl
+              : ''
+        value = normalizeCredoDiff(value, rawPeerJsonl)
       }
       return { ok: true, value: value === undefined ? null : value }
     } catch (error) {

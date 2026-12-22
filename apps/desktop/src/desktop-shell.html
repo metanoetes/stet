@@ -626,11 +626,17 @@
 
       function parseMeta(node) {
         if (!node) return {}
-        if (node.meta && typeof node.meta === 'object') return node.meta
+        let merged = {}
         if (typeof node.meta_json === 'string' && node.meta_json) {
-          try { return JSON.parse(node.meta_json) || {} } catch { return {} }
+          try { Object.assign(merged, JSON.parse(node.meta_json) || {}) } catch { /* ignore */ }
         }
-        return {}
+        if (typeof node.local_meta_json === 'string' && node.local_meta_json) {
+          try { Object.assign(merged, JSON.parse(node.local_meta_json) || {}) } catch { /* ignore */ }
+        }
+        if (node.meta && typeof node.meta === 'object') {
+          Object.assign(merged, node.meta)
+        }
+        return merged
       }
 
       function switchTab(tabName) {
@@ -653,11 +659,22 @@
       function renderCensus() {
         const census = state.census
         if (!census) return
+        const prompts = Array.isArray(census.prompts) ? census.prompts : []
+        const tiers = Array.isArray(census.tiers) ? census.tiers : [1, 2, 3].map((tier) => {
+          const tp = prompts.filter((p) => p.tier === tier)
+          return {
+            tier,
+            label: tier === 1 ? 'Calibration & Taste' : tier === 2 ? 'Foundations & Tensions' : 'Inner Chamber',
+            default_visibility: tier === 3 ? 'vault_only' : 'staged',
+            answered: tp.filter((p) => p.answered).length,
+            total: tp.length,
+          }
+        })
         document.getElementById('census-progress-badge').textContent =
-          `${census.answered_count} / ${census.total_count} answered`
+          `${census.answered_count ?? 0} / ${census.total_count ?? prompts.length} answered`
 
         const tiersEl = document.getElementById('census-tiers-list')
-        tiersEl.innerHTML = census.tiers.map((t) => `
+        tiersEl.innerHTML = tiers.map((t) => `
           <div class="tier-card" data-tier="${t.tier}" data-active="${state.selectedTier === t.tier}">
             <div class="row" style="justify-content:space-between;">
               <strong>Tier ${t.tier}: ${escapeHtml(t.label)}</strong>
@@ -670,14 +687,14 @@
         tiersEl.querySelectorAll('.tier-card').forEach((card) => {
           card.addEventListener('click', () => {
             state.selectedTier = Number(card.dataset.tier)
-            const firstInTier = census.prompts.find((p) => p.tier === state.selectedTier)
+            const firstInTier = prompts.find((p) => p.tier === state.selectedTier)
             state.selectedPromptSlug = firstInTier ? firstInTier.slug : null
             censusPulse.reset()
             renderCensus()
           })
         })
 
-        const tierPrompts = census.prompts.filter((p) => p.tier === state.selectedTier)
+        const tierPrompts = prompts.filter((p) => p.tier === state.selectedTier)
         if (!state.selectedPromptSlug || !tierPrompts.some((p) => p.slug === state.selectedPromptSlug)) {
           const nextUnanswered = tierPrompts.find((p) => !p.answered) || tierPrompts[0]
           state.selectedPromptSlug = nextUnanswered ? nextUnanswered.slug : null
@@ -686,7 +703,7 @@
         const navEl = document.getElementById('census-prompt-nav')
         navEl.innerHTML = tierPrompts.map((p) => `
           <div class="file-item" data-slug="${escapeHtml(p.slug)}" style="${p.slug === state.selectedPromptSlug ? 'background:var(--accent-soft);font-weight:600;' : ''}">
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${p.order}. ${escapeHtml(p.prompt.slice(0, 44))}…</span>
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.code ? p.code + ' · ' : (p.order + '. '))}${escapeHtml((p.prompt || p.question || '').slice(0, 42))}…</span>
             <span>${p.answered ? '✓' : '○'}</span>
           </div>
         `).join('')
@@ -834,10 +851,22 @@
         if (!state.census) return
         try {
           showError(null)
-          for (const p of state.census.prompts) {
-            if ((p.tier === 1 || p.tier === 2) && p.answered && p.response?.node_id) {
-              await callV8('set_visibility', { node_id: p.response.node_id, visibility: 'public' })
+          const answeredCodes = new Set()
+          const targetNodeIds = new Set()
+          for (const p of state.census.prompts || []) {
+            if ((p.tier === 1 || p.tier === 2) && p.answered) {
+              if (p.code) answeredCodes.add(p.code)
+              if (p.response?.node_id) targetNodeIds.add(p.response.node_id)
             }
+          }
+          for (const n of state.field?.nodes || []) {
+            const meta = parseMeta(n)
+            if (meta.census_code && answeredCodes.has(meta.census_code) && n.visibility !== 'vault_only') {
+              targetNodeIds.add(n.id)
+            }
+          }
+          for (const nodeId of targetNodeIds) {
+            await callV8('set_visibility', { node_id: nodeId, visibility: 'public' })
           }
           state.census = await callV8('census_state', {})
           renderCensus()
@@ -920,7 +949,7 @@
                       ${isTraced ? '✦ traced' : '✓ signed'}
                     </span>
                     <span class="badge ${vis === 'vault_only' ? 'vault_only' : vis === 'public' ? 'public' : ''}">${escapeHtml(vis)}</span>
-                    ${meta.census_slug ? `<span class="badge">census:${escapeHtml(meta.census_slug)}</span>` : ''}
+                    ${(meta.census_code || meta.census_slug) ? `<span class="badge">census:${escapeHtml(meta.census_code || meta.census_slug)}</span>` : ''}
                     ${isPruned ? '<span class="badge" style="color:var(--danger);">pruned</span>' : ''}
                   </div>
                   <div class="row">
@@ -1152,11 +1181,21 @@
         }
         try {
           const res = await callV8('search_field', { query, limit: 8 })
-          const hits = Array.isArray(res?.hits) ? res.hits : Array.isArray(res?.results) ? res.results : []
+          const rawHits = Array.isArray(res?.items)
+            ? res.items
+            : Array.isArray(res?.hits)
+              ? res.hits
+              : Array.isArray(res?.results)
+                ? res.results
+                : []
           box.classList.remove('hidden')
-          box.innerHTML = hits.length === 0
+          box.innerHTML = rawHits.length === 0
             ? '<div class="muted">No public/staged hits matched that query.</div>'
-            : hits.map((h) => `<div class="option-card"><span class="mono muted">${escapeHtml((h.node_id || h.id || '').slice(0, 14))}</span><div>${escapeHtml(h.content || h.snippet || JSON.stringify(h))}</div></div>`).join('')
+            : rawHits.map((h) => {
+                const hitId = h.node?.id || h.node_id || h.id || ''
+                const hitContent = h.node?.content || h.content || h.snippet || JSON.stringify(h)
+                return `<div class="option-card"><span class="mono muted">${escapeHtml(hitId.slice(0, 14))}</span><div>${escapeHtml(hitContent)}</div></div>`
+              }).join('')
         } catch (err) {
           showError(err.message)
         }

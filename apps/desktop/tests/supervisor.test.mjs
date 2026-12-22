@@ -24,6 +24,8 @@ import {
 import {
   createDesktopV8Dispatcher,
   DESKTOP_V8_METHODS,
+  normalizeCensusState,
+  normalizeCredoDiff,
   SESSION_COOKIE_NAME,
 } from '../src/local-web-host.mjs'
 import { createNativeBridge, sha256Hex } from '../src/native-bridge.mjs'
@@ -1151,4 +1153,145 @@ test('createDesktopV8Dispatcher supports Track B canonical /api/stet-v8 methods 
   } finally {
     rmSync(tempRoot, { recursive: true, force: true })
   }
+})
+
+test('Unified Rust stet daemon DTO normalization (CensusState, CensusDiffReport, create_node reply, create_arrow)', async () => {
+  const rustCensus = {
+    seeded: false,
+    census_id: 'genesis-census-v1',
+    manifest_id: '0'.repeat(64),
+    title: 'Genesis Census v1',
+    total_prompts: 2,
+    total_count: 2,
+    answered_count: 1,
+    prompts: [
+      {
+        index: 1,
+        tier: 1,
+        code: 'T1.01',
+        topic: 'Epistemic Trust',
+        prompt_id: 'a'.repeat(64),
+        default_visibility: 'staged',
+        question: 'What earns your intellectual trust fastest?',
+        options: [
+          { option_id: '1'.repeat(64), key: 'a', label: 'A', text: 'Concrete skin-in-the-game' },
+          { option_id: '2'.repeat(64), key: 'b', label: 'B', text: 'Steelmanning rivals' },
+        ],
+        user_votes: [
+          {
+            option_key: 'a',
+            target_node_id: '3'.repeat(64),
+            preference: 'prefers',
+            arrow_id: '4'.repeat(64),
+          },
+        ],
+        user_statements: [],
+        user_forks: [],
+      },
+      {
+        index: 2,
+        tier: 3,
+        code: 'T3.01',
+        topic: 'Shadow Pattern',
+        prompt_id: 'b'.repeat(64),
+        default_visibility: 'vault_only',
+        question: 'Under acute pressure, what defensive habit emerges?',
+        options: [
+          { option_id: '5'.repeat(64), key: 'a', label: 'A', text: 'Over-controlling' },
+          { option_id: '6'.repeat(64), key: 'b', label: 'B', text: 'Withdrawing' },
+        ],
+        user_votes: [],
+        user_statements: [],
+        user_forks: [],
+      },
+    ],
+  }
+
+  const normalized = normalizeCensusState(rustCensus)
+  assert.equal(Array.isArray(normalized.tiers), true)
+  assert.equal(normalized.tiers.length, 3)
+  assert.equal(normalized.tiers[0].answered, 1)
+  assert.equal(normalized.tiers[0].total, 1)
+  assert.equal(normalized.tiers[2].default_visibility, 'vault_only')
+  assert.equal(normalized.prompts[0].slug, 't1.01')
+  assert.equal(normalized.prompts[0].id, 'a'.repeat(64))
+  assert.equal(normalized.prompts[0].prompt, 'What earns your intellectual trust fastest?')
+  assert.equal(normalized.prompts[0].options[0].id, '1'.repeat(64))
+  assert.equal(normalized.prompts[0].options[0].content, 'Concrete skin-in-the-game')
+  assert.equal(normalized.prompts[0].answered, true)
+  assert.equal(normalized.prompts[0].response.mode, 'vote')
+  assert.match(normalized.prompts[0].response.content, /\[PREFERS\] Concrete skin-in-the-game/)
+
+  const rustDiff = {
+    census_id: 'genesis-census-v1',
+    trust_boundary: 'untrusted_peer',
+    peer_pubkey: 'c'.repeat(64),
+    shared_answered_prompts: 1,
+    agreements: [],
+    divergences: [
+      {
+        code: 'T1.01',
+        topic: 'Epistemic Trust',
+        prompt_id: 'a'.repeat(64),
+        summary: 'Divergent vote on T1.01',
+        local_value: 'prefers:A',
+        peer_value: 'prefers:B',
+      },
+    ],
+    tensions: [],
+    forks: [],
+    synthesis_opportunities: [],
+  }
+  const normalizedDiff = normalizeCredoDiff(
+    rustDiff,
+    '{"record":"node","id":"x"}\n{"record":"arrow","id":"y"}\n',
+  )
+  assert.equal(normalizedDiff.peer_node_count, 1)
+  assert.equal(normalizedDiff.shared_prompt_count, 1)
+  assert.equal(normalizedDiff.tensions.length, 1)
+  assert.equal(normalizedDiff.tensions[0].prompt, 'T1.01 · Epistemic Trust')
+  assert.equal(normalizedDiff.tensions[0].local.content, 'prefers:A')
+  assert.equal(normalizedDiff.tensions[0].peer.content, 'prefers:B')
+
+  const calls = []
+  const dispatcher = createDesktopV8Dispatcher({
+    daemonRequest: async (method, params) => {
+      calls.push({ method, params })
+      if (method === 'create_node') return { id: 'node_child_1', content: params.content }
+      if (method === 'create_arrow') return { id: 'arrow_1', status: 'canon', ...params }
+      if (method === 'census_state') return rustCensus
+      return {}
+    },
+  })
+
+  const cs = await dispatcher('census_state', {})
+  assert.equal(cs.ok, true)
+  assert.equal(cs.value.tiers.length, 3)
+
+  const replyRes = await dispatcher('create_node', {
+    content: 'Child reply',
+    visibility: 'staged',
+    parent_id: 'node_parent_0',
+    relation_type: 'replies_to',
+  })
+  assert.equal(replyRes.ok, true)
+  assert.deepEqual(calls[1], {
+    method: 'create_node',
+    params: { content: 'Child reply', visibility: 'staged' },
+  })
+  assert.equal(calls[2].method, 'create_arrow')
+  assert.equal(calls[2].params.source_id, 'node_child_1')
+  assert.equal(calls[2].params.target_id, 'node_parent_0')
+  assert.equal(calls[2].params.type, 'replies_to')
+
+  const arrowRes = await dispatcher('create_arrow', {
+    source_id: 'node_child_1',
+    target_id: 'node_parent_0',
+    role: 'semantic',
+    type: 'supports',
+    rationale: '',
+    status: 'canon',
+  })
+  assert.equal(arrowRes.ok, true)
+  assert.equal('status' in calls[3].params, false)
 })
