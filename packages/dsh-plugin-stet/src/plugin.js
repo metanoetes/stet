@@ -12,6 +12,7 @@ export function createPlugin(React) {
     const EDIT_KEY_PREFIX = '\u0000edit:'
     // The board every imported DSH prompt/response lives on (store `DSH_BOARD`, `host/dsh-import.js`).
     const DSH_BOARD = 'dsh'
+    const ESSAY_AUTOSAVE_MS = 1200
     const EMPTY = []
     const EMPTY_SET = new Set()
     const ACTIVE_PROFILE_OPTIONS = [
@@ -1261,16 +1262,62 @@ export function createPlugin(React) {
 
       // Document tabs. The base tx id is captured once when the tab is first opened and is only
       // replaced after a successful save; state refreshes never move it under the author.
-      const openDoc = (postId) => {
-        const post = state && state.posts ? state.posts.find((item) => item.post_id === postId) : null
+      const openDoc = (postId, options = {}) => {
+        const post = options.post || (state && state.posts
+          ? state.posts.find((item) => item.post_id === postId)
+          : null)
         if (!post || post.visibility === 'pruned') return
-        setDocTabs((previous) => previous.some((tab) => tab.postId === postId)
-          ? previous
-          : previous.concat([{ postId: postId, baseTxId: post.tx_id === undefined ? null : post.tx_id }]))
+        setDocTabs((previous) => {
+          if (previous.some((tab) => tab.postId === postId)) {
+            return options.autoSaveMs
+              ? previous.map((tab) => tab.postId === postId
+                ? { ...tab, autoSaveMs: options.autoSaveMs }
+                : tab)
+              : previous
+          }
+          return previous.concat([{
+            postId: postId,
+            baseTxId: post.tx_id === undefined ? null : post.tx_id,
+            autoSaveMs: options.autoSaveMs || 0,
+          }])
+        })
         setEditTarget(postId)
         setComposerTarget(undefined)
         setFocusNonce((value) => value + 1)
         setActionError(null)
+      }
+
+      const newEssay = async () => {
+        if (pending) return
+        setPending({ kind: 'new-essay' })
+        setActionError(null)
+        setNotice(null)
+        try {
+          const created = await callHost('createPost', {
+            parent_post_id: null,
+            text: '# Untitled essay\n\n',
+          })
+          const postId = created && typeof created.post_id === 'string' ? created.post_id : null
+          if (postId === null) throw new Error('The Stet host did not return the new post id.')
+          await loadState(true)
+          openDoc(postId, {
+            post: {
+              post_id: postId,
+              visibility: 'canon',
+              nodes: [],
+              tx_id: created.tx_id,
+            },
+            autoSaveMs: ESSAY_AUTOSAVE_MS,
+          })
+          setView('thread')
+          setReaderMode(false)
+          setRevealId(postId)
+          setNotice('New essay saved in this vault.')
+        } catch (err) {
+          setActionError('Could not create a new essay: ' + errorMessage(err))
+        } finally {
+          setPending(null)
+        }
       }
 
       const activateDoc = (postId) => {
@@ -1674,11 +1721,13 @@ export function createPlugin(React) {
           parentId: null,
           docId: editTarget,
           baseTxId: editTab.baseTxId,
+          autoSaveMs: editTab.autoSaveMs || 0,
           nodeHints: postNodes(editPost).map((node) => ({
             node_id: node.node_id, kind: node.kind, attribution_json: node.attribution_json,
           })),
           anchorIds: postNodes(editPost).map((node) => node.node_id).filter((id) => typeof id === 'string'),
           draft: typeof drafts[editDraftKey] === 'string' ? drafts[editDraftKey] : postMarkdown(editPost),
+          savedText: postMarkdown(editPost),
           focusNonce: focusNonce,
           docChoices: injectChoices,
           onDraftChange: (value) => updateDraft(editDraftKey, value),
@@ -1749,6 +1798,16 @@ export function createPlugin(React) {
                   onClick: toggleReader,
                   title: 'Hide editing controls and center a comfortable reading column',
                 }, 'Reader mode'),
+                readerMode || view !== 'thread'
+                  ? null
+                  : h('button', {
+                    type: 'button',
+                    className: 'stet-btn',
+                    disabled: pending !== null,
+                    onClick: () => { void newEssay() },
+                    title: 'Create an essay stored directly in the Stet vault',
+                    'data-stet-new-essay': '',
+                  }, pending && pending.kind === 'new-essay' ? 'Creating\u2026' : 'New essay'),
                 readerMode || view !== 'thread'
                   ? null
                   : h('button', {

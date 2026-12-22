@@ -1304,6 +1304,33 @@ test('the Active Mode selector changes the host profile and refreshes state', as
   await waitFor(() => /Active Mode: Revising/.test(container.textContent))
 })
 
+test('New essay creates a vault post and autosaves the document without a file path', async (t) => {
+  const app = await createApp()
+  t.after(() => app.cleanup())
+  const { container, click, button, waitFor, host, plugin, setEditorText, pressKeys } = app
+
+  await act(async () => { click(button(container, 'New essay')) })
+  await waitFor(() => host.state.posts.some((post) =>
+    post.nodes.some((node) => node.text.startsWith('# Untitled essay'))))
+  const essay = host.state.posts.find((post) =>
+    post.nodes.some((node) => node.text.startsWith('# Untitled essay')))
+  const composer = () => container.querySelector('[data-stet-composer="edit:' + essay.post_id + '"]')
+  await waitFor(() => composer() && composer().querySelector('.cm-editor'))
+  assert.equal(composer().getAttribute('data-stet-autosave-ms'), '1200')
+  assert.ok(container.querySelector('.stet-docDock'), 'the essay opens in a vault document tab')
+  const active = plugin.__test.getActiveComposer()
+  await setEditorText(active.editor, 'An essay opening written without choosing a filename.')
+  await pressKeys(active.attachment.session, [['a', 'KeyA']])
+
+  await waitFor(() => host.calls.some((row) =>
+    row.method === 'updatePost' && row.params.post_id === essay.post_id), 5000)
+  const update = host.calls.find((row) =>
+    row.method === 'updatePost' && row.params.post_id === essay.post_id)
+  assert.equal(update.params.text, 'An essay opening written without choosing a filename.')
+  assert.equal(host.state.posts.find((post) => post.post_id === essay.post_id).nodes[0].text,
+    'An essay opening written without choosing a filename.')
+})
+
 /** A state holding one ordinary thread plus an imported DSH prompt/response pair on board `dsh`. */
 function stateWithDshPosts() {
   const state = initialState()

@@ -169,6 +169,9 @@ export function createComposer(React, helpers) {
     const isEdit = mode === 'edit'
     const isRoot = mode === 'root'
     const draft = typeof props.draft === 'string' ? props.draft : ''
+    const autoSaveMs = Number.isFinite(props.autoSaveMs) && props.autoSaveMs > 0
+      ? props.autoSaveMs
+      : 0
     const focusNonce = props.focusNonce
     const onCancel = props.onCancel
     const onPosted = props.onPosted
@@ -204,6 +207,7 @@ export function createComposer(React, helpers) {
     const bridgeRef = useRef(null)
     const editableRef = useRef(null)
     const mountedRef = useRef(true)
+    const lastSavedRef = useRef(typeof props.savedText === 'string' ? props.savedText : draft)
     const latest = useRef(props)
     latest.current = props
 
@@ -429,6 +433,7 @@ export function createComposer(React, helpers) {
             ? updated.tx_id
             : null
           if (newTxId === null) throw new Error('The Stet host did not return the new transaction id.')
+          lastSavedRef.current = text
           if (typeof latest.current.onSaved === 'function') latest.current.onSaved(editPostId, newTxId)
           return
         }
@@ -464,6 +469,13 @@ export function createComposer(React, helpers) {
         if (mountedRef.current) setBusy(false)
       }
     }
+
+    useEffect(() => {
+      if (!autoSaveMs || !isEdit || !ready || busy || error) return undefined
+      if (typeof draft !== 'string' || draft === lastSavedRef.current) return undefined
+      const timer = setTimeout(() => { void submit() }, autoSaveMs)
+      return () => clearTimeout(timer)
+    }, [autoSaveMs, isEdit, ready, busy, error, draft])
 
     const toggleInjectChoice = (postId) => {
       setInjectSelected((previous) => {
@@ -509,7 +521,9 @@ export function createComposer(React, helpers) {
     const composerHint = mode === 'root'
       ? 'Live CodeMirror + Automerge. Your first pulse batch is attached to the new root once it exists.'
       : isEdit
-        ? 'Live CodeMirror + Automerge. Save appends a new change against the revision this tab was opened at; pulse timing is stored with this post.'
+        ? (autoSaveMs
+          ? 'Live CodeMirror + Automerge. This essay autosaves to the Stet vault after a short pause; Save is still available.'
+          : 'Live CodeMirror + Automerge. Save appends a new change against the revision this tab was opened at; pulse timing is stored with this post.')
         : 'Live CodeMirror + Automerge. Keystroke timing is recorded only while this composer is open; it is stored with the post you are replying to.'
 
     const pulseStat = initError
@@ -528,6 +542,7 @@ export function createComposer(React, helpers) {
       className: 'stet-composer',
       'data-stet-composer': isEdit ? 'edit:' + editPostId : isRoot ? 'new-thread' : parentId,
       'data-stet-composer-mode': mode,
+      'data-stet-autosave-ms': autoSaveMs || undefined,
       onSubmit: (event) => {
         event.preventDefault()
         void submit()
