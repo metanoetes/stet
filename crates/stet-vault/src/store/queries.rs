@@ -1,5 +1,7 @@
 //! Read queries shared by public reads and the write transaction's own authorization checks.
 
+use std::collections::HashMap;
+
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::error::StoreError;
@@ -370,12 +372,7 @@ pub(crate) fn list_posts_for_export(conn: &Connection) -> Result<Vec<Post>, Stor
 /// reach hidden content. The Arrow's own `status` is kept as stored.
 pub(crate) fn list_edges_for_export(conn: &Connection) -> Result<Vec<PostEdge>, StoreError> {
     let mut stmt = conn.prepare(&format!(
-        "{PRIVATE_POST_CTE}, \
-         exportable(post_id) AS ( \
-           SELECT p.post_id FROM posts p \
-           WHERE p.visibility <> 'pruned' \
-             AND NOT EXISTS (SELECT 1 FROM private_post private WHERE private.post_id = p.post_id) \
-         ) \
+        "{PRIVATE_POST_CTE}{EXPORTABLE_CTE} \
          SELECT e.edge_id, e.source_post_id, e.target_post_id, e.edge_type, e.author_pubkey, \
                 e.rationale, e.status, e.created_at, e.anchor_node_id, e.data_json \
          FROM post_edges e \
@@ -403,11 +400,188 @@ pub(crate) fn list_edges_for_export(conn: &Connection) -> Result<Vec<PostEdge>, 
 }
 
 /// `WITH RECURSIVE private_post(...)`: every post that is `vault_only` or descends from one.
-const PRIVATE_POST_CTE: &str = "WITH RECURSIVE private_post(post_id) AS ( \
+pub(super) const PRIVATE_POST_CTE: &str = "WITH RECURSIVE private_post(post_id) AS ( \
      SELECT post_id FROM posts WHERE vault_only = 1 \
      UNION \
      SELECT p.post_id FROM posts p JOIN private_post private ON p.parent_post_id = private.post_id \
    )";
+
+/// `exportable(post_id)`: the posts an export or agent surface may see — not pruned and outside
+/// the recursive `vault_only` closure. Meant to follow [`PRIVATE_POST_CTE`] in the same statement.
+pub(super) const EXPORTABLE_CTE: &str = ", exportable(post_id) AS ( \
+     SELECT p.post_id FROM posts p \
+     WHERE p.visibility <> 'pruned' \
+       AND NOT EXISTS (SELECT 1 FROM private_post private WHERE private.post_id = p.post_id) \
+   )";
+
+/// SQLite's default host-parameter limit is 32766; keep `IN (...)` lists well below it.
+const QUERY_PARAM_CHUNK: usize = 500;
+
+/// The exportable subset of `post_ids`, in the caller's order, without duplicates.
+pub(super) fn filter_exportable(
+    conn: &Connection,
+    post_ids: &[String],
+) -> Result<Vec<String>, StoreError> {
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<&String> = post_ids.iter().filter(|id| seen.insert(*id)).collect();
+    let mut exportable = std::collections::HashSet::new();
+    for chunk in unique.chunks(QUERY_PARAM_CHUNK) {
+        let placeholders = (1..=chunk.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "{PRIVATE_POST_CTE} \
+             SELECT p.post_id FROM posts p \
+             WHERE p.post_id IN ({placeholders}) \
+               AND p.visibility <> 'pruned' \
+               AND NOT EXISTS (SELECT 1 FROM private_post private WHERE private.post_id = p.post_id)"
+        ))?;
+        let found = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<std::collections::HashSet<String>, _>>()?;
+        exportable.extend(found);
+    }
+    Ok(unique
+        .iter()
+        .filter(|id| exportable.contains(**id))
+        .map(|id| (**id).clone())
+        .collect())
+}
+
+/// The stored rows of `post_ids` (existing or not), keyed by id.
+pub(super) fn get_posts_by_ids(
+    conn: &Connection,
+    post_ids: &[String],
+) -> Result<HashMap<String, Post>, StoreError> {
+    let mut posts = HashMap::new();
+    for chunk in post_ids.chunks(QUERY_PARAM_CHUNK) {
+        let placeholders = (1..=chunk.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT post_id, parent_post_id, author_pubkey, board, visibility, vault_only, created_at, \
+                    role, canonical_key, data_json, source_ref, source_meta_json \
+             FROM posts WHERE post_id IN ({placeholders})"
+        ))?;
+        let raws = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, String>(11)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for raw in raws {
+            let post = post_from_raw(raw)?;
+            posts.insert(post.post_id.clone(), post);
+        }
+    }
+    Ok(posts)
+}
+
+/// For each of `post_ids`, the `(node_id, text)` of its lowest-ordinal node, if it has one.
+pub(super) fn first_node_texts(
+    conn: &Connection,
+    post_ids: &[String],
+) -> Result<HashMap<String, (String, String)>, StoreError> {
+    let mut first: HashMap<String, (i64, String, String)> = HashMap::new();
+    for chunk in post_ids.chunks(QUERY_PARAM_CHUNK) {
+        let placeholders = (1..=chunk.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT post_id, node_id, ordinal, text FROM post_nodes WHERE post_id IN ({placeholders})"
+        ))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (post_id, node_id, ordinal, text) in rows {
+            match first.get_mut(&post_id) {
+                None => {
+                    first.insert(post_id, (ordinal, node_id, text));
+                }
+                Some(entry) => {
+                    if (ordinal, &node_id) < (entry.0, &entry.1) {
+                        *entry = (ordinal, node_id, text);
+                    }
+                }
+            }
+        }
+    }
+    Ok(first
+        .into_iter()
+        .map(|(post_id, (_, node_id, text))| (post_id, (node_id, text)))
+        .collect())
+}
+
+/// Aggregated human signals on one Arrow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EdgeStats {
+    /// `up - down` over `edge_votes`.
+    pub vote_score: i64,
+    /// Every recorded clickthrough in `edge_walks`.
+    pub walks: i64,
+}
+
+/// Vote and walk tallies for `edge_ids` (edges without any row are absent from the map).
+pub(super) fn edge_stats(
+    conn: &Connection,
+    edge_ids: &[String],
+) -> Result<HashMap<String, EdgeStats>, StoreError> {
+    let mut stats: HashMap<String, EdgeStats> = HashMap::new();
+    for chunk in edge_ids.chunks(QUERY_PARAM_CHUNK) {
+        let placeholders = (1..=chunk.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT edge_id, COALESCE(SUM(value), 0) FROM edge_votes WHERE edge_id IN ({placeholders}) \
+             GROUP BY edge_id"
+        ))?;
+        let votes = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (edge_id, score) in votes {
+            stats.entry(edge_id).or_default().vote_score = score;
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT edge_id, COUNT(*) FROM edge_walks WHERE edge_id IN ({placeholders}) GROUP BY edge_id"
+        ))?;
+        let walks = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (edge_id, total) in walks {
+            stats.entry(edge_id).or_default().walks = total;
+        }
+    }
+    Ok(stats)
+}
 
 pub(crate) fn edge_vote_tally(
     conn: &Connection,

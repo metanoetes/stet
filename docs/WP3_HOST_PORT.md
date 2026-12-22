@@ -147,6 +147,38 @@ Stdout is protocol only; diagnostics go to stderr. `shutdown` closes the vault a
   `{ accepted: true, burst_ids: number[] }`. It must not require a browser key and must fail closed
   without writing a partial burst.
 - `state` is also the refresh call after every mutation.
+- Retrieval reads (schema v7, `docs/CORE_SCHEMA.md` §4.6). They are agent/export surfaces: a post
+  that is pruned or inside a `vault_only` closure never appears, and an Arrow is followed only
+  when both endpoints are exportable. Numeric bounds are **clamped** into range (below-range or
+  wrong-typed values are `invalid_params`) and the effective values are echoed back.
+  - `search` — params `{ query, limit? }`. `query` is non-blank (≤ 4096 chars) and reduced to
+    alphanumeric terms, so punctuation and FTS syntax characters are harmless (a query with no
+    alphanumeric character is an empty result, not an error). `limit` defaults to 10, clamped to
+    1..=100. Returns `{ hits: [{ post_id, node_id, kind, rank, score, bm25, excerpt, role, board }],
+    total, terms, limit }` — one hit per matching node, best first; `score` is bm25 normalised into
+    `[0, 1)` (comparable within one query), `excerpt` short plain text.
+  - `walk` — params `{ seed_ids, edge_types?, direction?, max_depth?, max_nodes?, include_proposed?,
+    max_degree? }`. `seed_ids` is 1..=16 post ids (missing → `post_not_found`; non-exportable →
+    dropped and counted). `edge_types` defaults to `subtag_of, alias_of, answers, next, supports,
+    contradicts, depends_on, synthesizes, echoes` (margin/discourse verbs only when named; `"all"`
+    lifts the filter). `direction` is `out|in|both` (default `both`); `max_depth` 1..=5 (default 2);
+    `max_nodes` 1..=100 (default 30); `max_degree` 1..=64 (default 12); `include_proposed` default
+    true (pruned Arrows are never followed). Returns `{ nodes, edges, paths, stats, applied }`:
+    nodes in discovery order with `post_id, depth, role, board, visibility, created_at, source_ref,
+    title, via_edge_id`; `edges` the Arrows followed in the `edge_json` shape plus `direction`
+    (`out` = travelled source → target); `paths` the first path per node; `stats` the counters;
+    `applied` the effective parameters.
+  - `buildContext` — params `{ query?, seed_ids?, token_budget?, include_proposed?, candidate_limit?,
+    now_ms?, expansion_depth? }`. `token_budget` defaults to 1200 (clamped 200..=4000),
+    `candidate_limit` to 24 (1..=100), `expansion_depth` to 2 (1..=3), `now_ms` to the host clock.
+    Returns `{ packet, items, stats }`: `packet` is plain text with an XML-like wrapper (text
+    escaped), `""` when nothing qualified; `items` carry `id` (`post#node`), `excerpt`, `score`,
+    `hop`, `why`, `standing` (`proposed` is labelled, never promoted), `tokens`; `stats` reports
+    `tokens` (always `<= budget`), `candidates`, `seeds`, `dropped_seeds`, `nodes`, `max_hop`,
+    `items`, `dropped_budget`, `dropped_proposed_chain`, `dropped_no_text`. Nothing is injected
+    anywhere; the future context provider decides what to do with the packet.
+  - `rebuildSearchIndex` — no params. Drops and rebuilds the FTS5 index from `post_nodes` in one
+    transaction; returns `{ indexed_rows }`.
 
 The route also exposes a Host-only `hostCall` helper that bypasses the browser `STET_METHODS`
 allowlist for the phase RPCs and returns the same success/error envelope. Its optional

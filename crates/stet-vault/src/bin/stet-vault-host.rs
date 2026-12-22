@@ -20,6 +20,11 @@
 //! session hook extracts a finished turn's visible prompt and response text and hands them to
 //! `Vault::import_dsh_turn`, which writes the message pair and its structural Arrows in one
 //! idempotent transaction.
+//!
+//! The retrieval reads `search`, `walk`, `buildContext` and `rebuildSearchIndex` (schema v7) are
+//! agent/export surfaces: they only ever return posts that are neither pruned nor inside a
+//! `vault_only` closure, and Arrows whose both endpoints are. They inject nothing; the context
+//! packet is plain text for the caller to use.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
@@ -38,6 +43,14 @@ use stet_vault::lineage::taste::NewTasteEvidence;
 use stet_vault::lineage::{
     lineage_node_from_reply, parse_lineage_reply, ActiveClaim, ActiveModeRunner, ActiveProfile,
     CardDraft, LineageRequest, ReanalysisPolicy, RecipeContext, RunOutcome,
+};
+use stet_vault::store::context::{
+    ContextParams, DEFAULT_CANDIDATES, DEFAULT_TOKEN_BUDGET, MAX_CANDIDATES, MAX_EXPANSION_DEPTH,
+    MAX_TOKEN_BUDGET, MIN_TOKEN_BUDGET,
+};
+use stet_vault::store::walk::{
+    WalkDirection, WalkParams, DEFAULT_WALK_DEGREE, DEFAULT_WALK_DEPTH, DEFAULT_WALK_EDGE_TYPES,
+    DEFAULT_WALK_NODES, MAX_WALK_DEGREE, MAX_WALK_DEPTH, MAX_WALK_NODES,
 };
 use stet_vault::store::{
     ActorKind, ApplyMarginCard, BurstRow, CloseReason, DshTurnImport, EdgeStatus, EdgeVoteTally,
@@ -135,6 +148,7 @@ impl From<StoreError> for HostError {
             | StoreError::BotSnapshotNotFirst { .. } => "forbidden",
             StoreError::WrongKey
             | StoreError::NotSqlcipher
+            | StoreError::FtsUnavailable
             | StoreError::KeyLength
             | StoreError::InvalidKeyHex
             | StoreError::SchemaVersion { .. }
@@ -332,6 +346,10 @@ fn dispatch(
         "ingestPulse" => ingest_pulse(vault, object),
         "importDshTurn" => import_dsh_turn(vault, actor, object),
         "reanalyzeTaste" => reanalyze_taste(vault, object),
+        "search" => search(vault, object),
+        "walk" => walk(vault, actor, object),
+        "buildContext" => build_context(vault, object),
+        "rebuildSearchIndex" => rebuild_search_index(vault),
         "shutdown" => Ok(json!({"shutdown": true})),
         other => Err(HostError::new(
             "unknown_method",
@@ -2060,6 +2078,362 @@ fn string_array(params: &Map<String, Value>, key: &str) -> Result<Vec<String>, H
             "params.{key} must be an array of strings or null"
         ))),
     }
+}
+
+// ---- retrieval: search / walk / buildContext / rebuildSearchIndex (schema v7) -----------------
+
+/// `params.<key>`: absent or `null` means `default`; otherwise a boolean.
+fn optional_bool(params: &Map<String, Value>, key: &str, default: bool) -> Result<bool, HostError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(HostError::invalid(format!(
+            "params.{key} must be a boolean or null"
+        ))),
+    }
+}
+
+/// `params.<key>`: absent or `null` means `None`; otherwise an integer (a float with a fractional
+/// part is refused).
+fn optional_i64(params: &Map<String, Value>, key: &str) -> Result<Option<i64>, HostError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| HostError::invalid(format!("params.{key} must be an integer or null"))),
+    }
+}
+
+/// An optional integer bound: absent / `null` → `default`; otherwise clamped into `min..=max` so
+/// every retrieval read stays bounded whatever the caller sends. The effective value is echoed in
+/// the response.
+fn bounded_i64(
+    params: &Map<String, Value>,
+    key: &str,
+    default: i64,
+    min: i64,
+    max: i64,
+) -> Result<i64, HostError> {
+    Ok(optional_i64(params, key)?.map_or(default, |value| value.clamp(min, max)))
+}
+
+/// `params.<key>`: absent or `null` means `None`; otherwise an array of strings.
+fn optional_string_array(
+    params: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<Vec<String>>, HostError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(_)) => string_array(params, key).map(Some),
+        Some(_) => Err(HostError::invalid(format!(
+            "params.{key} must be an array of strings or null"
+        ))),
+    }
+}
+
+/// Search every exportable post node (FTS5, bm25-ranked; see `stet_vault::store::search`).
+///
+/// Params: `{ query, limit? }`. `query` is a non-blank string of at most 4096 characters; it is
+/// reduced to alphanumeric terms so punctuation and FTS syntax characters are harmless (a query
+/// without any alphanumeric character is an empty result, not an error). `limit` defaults to 10
+/// and is clamped into `1..=100`.
+///
+/// Returns `{ hits: [{ post_id, node_id, kind, rank, score, bm25, excerpt, role, board }], total,
+/// terms, limit }`: one hit per matching node, best first. `score` is `bm25` normalised into
+/// `[0, 1)` (higher is better; headings slightly boosted), `rank` the 1-based position, `excerpt`
+/// a short plain-text window around the first matched term. `total` counts every matching node
+/// before the limit. Only posts that are neither pruned nor inside a `vault_only` closure appear.
+fn search(vault: &Vault, params: &Map<String, Value>) -> Result<Value, HostError> {
+    let query = required_string(params, "query")?;
+    if query.trim().is_empty() {
+        return Err(HostError::invalid(
+            "params.query must be a non-blank string",
+        ));
+    }
+    if query.chars().count() > stet_vault::store::search::MAX_QUERY_CHARS {
+        return Err(HostError::invalid(format!(
+            "params.query must be at most {} characters",
+            stet_vault::store::search::MAX_QUERY_CHARS
+        )));
+    }
+    let limit = bounded_i64(
+        params,
+        "limit",
+        stet_vault::store::search::DEFAULT_SEARCH_LIMIT as i64,
+        1,
+        stet_vault::store::search::MAX_SEARCH_LIMIT as i64,
+    )?;
+    let result = vault.search(query, limit as usize)?;
+    let hits: Vec<Value> = result
+        .hits
+        .iter()
+        .map(|hit| {
+            json!({
+                "post_id": hit.post_id,
+                "node_id": hit.node_id,
+                "kind": hit.kind.as_str(),
+                "rank": hit.rank,
+                "score": hit.score,
+                "bm25": hit.bm25,
+                "excerpt": hit.excerpt,
+                "role": hit.role.as_str(),
+                "board": hit.board
+            })
+        })
+        .collect();
+    Ok(json!({
+        "hits": hits,
+        "total": result.total,
+        "terms": result.terms,
+        "limit": limit
+    }))
+}
+
+/// Bounded, deterministic Arrow traversal (see `stet_vault::store::walk`).
+///
+/// Params: `{ seed_ids, edge_types?, direction?, max_depth?, max_nodes?, include_proposed?,
+/// max_degree? }`.
+/// - `seed_ids`: 1..=16 post ids. A missing post is `post_not_found`; a seed that exists but is
+///   pruned or `vault_only` is dropped (counted in `stats.dropped_seeds`), never returned.
+/// - `edge_types`: Arrow types to follow. Absent → the semantic set `subtag_of, alias_of, answers,
+///   next, supports, contradicts, depends_on, synthesizes, echoes` (margin/discourse verbs such as
+///   `follows_up` only when named). An entry `"all"` follows every type.
+/// - `direction`: `out` | `in` | `both` (default `both`).
+/// - `max_depth`: hops from a seed, default 2, clamped into `1..=5`.
+/// - `max_nodes`: posts returned (seeds included), default 30, clamped into `1..=100`.
+/// - `max_degree`: Arrows considered per node, default 12, clamped into `1..=64`.
+/// - `include_proposed`: default `true`; `false` follows only `canon`. Pruned Arrows are never
+///   followed, and only Arrows with both endpoints exportable are.
+///
+/// Returns `{ nodes, edges, paths, stats, applied }`: `nodes` in discovery order with `post_id`,
+/// `depth`, `role`, `board`, `visibility`, `created_at`, `source_ref`, `title` (plain-text excerpt
+/// of the first node) and `via_edge_id`; `edges` the Arrows followed in the [`edge_json`] shape
+/// plus `direction` (`out` = followed source → target); `paths` one per node with the Arrows of
+/// the first path that reached it; `stats` the counters; `applied` the effective parameters.
+fn walk(vault: &Vault, actor: &[u8; 32], params: &Map<String, Value>) -> Result<Value, HostError> {
+    let seed_ids = string_array(params, "seed_ids")?;
+    if seed_ids.is_empty() {
+        return Err(HostError::invalid(
+            "params.seed_ids must be a non-empty array of post ids",
+        ));
+    }
+    let edge_types = optional_string_array(params, "edge_types")?;
+    let direction = match params.get("direction") {
+        None | Some(Value::Null) => WalkDirection::Both,
+        Some(Value::String(value)) => WalkDirection::parse(value)
+            .ok_or_else(|| HostError::invalid("params.direction must be one of: out, in, both"))?,
+        Some(_) => {
+            return Err(HostError::invalid(
+                "params.direction must be a string or null",
+            ))
+        }
+    };
+    let max_depth = bounded_i64(
+        params,
+        "max_depth",
+        DEFAULT_WALK_DEPTH as i64,
+        1,
+        MAX_WALK_DEPTH as i64,
+    )?;
+    let max_nodes = bounded_i64(
+        params,
+        "max_nodes",
+        DEFAULT_WALK_NODES as i64,
+        1,
+        MAX_WALK_NODES as i64,
+    )?;
+    let max_degree = bounded_i64(
+        params,
+        "max_degree",
+        DEFAULT_WALK_DEGREE as i64,
+        1,
+        MAX_WALK_DEGREE as i64,
+    )?;
+    let include_proposed = optional_bool(params, "include_proposed", true)?;
+    let walk_params = WalkParams {
+        seed_ids,
+        edge_types,
+        direction,
+        max_depth: max_depth as usize,
+        max_nodes: max_nodes as usize,
+        include_proposed,
+        max_degree: max_degree as usize,
+    };
+    let result = vault.walk(walk_params.clone())?;
+
+    let nodes: Vec<Value> = result
+        .nodes
+        .iter()
+        .map(|node| {
+            json!({
+                "post_id": node.post.post_id,
+                "depth": node.depth,
+                "role": node.post.role.as_str(),
+                "board": node.post.board,
+                "visibility": node.post.visibility.as_str(),
+                "created_at": node.post.created_at,
+                "source_ref": node.post.source_ref,
+                "title": node.title,
+                "via_edge_id": node.via_edge_id
+            })
+        })
+        .collect();
+    // Travel direction of every followed Arrow, read from the path hops: `out` when the walk
+    // followed source → target, `in` when it followed target → source.
+    let mut edges: Vec<Value> = Vec::new();
+    for edge in &result.edges {
+        let mut json = edge_json_with_stats(vault, actor, edge)?;
+        let out = result.paths.iter().any(|path| {
+            path.hops
+                .iter()
+                .any(|hop| hop.edge_id == edge.edge_id && hop.from == edge.source_post_id)
+        });
+        json["direction"] = json!(if out { "out" } else { "in" });
+        edges.push(json);
+    }
+    let paths: Vec<Value> = result
+        .paths
+        .iter()
+        .map(|path| {
+            json!({
+                "post_id": path.post_id,
+                "depth": path.depth,
+                "hops": path.hops.iter().map(|hop| json!({
+                    "from": hop.from,
+                    "to": hop.to,
+                    "edge_type": hop.edge_type,
+                    "edge_id": hop.edge_id,
+                    "status": hop.status.as_str()
+                })).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let applied_types = match &walk_params.edge_types {
+        Some(types) if walk_params.wants_all_edge_types() => json!("all"),
+        Some(types) => json!(types),
+        None => json!(DEFAULT_WALK_EDGE_TYPES),
+    };
+    Ok(json!({
+        "nodes": nodes,
+        "edges": edges,
+        "paths": paths,
+        "stats": {
+            "seeds": result.stats.seeds,
+            "dropped_seeds": result.stats.dropped_seeds,
+            "nodes": result.stats.nodes,
+            "edges": result.stats.edges,
+            "candidates": result.stats.candidates,
+            "max_depth_reached": result.stats.max_depth_reached,
+            "truncated_by_nodes": result.stats.truncated_by_nodes,
+            "skipped_by_degree": result.stats.skipped_by_degree
+        },
+        "applied": {
+            "direction": direction.as_str(),
+            "edge_types": applied_types,
+            "max_depth": max_depth,
+            "max_nodes": max_nodes,
+            "max_degree": max_degree,
+            "include_proposed": include_proposed
+        }
+    }))
+}
+
+/// Assemble a plain-text context packet (see `stet_vault::store::context`).
+///
+/// Params: `{ query?, seed_ids?, token_budget?, include_proposed?, candidate_limit?, now_ms?,
+/// expansion_depth? }`. `query` is tokenised like `search` (absent/blank → seeds only);
+/// `seed_ids` seed the expansion directly (a missing post is `post_not_found`; a non-exportable
+/// one is dropped and counted); `token_budget` defaults to 1200 and is clamped into `200..=4000`;
+/// `include_proposed` defaults to `true`; `candidate_limit` (search hits considered) defaults to
+/// 24, clamped into `1..=100`; `now_ms` is the recency clock (defaults to the host clock; pass it
+/// for deterministic output); `expansion_depth` (hops from a seed) defaults to 2, clamped into
+/// `1..=3`.
+///
+/// Returns `{ packet, items, stats }`. `packet` is plain text with an XML-like wrapper (text is
+/// escaped), one `<item id="post#node" … why="…"/>` header per excerpt; it is `""` when nothing
+/// qualified (no hit, no exportable seed). `items` carries the structured excerpts with `score`,
+/// `hop`, `why`, `standing` (`proposed` is labelled, never promoted) and `tokens`; `stats` reports
+/// `tokens` (always `<= budget`), `candidates`, `seeds`, `dropped_seeds`, `nodes`, `max_hop`,
+/// `items`, `dropped_budget`, `dropped_proposed_chain`, `dropped_no_text`.
+fn build_context(vault: &Vault, params: &Map<String, Value>) -> Result<Value, HostError> {
+    let query = optional_string(params, "query")?;
+    let seed_ids = string_array(params, "seed_ids")?;
+    let token_budget = bounded_i64(
+        params,
+        "token_budget",
+        DEFAULT_TOKEN_BUDGET as i64,
+        MIN_TOKEN_BUDGET as i64,
+        MAX_TOKEN_BUDGET as i64,
+    )?;
+    let include_proposed = optional_bool(params, "include_proposed", true)?;
+    let now_ms = optional_i64(params, "now_ms")?.unwrap_or_else(now_ms);
+    let candidate_limit = bounded_i64(
+        params,
+        "candidate_limit",
+        DEFAULT_CANDIDATES as i64,
+        1,
+        MAX_CANDIDATES as i64,
+    )?;
+    let expansion_depth = bounded_i64(
+        params,
+        "expansion_depth",
+        stet_vault::store::context::EXPANSION_DEPTH as i64,
+        1,
+        MAX_EXPANSION_DEPTH as i64,
+    )?;
+    let packet = vault.build_context(ContextParams {
+        query,
+        seed_ids,
+        token_budget: token_budget as usize,
+        include_proposed,
+        now_ms,
+        candidate_limit: candidate_limit as usize,
+        expansion_depth: expansion_depth as usize,
+    })?;
+    let items: Vec<Value> = packet
+        .items
+        .iter()
+        .map(|item| {
+            json!({
+                "id": format!("{}#{}", item.post_id, item.node_id),
+                "post_id": item.post_id,
+                "node_id": item.node_id,
+                "role": item.role.as_str(),
+                "board": item.board,
+                "excerpt": item.excerpt,
+                "score": item.score,
+                "hop": item.hop,
+                "why": item.why,
+                "standing": item.standing.map(|status| status.as_str()),
+                "tokens": item.tokens
+            })
+        })
+        .collect();
+    Ok(json!({
+        "packet": packet.packet,
+        "items": items,
+        "stats": {
+            "tokens": packet.stats.tokens,
+            "budget": packet.stats.budget,
+            "candidates": packet.stats.candidates,
+            "seeds": packet.stats.seeds,
+            "dropped_seeds": packet.stats.dropped_seeds,
+            "nodes": packet.stats.nodes,
+            "max_hop": packet.stats.max_hop,
+            "items": packet.stats.items,
+            "dropped_budget": packet.stats.dropped_budget,
+            "dropped_proposed_chain": packet.stats.dropped_proposed_chain,
+            "dropped_no_text": packet.stats.dropped_no_text
+        }
+    }))
+}
+
+/// Drop and rebuild the FTS5 index from the current `post_nodes` projection (one transaction).
+/// Returns `{ indexed_rows }`. The recovery path when search results and the projection disagree.
+fn rebuild_search_index(vault: &Vault) -> Result<Value, HostError> {
+    let indexed_rows = vault.rebuild_search_index()?;
+    Ok(json!({ "indexed_rows": indexed_rows }))
 }
 
 fn ingest_pulse(vault: &Vault, params: &Map<String, Value>) -> Result<Value, HostError> {

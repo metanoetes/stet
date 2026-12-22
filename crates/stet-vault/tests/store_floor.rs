@@ -23,7 +23,9 @@ const HUMAN: [u8; 32] = [0x11; 32];
 const BOT: [u8; 32] = [0x21; 32];
 const BOT2: [u8; 32] = [0x22; 32];
 
-const REQUIRED_TABLES: [&str; 16] = [
+/// Every table a fresh vault emits. `post_nodes_fts` is the v7 FTS5 virtual table; the five
+/// `post_nodes_fts_*` names are the shadow tables SQLite creates for it.
+const REQUIRED_TABLES: [&str; 22] = [
     "actors",
     "posts",
     "post_edges",
@@ -40,6 +42,12 @@ const REQUIRED_TABLES: [&str; 16] = [
     "edge_votes",
     "edge_walks",
     "scaffold_runs",
+    "post_nodes_fts",
+    "post_nodes_fts_config",
+    "post_nodes_fts_content",
+    "post_nodes_fts_data",
+    "post_nodes_fts_docsize",
+    "post_nodes_fts_idx",
 ];
 
 const REQUIRED_INDEXES: [&str; 24] = [
@@ -428,6 +436,17 @@ fn pragmas_schema_objects_and_user_version_are_locked_and_idempotent() {
                 |row| row.get(0),
             )
             .unwrap();
+        if table == "post_nodes_fts" {
+            // The one virtual table: FTS5, never STRICT.
+            assert!(
+                sql.to_ascii_uppercase().contains("CREATE VIRTUAL TABLE") && sql.contains("fts5"),
+                "search index is not an FTS5 virtual table: {sql}"
+            );
+            continue;
+        }
+        if table.starts_with("post_nodes_fts_") {
+            continue;
+        }
         assert!(
             sql.to_ascii_uppercase().contains("STRICT"),
             "table {table} is not STRICT: {sql}"
@@ -2029,8 +2048,8 @@ fn v2_vault_migrates_to_v4_and_lineage_rows_are_immutable() {
     drop(raw);
 
     let vault = Vault::open(&path, key()).unwrap();
-    assert_eq!(SCHEMA_VERSION, 6);
-    assert_eq!(vault.schema_version().unwrap(), 6);
+    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(vault.schema_version().unwrap(), 7);
     assert_eq!(vault.list_lineage_nodes("p_migrate").unwrap(), Vec::new());
     vault
         .add_lineage_node(NewLineageNode {

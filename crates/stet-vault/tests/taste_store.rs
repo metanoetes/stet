@@ -162,7 +162,7 @@ fn v1_vault_migrates_to_v3_and_keeps_authored_data() {
 
     let vault = Vault::open(&path, key()).unwrap();
     assert_eq!(vault.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 6);
+    assert_eq!(SCHEMA_VERSION, 7);
     assert_eq!(vault.get_post("p_keep").unwrap().unwrap().post_id, "p_keep");
     assert_eq!(
         vault.get_post("p_keep").unwrap().unwrap().role,

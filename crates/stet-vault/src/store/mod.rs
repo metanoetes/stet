@@ -28,6 +28,11 @@
 //! answered which prompt, the order of messages) in a single idempotent transaction, and still
 //! runs every active-graph invariant. See that module's docs for the standing decision.
 //!
+//! **Retrieval (schema v7).** [`search`] keeps an FTS5 index over `post_nodes` in step with the
+//! projection writer and answers `Vault::search` behind the same export gate; [`walk`] is a
+//! bounded, deterministic Arrow traversal; [`context`] assembles the plain-text context packet
+//! from search → seeds → expansion → rank → budget. None of them injects anything anywhere.
+//!
 //! See `docs/CORE_SCHEMA.md` for the binding table, trigger, and privacy contract.
 
 mod dsh_import;
@@ -40,6 +45,10 @@ mod schema;
 mod validate;
 mod vault;
 mod writer;
+
+pub mod context;
+pub mod search;
+pub mod walk;
 
 pub use dsh_import::{
     DshImportResult, DshTurnImport, DSH_BOARD, DSH_IMPORT_CHANGE_SCHEMA, DSH_IMPORT_EDGE_ORIGIN,

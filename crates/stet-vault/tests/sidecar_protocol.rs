@@ -2353,3 +2353,450 @@ fn sidecar_import_dsh_turn_is_host_only_atomic_idempotent_and_validated() {
     assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
     assert!(sidecar.exit_status().success());
 }
+
+// ---- retrieval RPCs: search / walk / buildContext / rebuildSearchIndex (schema v7) ---------------
+
+fn create_text(sidecar: &mut Sidecar, text: &str) -> String {
+    sidecar.value("createPost", json!({"parent_post_id": null, "text": text}))["post_id"]
+        .as_str()
+        .expect("post id")
+        .to_string()
+}
+
+#[test]
+fn sidecar_search_walk_build_context_and_rebuild_search_index_are_dispatched_end_to_end() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("vault.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x91));
+
+    let grace = create_text(&mut sidecar, "Grace is unearned favour.");
+    let claim = create_text(&mut sidecar, "It cannot be earned; it is given.");
+    let far = create_text(&mut sidecar, "Zebra stripes are unique.");
+    let claim_edge = sidecar.value(
+        "createEdge",
+        json!({"source_post_id": claim, "target_post_id": grace, "edge_type": "subtag_of"}),
+    );
+    let claim_edge_id = claim_edge["edge_id"].as_str().expect("edge id").to_string();
+    let far_edge = sidecar.value(
+        "proposeEdge",
+        json!({"source_post_id": far, "target_post_id": claim, "edge_type": "echoes"}),
+    );
+    assert_eq!(far_edge["status"], json!("proposed"));
+    let far_edge_id = far_edge["edge_id"].as_str().expect("edge id").to_string();
+    let turn = sidecar.value(
+        "importDshTurn",
+        json!({
+            "session_id": "sess_retrieval", "turn": 0,
+            "prompt_text": "What is grace?",
+            "response_text": "Grace means unearned favour.",
+            "started_at_ms": 1_700_000_000_000_i64, "outcome": "completed",
+        }),
+    );
+    let prompt_id = turn["prompt_post_id"]
+        .as_str()
+        .expect("prompt id")
+        .to_string();
+    let response_id = turn["response_post_id"]
+        .as_str()
+        .expect("response id")
+        .to_string();
+
+    // search: FTS over every exportable node, DSH board included, best first.
+    let search = sidecar.value("search", json!({"query": "grace"}));
+    assert_eq!(search["limit"], json!(10));
+    assert_eq!(search["terms"], json!(["grace"]));
+    assert_eq!(search["total"], json!(3));
+    let hits = search["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 3);
+    for hit in hits {
+        for key in [
+            "post_id", "node_id", "kind", "rank", "score", "bm25", "excerpt", "role", "board",
+        ] {
+            assert!(hit.get(key).is_some(), "hit lacks {key}: {hit}");
+        }
+        assert!((0.0..1.0).contains(&hit["score"].as_f64().expect("score")));
+        assert!(hit["excerpt"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("grace"));
+    }
+    let hit_posts: Vec<&str> = hits
+        .iter()
+        .map(|hit| hit["post_id"].as_str().unwrap())
+        .collect();
+    assert!(hit_posts.contains(&grace.as_str()));
+    assert!(hit_posts.contains(&prompt_id.as_str()));
+    assert!(hit_posts.contains(&response_id.as_str()));
+    let response_hit = hits
+        .iter()
+        .find(|hit| hit["post_id"] == json!(response_id))
+        .unwrap();
+    assert_eq!(response_hit["role"], json!("dsh_response"));
+    assert_eq!(response_hit["board"], json!("dsh"));
+    assert_eq!(hits[0]["rank"], json!(1));
+    // Punctuation is harmless; limits are clamped and echoed; bad types are refused.
+    let quoted = sidecar.value(
+        "search",
+        json!({"query": "\"grace\" -zebra (NEAR)", "limit": 500}),
+    );
+    assert_eq!(quoted["limit"], json!(100));
+    assert_eq!(quoted["terms"], json!(["grace", "zebra", "near"]));
+    let punctuation_only = sidecar.value("search", json!({"query": "\" --- () *\""}));
+    assert_eq!(punctuation_only["hits"], json!([]));
+    for (params, code) in [
+        (json!({"query": "   "}), "invalid_params"),
+        (json!({"query": 42}), "invalid_params"),
+        (json!({}), "invalid_params"),
+        (json!({"query": "grace", "limit": "ten"}), "invalid_params"),
+        (json!({"query": "grace", "limit": 1.5}), "invalid_params"),
+    ] {
+        let response = sidecar.request("search", params.clone());
+        assert_eq!(response["ok"], json!(false), "{params}");
+        assert_eq!(response["error"]["code"], json!(code), "{params}");
+    }
+
+    // walk: nodes, full edges, paths, stats, and the effective parameters.
+    let walk = sidecar.value("walk", json!({"seed_ids": [grace]}));
+    let node_ids: Vec<&str> = walk["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["post_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(node_ids, vec![grace.as_str(), claim.as_str(), far.as_str()]);
+    let seed_node = &walk["nodes"][0];
+    assert_eq!(seed_node["depth"], json!(0));
+    assert_eq!(seed_node["role"], json!("post"));
+    assert_eq!(seed_node["board"], json!("stet"));
+    assert_eq!(seed_node["visibility"], json!("canon"));
+    assert_eq!(seed_node["title"], json!("Grace is unearned favour."));
+    assert_eq!(seed_node["via_edge_id"], Value::Null);
+    assert_eq!(walk["nodes"][1]["via_edge_id"], json!(claim_edge_id));
+    assert_eq!(
+        walk["nodes"][1]["title"],
+        json!("It cannot be earned; it is given.")
+    );
+    let edges = walk["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2);
+    assert_eq!(edges[0]["edge_id"], json!(claim_edge_id));
+    assert_eq!(edges[0]["edge_type"], json!("subtag_of"));
+    assert_eq!(edges[0]["status"], json!("canon"));
+    assert_eq!(
+        edges[0]["direction"],
+        json!("in"),
+        "travelled target -> source"
+    );
+    assert_eq!(edges[1]["edge_id"], json!(far_edge_id));
+    assert_eq!(edges[1]["status"], json!("proposed"));
+    assert_eq!(edges[1]["direction"], json!("in"));
+    for key in [
+        "source_post_id",
+        "target_post_id",
+        "author_pubkey",
+        "rationale",
+        "created_at",
+        "anchor_node_id",
+        "data_json",
+        "votes",
+        "walks",
+    ] {
+        assert!(
+            edges[0].get(key).is_some(),
+            "edge lacks {key}: {}",
+            edges[0]
+        );
+    }
+    let far_path = &walk["paths"][2];
+    assert_eq!(far_path["post_id"], json!(far));
+    assert_eq!(far_path["depth"], json!(2));
+    assert_eq!(
+        far_path["hops"],
+        json!([
+            {"from": grace, "to": claim, "edge_type": "subtag_of", "edge_id": claim_edge_id, "status": "canon"},
+            {"from": claim, "to": far, "edge_type": "echoes", "edge_id": far_edge_id, "status": "proposed"},
+        ])
+    );
+    assert_eq!(
+        walk["stats"],
+        json!({
+            // candidates: subtag_of + echoes above, plus the imported turn's answers and next.
+            "seeds": 1, "dropped_seeds": 0, "nodes": 3, "edges": 2, "candidates": 4,
+            "max_depth_reached": 2, "truncated_by_nodes": false, "skipped_by_degree": 0,
+        })
+    );
+    assert_eq!(
+        walk["applied"],
+        json!({
+            "direction": "both",
+            "edge_types": [
+                "subtag_of", "alias_of", "answers", "next", "supports", "contradicts",
+                "depends_on", "synthesizes", "echoes",
+            ],
+            "max_depth": 2, "max_nodes": 30, "max_degree": 12, "include_proposed": true,
+        })
+    );
+    // Direction, vocabulary, standing and bounds.
+    let out = sidecar.value("walk", json!({"seed_ids": [grace], "direction": "out"}));
+    assert_eq!(
+        out["nodes"].as_array().unwrap().len(),
+        1,
+        "nothing leaves the grace post"
+    );
+    let canon_only = sidecar.value(
+        "walk",
+        json!({"seed_ids": [grace], "include_proposed": false}),
+    );
+    assert_eq!(canon_only["nodes"].as_array().unwrap().len(), 2);
+    let narrow = sidecar.value(
+        "walk",
+        json!({"seed_ids": [response_id], "edge_types": ["answers"]}),
+    );
+    assert_eq!(
+        narrow["nodes"].as_array().unwrap().len(),
+        2,
+        "response -> prompt through answers"
+    );
+    assert_eq!(narrow["edges"][0]["direction"], json!("out"));
+    assert_eq!(narrow["applied"]["edge_types"], json!(["answers"]));
+    let clamped = sidecar.value(
+        "walk",
+        json!({"seed_ids": [grace], "max_depth": 99, "max_nodes": -7, "max_degree": 0}),
+    );
+    assert_eq!(clamped["applied"]["max_depth"], json!(5));
+    assert_eq!(clamped["applied"]["max_nodes"], json!(1));
+    assert_eq!(clamped["applied"]["max_degree"], json!(1));
+    assert_eq!(clamped["nodes"].as_array().unwrap().len(), 1);
+    for (params, code) in [
+        (json!({"seed_ids": []}), "invalid_params"),
+        (json!({"seed_ids": "p_x"}), "invalid_params"),
+        (json!({"seed_ids": [42]}), "invalid_params"),
+        (
+            json!({"seed_ids": [grace], "direction": "sideways"}),
+            "invalid_params",
+        ),
+        (
+            json!({"seed_ids": [grace], "edge_types": "all"}),
+            "invalid_params",
+        ),
+        (
+            json!({"seed_ids": [grace], "include_proposed": "yes"}),
+            "invalid_params",
+        ),
+        (json!({"seed_ids": ["p_nope"]}), "post_not_found"),
+    ] {
+        let response = sidecar.request("walk", params.clone());
+        assert_eq!(response["ok"], json!(false), "{params}");
+        assert_eq!(response["error"]["code"], json!(code), "{params}");
+    }
+
+    // buildContext: plain-text packet with structured items and stats.
+    let context = sidecar.value(
+        "buildContext",
+        json!({"query": "grace", "now_ms": 1_700_000_002_000_i64}),
+    );
+    let packet = context["packet"].as_str().expect("packet");
+    assert!(packet.starts_with("<stet-context items=\""), "{packet}");
+    assert!(packet.ends_with("</stet-context>\n"));
+    assert!(packet.contains(&format!("id=\"{grace}#")));
+    assert!(packet.contains(&format!("<item id=\"{response_id}#")));
+    assert!(packet.contains("why=\"seed (query match)\""));
+    assert!(packet.contains(&format!(
+        "why=\"hop 1 via {claim_edge_id} subtag_of (canon) from {grace}\""
+    )));
+    assert!(packet.contains("standing=\"proposed\""));
+    let items = context["items"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        context["stats"]["items"].as_u64().unwrap() as usize
+    );
+    for item in items {
+        assert!(item["id"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("{}#", item["post_id"].as_str().unwrap())));
+        for key in [
+            "node_id", "role", "board", "excerpt", "score", "hop", "why", "standing", "tokens",
+        ] {
+            assert!(item.get(key).is_some(), "item lacks {key}: {item}");
+        }
+        assert!(!item["excerpt"].as_str().unwrap().contains('\n'));
+    }
+    let stats = &context["stats"];
+    assert!(stats["tokens"].as_u64().unwrap() <= stats["budget"].as_u64().unwrap());
+    assert_eq!(stats["budget"], json!(1200));
+    assert_eq!(stats["seeds"], json!(3));
+    assert_eq!(stats["candidates"], json!(3));
+    assert!(stats["items"].as_u64().unwrap() >= 4);
+    for key in [
+        "tokens",
+        "budget",
+        "candidates",
+        "seeds",
+        "dropped_seeds",
+        "nodes",
+        "max_hop",
+        "items",
+        "dropped_budget",
+        "dropped_proposed_chain",
+        "dropped_no_text",
+    ] {
+        assert!(stats.get(key).is_some(), "stats lack {key}: {stats}");
+    }
+    // Seeds only, budget clamped, no hit -> empty packet, missing seed -> post_not_found.
+    let seeded = sidecar.value(
+        "buildContext",
+        json!({"seed_ids": [claim], "token_budget": 10, "now_ms": 1_700_000_002_000_i64}),
+    );
+    assert_eq!(seeded["stats"]["budget"], json!(200));
+    assert_eq!(seeded["items"][0]["post_id"], json!(claim));
+    assert_eq!(seeded["items"][0]["why"], json!("seed (requested)"));
+    assert!(seeded["stats"]["tokens"].as_u64().unwrap() <= 200);
+    let none = sidecar.value("buildContext", json!({"query": "kumquat"}));
+    assert_eq!(none["packet"], json!(""));
+    assert_eq!(none["items"], json!([]));
+    assert_eq!(
+        sidecar.value("buildContext", json!({}))["packet"],
+        json!("")
+    );
+    // The expansion depth is a bounded knob: clamped into 1..=3, never an error above the cap.
+    let deep = sidecar.value(
+        "buildContext",
+        json!({"query": "grace", "expansion_depth": 99, "now_ms": 1_700_000_002_000_i64}),
+    );
+    assert_eq!(
+        deep["stats"]["max_hop"],
+        json!(2),
+        "nothing sits three hops out here"
+    );
+    for (params, code) in [
+        (json!({"token_budget": "x"}), "invalid_params"),
+        (json!({"expansion_depth": "two"}), "invalid_params"),
+        (json!({"seed_ids": "p_x"}), "invalid_params"),
+        (json!({"seed_ids": ["p_nope"]}), "post_not_found"),
+    ] {
+        let response = sidecar.request("buildContext", params.clone());
+        assert_eq!(response["ok"], json!(false), "{params}");
+        assert_eq!(response["error"]["code"], json!(code), "{params}");
+    }
+
+    // rebuildSearchIndex: one transaction, every projection row indexed, results unchanged.
+    let rebuilt = sidecar.value("rebuildSearchIndex", json!({}));
+    assert_eq!(rebuilt["indexed_rows"], json!(5));
+    assert_eq!(
+        sidecar.value("search", json!({"query": "zebra"}))["total"],
+        json!(1)
+    );
+
+    // Pruning hides a post from every retrieval surface at once.
+    sidecar.value("prunePost", json!({"post_id": far}));
+    assert_eq!(
+        sidecar.value("search", json!({"query": "zebra"}))["total"],
+        json!(0)
+    );
+    let after = sidecar.value("walk", json!({"seed_ids": [grace]}));
+    assert_eq!(after["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        after["stats"]["candidates"],
+        json!(3),
+        "the Arrow touching the pruned post is no longer a candidate"
+    );
+    assert_eq!(
+        sidecar.value("buildContext", json!({"query": "zebra"}))["packet"],
+        json!("")
+    );
+
+    // The new reads are agent surfaces: a private post never shows up through them either.
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+}
+
+#[test]
+fn sidecar_retrieval_reads_hide_vault_only_posts_and_their_descendants() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db = directory.path().join("vault.sqlite");
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x92));
+
+    let open = create_text(&mut sidecar, "Grace in the open.");
+    let state = sidecar.value("state", json!({}));
+    assert_eq!(state["posts"].as_array().unwrap().len(), 1);
+    // The host has no RPC that sets vault_only; seed the private half through the store on the
+    // same file after shutting the sidecar down, then reopen it.
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+    {
+        use stet_vault::store::{Key, NewChange, NewPost, NodeInput, NodeKind, Vault};
+        let key = Key::from_hex(&key_hex(0x92)).unwrap();
+        let vault = Vault::open(&db, key).unwrap();
+        let author = vault
+            .list_actors()
+            .unwrap()
+            .into_iter()
+            .find(|actor| actor.kind == ActorKind::Human)
+            .unwrap()
+            .pubkey;
+        for (post_id, parent, private) in [
+            ("p_private", None, true),
+            ("p_private_child", Some("p_private"), false),
+        ] {
+            vault
+                .create_post(NewPost {
+                    post_id: post_id.into(),
+                    parent_post_id: parent.map(str::to_string),
+                    author_pubkey: author,
+                    board: "stet".into(),
+                    visibility: Visibility::Canon,
+                    vault_only: private,
+                    created_at: 5,
+                })
+                .unwrap();
+            vault
+                .append_change(NewChange {
+                    post_id: post_id.into(),
+                    author_pubkey: author,
+                    change_hash: [post_id.len() as u8; 32],
+                    heads: vec!["h".into()],
+                    change_bytes: post_id.as_bytes().to_vec(),
+                    created_at: 6,
+                    base_tx_id: None,
+                    nodes: Some(vec![NodeInput {
+                        node_id: "n_0".into(),
+                        ordinal: 0,
+                        kind: NodeKind::Paragraph,
+                        text: "Grace kept in the vault.".into(),
+                        attribution_json: "[]".into(),
+                    }]),
+                })
+                .unwrap();
+        }
+        vault.close().unwrap();
+    }
+    let mut sidecar = Sidecar::spawn(&db, &key_hex(0x92));
+    let hits = sidecar.value("search", json!({"query": "grace"}));
+    assert_eq!(hits["total"], json!(1));
+    assert_eq!(hits["hits"][0]["post_id"], json!(open));
+    let walk = sidecar.value("walk", json!({"seed_ids": ["p_private_child"]}));
+    assert_eq!(walk["nodes"], json!([]));
+    assert_eq!(walk["stats"]["dropped_seeds"], json!(1));
+    // "kept" appears only in the private posts, so nothing exportable matches.
+    let packet = sidecar.value("buildContext", json!({"query": "kept"}));
+    assert_eq!(packet["packet"], json!(""));
+    assert_eq!(
+        sidecar.value("buildContext", json!({"seed_ids": ["p_private"]}))["packet"],
+        json!("")
+    );
+    // The private rows are indexed (so un-privatising would work at once) but never returned.
+    assert_eq!(
+        sidecar.value("rebuildSearchIndex", json!({}))["indexed_rows"],
+        json!(3)
+    );
+    assert_eq!(
+        sidecar.value("agentState", json!({}))["posts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(sidecar.request("shutdown", json!({}))["ok"], json!(true));
+    assert!(sidecar.exit_status().success());
+}

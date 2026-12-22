@@ -11,6 +11,11 @@
 //! typed traversal and active-dedupe indexes, the `scaffold_runs` ledger, and renames the dissolved
 //! `tag` Arrow to `subtag_of` while migrating. A fresh vault gets the columns inline; an existing
 //! v5 file gets them through [`ARROW_V6_MIGRATION_DDL`] in the same ordered transaction.
+//!
+//! v7 (the retrieval slice) adds the FTS5 full-text index `post_nodes_fts` over every `post_nodes`
+//! row (see [`super::search`]). A fresh vault creates it empty; a v6 file gets it created and
+//! populated from the existing projection in the same transaction. Nothing reads the index before
+//! [`verify_schema`] has passed.
 
 use std::time::Duration;
 
@@ -18,14 +23,15 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction};
 
 use super::error::StoreError;
 use super::key::Key;
+use super::search;
 
 /// The schema version written to `PRAGMA user_version`.
 ///
 /// v1 is the WP2 core. v2 appends the WP4 taste ledger. v3 appends immutable semantic lineage
 /// nodes. v4 appends persistent Active Mode margin cards. v5 appends Arrow votes and walks. v6 adds
 /// the Arrow graph facet columns, typed/unique edge indexes, the `scaffold_runs` ledger, and the
-/// `tag` → `subtag_of` vocabulary migration.
-pub const SCHEMA_VERSION: i64 = 6;
+/// `tag` → `subtag_of` vocabulary migration. v7 adds the FTS5 search index over `post_nodes`.
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// The user-visible tables the locked schema must contain.
 pub(crate) const REQUIRED_TABLES: &[&str] = &[
@@ -45,6 +51,9 @@ pub(crate) const REQUIRED_TABLES: &[&str] = &[
     "edge_votes",
     "edge_walks",
     "scaffold_runs",
+    // v7: the FTS5 virtual table over `post_nodes` (its `post_nodes_fts_*` shadow tables are
+    // created by SQLite and verified indirectly through it).
+    "post_nodes_fts",
 ];
 
 /// The named indexes the locked schema must contain.
@@ -658,6 +667,12 @@ pub(crate) fn set_busy_timeout(conn: &Connection) -> Result<(), StoreError> {
 /// Create the schema on a fresh vault, or verify an existing versioned vault. Safe to call on
 /// every open (idempotent): an already-initialized vault is only verified, never re-created.
 pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
+    // The v7 index is a hard requirement of this build; refuse before touching the file when the
+    // linked SQLite cannot create it (a plain "no such module: fts5" would be far less clear).
+    if !search::fts5_available(conn)? {
+        return Err(StoreError::FtsUnavailable);
+    }
+
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == SCHEMA_VERSION {
         return verify_schema(conn);
@@ -665,9 +680,10 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
     if (1..SCHEMA_VERSION).contains(&version) {
         // Ordered additive migrations: v1 -> v2 (taste ledger), v3 (semantic lineage), v4
         // (persistent margin cards), v5 (Arrow votes and walks), v6 (Arrow graph facet columns,
-        // typed/unique indexes, the scaffold_runs ledger, and `tag` -> `subtag_of`). The existing
-        // tables and rows are never dropped or rewritten. verify_schema still runs before commit,
-        // so an incomplete old vault fails closed and rolls back.
+        // typed/unique indexes, the scaffold_runs ledger, and `tag` -> `subtag_of`), v7 (the FTS5
+        // search index, built from the projection rows already present). The existing tables and
+        // rows are never dropped or rewritten. verify_schema still runs before commit, so an
+        // incomplete old vault fails closed and rolls back.
         let tx = conn.transaction()?;
         if version == 1 {
             tx.execute_batch(TASTE_DDL)?;
@@ -684,8 +700,12 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
         if version <= 5 {
             tx.execute_batch(ARROW_V6_MIGRATION_DDL)?;
             check_active_edge_unique(&tx, version)?;
+            tx.execute_batch(ARROW_GRAPH_DDL)?;
         }
-        tx.execute_batch(ARROW_GRAPH_DDL)?;
+        if version <= 6 {
+            tx.execute_batch(search::SEARCH_INDEX_DDL)?;
+            search::rebuild_in_tx(&tx)?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         verify_schema(&tx)?;
         tx.commit()?;
@@ -717,6 +737,7 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
     tx.execute_batch(MARGIN_DDL)?;
     tx.execute_batch(ARROW_STATS_DDL)?;
     tx.execute_batch(ARROW_GRAPH_DDL)?;
+    tx.execute_batch(search::SEARCH_INDEX_DDL)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
 

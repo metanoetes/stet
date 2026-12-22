@@ -123,10 +123,10 @@ query may use these rows to build conversation ancestry. The freeform `edge_type
 `synthesizes`, `contradicts`, `supports`, `echoes`, and `depends_on`; any other non-empty value is
 freeform and remains text. The structural types (`subtag_of`, `alias_of`, `starts`, `next`,
 `answers`) are the same freeform text at the schema level, but the **store** enforces their
-invariants (§4.6); `tag` was dissolved into `subtag_of` in v6 and is refused.
+invariants (§4.7); `tag` was dissolved into `subtag_of` in v6 and is refused.
 
 The host's `createEdge` / `proposeEdge` / `setEdgeStatus` parse params and then rely on the store for
-every structural rule (`starts`, `next`, `subtag_of`, `alias_of`, `answers`); see §4.6.
+every structural rule (`starts`, `next`, `subtag_of`, `alias_of`, `answers`); see §4.7.
 
 The writer determines the author from the authenticated actor, not from a caller-supplied field:
 
@@ -506,7 +506,7 @@ confidence travel inside `data_json`. `post_edges_active_dedupe` keys an Arrow b
 `(source, target, edge_type, anchor)` among non-pruned rows, so a pruned Arrow frees its slot and
 can be re-proposed; `post_edges_alias_of_unique` keeps `alias_of` functional (one active target per
 source). Both indexes are the schema-level backstop; the store checks the same rules first and
-answers with `StoreError::EdgeConflict` (§4.6).
+answers with `StoreError::EdgeConflict` (§4.7).
 
 `scaffold_runs` is the scaffolder ledger and is not written yet. A row starts `running` with the
 revision it read pinned by `content_tx_id` + `content_hash`, is finished exactly once
@@ -522,7 +522,59 @@ the facet defaults and `Vault::create_edge` / `get_edge` / `list_edges` carry `a
 `data_json`; `edge_json` exposes both and `post_json` exposes `role`, `canonical_key`, `data_json`,
 `source_ref`, and `source_meta_json`.
 
-## 4.6 Store-enforced Arrow invariants, privacy, and the bot initial snapshot
+## 4.6 FTS5 search index — schema v7
+
+Schema **v7** is the retrieval slice (synthesis 2026-12-22 §5). The migration path continues
+v1 → … → v6 → v7; a v6 file gets the index created and populated from its existing `post_nodes`
+rows in the same transaction, a fresh vault creates it empty. Nothing reads the index before
+`verify_schema` has passed, and the open fails with `StoreError::FtsUnavailable` when the linked
+SQLite was compiled without FTS5 (checked through `PRAGMA compile_options`, never assumed).
+
+```sql
+CREATE VIRTUAL TABLE post_nodes_fts USING fts5(
+  post_id UNINDEXED,
+  node_id UNINDEXED,
+  kind UNINDEXED,
+  text,
+  tokenize = 'unicode61 remove_diacritics 2'
+);
+```
+
+**Shape.** A regular FTS5 table, not external-content: it owns its rows, so it never depends on the
+implicit `rowid` of `post_nodes` (which a `VACUUM` may renumber). One row per projected node with
+`post_id` / `node_id` / `kind` as unindexed locator columns and the node `text` as the only indexed
+column — headings included, since a heading is a node; they get a ×1.25 ranking boost in Rust, not a
+second column. SQLite's five `post_nodes_fts_*` shadow tables are created with it. The table is
+listed in `REQUIRED_TABLES`, so a v7-stamped file without it fails closed as `SchemaIncomplete`.
+
+**Synchronisation.** The only writer of `post_nodes` is `insert_change_in_tx` (human
+`append_change`, the bot initial snapshot / DSH turn import, and margin-card application all
+funnel through it). Right after it replaces a post's projection it calls
+`search::replace_post_in_tx`: the post's old index rows are deleted and the new ones inserted in
+the same transaction, so an edit never leaves stale or duplicated text. `Vault::rebuild_search_index`
+(and the `rebuildSearchIndex` RPC) drops and rebuilds the whole index from `post_nodes` in one
+transaction — the recovery path and the v6 → v7 migration body.
+
+**Privacy.** The index may hold text of pruned or `vault_only` posts (so un-pruning needs no
+re-index); it lives inside the encrypted file either way. Every query joins `posts` and applies the
+same recursive `vault_only`-closure and `pruned` filter as `list_posts_for_export`, in the WHERE
+clause — never only in ranking — and additionally requires a live `post_nodes` row, so a stale or
+bogus index row is inert. DSH board content is searchable like any other board.
+
+**Queries.** User text is reduced to lowercase alphanumeric runs (everything else — quotes, `-`,
+`*`, `(`, `NEAR`, operators — is a separator, so no FTS5 syntax can reach the parser), at most 32
+terms, de-duplicated, and matched as quoted single-token phrases joined with `OR`; bm25 ranks
+(no stemming, no prefix matching in v1). `score = x / (1 + x)` with `x = -bm25 · heading_boost`, a
+monotonic map into `[0, 1)`. bm25 is corpus-dependent — FTS5 clamps the idf of a term that appears
+in half or more of the nodes — so scores are comparable within one query, not across queries, and
+`buildContext` deliberately has no absolute bm25 floor.
+
+**Reads.** `Vault::search` (FTS over exportable nodes), `Vault::walk` (bounded deterministic Arrow
+traversal; `store/walk.rs`), and `Vault::build_context` (search → seeds → expansion → rank →
+budget; `store/context.rs`) are the three agent/export retrieval reads behind the `search`, `walk`,
+`buildContext` and `rebuildSearchIndex` host RPCs. None of them writes or injects anything.
+
+## 4.7 Store-enforced Arrow invariants, privacy, and the bot initial snapshot
 
 **Active = `proposed` + `canon`.** A pruned row is never active. Every rule below runs inside the
 writer transaction of `Vault::create_edge` and `Vault::set_edge_status` (`store/edges.rs`), so there

@@ -224,9 +224,9 @@ fn v5_vault_migrates_to_v6_converts_tag_and_matches_a_fresh_layout() {
     let (p_a, p_grace, e_tag_a) = seeded_v5(&path);
 
     let vault = Vault::open(&path, key()).unwrap();
-    assert_eq!(SCHEMA_VERSION, 6);
-    assert_eq!(vault.schema_version().unwrap(), 6);
-    assert_eq!(Vault::expected_schema_version(), 6);
+    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(vault.schema_version().unwrap(), 7);
+    assert_eq!(Vault::expected_schema_version(), 7);
 
     // Old rows are converted, not rewritten: same ids, authors, standing, rationale, timestamps.
     let edges = vault.list_edges().unwrap();
@@ -285,7 +285,7 @@ fn v5_vault_migrates_to_v6_converts_tag_and_matches_a_fresh_layout() {
 
     // Reopening is an idempotent verify, not a second conversion pass.
     let vault = Vault::open(&path, key()).unwrap();
-    assert_eq!(vault.schema_version().unwrap(), 6);
+    assert_eq!(vault.schema_version().unwrap(), 7);
     assert_eq!(vault.list_edges().unwrap().len(), 5);
     assert_eq!(
         vault.get_edge("e_tag_a").unwrap().unwrap().edge_type,
@@ -370,7 +370,9 @@ fn v5_migration_is_refused_cleanly_on_duplicate_active_arrows_and_leaves_the_fil
 
     match Vault::open(&path, key()) {
         Err(StoreError::MigrationBlocked { from, to, reason }) => {
-            assert_eq!((from, to), (5, 6));
+            // The migration runs v5 -> v6 -> v7 in one transaction; the target is the current
+            // version and the whole transaction rolls back together.
+            assert_eq!((from, to), (5, 7));
             assert!(
                 reason.contains("p_a -> p_grace subtag_of x2"),
                 "the reason names the slot after conversion: {reason}"
@@ -415,7 +417,7 @@ fn v5_migration_is_refused_cleanly_on_duplicate_active_arrows_and_leaves_the_fil
     drop(raw);
 
     let vault = Vault::open(&path, key()).unwrap();
-    assert_eq!(vault.schema_version().unwrap(), 6);
+    assert_eq!(vault.schema_version().unwrap(), 7);
     let again = vault.get_edge("e_tag_a_again").unwrap().unwrap();
     assert_eq!(
         (again.edge_type.as_str(), again.status),
@@ -457,7 +459,7 @@ fn v5_migration_is_refused_when_a_source_keeps_two_active_alias_of_arrows() {
 
     match Vault::open(&path, key()) {
         Err(StoreError::MigrationBlocked { from, to, reason }) => {
-            assert_eq!((from, to), (5, 6));
+            assert_eq!((from, to), (5, 7));
             assert!(
                 reason.contains("p_variant x2") && reason.contains("alias_of"),
                 "{reason}"
@@ -677,7 +679,7 @@ fn scaffold_runs_ledger_is_strict_and_guards_its_lifecycle() {
 }
 
 #[test]
-fn a_v6_stamped_vault_missing_a_facet_column_fails_closed() {
+fn a_v7_stamped_vault_missing_a_facet_column_fails_closed() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("stamp.sqlite");
     let vault = Vault::open(&path, key()).unwrap();
@@ -685,7 +687,7 @@ fn a_v6_stamped_vault_missing_a_facet_column_fails_closed() {
     vault.create_post(post("p_a")).unwrap();
     vault.close().unwrap();
 
-    // Someone re-stamped or hand-repaired the file: the version says 6, a facet column is gone.
+    // Someone re-stamped or hand-repaired the file: the version says 7, a facet column is gone.
     // (source_meta_json is the one facet column no index covers, so this isolates the column check.)
     let raw = raw_conn(&path);
     raw.execute_batch("ALTER TABLE posts DROP COLUMN source_meta_json;")
@@ -705,5 +707,5 @@ fn a_v6_stamped_vault_missing_a_facet_column_fails_closed() {
     let version: i64 = raw
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
 }

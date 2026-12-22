@@ -20,6 +20,11 @@ pub enum StoreError {
     #[error("SQLCipher is not available in this build")]
     NotSqlcipher,
 
+    /// The linked SQLite library was compiled without FTS5, so the v7 search index cannot be
+    /// created. The vault is left untouched (nothing was written).
+    #[error("SQLite FTS5 is not available in this build; the search index cannot be created")]
+    FtsUnavailable,
+
     /// A key was supplied but is not exactly 32 bytes.
     #[error("vault key must be exactly 32 bytes")]
     KeyLength,

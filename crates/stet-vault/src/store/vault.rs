@@ -19,6 +19,7 @@ use super::queries;
 use super::schema::{self, PragmaState, SCHEMA_VERSION};
 use super::validate::{parse_pulse_batch, validate_burst_snapshot, PULSE_BATCH_SCHEMA};
 use super::writer::{DurableAck, Writer};
+use super::{context, search, walk};
 use crate::lineage::taste::{
     analyze_taste, corpus_watermark, valid_evidence_kind, valid_evidence_origin,
     valid_evidence_polarity, valid_rule_polarity, validate_scope, NewTasteEvidence, NewTasteRule,
@@ -103,7 +104,7 @@ fn insert_change_in_tx(tx: &Transaction<'_>, change: NewChange) -> Result<i64, S
             "DELETE FROM post_nodes WHERE post_id = ?1",
             params![post_id],
         )?;
-        for node in nodes {
+        for node in &nodes {
             tx.execute(
                 "INSERT INTO post_nodes \
                    (post_id, node_id, ordinal, kind, text, attribution_json, tx_id) \
@@ -119,6 +120,9 @@ fn insert_change_in_tx(tx: &Transaction<'_>, change: NewChange) -> Result<i64, S
                 ],
             )?;
         }
+        // The search index mirrors the projection: the post's old rows go before the new ones,
+        // in this same transaction, so no edit leaves stale or duplicated text behind.
+        search::replace_post_in_tx(tx, &post_id, &nodes)?;
     }
 
     Ok(tx_id)
@@ -785,6 +789,51 @@ impl Vault {
         let post_id = post_id.to_string();
         self.writer
             .read(move |conn| queries::list_nodes(conn, &post_id))
+    }
+
+    // ---- retrieval: FTS5 search, bounded walk, context packet (schema v7) ----------------------
+
+    /// Full-text search over every exportable post node (the `search` read).
+    ///
+    /// `query` is reduced to alphanumeric terms and matched with FTS5 `OR` semantics, ranked by
+    /// bm25 (headings slightly boosted); see [`crate::store::search`]. Only nodes of posts that
+    /// are neither pruned nor inside the recursive `vault_only` closure can ever be returned — the
+    /// filter is part of the query, not of the ranking. `limit` is `1..=search::MAX_SEARCH_LIMIT`.
+    /// A query without any alphanumeric character is an **empty result**, not an error.
+    pub fn search(&self, query: &str, limit: usize) -> Result<search::SearchResult, StoreError> {
+        let query = search::validate_query(query)?;
+        if limit == 0 || limit > search::MAX_SEARCH_LIMIT {
+            return Err(StoreError::InvalidInput(format!(
+                "search limit must be between 1 and {}",
+                search::MAX_SEARCH_LIMIT
+            )));
+        }
+        self.writer
+            .read(move |conn| search::search_in_conn(conn, &query, limit))
+    }
+
+    /// Rebuild the whole search index from the current `post_nodes` projection, in one
+    /// transaction. Returns the number of indexed rows. The recovery path when the index and the
+    /// projection disagree for any reason (nothing else reads the index before schema verify).
+    pub fn rebuild_search_index(&self) -> Result<usize, StoreError> {
+        self.writer.write_value(search::rebuild_in_tx)
+    }
+
+    /// Bounded, deterministic graph walk from `params.seed_ids` (the `walk` read). See
+    /// [`crate::store::walk`].
+    pub fn walk(&self, params: walk::WalkParams) -> Result<walk::WalkResult, StoreError> {
+        self.writer
+            .read(move |conn| walk::walk_in_conn(conn, &params))
+    }
+
+    /// Assemble a context packet: search → seeds → bounded expansion → rank → budget (the
+    /// `buildContext` read). See [`crate::store::context`].
+    pub fn build_context(
+        &self,
+        params: context::ContextParams,
+    ) -> Result<context::ContextPacket, StoreError> {
+        self.writer
+            .read(move |conn| context::build_in_conn(conn, &params))
     }
 
     /// Store or replace the optional snapshot for a post. `tx_id` must reference an actual change
