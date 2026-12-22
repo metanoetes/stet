@@ -498,6 +498,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "stet-cli"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stet-mcp",
+ "stet-vault",
+ "tempfile",
+]
+
+[[package]]
 name = "stet-mcp"
 version = "0.1.0"
 dependencies = [

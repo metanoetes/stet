@@ -1,0 +1,1062 @@
+//! `stet` — the unified Stet Protocol Engine CLI (`stet/v1`).
+//!
+//! Subcommands:
+//! - `stet daemon`   : Own the SQLCipher vault, root seed, and owner-only IPC socket (`vault.sock`)
+//! - `stet mcp`      : Zero-key stdio MCP server talking only to `vault.sock`
+//! - `stet ingest`   : Deterministic turn, Markdown, and text ingestion
+//! - `stet census`   : 30-prompt *Genesis Census v1* onboarding, Living Credo, and peer diff
+//! - `stet export`   : Export verified `.stet.jsonl`, NIP-01 Nostr events, or Living Credo
+//! - `stet import`   : Verify and import `.stet.jsonl` or NIP-01 Nostr events under a peer slice
+//! - `stet setup`    : One-command MCP host configuration (`claude-code`, `cursor`, `antigravity`, `codex`, `dsh`)
+//! - `stet serve`    : Standalone localhost web studio & `/api/stet-v8` HTTP host
+
+mod ingest;
+mod serve;
+mod setup;
+
+use std::env;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use ingest::{execute_ingest, IngestFormat};
+use serve::{run_serve, ServeOptions};
+use setup::{execute_setup, McpHost};
+use stet_vault::v8::census::{
+    diff_census_jsonl, find_census_prompt, CensusAnswerMode, CensusAnswerRequest, CensusPreference,
+    CredoFormat,
+};
+use stet_vault::v8::daemon::{
+    open_configured_vault, resolve_vault_runtime_config, run_with_cli_args,
+};
+use stet_vault::v8::nostr::{nostr_to_wire, NostrEvent, RelayServerFrame};
+use stet_vault::v8::signing::canonicalize_jcs;
+use stet_vault::v8::Visibility;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn print_top_help() {
+    println!(
+        "stet {VERSION} — Stet Protocol Engine (stet-core/v1 + stet-trace/v1)\n\n\
+         USAGE:\n  \
+           stet [--vault <path>] [--json] <SUBCOMMAND> [OPTIONS]\n\n\
+         SUBCOMMANDS:\n  \
+           daemon    Start the encrypted SQLCipher vault daemon over vault.sock\n  \
+           mcp       Start the zero-key stdio MCP gatekeeper\n  \
+           ingest    Ingest agent turns, Markdown files/folders, or plain text\n  \
+           census    Seed, answer, render Living Credo, and diff Genesis Census v1\n  \
+           export    Export verified .stet.jsonl, Nostr NIP-01 events, or Living Credo\n  \
+           import    Verify and import a peer .stet.jsonl or Nostr event stream\n  \
+           setup     Register `stet mcp` for Claude Code, Cursor, Antigravity, Codex, or DSH\n  \
+           serve     Launch the standalone localhost web studio and /api/stet-v8 server\n\n\
+         GLOBAL FLAGS:\n  \
+           --vault <path>    Path to vault.db or vault directory (default: ~/.stet/vault.db)\n  \
+           --json            Emit machine-readable JSON on stdout\n  \
+           -h, --help        Print help information\n  \
+           -V, --version     Print version"
+    );
+}
+
+fn emit_json<T: Serialize>(value: &T) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    println!("{text}");
+    Ok(())
+}
+
+fn read_path_or_stdin(path_or_dash: &str) -> Result<String, String> {
+    if path_or_dash == "-" {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed reading stdin: {e}"))?;
+        Ok(buf)
+    } else {
+        fs::read_to_string(path_or_dash)
+            .map_err(|e| format!("failed reading `{path_or_dash}`: {e}"))
+    }
+}
+
+fn write_out_or_print(out_path: Option<&Path>, content: &str) -> Result<(), String> {
+    if let Some(path) = out_path {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
+            }
+        }
+        fs::write(path, content).map_err(|e| format!("failed writing {}: {e}", path.display()))?;
+    } else {
+        print!("{content}");
+        if !content.is_empty() && !content.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+fn parse_visibility(raw: &str) -> Result<Visibility, String> {
+    Visibility::parse(raw.trim()).ok_or_else(|| {
+        format!("unknown visibility `{raw}` (expected public|staged|obfuscated|vault_only)")
+    })
+}
+
+fn resolve_prompt_and_option(
+    prompt_selector: &str,
+    option_selector: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let spec = find_census_prompt(prompt_selector).ok_or_else(|| {
+        format!(
+            "unknown Genesis Census prompt `{}` (pass 1..30, T1.01..T3.10, or a JCS prompt ID)",
+            prompt_selector.trim()
+        )
+    })?;
+
+    let resolved_opt = match option_selector {
+        None => None,
+        Some(sel) => {
+            let s = sel.trim();
+            if let Some(found) = spec.options.iter().find(|o| {
+                o.option_id == s || o.key.eq_ignore_ascii_case(s) || o.label.eq_ignore_ascii_case(s)
+            }) {
+                Some(found.option_id.clone())
+            } else {
+                Some(s.to_owned())
+            }
+        }
+    };
+    Ok((spec.prompt_id.clone(), resolved_opt))
+}
+
+fn parse_nostr_stream_to_jsonl(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let events: Vec<NostrEvent> = if trimmed.starts_with('[') {
+        if let Ok(list) = serde_json::from_str::<Vec<NostrEvent>>(trimmed) {
+            list
+        } else if let Ok(RelayServerFrame::Event { event, .. }) =
+            RelayServerFrame::from_json(trimmed)
+        {
+            vec![event]
+        } else {
+            return Err("invalid Nostr JSON array or relay EVENT frame".into());
+        }
+    } else {
+        let mut items = Vec::new();
+        for (idx, line) in trimmed.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') {
+                match RelayServerFrame::from_json(line) {
+                    Ok(RelayServerFrame::Event { event, .. }) => items.push(event),
+                    Ok(_) => continue,
+                    Err(e) => return Err(format!("invalid Nostr frame at line {}: {e}", idx + 1)),
+                }
+            } else {
+                let ev: NostrEvent = serde_json::from_str(line)
+                    .map_err(|e| format!("invalid Nostr event at line {}: {e}", idx + 1))?;
+                items.push(ev);
+            }
+        }
+        items
+    };
+
+    let mut jsonl = String::new();
+    for ev in &events {
+        let envelope = nostr_to_wire(ev).map_err(|e| e.to_string())?;
+        jsonl.push_str(&canonicalize_jcs(&envelope));
+        jsonl.push('\n');
+    }
+    Ok(jsonl)
+}
+
+fn run_ingest_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let mut format: Option<IngestFormat> = None;
+    let mut source_ref: Option<String> = None;
+    let mut visibility = Visibility::Staged;
+    let mut positional: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: stet ingest [--format <turns|markdown|text>] [--source-ref <ref>] \
+                     [--visibility <staged|public|vault_only>] [<path_or_dash>]"
+                );
+                return Ok(());
+            }
+            "--format" => {
+                let val = args.get(i + 1).ok_or("--format requires a value")?;
+                format = Some(IngestFormat::parse(val).ok_or_else(|| {
+                    format!("unknown ingest format `{val}` (expected turns|markdown|text)")
+                })?);
+                i += 2;
+            }
+            "--source-ref" => {
+                let val = args.get(i + 1).ok_or("--source-ref requires a value")?;
+                source_ref = Some(val.clone());
+                i += 2;
+            }
+            "--visibility" => {
+                let val = args.get(i + 1).ok_or("--visibility requires a value")?;
+                visibility = parse_visibility(val)?;
+                i += 2;
+            }
+            arg if arg.starts_with("--") => {
+                return Err(format!("unknown ingest flag `{arg}`"));
+            }
+            pos => {
+                if positional.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                positional = Some(pos.to_owned());
+                i += 1;
+            }
+        }
+    }
+
+    let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+    let vault = open_configured_vault(&cfg)?;
+    let report = execute_ingest(
+        &vault,
+        format,
+        source_ref.as_deref(),
+        visibility,
+        positional.as_deref(),
+    )?;
+    vault.close().map_err(|e| e.to_string())?;
+
+    if json_out {
+        emit_json(&report)?;
+    } else {
+        println!(
+            "Ingested {} ({}) — +{} nodes, +{} arrows ({} duplicates skipped)",
+            report.source_ref,
+            report.format,
+            report.ingested_nodes,
+            report.ingested_arrows,
+            report.skipped_duplicates
+        );
+    }
+    Ok(())
+}
+
+fn run_census_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+
+    match sub {
+        "-h" | "--help" | "help" => {
+            println!(
+                "Usage: stet census <SUBCOMMAND>\n\n\
+                 SUBCOMMANDS:\n  \
+                   seed                                              Seed Genesis Census v1 (30 prompts)\n  \
+                   status | list [--tier <1|2|3>]                    Show Census progress and prompts\n  \
+                   vote <prompt_1..30_or_code> <A|B|opt_id> [--reject] [--visibility <vis>]\n  \
+                   state <prompt_1..30_or_code> <text> [--visibility <vis>] [--supersedes <node_id>]\n  \
+                   fork <prompt_1..30_or_code> <text> [--visibility <vis>]\n  \
+                   credo [--format <markdown|html|jsonl>] [--include-staged] [--out <path>]\n  \
+                   diff <peer.stet.jsonl | -> [--include-staged]"
+            );
+            Ok(())
+        }
+        "seed" => {
+            let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+            let vault = open_configured_vault(&cfg)?;
+            let state = vault.seed_genesis_census().map_err(|e| e.to_string())?;
+            vault.close().map_err(|e| e.to_string())?;
+            if json_out {
+                emit_json(&state)?;
+            } else {
+                println!(
+                    "Seeded {} ({}) — {}/{} prompts answered",
+                    state.title, state.census_id, state.answered_count, state.total_prompts
+                );
+            }
+            Ok(())
+        }
+        "status" | "list" => {
+            let mut tier_filter: Option<u8> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--tier" => {
+                        let v = rest.get(i + 1).ok_or("--tier requires 1, 2, or 3")?;
+                        let t: u8 = v.parse().map_err(|_| "tier must be 1, 2, or 3")?;
+                        if !(1..=3).contains(&t) {
+                            return Err("tier must be 1, 2, or 3".into());
+                        }
+                        tier_filter = Some(t);
+                        i += 2;
+                    }
+                    "-h" | "--help" => {
+                        println!("Usage: stet census {sub} [--tier <1|2|3>]");
+                        return Ok(());
+                    }
+                    other => return Err(format!("unknown census {sub} option `{other}`")),
+                }
+            }
+            let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+            let vault = open_configured_vault(&cfg)?;
+            let mut state = vault.census_state().map_err(|e| e.to_string())?;
+            vault.close().map_err(|e| e.to_string())?;
+            if let Some(t) = tier_filter {
+                state.prompts.retain(|p| p.tier == t);
+            }
+            if json_out {
+                emit_json(&state)?;
+            } else {
+                println!(
+                    "{} (seeded: {}) — {}/{} prompts answered",
+                    state.title, state.seeded, state.answered_count, state.total_prompts
+                );
+                if sub == "list" || tier_filter.is_some() {
+                    for p in &state.prompts {
+                        let done = !p.user_votes.is_empty()
+                            || !p.user_statements.is_empty()
+                            || !p.user_forks.is_empty();
+                        println!(
+                            "\n[{}] {} (Tier {} · {}) {}",
+                            if done { "x" } else { " " },
+                            p.code,
+                            p.tier,
+                            p.default_visibility,
+                            p.question
+                        );
+                        for opt in &p.options {
+                            println!("    {}: {}", opt.label, opt.text);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        "vote" => {
+            let mut reject = false;
+            let mut visibility: Option<Visibility> = None;
+            let mut supersedes: Option<String> = None;
+            let mut positionals = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "-h" | "--help" => {
+                        println!("Usage: stet census vote <prompt_1..30_or_code> <A|B|option_id> [--reject] [--visibility <vis>] [--supersedes <node_id>]");
+                        return Ok(());
+                    }
+                    "--reject" => {
+                        reject = true;
+                        i += 1;
+                    }
+                    "--visibility" => {
+                        let v = rest.get(i + 1).ok_or("--visibility requires a value")?;
+                        visibility = Some(parse_visibility(v)?);
+                        i += 2;
+                    }
+                    "--supersedes" => {
+                        let v = rest.get(i + 1).ok_or("--supersedes requires a node_id")?;
+                        supersedes = Some(v.clone());
+                        i += 2;
+                    }
+                    arg if arg.starts_with("--") => {
+                        return Err(format!("unknown census vote flag `{arg}`"))
+                    }
+                    pos => {
+                        positionals.push(pos.to_owned());
+                        i += 1;
+                    }
+                }
+            }
+            if positionals.len() != 2 {
+                return Err(
+                    "census vote requires <prompt_id_or_1_to_30> and <option_id_or_A_B>".into(),
+                );
+            }
+            let (prompt_id, target_id) =
+                resolve_prompt_and_option(&positionals[0], Some(&positionals[1]))?;
+            let preference = if reject {
+                CensusPreference::Rejects
+            } else {
+                CensusPreference::Prefers
+            };
+            let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+            let vault = open_configured_vault(&cfg)?;
+            let outcome = vault
+                .answer_census(CensusAnswerRequest {
+                    prompt_id,
+                    mode: CensusAnswerMode::Vote,
+                    target_id,
+                    preference: Some(preference),
+                    content: None,
+                    visibility,
+                    supersedes_node_id: supersedes,
+                    trace: None,
+                })
+                .map_err(|e| e.to_string())?;
+            vault.close().map_err(|e| e.to_string())?;
+            if json_out {
+                emit_json(&outcome)?;
+            } else {
+                println!(
+                    "Recorded {} vote on {} ({}) -> {} (node {}, visibility {})",
+                    preference.as_str(),
+                    outcome.code,
+                    outcome.prompt_id,
+                    outcome.arrow.target_id,
+                    outcome.node.id,
+                    outcome.node.visibility
+                );
+            }
+            Ok(())
+        }
+        "state" | "fork" => {
+            let mode = if sub == "fork" {
+                CensusAnswerMode::Fork
+            } else {
+                CensusAnswerMode::State
+            };
+            let mut visibility: Option<Visibility> = None;
+            let mut supersedes: Option<String> = None;
+            let mut target_sel: Option<String> = None;
+            let mut positionals = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "-h" | "--help" => {
+                        println!("Usage: stet census {sub} <prompt_1..30_or_code> <text> [--visibility <vis>] [--supersedes <node_id>]");
+                        return Ok(());
+                    }
+                    "--visibility" => {
+                        let v = rest.get(i + 1).ok_or("--visibility requires a value")?;
+                        visibility = Some(parse_visibility(v)?);
+                        i += 2;
+                    }
+                    "--supersedes" => {
+                        let v = rest.get(i + 1).ok_or("--supersedes requires a node_id")?;
+                        supersedes = Some(v.clone());
+                        i += 2;
+                    }
+                    "--target" => {
+                        let v = rest.get(i + 1).ok_or("--target requires an id or A|B")?;
+                        target_sel = Some(v.clone());
+                        i += 2;
+                    }
+                    arg if arg.starts_with("--") => {
+                        return Err(format!("unknown census {sub} flag `{arg}`"))
+                    }
+                    pos => {
+                        positionals.push(pos.to_owned());
+                        i += 1;
+                    }
+                }
+            }
+            if positionals.len() < 2 {
+                return Err(format!(
+                    "census {sub} requires <prompt_id_or_1_to_30> and <text>"
+                ));
+            }
+            let (prompt_id, target_id) =
+                resolve_prompt_and_option(&positionals[0], target_sel.as_deref())?;
+            let text = positionals[1..].join(" ");
+            let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+            let vault = open_configured_vault(&cfg)?;
+            let outcome = vault
+                .answer_census(CensusAnswerRequest {
+                    prompt_id,
+                    mode,
+                    target_id,
+                    preference: None,
+                    content: Some(text),
+                    visibility,
+                    supersedes_node_id: supersedes,
+                    trace: None,
+                })
+                .map_err(|e| e.to_string())?;
+            vault.close().map_err(|e| e.to_string())?;
+            if json_out {
+                emit_json(&outcome)?;
+            } else {
+                println!(
+                    "Recorded {} on {} (node {}, visibility {})",
+                    mode.as_str(),
+                    outcome.code,
+                    outcome.node.id,
+                    outcome.node.visibility
+                );
+            }
+            Ok(())
+        }
+        "credo" => {
+            let mut format = CredoFormat::Markdown;
+            let mut include_staged = false;
+            let mut out_path: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "-h" | "--help" => {
+                        println!("Usage: stet census credo [--format <markdown|html|jsonl>] [--include-staged] [--out <path>]");
+                        return Ok(());
+                    }
+                    "--format" => {
+                        let v = rest
+                            .get(i + 1)
+                            .ok_or("--format requires markdown|html|jsonl")?;
+                        format = CredoFormat::parse(v.trim()).ok_or_else(|| {
+                            format!("unknown credo format `{v}` (expected markdown|html|jsonl)")
+                        })?;
+                        i += 2;
+                    }
+                    "--include-staged" => {
+                        include_staged = true;
+                        i += 1;
+                    }
+                    "--out" => {
+                        let v = rest.get(i + 1).ok_or("--out requires a path")?;
+                        out_path = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown census credo flag `{other}`")),
+                }
+            }
+            let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+            let vault = open_configured_vault(&cfg)?;
+            let credo = vault
+                .render_living_credo(format, include_staged)
+                .map_err(|e| e.to_string())?;
+            vault.close().map_err(|e| e.to_string())?;
+
+            if let Some(path) = &out_path {
+                write_out_or_print(Some(path), &credo.content)?;
+                if json_out {
+                    emit_json(&credo)?;
+                }
+            } else if json_out {
+                emit_json(&credo)?;
+            } else {
+                write_out_or_print(None, &credo.content)?;
+            }
+            Ok(())
+        }
+        "diff" => {
+            let mut include_staged = false;
+            let mut peer_path: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "-h" | "--help" => {
+                        println!(
+                            "Usage: stet census diff <peer.stet.jsonl | -> [--include-staged]"
+                        );
+                        return Ok(());
+                    }
+                    "--include-staged" => {
+                        include_staged = true;
+                        i += 1;
+                    }
+                    arg if arg.starts_with("--") => {
+                        return Err(format!("unknown census diff flag `{arg}`"))
+                    }
+                    pos => {
+                        if peer_path.is_some() {
+                            return Err(format!("unexpected extra argument `{pos}`"));
+                        }
+                        peer_path = Some(pos.to_owned());
+                        i += 1;
+                    }
+                }
+            }
+            let peer_target = peer_path.ok_or("census diff requires <peer.stet.jsonl | ->")?;
+            let peer_jsonl = read_path_or_stdin(&peer_target)?;
+            let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+            let vault = open_configured_vault(&cfg)?;
+            let local_jsonl = vault
+                .export_jsonl_with_options(include_staged)
+                .map_err(|e| e.to_string())?
+                .jsonl;
+            vault.close().map_err(|e| e.to_string())?;
+            let diff = diff_census_jsonl(&local_jsonl, &peer_jsonl).map_err(|e| e.to_string())?;
+            if json_out {
+                emit_json(&diff)?;
+            } else {
+                println!(
+                    "Census Diff ({}) — {} shared answered prompts\n  \
+                     Agreements: {}\n  \
+                     Divergences: {}\n  \
+                     Forks: {}\n  \
+                     Synthesis Opportunities: {}",
+                    diff.census_id,
+                    diff.shared_answered_prompts,
+                    diff.agreements.len(),
+                    diff.divergences.len(),
+                    diff.forks.len(),
+                    diff.synthesis_opportunities.len()
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown `stet census` subcommand `{other}`")),
+    }
+}
+
+fn run_export_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let mut format = "jsonl".to_owned();
+    let mut include_staged = false;
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: stet export [--format <jsonl|nostr|credo-md|credo-html>] \
+                     [--include-staged] [--out <path>]"
+                );
+                return Ok(());
+            }
+            "--format" => {
+                let v = args.get(i + 1).ok_or("--format requires a value")?;
+                format = v.trim().to_ascii_lowercase();
+                i += 2;
+            }
+            "--include-staged" => {
+                include_staged = true;
+                i += 1;
+            }
+            "--out" => {
+                let v = args.get(i + 1).ok_or("--out requires a path")?;
+                out_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            other => return Err(format!("unknown export flag `{other}`")),
+        }
+    }
+
+    let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+    let vault = open_configured_vault(&cfg)?;
+
+    let result = match format.as_str() {
+        "jsonl" => {
+            let bundle = vault
+                .export_jsonl_with_options(include_staged)
+                .map_err(|e| e.to_string())?;
+            if let Some(p) = &out_path {
+                write_out_or_print(Some(p), &bundle.jsonl)?;
+                if json_out {
+                    emit_json(
+                        &json!({"record_count": bundle.record_count, "out": p.display().to_string()}),
+                    )?;
+                }
+            } else if json_out {
+                emit_json(&bundle)?;
+            } else {
+                write_out_or_print(None, &bundle.jsonl)?;
+            }
+            Ok(())
+        }
+        "nostr" => {
+            let events = vault
+                .export_nostr_events(include_staged)
+                .map_err(|e| e.to_string())?;
+            let serialized = format!(
+                "{}\n",
+                serde_json::to_string_pretty(&events).map_err(|e| e.to_string())?
+            );
+            if let Some(p) = &out_path {
+                write_out_or_print(Some(p), &serialized)?;
+                if json_out {
+                    emit_json(
+                        &json!({"event_count": events.len(), "out": p.display().to_string()}),
+                    )?;
+                }
+            } else {
+                write_out_or_print(None, &serialized)?;
+            }
+            Ok(())
+        }
+        "credo-md" | "markdown" => {
+            let credo = vault
+                .render_living_credo(CredoFormat::Markdown, include_staged)
+                .map_err(|e| e.to_string())?;
+            if let Some(p) = &out_path {
+                write_out_or_print(Some(p), &credo.content)?;
+            } else if json_out {
+                emit_json(&credo)?;
+            } else {
+                write_out_or_print(None, &credo.content)?;
+            }
+            Ok(())
+        }
+        "credo-html" | "html" => {
+            let credo = vault
+                .render_living_credo(CredoFormat::Html, include_staged)
+                .map_err(|e| e.to_string())?;
+            if let Some(p) = &out_path {
+                write_out_or_print(Some(p), &credo.content)?;
+            } else if json_out {
+                emit_json(&credo)?;
+            } else {
+                write_out_or_print(None, &credo.content)?;
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown export --format `{other}` (expected jsonl|nostr|credo-md|credo-html)"
+        )),
+    };
+    let _ = vault.close();
+    result
+}
+
+fn run_import_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let mut slice_id = String::from("peer");
+    let mut format: Option<String> = None;
+    let mut source: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: stet import <peer.stet.jsonl | -> [--slice <slice_id>] [--format <jsonl|nostr>]"
+                );
+                return Ok(());
+            }
+            "--slice" => {
+                let v = args.get(i + 1).ok_or("--slice requires a slice_id")?;
+                slice_id = v.clone();
+                i += 2;
+            }
+            "--format" => {
+                let v = args.get(i + 1).ok_or("--format requires jsonl|nostr")?;
+                format = Some(v.trim().to_ascii_lowercase());
+                i += 2;
+            }
+            arg if arg.starts_with("--") => {
+                return Err(format!("unknown import flag `{arg}`"));
+            }
+            pos => {
+                if source.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                source = Some(pos.to_owned());
+                i += 1;
+            }
+        }
+    }
+
+    let target = source.unwrap_or_else(|| "-".to_owned());
+    let raw = read_path_or_stdin(&target)?;
+    let is_nostr = match format.as_deref() {
+        Some("nostr") => true,
+        Some("jsonl") => false,
+        Some(other) => {
+            return Err(format!(
+                "unknown import --format `{other}` (expected jsonl|nostr)"
+            ))
+        }
+        None => raw.trim_start().starts_with('['),
+    };
+
+    let jsonl = if is_nostr {
+        parse_nostr_stream_to_jsonl(&raw)?
+    } else {
+        raw
+    };
+
+    let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+    let vault = open_configured_vault(&cfg)?;
+    let report = vault
+        .import_peer_jsonl(&slice_id, &jsonl)
+        .map_err(|e| e.to_string())?;
+    vault.close().map_err(|e| e.to_string())?;
+
+    if json_out {
+        emit_json(&report)?;
+    } else {
+        println!(
+            "Imported slice `{}` — +{} delegations, +{} nodes, +{} arrows, +{} attestations ({} duplicates skipped)",
+            report.slice_id,
+            report.imported_delegations,
+            report.imported_nodes,
+            report.imported_arrows,
+            report.imported_attestations,
+            report.skipped_duplicates
+        );
+    }
+    Ok(())
+}
+
+fn run_setup_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let mut hosts = McpHost::ALL.to_vec();
+    let mut target_dir: Option<PathBuf> = None;
+    let mut dry_run = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: stet setup [--host <all|claude-code|cursor|antigravity|codex|dsh>] \
+                     [--target-dir <dir>] [--dry-run]"
+                );
+                return Ok(());
+            }
+            "--host" => {
+                let v = args.get(i + 1).ok_or("--host requires a value")?;
+                hosts = McpHost::parse_selection(v)?;
+                i += 2;
+            }
+            "--target-dir" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--target-dir requires a directory path")?;
+                target_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown setup flag `{other}`")),
+        }
+    }
+
+    let cfg = resolve_vault_runtime_config(vault_override, None, !dry_run).or_else(|_| {
+        let db_path = match vault_override {
+            Some(p) if p.is_dir() => p.join("vault.db"),
+            Some(p) => p.to_path_buf(),
+            None => stet_vault::v8::daemon::resolve_default_vault_db_path(),
+        };
+        let dir = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        Ok::<_, String>(stet_vault::v8::daemon::VaultRuntimeConfig {
+            key_file: dir.join("vault.key"),
+            socket_path: dir.join("vault.sock"),
+            db_path,
+            key_hex: String::new(),
+            idle_timeout: None,
+        })
+    })?;
+
+    let report = execute_setup(&cfg, &hosts, target_dir.as_deref(), dry_run)?;
+    if json_out {
+        emit_json(&report)?;
+    } else {
+        for entry in &report.hosts {
+            if report.dry_run {
+                println!(
+                    "[dry-run] {} -> {}\n{}",
+                    entry.host,
+                    entry.config_path,
+                    serde_json::to_string_pretty(&entry.config).unwrap_or_default()
+                );
+            } else {
+                println!("Configured {} -> {}", entry.host, entry.config_path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_serve_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let mut host = "127.0.0.1".to_owned();
+    let mut port: u16 = 7838;
+    let mut allow_remote = false;
+    let mut no_auth = false;
+    let mut explicit_token: Option<String> = None;
+    let mut max_requests: Option<usize> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: stet serve [--host 127.0.0.1] [--port <u16>] [--allow-remote] \
+                     [--no-auth] [--token <tok>] [--once] [--max-requests <n>]"
+                );
+                return Ok(());
+            }
+            "--host" => {
+                host = args.get(i + 1).ok_or("--host requires a value")?.clone();
+                i += 2;
+            }
+            "--port" => {
+                let v = args.get(i + 1).ok_or("--port requires a u16 port")?;
+                port = v.parse().map_err(|_| format!("invalid --port `{v}`"))?;
+                i += 2;
+            }
+            "--allow-remote" => {
+                allow_remote = true;
+                i += 1;
+            }
+            "--no-auth" => {
+                no_auth = true;
+                i += 1;
+            }
+            "--token" => {
+                let v = args.get(i + 1).ok_or("--token requires a value")?;
+                explicit_token = Some(v.clone());
+                i += 2;
+            }
+            "--once" => {
+                max_requests = Some(1);
+                i += 1;
+            }
+            "--max-requests" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--max-requests requires an integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-requests `{v}`"))?;
+                if n == 0 {
+                    return Err("--max-requests must be >= 1".into());
+                }
+                max_requests = Some(n);
+                i += 2;
+            }
+            other => return Err(format!("unknown serve flag `{other}`")),
+        }
+    }
+
+    let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+    let vault = open_configured_vault(&cfg)?;
+    let res = run_serve(
+        &vault,
+        ServeOptions {
+            host,
+            port,
+            allow_remote,
+            no_auth,
+            explicit_token,
+            max_requests,
+            json_output: json_out,
+        },
+    );
+    let _ = vault.close();
+    res
+}
+
+fn run() -> i32 {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let mut vault_override: Option<PathBuf> = None;
+    let mut json_out = false;
+    let mut cleaned = Vec::with_capacity(raw_args.len());
+
+    let mut i = 0;
+    while i < raw_args.len() {
+        match raw_args[i].as_str() {
+            "--vault" => {
+                let Some(val) = raw_args.get(i + 1) else {
+                    eprintln!("stet: --vault requires a path");
+                    return 2;
+                };
+                vault_override = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other => {
+                cleaned.push(other.to_owned());
+                i += 1;
+            }
+        }
+    }
+
+    let Some(cmd) = cleaned.first().map(String::as_str) else {
+        print_top_help();
+        return 0;
+    };
+    let rest = &cleaned[1..];
+
+    let outcome: Result<(), String> = match cmd {
+        "-h" | "--help" | "help" => {
+            print_top_help();
+            Ok(())
+        }
+        "-V" | "--version" | "version" => {
+            if json_out {
+                let _ = emit_json(&Value::Object(
+                    [
+                        ("name".into(), "stet".into()),
+                        ("version".into(), VERSION.into()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ));
+            } else {
+                println!("stet {VERSION}");
+            }
+            Ok(())
+        }
+        "daemon" => return run_with_cli_args(vault_override.as_deref(), rest, true),
+        "mcp" => {
+            let sock = vault_override.as_ref().map(|p| {
+                if p.is_dir() {
+                    p.join("vault.sock")
+                } else {
+                    p.parent()
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join("vault.sock")
+                }
+            });
+            return stet_mcp::run_mcp_stdio_with_socket(sock);
+        }
+        "ingest" => run_ingest_cmd(vault_override.as_deref(), json_out, rest),
+        "census" => run_census_cmd(vault_override.as_deref(), json_out, rest),
+        "export" => run_export_cmd(vault_override.as_deref(), json_out, rest),
+        "import" => run_import_cmd(vault_override.as_deref(), json_out, rest),
+        "setup" => run_setup_cmd(vault_override.as_deref(), json_out, rest),
+        "serve" => run_serve_cmd(vault_override.as_deref(), json_out, rest),
+        other => Err(format!("unknown subcommand `{other}` (run `stet --help`)")),
+    };
+
+    match outcome {
+        Ok(()) => 0,
+        Err(error) => {
+            if json_out {
+                let _ = emit_json(&json!({"ok": false, "error": error}));
+            } else {
+                eprintln!("stet: {error}");
+            }
+            1
+        }
+    }
+}
+
+fn main() {
+    std::process::exit(run());
+}

@@ -41,7 +41,7 @@ mod error;
 mod key;
 mod model;
 mod queries;
-mod schema;
+pub(crate) mod schema;
 mod validate;
 mod vault;
 mod writer;

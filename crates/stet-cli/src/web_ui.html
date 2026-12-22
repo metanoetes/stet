@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stet Protocol Studio — Field &amp; Genesis Census v1</title>
+<style>
+  :root {
+    --bg: #fafaf8;
+    --card: #ffffff;
+    --ink: #1b1f23;
+    --muted: #57606a;
+    --line: #d8dee4;
+    --accent: #1b1f23;
+    --green: #1a7f37;
+    --danger: #b42318;
+  }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); font-size: 14px; line-height: 1.5; }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 28px 20px 72px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; border-bottom: 1px solid var(--line); padding-bottom: 14px; margin-bottom: 18px; }
+  h1 { font-size: 21px; margin: 0; letter-spacing: -0.01em; }
+  .pubkey { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
+  .tabs { display: flex; gap: 8px; margin-left: auto; }
+  button { font: inherit; font-size: 12.5px; border: 1px solid var(--line); background: var(--card); color: var(--ink); padding: 5px 12px; border-radius: 999px; cursor: pointer; }
+  button.active, button.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 550; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
+  .pill { display: inline-block; border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; font-size: 11px; margin-right: 6px; color: var(--muted); }
+  .pill.traced { border-color: var(--green); color: var(--green); font-weight: 600; }
+  textarea, input, select { font: inherit; box-sizing: border-box; border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; background: #fff; }
+  textarea { width: 100%; min-height: 68px; margin: 6px 0; }
+  .opt { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 7px 10px; background: var(--bg); border-radius: 6px; margin: 5px 0; }
+  .err { border-left: 3px solid var(--danger); padding: 8px 12px; background: #fff5f5; margin-bottom: 12px; display: none; }
+  pre { white-space: pre-wrap; word-break: break-word; background: var(--bg); padding: 12px; border-radius: 8px; border: 1px solid var(--line); font-size: 12.5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Stet Protocol Studio</h1>
+    <span id="pubkey" class="pubkey">connecting…</span>
+    <nav class="tabs">
+      <button id="tab-census" class="active" onclick="showTab('census')">Genesis Census v1</button>
+      <button id="tab-field" onclick="showTab('field')">Field</button>
+      <button id="tab-credo" onclick="showTab('credo')">Living Credo &amp; Diff</button>
+    </nav>
+  </header>
+  <div id="err" class="err"></div>
+  <main id="view"></main>
+</div>
+<script>
+const urlToken = new URLSearchParams(location.search).get('token');
+let activeTab = 'census';
+let fieldState = null;
+let censusState = null;
+
+async function rpc(method, params = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (urlToken) headers['X-Stet-Token'] = urlToken;
+  const res = await fetch('/api/stet-v8', {
+    method: 'POST',
+    headers,
+    credentials: 'same-origin',
+    body: JSON.stringify({ method, params })
+  });
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error?.message || 'RPC failed');
+  return data.value;
+}
+
+function setErr(msg) {
+  const el = document.getElementById('err');
+  el.style.display = msg ? 'block' : 'none';
+  el.textContent = msg || '';
+}
+
+async function refreshAll() {
+  try {
+    setErr('');
+    [fieldState, censusState] = await Promise.all([rpc('field_state'), rpc('census_state')]);
+    document.getElementById('pubkey').textContent = 'root ' + (fieldState.author_pubkey || '').slice(0, 16) + '…';
+    render();
+  } catch (e) {
+    setErr(e.message);
+  }
+}
+
+function showTab(tab) {
+  activeTab = tab;
+  for (const id of ['census', 'field', 'credo']) {
+    document.getElementById('tab-' + id).classList.toggle('active', id === tab);
+  }
+  render();
+}
+
+async function vote(prompt_id, target_option_id, preference) {
+  try {
+    await rpc('answer_census', { prompt_id, mode: 'vote', target_option_id, preference });
+    await refreshAll();
+  } catch (e) { setErr(e.message); }
+}
+
+async function submitText(prompt_id, mode) {
+  const content = document.getElementById('txt-' + prompt_id).value.trim();
+  const visibility = document.getElementById('vis-' + prompt_id).value;
+  if (!content) return;
+  try {
+    await rpc('answer_census', { prompt_id, mode, content, visibility });
+    await refreshAll();
+  } catch (e) { setErr(e.message); }
+}
+
+async function composeNode() {
+  const content = document.getElementById('compose-text').value.trim();
+  const visibility = document.getElementById('compose-vis').value;
+  if (!content) return;
+  try {
+    await rpc('create_node', { content, visibility });
+    await refreshAll();
+  } catch (e) { setErr(e.message); }
+}
+
+async function setVis(node_id, visibility) {
+  try {
+    await rpc('set_node_visibility', { node_id, visibility });
+    await refreshAll();
+  } catch (e) { setErr(e.message); }
+}
+
+async function loadCredo(format) {
+  try {
+    const res = await rpc('render_credo', { format, include_staged: true });
+    document.getElementById('credo-out').textContent = res.content;
+  } catch (e) { setErr(e.message); }
+}
+
+async function runDiff() {
+  const peer_jsonl = document.getElementById('peer-jsonl').value.trim();
+  if (!peer_jsonl) return;
+  try {
+    const diff = await rpc('diff_census', { peer_jsonl, include_staged: true });
+    document.getElementById('diff-out').textContent = JSON.stringify(diff, null, 2);
+  } catch (e) { setErr(e.message); }
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function render() {
+  const view = document.getElementById('view');
+  if (!censusState || !fieldState) return;
+  if (activeTab === 'census') {
+    let html = `<div class="card"><strong>Genesis Census v1</strong> — ${censusState.answered_count} / ${censusState.total_prompts} prompts answered</div>`;
+    for (const p of censusState.prompts) {
+      html += `<div class="card">
+        <div><span class="pill">#${p.index} · Tier ${p.tier}: ${esc(p.tier_name)}</span><span class="pill">default: ${esc(p.default_visibility)}</span></div>
+        <p style="font-weight:600;margin:8px 0">${esc(p.question)}</p>`;
+      for (const o of p.options) {
+        const voted = (p.user_votes || []).find(v => v.target_id === o.option_id);
+        html += `<div class="opt"><span><strong>${esc(o.label)}.</strong> ${esc(o.text)}</span>
+          <span style="white-space:nowrap">
+            <button class="${voted?.preference==='prefers'?'primary':''}" onclick="vote('${p.prompt_id}','${o.option_id}','prefers')">Prefer</button>
+            <button class="${voted?.preference==='rejects'?'primary':''}" onclick="vote('${p.prompt_id}','${o.option_id}','rejects')">Reject</button>
+          </span></div>`;
+      }
+      for (const s of (p.user_statements || [])) {
+        html += `<div style="margin:6px 0;padding:6px 10px;border-left:2px solid var(--ink)"><span class="pill">statement · ${esc(s.visibility)}</span> ${esc(s.content)}</div>`;
+      }
+      for (const f of (p.user_forks || [])) {
+        html += `<div style="margin:6px 0;padding:6px 10px;border-left:2px solid var(--green)"><span class="pill">fork · ${esc(f.visibility)}</span> ${esc(f.content)}</div>`;
+      }
+      html += `<textarea id="txt-${p.prompt_id}" placeholder="Write a statement or reframe this prompt…"></textarea>
+        <div style="display:flex;gap:8px;align-items:center">
+          <select id="vis-${p.prompt_id}">
+            ${['staged','public','vault_only'].map(v => `<option value="${v}" ${v===p.default_visibility?'selected':''}>${v}</option>`).join('')}
+          </select>
+          <button onclick="submitText('${p.prompt_id}','state')">State</button>
+          <button onclick="submitText('${p.prompt_id}','fork')">Fork</button>
+        </div></div>`;
+    }
+    view.innerHTML = html;
+  } else if (activeTab === 'field') {
+    let html = `<div class="card"><strong>Quick Block Composer</strong>
+      <textarea id="compose-text" placeholder="Author a signed block into your local Field…"></textarea>
+      <select id="compose-vis"><option value="staged">staged</option><option value="public">public</option><option value="vault_only">vault_only</option></select>
+      <button class="primary" onclick="composeNode()">Sign &amp; Insert</button></div>`;
+    for (const n of (fieldState.nodes || []).slice().reverse()) {
+      const traced = n.meta_json && n.meta_json.includes('"stet.trace.v1"');
+      html += `<div class="card">
+        <div><span class="pill">${esc(n.kind)}</span><span class="pill ${traced?'traced':''}">${traced?'traced':'signed'}</span>
+        <select onchange="setVis('${esc(n.id)}', this.value)">
+          ${['public','staged','obfuscated','vault_only'].map(v => `<option value="${v}" ${v===n.visibility?'selected':''}>${v}</option>`).join('')}
+        </select></div>
+        <div style="margin-top:6px;white-space:pre-wrap">${esc(n.content)}</div></div>`;
+    }
+    view.innerHTML = html;
+  } else {
+    view.innerHTML = `<div class="card">
+      <strong>Portable Living Credo</strong> (never exports <code>vault_only</code>)
+      <div style="margin:8px 0;display:flex;gap:8px">
+        <button class="primary" onclick="loadCredo('markdown')">Render Markdown</button>
+        <button onclick="loadCredo('jsonl')">Render .stet.jsonl</button>
+      </div>
+      <pre id="credo-out">Click Render to preview your Living Credo…</pre>
+    </div>
+    <div class="card">
+      <strong>Diff Against Peer .stet.jsonl</strong>
+      <textarea id="peer-jsonl" placeholder="Paste peer .stet.jsonl lines here…"></textarea>
+      <button class="primary" onclick="runDiff()">Diff Minds</button>
+      <pre id="diff-out"></pre>
+    </div>`;
+  }
+}
+
+refreshAll();
+</script>
+</body>
+</html>

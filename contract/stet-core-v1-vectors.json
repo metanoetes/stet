@@ -1,0 +1,2578 @@
+{
+  "attestation": {
+    "domain": "stet.attestation.v1",
+    "envelope": {
+      "author_pubkey": "d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86",
+      "created_at": 1797979500692,
+      "id": "8ca077138bfcfd1d9636c68c74170d71256abacc97d73f6fe5e5218b59001f70",
+      "record": "attestation",
+      "sig": "72a048af05355e46f17654961c15be1fc425ce199c725e5c25c0d1dd8580b71375e3bbc6c6a3aa091a4d6d6a06f8bc8a5ba8034df975a0806e8fd8f1c1c11074",
+      "standing": "canon",
+      "target_id": "118a9318e4835b2979b671a14f8ef2a61efbdce2c646db1acd20180c752560ad",
+      "v": 1,
+      "valid_until": null
+    },
+    "expected_id": "8ca077138bfcfd1d9636c68c74170d71256abacc97d73f6fe5e5218b59001f70",
+    "expected_unsigned_jcs": "{\"author_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"created_at\":1797979500692,\"record\":\"attestation\",\"standing\":\"canon\",\"target_id\":\"118a9318e4835b2979b671a14f8ef2a61efbdce2c646db1acd20180c752560ad\",\"v\":1,\"valid_until\":null}"
+  },
+  "delegation": {
+    "domain": "stet.delegation.v1",
+    "envelope": {
+      "author_role": "bot",
+      "child_pubkey": "a0796fd68baeac4cbc5b3e17fdde1f3fd744caaece3c5dae9310b0c520cc23b7",
+      "created_at": 1797979500688,
+      "expires_at": null,
+      "id": "dffe2d6ce6ff767bb89d565959783f26d07f7c94a53bc39df18d9e0b857c9749",
+      "label": "stet-mcp",
+      "operator_pubkey": "d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86",
+      "record": "delegation",
+      "sig": "ff54d299e990bf2df973b7aba9529dacff3771654177821677cf241e803b305102607994d16a3f4d0be068ec560a3b88d2530bd4f46cc4f6dc64c421c15b7e68",
+      "v": 1
+    },
+    "expected_id": "dffe2d6ce6ff767bb89d565959783f26d07f7c94a53bc39df18d9e0b857c9749",
+    "expected_unsigned_jcs": "{\"author_role\":\"bot\",\"child_pubkey\":\"a0796fd68baeac4cbc5b3e17fdde1f3fd744caaece3c5dae9310b0c520cc23b7\",\"created_at\":1797979500688,\"expires_at\":null,\"label\":\"stet-mcp\",\"operator_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"record\":\"delegation\",\"v\":1}"
+  },
+  "genesis_census_v1": {
+    "census_id": "genesis-census-v1",
+    "manifest_id": "f92207aef595a1e89139c97f5752d5ccf1232b0dd40fb6b586b2594c6b75cf5c",
+    "prompts": [
+      {
+        "code": "T1.01",
+        "default_visibility": "staged",
+        "index": 1,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "56adb35f988d741275dd0ccfa5b954d09ff05757a12031c12f81a2e1206567d0",
+            "text": "Concrete skin-in-the-game & falsifiable claims",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Concrete skin-in-the-game & falsifiable claims",
+              "created_at": 1766361600000,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.01",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "ee3ca2b7ea7d2e379083488f25bced338b509da55629ad4600e9ed2c690fcd4b",
+                "census_role": "option"
+              },
+              "parent_id": "ee3ca2b7ea7d2e379083488f25bced338b509da55629ad4600e9ed2c690fcd4b",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "2923ade1f3a430611452db2cc0cef9ec70ef1d27f32d3fedd1aeb46b18f7ba9b",
+            "text": "Careful steelmanning of rival positions",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Careful steelmanning of rival positions",
+              "created_at": 1766361600000,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.01",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "ee3ca2b7ea7d2e379083488f25bced338b509da55629ad4600e9ed2c690fcd4b",
+                "census_role": "option"
+              },
+              "parent_id": "ee3ca2b7ea7d2e379083488f25bced338b509da55629ad4600e9ed2c690fcd4b",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "ee3ca2b7ea7d2e379083488f25bced338b509da55629ad4600e9ed2c690fcd4b",
+        "question": "What earns your intellectual trust fastest in an unfamiliar writer or thinker?",
+        "tier": 1,
+        "topic": "Epistemic Trust",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "What earns your intellectual trust fastest in an unfamiliar writer or thinker?",
+          "created_at": 1766361600000,
+          "kind": "block",
+          "meta": {
+            "census_code": "T1.01",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 1,
+            "topic": "Epistemic Trust"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T1.02",
+        "default_visibility": "staged",
+        "index": 2,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "fb60a8b3a4648c98735d43056dc674451fc468e434b73704e52ed46e1d7b9f7e",
+            "text": "Point out hidden contradictions & weak premises",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Point out hidden contradictions & weak premises",
+              "created_at": 1766361600001,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.02",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "57066a157d1b71fa7971a1cfcf809b68e19a55174882daad37e60044f786c01f",
+                "census_role": "option"
+              },
+              "parent_id": "57066a157d1b71fa7971a1cfcf809b68e19a55174882daad37e60044f786c01f",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "8796d45101dcf610a6bedd8e363659e90c97588e98899d83e42a1c7e8f4919b8",
+            "text": "Suggest structural cuts without rewriting my voice",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Suggest structural cuts without rewriting my voice",
+              "created_at": 1766361600001,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.02",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "57066a157d1b71fa7971a1cfcf809b68e19a55174882daad37e60044f786c01f",
+                "census_role": "option"
+              },
+              "parent_id": "57066a157d1b71fa7971a1cfcf809b68e19a55174882daad37e60044f786c01f",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "57066a157d1b71fa7971a1cfcf809b68e19a55174882daad37e60044f786c01f",
+        "question": "When an editor or AI critiques your draft, what pushback sharpens your thinking versus derails it?",
+        "tier": 1,
+        "topic": "Feedback Posture",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "When an editor or AI critiques your draft, what pushback sharpens your thinking versus derails it?",
+          "created_at": 1766361600001,
+          "kind": "block",
+          "meta": {
+            "census_code": "T1.02",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 1,
+            "topic": "Feedback Posture"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T1.03",
+        "default_visibility": "staged",
+        "index": 3,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "7f637f0465b64304fb95a294a4ee76d6eb516b53cb724b3ff0aa0db96123dd82",
+            "text": "Dense compression that rewards re-reading",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Dense compression that rewards re-reading",
+              "created_at": 1766361600002,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.03",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "47445c29d209b224aa0af51594a6d62f5bcb3563bab774371d0841cc00e3b307",
+                "census_role": "option"
+              },
+              "parent_id": "47445c29d209b224aa0af51594a6d62f5bcb3563bab774371d0841cc00e3b307",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "03fda954448db063beb742a2a7039827980e41ecfa6c1b081c4967a166bed931",
+            "text": "Explicit step-by-step clarity with zero ambiguity",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Explicit step-by-step clarity with zero ambiguity",
+              "created_at": 1766361600002,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.03",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "47445c29d209b224aa0af51594a6d62f5bcb3563bab774371d0841cc00e3b307",
+                "census_role": "option"
+              },
+              "parent_id": "47445c29d209b224aa0af51594a6d62f5bcb3563bab774371d0841cc00e3b307",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "47445c29d209b224aa0af51594a6d62f5bcb3563bab774371d0841cc00e3b307",
+        "question": "Which quality matters more in writing you return to: compression that trusts the reader, or exhaustive clarity?",
+        "tier": 1,
+        "topic": "Prose Compression",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "Which quality matters more in writing you return to: compression that trusts the reader, or exhaustive clarity?",
+          "created_at": 1766361600002,
+          "kind": "block",
+          "meta": {
+            "census_code": "T1.03",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 1,
+            "topic": "Prose Compression"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T1.04",
+        "default_visibility": "staged",
+        "index": 4,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "d53d779c6493e11cc3dbf038405f951ac94aa67b9c83c37473a51daeb01703a8",
+            "text": "Hedged consensus throat-clearing with no thesis",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Hedged consensus throat-clearing with no thesis",
+              "created_at": 1766361600003,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.04",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "ef7590b47223eff11bb9332158c5f14f264ee03be89773dc5924e46c46e61888",
+                "census_role": "option"
+              },
+              "parent_id": "ef7590b47223eff11bb9332158c5f14f264ee03be89773dc5924e46c46e61888",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "2d617e6f9d710463c8d697724a34f1f9c51eac7d21c0bc1e8f4fe9fd9d1b3c18",
+            "text": "Performative certainty outrunning the evidence",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Performative certainty outrunning the evidence",
+              "created_at": 1766361600003,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.04",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "ef7590b47223eff11bb9332158c5f14f264ee03be89773dc5924e46c46e61888",
+                "census_role": "option"
+              },
+              "parent_id": "ef7590b47223eff11bb9332158c5f14f264ee03be89773dc5924e46c46e61888",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "ef7590b47223eff11bb9332158c5f14f264ee03be89773dc5924e46c46e61888",
+        "question": "What recurring trope or tone in contemporary writing makes you close the tab immediately?",
+        "tier": 1,
+        "topic": "Boredom Signal",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "What recurring trope or tone in contemporary writing makes you close the tab immediately?",
+          "created_at": 1766361600003,
+          "kind": "block",
+          "meta": {
+            "census_code": "T1.04",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 1,
+            "topic": "Boredom Signal"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T1.05",
+        "default_visibility": "staged",
+        "index": 5,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "42fabac4b2c8fe978e3efe77056251e3c3d17d228b68c433c5dd46a04cc600ee",
+            "text": "Separate load-bearing axioms from open bets explicitly",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Separate load-bearing axioms from open bets explicitly",
+              "created_at": 1766361600004,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.05",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "85efad34cb7af83bb309360a2e07ca76481817eb7d4cc3d7015b41731928bf6c",
+                "census_role": "option"
+              },
+              "parent_id": "85efad34cb7af83bb309360a2e07ca76481817eb7d4cc3d7015b41731928bf6c",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "d6fc1ec4a7a91e702d0dd829064b58b9d055fbb660e18bce6db9324b16502752",
+            "text": "Let confidence show through precision of examples",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Let confidence show through precision of examples",
+              "created_at": 1766361600004,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.05",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "85efad34cb7af83bb309360a2e07ca76481817eb7d4cc3d7015b41731928bf6c",
+                "census_role": "option"
+              },
+              "parent_id": "85efad34cb7af83bb309360a2e07ca76481817eb7d4cc3d7015b41731928bf6c",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "85efad34cb7af83bb309360a2e07ca76481817eb7d4cc3d7015b41731928bf6c",
+        "question": "How should a writer mark the boundary between hard-won conviction and live speculation?",
+        "tier": 1,
+        "topic": "Uncertainty Boundary",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "How should a writer mark the boundary between hard-won conviction and live speculation?",
+          "created_at": 1766361600004,
+          "kind": "block",
+          "meta": {
+            "census_code": "T1.05",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 1,
+            "topic": "Uncertainty Boundary"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T1.06",
+        "default_visibility": "staged",
+        "index": 6,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "d629f63f8751edfac7ed4e94fd86fca535668a8ac11e6ea523b16a844b8d3525",
+            "text": "Cut the opening throat-clearing until the real claim appears",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Cut the opening throat-clearing until the real claim appears",
+              "created_at": 1766361600005,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.06",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "48e7707863627d58581379a9cb049a27ba1a0015c3526ece3281b1c8cb6958c0",
+                "census_role": "option"
+              },
+              "parent_id": "48e7707863627d58581379a9cb049a27ba1a0015c3526ece3281b1c8cb6958c0",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "c4a29ea4e519cafbd31ffe2d3b4e02add2f0e5ac139abe69d00eb1950df3f39c",
+            "text": "Start a clean sibling branch and rewrite from memory",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Start a clean sibling branch and rewrite from memory",
+              "created_at": 1766361600005,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.06",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "48e7707863627d58581379a9cb049a27ba1a0015c3526ece3281b1c8cb6958c0",
+                "census_role": "option"
+              },
+              "parent_id": "48e7707863627d58581379a9cb049a27ba1a0015c3526ece3281b1c8cb6958c0",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "48e7707863627d58581379a9cb049a27ba1a0015c3526ece3281b1c8cb6958c0",
+        "question": "When a draft feels wrong, what is your most reliable first editorial move?",
+        "tier": 1,
+        "topic": "Revision Instinct",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "When a draft feels wrong, what is your most reliable first editorial move?",
+          "created_at": 1766361600005,
+          "kind": "block",
+          "meta": {
+            "census_code": "T1.06",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 1,
+            "topic": "Revision Instinct"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T1.07",
+        "default_visibility": "staged",
+        "index": 7,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "9a28544921355b1401523b6df9b2cc6f6ad6e7202ca4a342343127dd2ef3a135",
+            "text": "Both sides agree on the test that would prove them wrong",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Both sides agree on the test that would prove them wrong",
+              "created_at": 1766361600006,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.07",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "cb6100b94a156c20c4488bae4041a7404d9998b03da6d17dcca5ef1ceb9f8aa4",
+                "census_role": "option"
+              },
+              "parent_id": "cb6100b94a156c20c4488bae4041a7404d9998b03da6d17dcca5ef1ceb9f8aa4",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "2e8ca945aa3c0e85665b05b52cfa33010111dccf6ce4abb1fc5d0ea10e737ec0",
+            "text": "Disagreement surfaces a deeper unstated value trade-off",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Disagreement surfaces a deeper unstated value trade-off",
+              "created_at": 1766361600006,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.07",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "cb6100b94a156c20c4488bae4041a7404d9998b03da6d17dcca5ef1ceb9f8aa4",
+                "census_role": "option"
+              },
+              "parent_id": "cb6100b94a156c20c4488bae4041a7404d9998b03da6d17dcca5ef1ceb9f8aa4",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "cb6100b94a156c20c4488bae4041a7404d9998b03da6d17dcca5ef1ceb9f8aa4",
+        "question": "What distinguishes a generative contradiction from sterile polemic?",
+        "tier": 1,
+        "topic": "Productive Disagreement",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "What distinguishes a generative contradiction from sterile polemic?",
+          "created_at": 1766361600006,
+          "kind": "block",
+          "meta": {
+            "census_code": "T1.07",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 1,
+            "topic": "Productive Disagreement"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T1.08",
+        "default_visibility": "staged",
+        "index": 8,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "5e8f05dde9aaafc7f1a3dd2043b64050b73d1ef84561850d7d8a6e4599c766ed",
+            "text": "AI may interrogate, retrieve, and challenge — never draft my canon sentences",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "AI may interrogate, retrieve, and challenge — never draft my canon sentences",
+              "created_at": 1766361600007,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.08",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "28d008def82523562ef01919de9c89ea89efd85c2915115a19b9ea08152e0f42",
+                "census_role": "option"
+              },
+              "parent_id": "28d008def82523562ef01919de9c89ea89efd85c2915115a19b9ea08152e0f42",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "e369df93030f00fe6f4e2fe84c4ae472ded993f9f35cb853441a8ce3dab2d29c",
+            "text": "AI may propose local line edits if every acceptance is explicitly curated",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "AI may propose local line edits if every acceptance is explicitly curated",
+              "created_at": 1766361600007,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.08",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "28d008def82523562ef01919de9c89ea89efd85c2915115a19b9ea08152e0f42",
+                "census_role": "option"
+              },
+              "parent_id": "28d008def82523562ef01919de9c89ea89efd85c2915115a19b9ea08152e0f42",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "28d008def82523562ef01919de9c89ea89efd85c2915115a19b9ea08152e0f42",
+        "question": "Where do you draw the strict boundary between welcome AI scaffolding and authorship you refuse to delegate?",
+        "tier": 1,
+        "topic": "AI Authorship Line",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "Where do you draw the strict boundary between welcome AI scaffolding and authorship you refuse to delegate?",
+          "created_at": 1766361600007,
+          "kind": "block",
+          "meta": {
+            "census_code": "T1.08",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 1,
+            "topic": "AI Authorship Line"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T1.09",
+        "default_visibility": "staged",
+        "index": 9,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "e4964783c5fa2f17783994d3a0d5db255aa9e9a6aa02f5cb5b21f0b844faabcc",
+            "text": "A working artifact or lived track record under constraint",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "A working artifact or lived track record under constraint",
+              "created_at": 1766361600008,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.09",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "ce75c34cadd2eedd326cbd94fbb6d1c47a8eaf91492c1d8ede579fb9d2b400cf",
+                "census_role": "option"
+              },
+              "parent_id": "ce75c34cadd2eedd326cbd94fbb6d1c47a8eaf91492c1d8ede579fb9d2b400cf",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "66aa1fb880a88ab4f0581d41446c8d012d842ce7c6c1ed9fbd1d63e87c8532f5",
+            "text": "Mechanistic explanation paired with historical base rates",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Mechanistic explanation paired with historical base rates",
+              "created_at": 1766361600008,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.09",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "ce75c34cadd2eedd326cbd94fbb6d1c47a8eaf91492c1d8ede579fb9d2b400cf",
+                "census_role": "option"
+              },
+              "parent_id": "ce75c34cadd2eedd326cbd94fbb6d1c47a8eaf91492c1d8ede579fb9d2b400cf",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "ce75c34cadd2eedd326cbd94fbb6d1c47a8eaf91492c1d8ede579fb9d2b400cf",
+        "question": "Which form of witness moves your priors most decisively when stakes are real?",
+        "tier": 1,
+        "topic": "Evidence Floor",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "Which form of witness moves your priors most decisively when stakes are real?",
+          "created_at": 1766361600008,
+          "kind": "block",
+          "meta": {
+            "census_code": "T1.09",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 1,
+            "topic": "Evidence Floor"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T1.10",
+        "default_visibility": "staged",
+        "index": 10,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "2a6489e6b7dc3ec6767d5631779167e74ade2cad9a8add474ffc2dc321c2e945",
+            "text": "New primitives that compress previously disconnected problems",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "New primitives that compress previously disconnected problems",
+              "created_at": 1766361600009,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.10",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "80e54c0b97ec4f105970f357bd049853a24ecdb14f22a4245bc6c5599e435fb0",
+                "census_role": "option"
+              },
+              "parent_id": "80e54c0b97ec4f105970f357bd049853a24ecdb14f22a4245bc6c5599e435fb0",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "b96a7713d956c3cf747b9e264ff90a5c057e9a8c355528930dc81486a0defa1e",
+            "text": "Honest accounting of failure modes others sweep aside",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Honest accounting of failure modes others sweep aside",
+              "created_at": 1766361600009,
+              "kind": "block",
+              "meta": {
+                "census_code": "T1.10",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "80e54c0b97ec4f105970f357bd049853a24ecdb14f22a4245bc6c5599e435fb0",
+                "census_role": "option"
+              },
+              "parent_id": "80e54c0b97ec4f105970f357bd049853a24ecdb14f22a4245bc6c5599e435fb0",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "80e54c0b97ec4f105970f357bd049853a24ecdb14f22a4245bc6c5599e435fb0",
+        "question": "What quality separates enduring foundational work from clever commentary in your field?",
+        "tier": 1,
+        "topic": "Benchmark of Depth",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "What quality separates enduring foundational work from clever commentary in your field?",
+          "created_at": 1766361600009,
+          "kind": "block",
+          "meta": {
+            "census_code": "T1.10",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 1,
+            "topic": "Benchmark of Depth"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T2.01",
+        "default_visibility": "staged",
+        "index": 11,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "2ecfd74f1f94edc08719751659da79ea6fdfba1b615e95f6c5e4510941733f34",
+            "text": "Overestimating short-term freedom while underestimating multi-year agency",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Overestimating short-term freedom while underestimating multi-year agency",
+              "created_at": 1766361600010,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.01",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "21f4d47b77106d4d74bc5746c29c001c0596156c217fb12577511183190b11e0",
+                "census_role": "option"
+              },
+              "parent_id": "21f4d47b77106d4d74bc5746c29c001c0596156c217fb12577511183190b11e0",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "380e1249d8fa965be8e64e0873d070e0961970090772cbdaf9e08ab1c6de139d",
+            "text": "Blaming incentives for choices that mostly require courage",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Blaming incentives for choices that mostly require courage",
+              "created_at": 1766361600010,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.01",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "21f4d47b77106d4d74bc5746c29c001c0596156c217fb12577511183190b11e0",
+                "census_role": "option"
+              },
+              "parent_id": "21f4d47b77106d4d74bc5746c29c001c0596156c217fb12577511183190b11e0",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "21f4d47b77106d4d74bc5746c29c001c0596156c217fb12577511183190b11e0",
+        "question": "Where do people around you systematically misjudge structural constraint versus individual agency?",
+        "tier": 2,
+        "topic": "Agency vs. Structure",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "Where do people around you systematically misjudge structural constraint versus individual agency?",
+          "created_at": 1766361600010,
+          "kind": "block",
+          "meta": {
+            "census_code": "T2.01",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 2,
+            "topic": "Agency vs. Structure"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T2.02",
+        "default_visibility": "staged",
+        "index": 12,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "a91e436eeebf59f5a8df1acddbbfecffe7f155d59e21621819bd01a77c3a8039",
+            "text": "Keep data invariants & boundaries uncompromising; iterate rough surfaces",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Keep data invariants & boundaries uncompromising; iterate rough surfaces",
+              "created_at": 1766361600011,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.02",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "f60498db65ef4c530e501c5f15f8bf75870244dfbca0511ba8aa3cdb1e393dd7",
+                "census_role": "option"
+              },
+              "parent_id": "f60498db65ef4c530e501c5f15f8bf75870244dfbca0511ba8aa3cdb1e393dd7",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "500256ae85bd6428bd2a916559c3d05e5a9f572e144ad3094c1178b9dcb72547",
+            "text": "Ship the smallest end-to-end truth first, then refine ruthlessly",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Ship the smallest end-to-end truth first, then refine ruthlessly",
+              "created_at": 1766361600011,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.02",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "f60498db65ef4c530e501c5f15f8bf75870244dfbca0511ba8aa3cdb1e393dd7",
+                "census_role": "option"
+              },
+              "parent_id": "f60498db65ef4c530e501c5f15f8bf75870244dfbca0511ba8aa3cdb1e393dd7",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "f60498db65ef4c530e501c5f15f8bf75870244dfbca0511ba8aa3cdb1e393dd7",
+        "question": "When craft elegance and shipping velocity collide, what rule decides which yields?",
+        "tier": 2,
+        "topic": "Beauty vs. Utility",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "When craft elegance and shipping velocity collide, what rule decides which yields?",
+          "created_at": 1766361600011,
+          "kind": "block",
+          "meta": {
+            "census_code": "T2.02",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 2,
+            "topic": "Beauty vs. Utility"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T2.03",
+        "default_visibility": "staged",
+        "index": 13,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "388c5d4fc79a9e3ed96be571227d5743318407c4f0192f47eff7a7f82ebb7355",
+            "text": "Small verifiable protocols & exit paths that make the old gatekeeper irrelevant",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Small verifiable protocols & exit paths that make the old gatekeeper irrelevant",
+              "created_at": 1766361600012,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.03",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "421a9c1e00a328422dee4b3c9a0c7c57c2211bf1b3b419eef9df3c7f3fe63abc",
+                "census_role": "option"
+              },
+              "parent_id": "421a9c1e00a328422dee4b3c9a0c7c57c2211bf1b3b419eef9df3c7f3fe63abc",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "94511a7025091d432afd5ad06929e35d6953ad3969c7fcd0b858c1a7005a8794",
+            "text": "High-trust counter-institutions with strict standards of entry",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "High-trust counter-institutions with strict standards of entry",
+              "created_at": 1766361600012,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.03",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "421a9c1e00a328422dee4b3c9a0c7c57c2211bf1b3b419eef9df3c7f3fe63abc",
+                "census_role": "option"
+              },
+              "parent_id": "421a9c1e00a328422dee4b3c9a0c7c57c2211bf1b3b419eef9df3c7f3fe63abc",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "421a9c1e00a328422dee4b3c9a0c7c57c2211bf1b3b419eef9df3c7f3fe63abc",
+        "question": "How do obsolete institutions actually get replaced when reform stalls?",
+        "tier": 2,
+        "topic": "Institutional Renewal",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "How do obsolete institutions actually get replaced when reform stalls?",
+          "created_at": 1766361600012,
+          "kind": "block",
+          "meta": {
+            "census_code": "T2.03",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 2,
+            "topic": "Institutional Renewal"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T2.04",
+        "default_visibility": "staged",
+        "index": 14,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "fb3685a409f7811dcaf08c462d8f3b6ab2a312cd2f9a82ca88ba20663a0ff886",
+            "text": "Treating algorithmic feeds & engagement metrics as public discourse",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Treating algorithmic feeds & engagement metrics as public discourse",
+              "created_at": 1766361600013,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.04",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "52d429d8525fc028c0da732cafd802957217c2d8f4e20b9929921443a25ce925",
+                "census_role": "option"
+              },
+              "parent_id": "52d429d8525fc028c0da732cafd802957217c2d8f4e20b9929921443a25ce925",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "dc58910238c46ff3e513c8979545299619c6f7dd253186139dce03415befa24a",
+            "text": "Outsourcing personal judgment and voice to frictionless synthesis",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Outsourcing personal judgment and voice to frictionless synthesis",
+              "created_at": 1766361600013,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.04",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "52d429d8525fc028c0da732cafd802957217c2d8f4e20b9929921443a25ce925",
+                "census_role": "option"
+              },
+              "parent_id": "52d429d8525fc028c0da732cafd802957217c2d8f4e20b9929921443a25ce925",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "52d429d8525fc028c0da732cafd802957217c2d8f4e20b9929921443a25ce925",
+        "question": "Which consensus habit of this decade will look most provincial thirty years from now?",
+        "tier": 2,
+        "topic": "Era Blindspot",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "Which consensus habit of this decade will look most provincial thirty years from now?",
+          "created_at": 1766361600013,
+          "kind": "block",
+          "meta": {
+            "census_code": "T2.04",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 2,
+            "topic": "Era Blindspot"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T2.05",
+        "default_visibility": "staged",
+        "index": 15,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "f89195c6e0906c1fea20d6fc59502f082ad58f37b89e6173a2e8e59d911c90eb",
+            "text": "First-hand collision with a reality my model could not explain away",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "First-hand collision with a reality my model could not explain away",
+              "created_at": 1766361600014,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.05",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "059aa544f2d8d5787b7ada7c98a6e0f716e19bc2a83223a0b343400611995307",
+                "census_role": "option"
+              },
+              "parent_id": "059aa544f2d8d5787b7ada7c98a6e0f716e19bc2a83223a0b343400611995307",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "2cf44c8027eb8c1b5001e470602658ec6e3fe7ab0269efac0c51fefa43180096",
+            "text": "A single steelmanned counterexample that broke a hidden premise",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "A single steelmanned counterexample that broke a hidden premise",
+              "created_at": 1766361600014,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.05",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "059aa544f2d8d5787b7ada7c98a6e0f716e19bc2a83223a0b343400611995307",
+                "census_role": "option"
+              },
+              "parent_id": "059aa544f2d8d5787b7ada7c98a6e0f716e19bc2a83223a0b343400611995307",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "059aa544f2d8d5787b7ada7c98a6e0f716e19bc2a83223a0b343400611995307",
+        "question": "When you have genuinely reversed a major belief, what actually caused the turn?",
+        "tier": 2,
+        "topic": "Reversed Conviction",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "When you have genuinely reversed a major belief, what actually caused the turn?",
+          "created_at": 1766361600014,
+          "kind": "block",
+          "meta": {
+            "census_code": "T2.05",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 2,
+            "topic": "Reversed Conviction"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T2.06",
+        "default_visibility": "staged",
+        "index": 16,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "61e85fbf3e9d8eda9c96196443360541dbd16f20049f5fe59a833956b37dfa66",
+            "text": "Sustained negative-space wrestling before premature closure",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Sustained negative-space wrestling before premature closure",
+              "created_at": 1766361600015,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.06",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "bab7e81b6b4d9b94302a4ef3130ae9b06df6fe95f0d6b2a0aa8cb6f8cce1bc62",
+                "census_role": "option"
+              },
+              "parent_id": "bab7e81b6b4d9b94302a4ef3130ae9b06df6fe95f0d6b2a0aa8cb6f8cce1bc62",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "c7fe82db0e02ad6bef9d2b9fc1612ec754019b00787de64a4c06c60595facbe9",
+            "text": "Cryptographic & cultural distinction between lived craft and synthetic flood",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Cryptographic & cultural distinction between lived craft and synthetic flood",
+              "created_at": 1766361600015,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.06",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "bab7e81b6b4d9b94302a4ef3130ae9b06df6fe95f0d6b2a0aa8cb6f8cce1bc62",
+                "census_role": "option"
+              },
+              "parent_id": "bab7e81b6b4d9b94302a4ef3130ae9b06df6fe95f0d6b2a0aa8cb6f8cce1bc62",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "bab7e81b6b4d9b94302a4ef3130ae9b06df6fe95f0d6b2a0aa8cb6f8cce1bc62",
+        "question": "What human capacity is most endangered by zero-friction generation, and how should tools defend it?",
+        "tier": 2,
+        "topic": "Technology & Attention",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "What human capacity is most endangered by zero-friction generation, and how should tools defend it?",
+          "created_at": 1766361600015,
+          "kind": "block",
+          "meta": {
+            "census_code": "T2.06",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 2,
+            "topic": "Technology & Attention"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T2.07",
+        "default_visibility": "staged",
+        "index": 17,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "2195ec2fbdbb8503aa15cbe07bf4cb2ac380db90bfbed525e9341e76a17df862",
+            "text": "Replacing shared taste & work proofs with status signaling",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Replacing shared taste & work proofs with status signaling",
+              "created_at": 1766361600016,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.07",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "c5d6b47ba434010bd78a884204e85bddd7cee17c111ce513da679f78bac30eb7",
+                "census_role": "option"
+              },
+              "parent_id": "c5d6b47ba434010bd78a884204e85bddd7cee17c111ce513da679f78bac30eb7",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "c356de30950d628f9870cbd54361a2ece9ab0750b3bdd01dfbb8b7828b04b6eb",
+            "text": "Optimizing for legibility to newcomers over depth among practitioners",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Optimizing for legibility to newcomers over depth among practitioners",
+              "created_at": 1766361600016,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.07",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "c5d6b47ba434010bd78a884204e85bddd7cee17c111ce513da679f78bac30eb7",
+                "census_role": "option"
+              },
+              "parent_id": "c5d6b47ba434010bd78a884204e85bddd7cee17c111ce513da679f78bac30eb7",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "c5d6b47ba434010bd78a884204e85bddd7cee17c111ce513da679f78bac30eb7",
+        "question": "Why do most intellectual and creative communities dilute as they scale?",
+        "tier": 2,
+        "topic": "Scale vs. Coherence",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "Why do most intellectual and creative communities dilute as they scale?",
+          "created_at": 1766361600016,
+          "kind": "block",
+          "meta": {
+            "census_code": "T2.07",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 2,
+            "topic": "Scale vs. Coherence"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T2.08",
+        "default_visibility": "staged",
+        "index": 18,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "28d2b29d292fddce4e789fe3012f5fd3fd02cd8912dd83c08732b90074987231",
+            "text": "Reducing tacit judgment & mentorship to standardized rubrics",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Reducing tacit judgment & mentorship to standardized rubrics",
+              "created_at": 1766361600017,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.08",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "3e4238ae426a56efad566e2b87cf44dd792978133b9033ee17fd723087dee9e5",
+                "census_role": "option"
+              },
+              "parent_id": "3e4238ae426a56efad566e2b87cf44dd792978133b9033ee17fd723087dee9e5",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "66596e31008fd8dd02b0799f5914eeabb5a7884105ed8785cf5011dbd0a67c1a",
+            "text": "Flattening productive minority dissent into averaged consensus",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Flattening productive minority dissent into averaged consensus",
+              "created_at": 1766361600017,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.08",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "3e4238ae426a56efad566e2b87cf44dd792978133b9033ee17fd723087dee9e5",
+                "census_role": "option"
+              },
+              "parent_id": "3e4238ae426a56efad566e2b87cf44dd792978133b9033ee17fd723087dee9e5",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "3e4238ae426a56efad566e2b87cf44dd792978133b9033ee17fd723087dee9e5",
+        "question": "Where does making an idea legible to metrics destroy the very thing that made it true?",
+        "tier": 2,
+        "topic": "Truth vs. Legibility",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "Where does making an idea legible to metrics destroy the very thing that made it true?",
+          "created_at": 1766361600017,
+          "kind": "block",
+          "meta": {
+            "census_code": "T2.08",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 2,
+            "topic": "Truth vs. Legibility"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T2.09",
+        "default_visibility": "staged",
+        "index": 19,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "98b362e3e4a099006542104de783a5f1b00e800ab505e4723eb0ee52bc711406",
+            "text": "Radical local privacy paired with open verifiable public discourse",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Radical local privacy paired with open verifiable public discourse",
+              "created_at": 1766361600018,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.09",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "86f12fef58ffd43e8da7067df120c8b2db9b39277e17db50502e50626ed00a0d",
+                "census_role": "option"
+              },
+              "parent_id": "86f12fef58ffd43e8da7067df120c8b2db9b39277e17db50502e50626ed00a0d",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "3c2535d8924fa8bbe3962ecf6879e162b111db9e62577b0719901063a87fb7aa",
+            "text": "Deep reverence for tradition paired with unsentimental invention",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Deep reverence for tradition paired with unsentimental invention",
+              "created_at": 1766361600018,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.09",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "86f12fef58ffd43e8da7067df120c8b2db9b39277e17db50502e50626ed00a0d",
+                "census_role": "option"
+              },
+              "parent_id": "86f12fef58ffd43e8da7067df120c8b2db9b39277e17db50502e50626ed00a0d",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "86f12fef58ffd43e8da7067df120c8b2db9b39277e17db50502e50626ed00a0d",
+        "question": "Which pair of competing goods do you refuse to collapse into a single slogan?",
+        "tier": 2,
+        "topic": "Live Dialectic",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "Which pair of competing goods do you refuse to collapse into a single slogan?",
+          "created_at": 1766361600018,
+          "kind": "block",
+          "meta": {
+            "census_code": "T2.09",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 2,
+            "topic": "Live Dialectic"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T2.10",
+        "default_visibility": "staged",
+        "index": 20,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "e3741002f8abc101860a0e81635c66e9798cb2d99db2f7e8e2b5713c6cb841f6",
+            "text": "Preserving negative space — knowing what you rejected and why",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Preserving negative space — knowing what you rejected and why",
+              "created_at": 1766361600019,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.10",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "6ad686ba9e5dc10bc3338efdcab846542b82953063c41610f4f49fb582da579c",
+                "census_role": "option"
+              },
+              "parent_id": "6ad686ba9e5dc10bc3338efdcab846542b82953063c41610f4f49fb582da579c",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "8dbffbf11b724ffbb704191521d86a4174ee7aea9bd284ce000ff817785eb97a",
+            "text": "Owning the full feedback loop from first draft to real-world failure",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Owning the full feedback loop from first draft to real-world failure",
+              "created_at": 1766361600019,
+              "kind": "block",
+              "meta": {
+                "census_code": "T2.10",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "6ad686ba9e5dc10bc3338efdcab846542b82953063c41610f4f49fb582da579c",
+                "census_role": "option"
+              },
+              "parent_id": "6ad686ba9e5dc10bc3338efdcab846542b82953063c41610f4f49fb582da579c",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "6ad686ba9e5dc10bc3338efdcab846542b82953063c41610f4f49fb582da579c",
+        "question": "What non-obvious invariant in serious work do amateurs routinely treat as optional?",
+        "tier": 2,
+        "topic": "Craft Invariant",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "What non-obvious invariant in serious work do amateurs routinely treat as optional?",
+          "created_at": 1766361600019,
+          "kind": "block",
+          "meta": {
+            "census_code": "T2.10",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 2,
+            "topic": "Craft Invariant"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T3.01",
+        "default_visibility": "vault_only",
+        "index": 21,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "b0da7306baa7e2ee3640ecbbe867a250cb5f64b73e17646905bdca9713dc01df",
+            "text": "A quiet tool or body of notes that outlives my own career",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "A quiet tool or body of notes that outlives my own career",
+              "created_at": 1766361600020,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.01",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "f8d20194133670561f6fb7d11d8b387d985f64fe7a859776771345875e14415d",
+                "census_role": "option"
+              },
+              "parent_id": "f8d20194133670561f6fb7d11d8b387d985f64fe7a859776771345875e14415d",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "3c65ac90fd9236f58ae942fb5b68c0c395457d9206d8862fbbc87ad19b78ab76",
+            "text": "Mastering one hard craft strictly for the people closest to me",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Mastering one hard craft strictly for the people closest to me",
+              "created_at": 1766361600020,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.01",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "f8d20194133670561f6fb7d11d8b387d985f64fe7a859776771345875e14415d",
+                "census_role": "option"
+              },
+              "parent_id": "f8d20194133670561f6fb7d11d8b387d985f64fe7a859776771345875e14415d",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "f8d20194133670561f6fb7d11d8b387d985f64fe7a859776771345875e14415d",
+        "question": "What would you spend five years writing or building even if it could never carry your name?",
+        "tier": 3,
+        "topic": "Zero-Applause Work",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "What would you spend five years writing or building even if it could never carry your name?",
+          "created_at": 1766361600020,
+          "kind": "block",
+          "meta": {
+            "census_code": "T3.01",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 3,
+            "topic": "Zero-Applause Work"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T3.02",
+        "default_visibility": "vault_only",
+        "index": 22,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "a61e7a4ded259675b43023ff120fe37a5974048f03c5b9e5f5607415f1191be9",
+            "text": "Never publish or sign a claim I would not defend under cross-examination",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Never publish or sign a claim I would not defend under cross-examination",
+              "created_at": 1766361600021,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.02",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "f75ca1dafab7b078ec409ec9e3abdc86784d35aeee008ee62a796815435132c5",
+                "census_role": "option"
+              },
+              "parent_id": "f75ca1dafab7b078ec409ec9e3abdc86784d35aeee008ee62a796815435132c5",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "07421d76fe8b47b04057dd91b2507a027d8a699941a2a28ae0ce675333515559",
+            "text": "Never trade sovereign time and inner honesty for institutional applause",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Never trade sovereign time and inner honesty for institutional applause",
+              "created_at": 1766361600021,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.02",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "f75ca1dafab7b078ec409ec9e3abdc86784d35aeee008ee62a796815435132c5",
+                "census_role": "option"
+              },
+              "parent_id": "f75ca1dafab7b078ec409ec9e3abdc86784d35aeee008ee62a796815435132c5",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "f75ca1dafab7b078ec409ec9e3abdc86784d35aeee008ee62a796815435132c5",
+        "question": "What personal line in the sand governs your choices when status or money pushes the other way?",
+        "tier": 3,
+        "topic": "Private Vow",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "What personal line in the sand governs your choices when status or money pushes the other way?",
+          "created_at": 1766361600021,
+          "kind": "block",
+          "meta": {
+            "census_code": "T3.02",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 3,
+            "topic": "Private Vow"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T3.03",
+        "default_visibility": "vault_only",
+        "index": 23,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "b02ac31d37e741e35126860d74cb5fc4883f5ef96b312b998398f782cd79b9c2",
+            "text": "The willingness to look foolish while pursuing an unfashionable question",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "The willingness to look foolish while pursuing an unfashionable question",
+              "created_at": 1766361600022,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.03",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "65f67bca1ceaeb6c9c1c7a15969acdbb0a50941e601b4c2e8fb69a356d0a228f",
+                "census_role": "option"
+              },
+              "parent_id": "65f67bca1ceaeb6c9c1c7a15969acdbb0a50941e601b4c2e8fb69a356d0a228f",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "14d01b15d53da1972445a1dbb6ead15f22b04e613e6d69bbfeaeb565d7164387",
+            "text": "Unperformed tenderness and presence outside productive output",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Unperformed tenderness and presence outside productive output",
+              "created_at": 1766361600022,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.03",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "65f67bca1ceaeb6c9c1c7a15969acdbb0a50941e601b4c2e8fb69a356d0a228f",
+                "census_role": "option"
+              },
+              "parent_id": "65f67bca1ceaeb6c9c1c7a15969acdbb0a50941e601b4c2e8fb69a356d0a228f",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "65f67bca1ceaeb6c9c1c7a15969acdbb0a50941e601b4c2e8fb69a356d0a228f",
+        "question": "Which part of your voice or character are you most vigilant against losing gradually without noticing?",
+        "tier": 3,
+        "topic": "Gradual Drift Fear",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "Which part of your voice or character are you most vigilant against losing gradually without noticing?",
+          "created_at": 1766361600022,
+          "kind": "block",
+          "meta": {
+            "census_code": "T3.03",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 3,
+            "topic": "Gradual Drift Fear"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T3.04",
+        "default_visibility": "vault_only",
+        "index": 24,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "8e7545ef899e6d35714676724e2a1903c42e7cb54f6f994ea487f698dc77561c",
+            "text": "Passing on uncompromising standards without bitterness or gatekeeping",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Passing on uncompromising standards without bitterness or gatekeeping",
+              "created_at": 1766361600023,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.04",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "8a0d4fe4aa7051bccfcecf947618f5459e5d7dac9add972df1890b95baa631c2",
+                "census_role": "option"
+              },
+              "parent_id": "8a0d4fe4aa7051bccfcecf947618f5459e5d7dac9add972df1890b95baa631c2",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "20cd218ddc0f679c41fce79830ca12dd995e68bda9af61e845865737f72a364a",
+            "text": "Finishing an inquiry my predecessors opened but could not complete",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Finishing an inquiry my predecessors opened but could not complete",
+              "created_at": 1766361600023,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.04",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "8a0d4fe4aa7051bccfcecf947618f5459e5d7dac9add972df1890b95baa631c2",
+                "census_role": "option"
+              },
+              "parent_id": "8a0d4fe4aa7051bccfcecf947618f5459e5d7dac9add972df1890b95baa631c2",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "8a0d4fe4aa7051bccfcecf947618f5459e5d7dac9add972df1890b95baa631c2",
+        "question": "What debt to a teacher, writer, or tradition do you feel most obligated to carry forward?",
+        "tier": 3,
+        "topic": "Unpaid Intellectual Debt",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "What debt to a teacher, writer, or tradition do you feel most obligated to carry forward?",
+          "created_at": 1766361600023,
+          "kind": "block",
+          "meta": {
+            "census_code": "T3.04",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 3,
+            "topic": "Unpaid Intellectual Debt"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T3.05",
+        "default_visibility": "vault_only",
+        "index": 25,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "67044e05c4ad5bb119af3661fb8e1fca4bb73b8e915b2ab5e8e776b249c736e4",
+            "text": "Building the wrong thing convincingly until reality forced a clean slate",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Building the wrong thing convincingly until reality forced a clean slate",
+              "created_at": 1766361600024,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.05",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "3b3eebb910a3dc628d6c5ce18ac29d3f768c6942daebfe254e76dc0b93baf5de",
+                "census_role": "option"
+              },
+              "parent_id": "3b3eebb910a3dc628d6c5ce18ac29d3f768c6942daebfe254e76dc0b93baf5de",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "d118e362ee6d3bf0ec89e2c76de6e0dab83ad95a45136c8431af5c641bfa1aa0",
+            "text": "Losing external validation and discovering which convictions remained",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Losing external validation and discovering which convictions remained",
+              "created_at": 1766361600024,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.05",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "3b3eebb910a3dc628d6c5ce18ac29d3f768c6942daebfe254e76dc0b93baf5de",
+                "census_role": "option"
+              },
+              "parent_id": "3b3eebb910a3dc628d6c5ce18ac29d3f768c6942daebfe254e76dc0b93baf5de",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "3b3eebb910a3dc628d6c5ce18ac29d3f768c6942daebfe254e76dc0b93baf5de",
+        "question": "What kind of failure or setback taught you something comfort never could?",
+        "tier": 3,
+        "topic": "Formative Friction",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "What kind of failure or setback taught you something comfort never could?",
+          "created_at": 1766361600024,
+          "kind": "block",
+          "meta": {
+            "census_code": "T3.05",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 3,
+            "topic": "Formative Friction"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T3.06",
+        "default_visibility": "vault_only",
+        "index": 26,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "f204386e60fdfa0802b8f631ff4530320b1775c3fcbfbce49b6da9750a4b0ebd",
+            "text": "Finishing it would make an irreversible claim I must then live up to",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Finishing it would make an irreversible claim I must then live up to",
+              "created_at": 1766361600025,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.06",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "69df22597a3d2b7f7ce7cf7c2b9ec97d00e3b95cc4f2b6cd85bc07ac84414d3a",
+                "census_role": "option"
+              },
+              "parent_id": "69df22597a3d2b7f7ce7cf7c2b9ec97d00e3b95cc4f2b6cd85bc07ac84414d3a",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "0d37b72b8be31ec2c5f59038f867987df8849b8ffe1ecd5a29562867446c2288",
+            "text": "The honest version contradicts the persona people currently reward me for",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "The honest version contradicts the persona people currently reward me for",
+              "created_at": 1766361600025,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.06",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "69df22597a3d2b7f7ce7cf7c2b9ec97d00e3b95cc4f2b6cd85bc07ac84414d3a",
+                "census_role": "option"
+              },
+              "parent_id": "69df22597a3d2b7f7ce7cf7c2b9ec97d00e3b95cc4f2b6cd85bc07ac84414d3a",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "69df22597a3d2b7f7ce7cf7c2b9ec97d00e3b95cc4f2b6cd85bc07ac84414d3a",
+        "question": "Why are you holding back on the one essay or commitment you keep postponing?",
+        "tier": 3,
+        "topic": "Avoidance Audit",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "Why are you holding back on the one essay or commitment you keep postponing?",
+          "created_at": 1766361600025,
+          "kind": "block",
+          "meta": {
+            "census_code": "T3.06",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 3,
+            "topic": "Avoidance Audit"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T3.07",
+        "default_visibility": "vault_only",
+        "index": 27,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "56ab39e86945a377a8b21206eaf4b889e0f8e49d52aaf99f6e986289953da3ca",
+            "text": "Over-architecting meta-frameworks to delay making a vulnerable first claim",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Over-architecting meta-frameworks to delay making a vulnerable first claim",
+              "created_at": 1766361600026,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.07",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "e689f0e0ba9bef86c8dd4ce4efc21a2391198d19f967021243796828e4ac6219",
+                "census_role": "option"
+              },
+              "parent_id": "e689f0e0ba9bef86c8dd4ce4efc21a2391198d19f967021243796828e4ac6219",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "15403ea10d80a4a2b80b24134a29b6d38cf5542339ebd7578c81e19b53a8e133",
+            "text": "Re-litigating old arguments instead of moving to the next frontier",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Re-litigating old arguments instead of moving to the next frontier",
+              "created_at": 1766361600026,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.07",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "e689f0e0ba9bef86c8dd4ce4efc21a2391198d19f967021243796828e4ac6219",
+                "census_role": "option"
+              },
+              "parent_id": "e689f0e0ba9bef86c8dd4ce4efc21a2391198d19f967021243796828e4ac6219",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "e689f0e0ba9bef86c8dd4ce4efc21a2391198d19f967021243796828e4ac6219",
+        "question": "What loop in your private drafts do you most want an honest mirror to interrupt?",
+        "tier": 3,
+        "topic": "Recurring Mental Rut",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "What loop in your private drafts do you most want an honest mirror to interrupt?",
+          "created_at": 1766361600026,
+          "kind": "block",
+          "meta": {
+            "census_code": "T3.07",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 3,
+            "topic": "Recurring Mental Rut"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T3.08",
+        "default_visibility": "vault_only",
+        "index": 28,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "35efb1da3cc04ffbba6df03d7cebf9709281ab7af09bf06b5b66d8be63d3bfc9",
+            "text": "Defensive maintenance work done only to keep options open",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Defensive maintenance work done only to keep options open",
+              "created_at": 1766361600027,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.08",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "3f157f860ba8c40b01dc93bf0751a647e92424c7fee1d0a160700967400ca164",
+                "census_role": "option"
+              },
+              "parent_id": "3f157f860ba8c40b01dc93bf0751a647e92424c7fee1d0a160700967400ca164",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "32ef037ce0c40d2855d2024b3e1396005440e98a4258808c1bb9dddfc4758c14",
+            "text": "Arguments with audiences I have no real desire to persuade",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Arguments with audiences I have no real desire to persuade",
+              "created_at": 1766361600027,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.08",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "3f157f860ba8c40b01dc93bf0751a647e92424c7fee1d0a160700967400ca164",
+                "census_role": "option"
+              },
+              "parent_id": "3f157f860ba8c40b01dc93bf0751a647e92424c7fee1d0a160700967400ca164",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "3f157f860ba8c40b01dc93bf0751a647e92424c7fee1d0a160700967400ca164",
+        "question": "If your remaining creative window were halved tomorrow, what obligation would you drop first?",
+        "tier": 3,
+        "topic": "Halved Horizon",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "If your remaining creative window were halved tomorrow, what obligation would you drop first?",
+          "created_at": 1766361600027,
+          "kind": "block",
+          "meta": {
+            "census_code": "T3.08",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 3,
+            "topic": "Halved Horizon"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T3.09",
+        "default_visibility": "vault_only",
+        "index": 29,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "b60168eefd91bd447fb6c0e8daa0c75d822591264c4271791db55cf858c9b8d8",
+            "text": "Most busywork is consensual distraction from a handful of decisive questions",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Most busywork is consensual distraction from a handful of decisive questions",
+              "created_at": 1766361600028,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.09",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "e45679130d8b9e1465e236538235469e9b6c4a110fcf2193f143cca9349d56f2",
+                "census_role": "option"
+              },
+              "parent_id": "e45679130d8b9e1465e236538235469e9b6c4a110fcf2193f143cca9349d56f2",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "32d47537ebdbdf9aed047581006e605b3b954f7421e83356cb7f042de23970f7",
+            "text": "Depth requires deliberate exclusion of 99% of ambient noise",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Depth requires deliberate exclusion of 99% of ambient noise",
+              "created_at": 1766361600028,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.09",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "e45679130d8b9e1465e236538235469e9b6c4a110fcf2193f143cca9349d56f2",
+                "census_role": "option"
+              },
+              "parent_id": "e45679130d8b9e1465e236538235469e9b6c4a110fcf2193f143cca9349d56f2",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "e45679130d8b9e1465e236538235469e9b6c4a110fcf2193f143cca9349d56f2",
+        "question": "What truth is obvious to you in solitude that you still soften in polite company?",
+        "tier": 3,
+        "topic": "Solitude Truth",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "What truth is obvious to you in solitude that you still soften in polite company?",
+          "created_at": 1766361600028,
+          "kind": "block",
+          "meta": {
+            "census_code": "T3.09",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 3,
+            "topic": "Solitude Truth"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      },
+      {
+        "code": "T3.10",
+        "default_visibility": "vault_only",
+        "index": 30,
+        "options": [
+          {
+            "key": "a",
+            "label": "A",
+            "option_id": "d8e73ccb2651b37ed1f96d290728fe12f88783d4a3ac14b4de920fcd64755ca7",
+            "text": "Left clearer primitives and truer witnesses than I inherited",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Left clearer primitives and truer witnesses than I inherited",
+              "created_at": 1766361600029,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.10",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "a",
+                "census_prompt_jcs_id": "19d893853dd993b85a957af3cb37137ec8d12b73ce91ae0931a8aa3b01ba71f5",
+                "census_role": "option"
+              },
+              "parent_id": "19d893853dd993b85a957af3cb37137ec8d12b73ce91ae0931a8aa3b01ba71f5",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          },
+          {
+            "key": "b",
+            "label": "B",
+            "option_id": "6e728c723f2b3362581e67f4810f8e3d502cd7245846b5d036df14fcb4844928",
+            "text": "Kept human judgment, honesty, and craft sovereign under pressure",
+            "unsigned_node": {
+              "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+              "author_role": "human",
+              "content": "Kept human judgment, honesty, and craft sovereign under pressure",
+              "created_at": 1766361600029,
+              "kind": "block",
+              "meta": {
+                "census_code": "T3.10",
+                "census_id": "genesis-census-v1",
+                "census_option_key": "b",
+                "census_prompt_jcs_id": "19d893853dd993b85a957af3cb37137ec8d12b73ce91ae0931a8aa3b01ba71f5",
+                "census_role": "option"
+              },
+              "parent_id": "19d893853dd993b85a957af3cb37137ec8d12b73ce91ae0931a8aa3b01ba71f5",
+              "record": "node",
+              "span": null,
+              "v": 1
+            }
+          }
+        ],
+        "prompt_id": "19d893853dd993b85a957af3cb37137ec8d12b73ce91ae0931a8aa3b01ba71f5",
+        "question": "If your body of work reduced to one verifiable sentence backed by how you lived, what direction should it point?",
+        "tier": 3,
+        "topic": "Single Surviving Claim",
+        "unsigned_node": {
+          "author_pubkey": "0000000000000000000000000000000000000000000000000000000000000000",
+          "author_role": "human",
+          "content": "If your body of work reduced to one verifiable sentence backed by how you lived, what direction should it point?",
+          "created_at": 1766361600029,
+          "kind": "block",
+          "meta": {
+            "census_code": "T3.10",
+            "census_id": "genesis-census-v1",
+            "census_role": "prompt",
+            "census_tier": 3,
+            "topic": "Single Surviving Claim"
+          },
+          "parent_id": null,
+          "record": "node",
+          "span": null,
+          "v": 1
+        }
+      }
+    ],
+    "total_prompts": 30
+  },
+  "jcs_vectors": [
+    {
+      "domain": "stet.node.v1",
+      "expected_digest": "447ecc1a9922ab367ec1f39073bf7ab93ccc4a5d93834af4420670656c1417e1",
+      "expected_jcs": "{\"a\":2,\"z\":1,\"𐀀\":\"astral-linear-b\",\"\":\"bmp-private-use\"}",
+      "input": {
+        "a": 2,
+        "z": 1,
+        "": "bmp-private-use",
+        "𐀀": "astral-linear-b"
+      },
+      "name": "utf16_astral_vs_bmp_ordering"
+    },
+    {
+      "domain": "stet.node.v1",
+      "expected_digest": "9353c297e804ad4b635fc8955b0196015b69c4b721ca1db7213e00d17d7ec750",
+      "expected_jcs": "{\"fraction\":0.04,\"int\":42,\"large_exp\":1e+21,\"large_plain\":100000000000000000000,\"neg_zero\":0,\"small_exp\":1e-7,\"small_plain\":0.000001}",
+      "input": {
+        "fraction": 0.04,
+        "int": 42,
+        "large_exp": 1e+21,
+        "large_plain": 1e+20,
+        "neg_zero": -0.0,
+        "small_exp": 1e-7,
+        "small_plain": 1e-6
+      },
+      "name": "es6_number_boundaries"
+    },
+    {
+      "domain": "stet.node.v1",
+      "expected_digest": "924efa8094470d881273291653b6ef500c1a911e0912ca49db7656a7e5fd0ea1",
+      "expected_jcs": "{\"controls\":\"tab\\tnewline\\nquote\\\"backslash\\\\\\u0001\\u001f\"}",
+      "input": {
+        "controls": "tab\tnewline\nquote\"backslash\\\u0001\u001f"
+      },
+      "name": "control_character_escaping"
+    },
+    {
+      "domain": "stet.arrow.v1",
+      "expected_digest": "e873be4086497a640ccf9893c994b6b2b99706e486361ed86d3b3ef2966f15b7",
+      "expected_jcs": "{\"list\":[null,true,false,{\"a\":1,\"b\":2}]}",
+      "input": {
+        "list": [
+          null,
+          true,
+          false,
+          {
+            "a": 1,
+            "b": 2
+          }
+        ]
+      },
+      "name": "nested_arrays_and_nulls"
+    },
+    {
+      "domain": "stet.node.v1",
+      "expected_digest": "3f1952044f253c06811ccb371e79b90808a04bd61b5412b1fc8d1e3deb110db7",
+      "expected_jcs": "{\"text\":\"Stet — let it stand · 留存负空间\"}",
+      "input": {
+        "text": "Stet — let it stand · 留存负空间"
+      },
+      "name": "unicode_prose_preservation"
+    }
+  ],
+  "nip06": {
+    "path": "m/44'/1237'/0'/0/0",
+    "phrase_12_word": "leader monkey parrot ring guide accident before fence cannon height naive bean",
+    "phrase_24_word": "what bleak badge arrange retreat wolf trade produce cricket blur garlic valid proud rude strong choose busy staff weather area salt hollow arm fade",
+    "pubkey_12_word": "17162c921dc4d2518f9a101db33695df1afb56ab82f5ff3e5da6eec3ca5cd917",
+    "pubkey_24_word": "d41b22899549e1f3d335a31002cfd382174006e166d3e658e3a5eecdb6463573"
+  },
+  "nostr_event": {
+    "event": {
+      "content": "A protocol stays adoptable only when its wire surface is small and storage-agnostic.",
+      "created_at": 1797979500,
+      "id": "6ae54bd62af78662e422333c544a6c3eae82ee7ded8fc17f86e346185c918f53",
+      "kind": 4881,
+      "pubkey": "d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86",
+      "sig": "3b20ba8b46849ffdb1fc5093971a6e494cf4216e3454684a322b71ff0d8e294b9f3e40c2f042c742969b46f08420f579d8b8c8cce81832ab01ac52284c6a7263",
+      "tags": [
+        [
+          "stet",
+          "v1",
+          "node",
+          "342a0c4e1bd5722cde265a0a3b98fc3ada53fba0f8e685fd2d2d1cf446054cb7"
+        ],
+        [
+          "d",
+          "342a0c4e1bd5722cde265a0a3b98fc3ada53fba0f8e685fd2d2d1cf446054cb7"
+        ],
+        [
+          "k",
+          "block"
+        ],
+        [
+          "stet_envelope",
+          "{\"author_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"author_role\":\"human\",\"content\":\"A protocol stays adoptable only when its wire surface is small and storage-agnostic.\",\"created_at\":1797979500683,\"id\":\"342a0c4e1bd5722cde265a0a3b98fc3ada53fba0f8e685fd2d2d1cf446054cb7\",\"kind\":\"block\",\"meta\":{\"head_hash\":\"\",\"heads\":[],\"topic\":\"protocol-minimalism\"},\"parent_id\":null,\"record\":\"node\",\"sig\":\"787a2158d1a09d18f9d4fc7481d24960e04ee24d907bbd5ef9761b77115f8fbcb5640813db495d12dd52a506dc1c20bb99ba6b9cdedb33ffa63a777bf8491367\",\"span\":null,\"v\":1}"
+        ]
+      ]
+    },
+    "expected_recovered_node_id": "342a0c4e1bd5722cde265a0a3b98fc3ada53fba0f8e685fd2d2d1cf446054cb7"
+  },
+  "signed_arrow": {
+    "domain": "stet.arrow.v1",
+    "envelope": {
+      "author_pubkey": "a0796fd68baeac4cbc5b3e17fdde1f3fd744caaece3c5dae9310b0c520cc23b7",
+      "created_at": 1797979500690,
+      "id": "118a9318e4835b2979b671a14f8ef2a61efbdce2c646db1acd20180c752560ad",
+      "meta": {
+        "rationale": "Traced provenance operationalizes small-wire verification."
+      },
+      "record": "arrow",
+      "role": "associative",
+      "sig": "0f6bbe2c01f5190432b588441028492fd7802f4eee2b7719b89a886acf0f995c21dc5da2d03e90563576ee20aff5f5c40f21cb452a61dc1c5dead4945ed60394",
+      "source_id": "9cec45d4764e2b1513410e9d8bf2749360d9d888e97752599dcd630a121c027c",
+      "target_id": "342a0c4e1bd5722cde265a0a3b98fc3ada53fba0f8e685fd2d2d1cf446054cb7",
+      "type": "supports",
+      "v": 1,
+      "valid_from": 1797979500690
+    },
+    "expected_digest": "118a9318e4835b2979b671a14f8ef2a61efbdce2c646db1acd20180c752560ad",
+    "expected_unsigned_jcs": "{\"author_pubkey\":\"a0796fd68baeac4cbc5b3e17fdde1f3fd744caaece3c5dae9310b0c520cc23b7\",\"created_at\":1797979500690,\"meta\":{\"rationale\":\"Traced provenance operationalizes small-wire verification.\"},\"record\":\"arrow\",\"role\":\"associative\",\"source_id\":\"9cec45d4764e2b1513410e9d8bf2749360d9d888e97752599dcd630a121c027c\",\"target_id\":\"342a0c4e1bd5722cde265a0a3b98fc3ada53fba0f8e685fd2d2d1cf446054cb7\",\"type\":\"supports\",\"v\":1,\"valid_from\":1797979500690}"
+  },
+  "signed_node": {
+    "domain": "stet.node.v1",
+    "envelope": {
+      "author_pubkey": "d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86",
+      "author_role": "human",
+      "content": "A protocol stays adoptable only when its wire surface is small and storage-agnostic.",
+      "created_at": 1797979500683,
+      "id": "342a0c4e1bd5722cde265a0a3b98fc3ada53fba0f8e685fd2d2d1cf446054cb7",
+      "kind": "block",
+      "meta": {
+        "head_hash": "",
+        "heads": [],
+        "topic": "protocol-minimalism"
+      },
+      "parent_id": null,
+      "record": "node",
+      "sig": "787a2158d1a09d18f9d4fc7481d24960e04ee24d907bbd5ef9761b77115f8fbcb5640813db495d12dd52a506dc1c20bb99ba6b9cdedb33ffa63a777bf8491367",
+      "span": null,
+      "v": 1
+    },
+    "expected_digest": "342a0c4e1bd5722cde265a0a3b98fc3ada53fba0f8e685fd2d2d1cf446054cb7",
+    "expected_unsigned_jcs": "{\"author_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"author_role\":\"human\",\"content\":\"A protocol stays adoptable only when its wire surface is small and storage-agnostic.\",\"created_at\":1797979500683,\"kind\":\"block\",\"meta\":{\"head_hash\":\"\",\"heads\":[],\"topic\":\"protocol-minimalism\"},\"parent_id\":null,\"record\":\"node\",\"span\":null,\"v\":1}"
+  },
+  "spec": "stet-core/v1",
+  "traced_node": {
+    "domain": "stet.node.v1",
+    "envelope": {
+      "author_pubkey": "d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86",
+      "author_role": "human",
+      "content": "The draft is lossy; the trace commits to lived composition without leaking raw keystrokes.",
+      "created_at": 1797979500685,
+      "id": "9cec45d4764e2b1513410e9d8bf2749360d9d888e97752599dcd630a121c027c",
+      "kind": "block",
+      "meta": {
+        "head_hash": "",
+        "heads": [],
+        "trace": {
+          "burst_count": 3,
+          "edit_span_ms": 240000,
+          "paste_ratio": 0.18,
+          "revision_count": 2,
+          "schema": "stet.trace.v1",
+          "trace_root_hash": "c1ea6b3a37e306024f2f1aa69966fedfdf102606f2b6da5c03d997cfb79c9b03"
+        }
+      },
+      "parent_id": null,
+      "record": "node",
+      "sig": "e394eb28c2fb1d822397da7f8c54a57367189c578592bb8c030e43711727ee35eb22aca38377110ffae543af7c9057448627dac1877b5b4a43dc6b3afeed5aa8",
+      "span": null,
+      "v": 1
+    },
+    "expected_digest": "9cec45d4764e2b1513410e9d8bf2749360d9d888e97752599dcd630a121c027c",
+    "expected_unsigned_jcs": "{\"author_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"author_role\":\"human\",\"content\":\"The draft is lossy; the trace commits to lived composition without leaking raw keystrokes.\",\"created_at\":1797979500685,\"kind\":\"block\",\"meta\":{\"head_hash\":\"\",\"heads\":[],\"trace\":{\"burst_count\":3,\"edit_span_ms\":240000,\"paste_ratio\":0.18,\"revision_count\":2,\"schema\":\"stet.trace.v1\",\"trace_root_hash\":\"c1ea6b3a37e306024f2f1aa69966fedfdf102606f2b6da5c03d997cfb79c9b03\"}},\"parent_id\":null,\"record\":\"node\",\"span\":null,\"v\":1}",
+    "inclusion_proof": {
+      "leaf": {
+        "chars_deleted": 12,
+        "chars_inserted": 38,
+        "head_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+        "pasted": false,
+        "seq": 2,
+        "timestamp_ms": 1766435120000
+      },
+      "leaf_index": 1,
+      "siblings": [
+        [
+          false,
+          "09e1e52e788fbdab3720eba2e19f54ca5b9506568da42ba43c1c6408e40a3019"
+        ],
+        [
+          true,
+          "4d5aa2a80ffec27dc6e9a877e6bddc850d9712c645039b0324b2fa71ba11d31d"
+        ]
+      ],
+      "total_leaves": 3
+    },
+    "trace_leaves": [
+      {
+        "chars_deleted": 3,
+        "chars_inserted": 44,
+        "head_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+        "pasted": false,
+        "seq": 1,
+        "timestamp_ms": 1766435000000
+      },
+      {
+        "chars_deleted": 12,
+        "chars_inserted": 38,
+        "head_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+        "pasted": false,
+        "seq": 2,
+        "timestamp_ms": 1766435120000
+      },
+      {
+        "chars_deleted": 0,
+        "chars_inserted": 18,
+        "head_hash": "3333333333333333333333333333333333333333333333333333333333333333",
+        "pasted": true,
+        "seq": 3,
+        "timestamp_ms": 1766435240000
+      }
+    ],
+    "trace_root_hash": "c1ea6b3a37e306024f2f1aa69966fedfdf102606f2b6da5c03d997cfb79c9b03"
+  }
+}

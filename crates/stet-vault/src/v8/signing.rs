@@ -414,27 +414,30 @@ pub fn attestation_digest(attestation: &Attestation) -> [u8; 32] {
     domain_content_id(DOMAIN_ATTESTATION_V1, &payload)
 }
 
-/// Look up the signing key for an actor and sign one 32-byte digest.
-///
-/// Root and derived actors can sign from the seed kept inside SQLCipher. A migrated
-/// `legacy_hash` actor has no private key (the old actor id was only a hash), so it cannot author
-/// a new signed write; callers get an explicit invalid-input error rather than an unsigned row.
-pub fn sign_for_actor(
+/// Resolve the local [`secp256k1::SecretKey`] for a stored `root_secp256k1` or `derived_child`
+/// actor, or `Ok(None)` when the actor is a `legacy_hash` or external peer without a local private key.
+pub fn secret_key_for_local_actor(
     conn: &Connection,
     actor_pubkey: &str,
-    digest: &[u8; 32],
-) -> Result<[u8; 64], StoreError> {
-    let (origin, operator, label, role): (String, Option<String>, Option<String>, String) = conn
+) -> Result<Option<secp256k1::SecretKey>, StoreError> {
+    let Some((origin, operator, label, role)): Option<(
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+    )> = conn
         .query_row(
             "SELECT key_origin, operator_key, display_name, author_role FROM actors WHERE pubkey = ?1",
             params![actor_pubkey],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?
-        .ok_or_else(|| StoreError::ActorNotFound(actor_pubkey.to_owned()))?;
+    else {
+        return Ok(None);
+    };
     let (_, seed) = super::root_seed(conn)?;
-    let secret = match origin.as_str() {
-        "root_secp256k1" => identity::root_secret_key(&seed)?,
+    match origin.as_str() {
+        "root_secp256k1" => Ok(Some(identity::root_secret_key(&seed)?)),
         "derived_child" => {
             let operator = operator.ok_or_else(|| {
                 StoreError::InvalidStoredValue("derived actor is missing operator_key".into())
@@ -457,19 +460,44 @@ pub fn sign_for_actor(
                 })?;
             let index = u32::try_from(index)
                 .map_err(|_| StoreError::InvalidStoredValue("derivation index overflow".into()))?;
-            identity::derive_child(&seed, &operator, role, &label, index)?
+            Ok(Some(identity::derive_child(
+                &seed, &operator, role, &label, index,
+            )?))
         }
-        "legacy_hash" => {
-            return Err(StoreError::InvalidInput(format!(
-                "legacy_hash actor {actor_pubkey} has no signing key; new v8 writes use the root or a derived child"
-            )))
-        }
-        other => {
-            return Err(StoreError::InvalidStoredValue(format!(
-                "unknown key_origin {other}"
-            )))
-        }
+        "legacy_hash" => Ok(None),
+        other => Err(StoreError::InvalidStoredValue(format!(
+            "unknown key_origin {other}"
+        ))),
+    }
+}
+
+/// Look up the signing key for an actor and sign one 32-byte digest.
+///
+/// Root and derived actors can sign from the seed kept inside SQLCipher. A migrated
+/// `legacy_hash` actor has no private key (the old actor id was only a hash), so it cannot author
+/// a new signed write; callers get an explicit invalid-input error rather than an unsigned row.
+pub fn sign_for_actor(
+    conn: &Connection,
+    actor_pubkey: &str,
+    digest: &[u8; 32],
+) -> Result<[u8; 64], StoreError> {
+    let exists: Option<String> = conn
+        .query_row(
+            "SELECT key_origin FROM actors WHERE pubkey = ?1",
+            params![actor_pubkey],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(origin) = exists else {
+        return Err(StoreError::ActorNotFound(actor_pubkey.to_owned()));
     };
+    if origin == "legacy_hash" {
+        return Err(StoreError::InvalidInput(format!(
+            "legacy_hash actor {actor_pubkey} has no signing key; new v8 writes use the root or a derived child"
+        )));
+    }
+    let secret = secret_key_for_local_actor(conn, actor_pubkey)?
+        .ok_or_else(|| StoreError::ActorNotFound(actor_pubkey.to_owned()))?;
     Ok(identity::sign_bip340(&secret, digest))
 }
 

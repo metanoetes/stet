@@ -6,6 +6,9 @@ license.workspace = true
 publish.workspace = true
 description = "Stet's fail-closed stdio MCP client for the local v8 vault daemon."
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "stet-mcp"
 path = "src/main.rs"

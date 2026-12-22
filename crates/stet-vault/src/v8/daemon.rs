@@ -1,0 +1,1144 @@
+//! Shared v8 vault daemon RPC dispatcher, auto-key/path bootstrap, and Unix-socket server loop.
+//!
+//! Used by standalone `stet-vaultd`, unified `stet daemon`, and `stet serve` so every client
+//! surface (`@stet/dsh-plugin-stet`, `Stet.app`, `stet-mcp`, and `stet serve`) speaks one exact
+//! JSON-RPC contract against one writer-owned SQLCipher connection.
+
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rusqlite::Error as SqliteError;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::census::{
+    diff_census_jsonl, find_census_prompt, CensusAnswerMode, CensusAnswerRequest, CensusPreference,
+    CredoFormat,
+};
+use super::mcp_tools::{
+    CognitiveProfileRequest, FrictionRequest, LineageRequest, McpToolError, NewMarginCardProposal,
+    ResolveMarginCardRequest, SuperpositionRequest,
+};
+use super::model::{
+    ArrowRole, ArrowType, AttestationStanding, NewLiveProjection, NodeKind, ProjectionKind,
+    Visibility,
+};
+use super::protocol::{
+    AttestArrowRequest, CreateArrowRequest, CreateDocumentRequest, ImportDshTurnRequest,
+    ProposeArrowRequest, SaveEssayDraftRequest, SettleEditionRequest,
+};
+use super::retrieval::{
+    NodeSubgraph, SearchFieldRequest, SearchFieldResult, WalkArrowsRequest, WalkArrowsResult,
+};
+use super::trace::TraceCommitment;
+use super::{now_ms, SettleRequest, Vault};
+use crate::store::{Key, StoreError};
+
+/// Structured JSON-RPC error returned by [`dispatch_value`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl RpcError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<McpToolError> for RpcError {
+    fn from(error: McpToolError) -> Self {
+        match error {
+            McpToolError::StaleAnchor { .. } => Self::new("stale_anchor", error.to_string()),
+            McpToolError::PeerUnavailable(_) => Self::new("peer_unavailable", error.to_string()),
+            McpToolError::SliceUnavailable => Self::new("slice_unavailable", error.to_string()),
+            McpToolError::OverBudget { .. } => Self::new("over_budget", error.to_string()),
+            McpToolError::Store(inner) => Self::from(inner),
+        }
+    }
+}
+
+impl From<StoreError> for RpcError {
+    fn from(error: StoreError) -> Self {
+        if let StoreError::VaultOnly(id) = &error {
+            return Self::new("not_found", format!("post not found: {id}"));
+        }
+        let code = match &error {
+            StoreError::InvalidInput(_)
+            | StoreError::KeyLength
+            | StoreError::InvalidKeyHex
+            | StoreError::InvalidPulse(_) => "invalid_params",
+            StoreError::VaultOnly(_)
+            | StoreError::PostNotFound(_)
+            | StoreError::EdgeNotFound(_)
+            | StoreError::ActorNotFound(_)
+            | StoreError::ChangeNotFound(_) => "not_found",
+            StoreError::EdgeConflict(_) => "edge_conflict",
+            StoreError::BotEdgeStatusForbidden { .. }
+            | StoreError::BotCannotChangeEdgeStatus
+            | StoreError::ReparentRequiresHuman
+            | StoreError::VisibilityRequiresHuman
+            | StoreError::BotCannotAuthorChange
+            | StoreError::BotSnapshotRequiresBot
+            | StoreError::BotSnapshotAuthorMismatch(_) => "authorship_forbidden",
+            StoreError::WrongKey | StoreError::NotSqlcipher => "vault_unavailable",
+            StoreError::QueueClosed | StoreError::WriterPanicked => "vault_unavailable",
+            _ => "internal",
+        };
+        Self::new(code, error.to_string())
+    }
+}
+
+impl From<rusqlite::Error> for RpcError {
+    fn from(error: rusqlite::Error) -> Self {
+        match error {
+            SqliteError::SqliteFailure(_, _) => Self::new("invalid_params", error.to_string()),
+            other => Self::new("internal", other.to_string()),
+        }
+    }
+}
+
+// ---- Vault location & 0600 key bootstrap --------------------------------------------------
+
+/// Resolved filesystem and runtime coordinates for a local v8 vault.
+#[derive(Clone, Debug)]
+pub struct VaultRuntimeConfig {
+    pub db_path: PathBuf,
+    pub key_file: PathBuf,
+    pub key_hex: String,
+    pub socket_path: PathBuf,
+    pub idle_timeout: Option<Duration>,
+}
+
+/// Resolve the default `vault.db` path when no CLI `--vault` override is given.
+pub fn resolve_default_vault_db_path() -> PathBuf {
+    if let Ok(value) = env::var("STET_VAULT_DB") {
+        if !value.trim().is_empty() {
+            return PathBuf::from(value.trim());
+        }
+    }
+    if let Ok(profile) = env::var("DSH_PROFILE_DIR").or_else(|_| env::var("DSH_HOME")) {
+        if !profile.trim().is_empty() {
+            return PathBuf::from(profile.trim()).join("stet").join("vault.db");
+        }
+    }
+    if let Ok(stet_home) = env::var("STET_HOME") {
+        if !stet_home.trim().is_empty() {
+            return PathBuf::from(stet_home.trim()).join("vault.db");
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
+    let home_path = PathBuf::from(home);
+    let standalone_db = home_path.join(".stet").join("vault.db");
+    let dsh_db = home_path.join(".dsh").join("stet").join("vault.db");
+    if !standalone_db.exists() && dsh_db.exists() {
+        return dsh_db;
+    }
+    standalone_db
+}
+
+/// Read an existing 64-hex key from `key_file`, or atomically generate a new `0o600` 32-byte key
+/// file if `create_if_missing` is `true`.
+pub fn read_or_create_key_file(key_file: &Path, create_if_missing: bool) -> Result<String, String> {
+    if let Some(parent) = key_file.parent() {
+        if !parent.as_os_str().is_empty() && (create_if_missing || key_file.exists()) {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "cannot create vault key directory {}: {err}",
+                    parent.display()
+                )
+            })?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    match fs::read_to_string(key_file) {
+        Ok(raw) => {
+            let normalized = raw.trim().to_ascii_lowercase();
+            Key::from_hex(&normalized)
+                .map_err(|err| format!("invalid vault key in {}: {err}", key_file.display()))?;
+            let _ = fs::set_permissions(key_file, fs::Permissions::from_mode(0o600));
+            return Ok(normalized);
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound && create_if_missing => {}
+        Err(err) => {
+            return Err(format!(
+                "cannot read vault key file {}: {err}",
+                key_file.display()
+            ));
+        }
+    }
+
+    let mut key_bytes = [0u8; 32];
+    getrandom::fill(&mut key_bytes)
+        .map_err(|err| format!("OS entropy unavailable for vault.key generation: {err}"))?;
+    let hex_key = hex::encode(key_bytes);
+
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(key_file)
+    {
+        Ok(mut file) => {
+            file.write_all(format!("{hex_key}\n").as_bytes())
+                .and_then(|_| file.flush())
+                .map_err(|err| {
+                    format!("cannot write vault key file {}: {err}", key_file.display())
+                })?;
+            let _ = fs::set_permissions(key_file, fs::Permissions::from_mode(0o600));
+            Ok(hex_key)
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            let raw = fs::read_to_string(key_file).map_err(|read_err| {
+                format!(
+                    "cannot read vault key file {}: {read_err}",
+                    key_file.display()
+                )
+            })?;
+            let normalized = raw.trim().to_ascii_lowercase();
+            Key::from_hex(&normalized)
+                .map_err(|kerr| format!("invalid vault key in {}: {kerr}", key_file.display()))?;
+            Ok(normalized)
+        }
+        Err(err) => Err(format!(
+            "cannot create vault key file {}: {err}",
+            key_file.display()
+        )),
+    }
+}
+
+/// Resolve vault DB, key file, key hex, and IPC socket path, optionally creating `vault.key`
+/// (`0o600`) on first use.
+pub fn resolve_vault_runtime_config(
+    vault_override: Option<&Path>,
+    idle_timeout_override: Option<Duration>,
+    create_key_if_missing: bool,
+) -> Result<VaultRuntimeConfig, String> {
+    let db_path = match vault_override {
+        Some(p) if p.is_dir() => p.join("vault.db"),
+        Some(p) => p.to_path_buf(),
+        None => resolve_default_vault_db_path(),
+    };
+
+    let base_dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if create_key_if_missing {
+        fs::create_dir_all(base_dir).map_err(|err| {
+            format!(
+                "cannot create vault directory {}: {err}",
+                base_dir.display()
+            )
+        })?;
+        let _ = fs::set_permissions(base_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let key_file = match env::var("STET_VAULT_KEY_FILE") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+        _ => base_dir.join("vault.key"),
+    };
+
+    let key_hex = match env::var("STET_VAULT_KEY_HEX") {
+        Ok(value) if !value.trim().is_empty() => {
+            let normalized = value.trim().to_ascii_lowercase();
+            Key::from_hex(&normalized)
+                .map_err(|err| format!("invalid STET_VAULT_KEY_HEX: {err}"))?;
+            normalized
+        }
+        _ => read_or_create_key_file(&key_file, create_key_if_missing)?,
+    };
+
+    let socket_path = match env::var("STET_IPC_SOCKET") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+        _ => base_dir.join("vault.sock"),
+    };
+
+    let idle_timeout = idle_timeout_override.or_else(|| {
+        env::var("STET_IDLE_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map(Duration::from_millis)
+    });
+
+    Ok(VaultRuntimeConfig {
+        db_path,
+        key_file,
+        key_hex,
+        socket_path,
+        idle_timeout,
+    })
+}
+
+/// Open (or create) the v8 [`Vault`] for a resolved [`VaultRuntimeConfig`].
+pub fn open_configured_vault(config: &VaultRuntimeConfig) -> Result<Vault, String> {
+    let key = Key::from_hex(&config.key_hex).map_err(|err| format!("invalid vault key: {err}"))?;
+    if let Some(parent) = config.db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!("cannot create vault directory {}: {err}", parent.display())
+            })?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let vault =
+        Vault::open(&config.db_path, key).map_err(|err| format!("cannot open vault: {err}"))?;
+    let _ = vault.ensure_mcp_tables();
+    Ok(vault)
+}
+
+// ---- RPC Parameter DTOs -------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpsertProjectionParams {
+    doc_id: String,
+    block_id: String,
+    #[serde(default)]
+    kind: Option<ProjectionKind>,
+    content: String,
+    #[serde(default)]
+    head_hash: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteProjectionParams {
+    doc_id: String,
+    block_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetVisibilityParams {
+    node_id: String,
+    visibility: Visibility,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateLocalMetaParams {
+    node_id: String,
+    patch: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetUiStateParams {
+    node_id: String,
+    ui_state: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoteArrowParams {
+    arrow_id: String,
+    delta: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlexibleAttestParams {
+    #[serde(default)]
+    arrow_id: Option<String>,
+    #[serde(default)]
+    target_id: Option<String>,
+    #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    standing: Option<AttestationStanding>,
+    #[serde(default)]
+    status: Option<AttestationStanding>,
+    #[serde(default)]
+    valid_until: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PruneNodeParams {
+    node_id: String,
+    #[serde(default)]
+    restore: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportToggleParams {
+    #[serde(default)]
+    include_staged: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportJsonlParams {
+    jsonl: String,
+    #[serde(default)]
+    slice_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenderCredoParams {
+    #[serde(default)]
+    format: Option<CredoFormat>,
+    #[serde(default)]
+    include_staged: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiffCensusParams {
+    #[serde(alias = "jsonl")]
+    peer_jsonl: String,
+    #[serde(default)]
+    include_staged: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateNodeParams {
+    content: String,
+    #[serde(default)]
+    kind: Option<NodeKind>,
+    #[serde(default)]
+    visibility: Option<Visibility>,
+    #[serde(default)]
+    meta: Option<Value>,
+    #[serde(default)]
+    local_meta: Option<Value>,
+    #[serde(default)]
+    trace: Option<TraceCommitment>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FlexibleCensusAnswerParams {
+    #[serde(default)]
+    prompt_id: Option<String>,
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    mode: Option<CensusAnswerMode>,
+    #[serde(default)]
+    target_id: Option<String>,
+    #[serde(default)]
+    target_option_id: Option<String>,
+    #[serde(default)]
+    option_id: Option<String>,
+    #[serde(default)]
+    option_index: Option<usize>,
+    #[serde(default)]
+    preference: Option<CensusPreference>,
+    #[serde(default)]
+    stance: Option<CensusPreference>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    visibility: Option<Visibility>,
+    #[serde(default)]
+    supersedes_node_id: Option<String>,
+    #[serde(default)]
+    trace: Option<TraceCommitment>,
+}
+
+fn content_head_hash(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+fn parse_params<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
+    serde_json::from_value(params)
+        .map_err(|error| RpcError::new("invalid_params", format!("invalid params: {error}")))
+}
+
+fn to_rpc_json<T: Serialize>(value: T, label: &str) -> Result<Value, RpcError> {
+    serde_json::to_value(value)
+        .map_err(|error| RpcError::new("internal", format!("serialize {label}: {error}")))
+}
+
+fn string_param(params: &Value, key: &str) -> Result<String, RpcError> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            RpcError::new(
+                "invalid_params",
+                format!("{key} must be a non-empty string"),
+            )
+        })
+}
+
+fn resolve_flexible_census_request(
+    raw: FlexibleCensusAnswerParams,
+) -> Result<CensusAnswerRequest, RpcError> {
+    let selector = raw
+        .prompt_id
+        .or(raw.code)
+        .or_else(|| raw.index.map(|i| i.to_string()))
+        .or(raw.slug)
+        .ok_or_else(|| RpcError::new("invalid_params", "prompt_id is required"))?;
+
+    let spec = find_census_prompt(&selector).ok_or_else(|| {
+        RpcError::new(
+            "invalid_params",
+            format!("unknown Genesis Census prompt `{selector}`"),
+        )
+    })?;
+
+    let mode = raw.mode.unwrap_or(CensusAnswerMode::State);
+    let raw_target = raw
+        .target_id
+        .or(raw.target_option_id)
+        .or(raw.option_id)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let target_id = match raw_target {
+        Some(t) => Some(t),
+        None => raw
+            .option_index
+            .and_then(|idx| spec.options.get(idx))
+            .map(|o| o.option_id.clone()),
+    };
+
+    Ok(CensusAnswerRequest {
+        prompt_id: spec.prompt_id.clone(),
+        mode,
+        target_id,
+        preference: raw.preference.or(raw.stance),
+        content: raw.content.or(raw.text),
+        visibility: raw.visibility,
+        supersedes_node_id: raw.supersedes_node_id,
+        trace: raw.trace,
+    })
+}
+
+/// Dispatch one JSON-RPC request against an open [`Vault`].
+pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Value, RpcError> {
+    match method {
+        "ping" => Ok(json!({"pong": true})),
+        "health" => {
+            let root = vault.root_actor()?;
+            Ok(json!({
+                "schema_version": vault.schema_version()?,
+                "vec_version": vault.vec_version()?,
+                "root_pubkey": root.pubkey,
+            }))
+        }
+        "field_state" => {
+            let root = vault.root_actor()?;
+            Ok(json!({
+                "author_pubkey": root.pubkey,
+                "schema_version": vault.schema_version()?,
+                "nodes": vault.list_nodes()?,
+                "arrows": vault.list_arrows()?,
+                "live_projections": vault.list_live_projections()?,
+                "margin_cards": vault.list_margin_cards()?,
+                "delegations": vault.list_delegations()?,
+                "attestations": vault.list_attestations()?,
+            }))
+        }
+        "search_field" => {
+            let request: SearchFieldRequest = parse_params(params)?;
+            let value: SearchFieldResult = vault.search_field(request)?;
+            to_rpc_json(value, "search result")
+        }
+        "walk_arrows" => {
+            let request: WalkArrowsRequest = parse_params(params)?;
+            let value: WalkArrowsResult = vault.walk_arrows(request)?;
+            to_rpc_json(value, "walk result")
+        }
+        "get_node_subgraph" => {
+            let node_id = string_param(&params, "content_node_id")?;
+            let value: Option<NodeSubgraph> = vault.get_node_subgraph(&node_id)?;
+            match value {
+                Some(value) => to_rpc_json(value, "subgraph"),
+                None => Err(RpcError::new("not_found", "node not found")),
+            }
+        }
+        "propose_arrow" => {
+            let source_id = string_param(&params, "source_id")?;
+            let target_id = string_param(&params, "target_id")?;
+            let role_text = string_param(&params, "role")?;
+            let type_text = string_param(&params, "type")?;
+            let rationale = string_param(&params, "rationale")?;
+            let role = ArrowRole::parse(&role_text).ok_or_else(|| {
+                RpcError::new(
+                    "invalid_params",
+                    format!("unknown arrow role `{role_text}`"),
+                )
+            })?;
+            let arrow_type = ArrowType::parse(&type_text).ok_or_else(|| {
+                RpcError::new(
+                    "invalid_params",
+                    format!("unknown arrow type `{type_text}`"),
+                )
+            })?;
+            let arrow = vault.propose_arrow(ProposeArrowRequest {
+                source_id,
+                target_id,
+                role,
+                arrow_type,
+                rationale,
+            })?;
+            to_rpc_json(arrow, "arrow")
+        }
+        // ---- Stage 2 local UI write path & protocol operations ------------------------------
+        "create_document" => {
+            let request: CreateDocumentRequest = parse_params(params)?;
+            let node = vault.create_document(request)?;
+            to_rpc_json(node, "node")
+        }
+        "create_node" => {
+            let input: CreateNodeParams = parse_params(params)?;
+            let mut meta_map = match input.meta {
+                Some(Value::Object(m)) => m,
+                Some(_) => {
+                    return Err(RpcError::new(
+                        "invalid_params",
+                        "meta must be a JSON object",
+                    ))
+                }
+                None => serde_json::Map::new(),
+            };
+            if let Some(tc) = input.trace {
+                let normalized = tc.normalized()?;
+                meta_map.insert(
+                    "trace".into(),
+                    serde_json::to_value(normalized)
+                        .map_err(|e| RpcError::new("internal", e.to_string()))?,
+                );
+            }
+            let node = vault.create_document(CreateDocumentRequest {
+                text: input.content,
+                kind: input.kind,
+                visibility: input.visibility,
+                meta: if meta_map.is_empty() {
+                    None
+                } else {
+                    Some(Value::Object(meta_map))
+                },
+                local_meta: input.local_meta,
+            })?;
+            to_rpc_json(node, "node")
+        }
+        "save_essay_draft" => {
+            let request: SaveEssayDraftRequest = parse_params(params)?;
+            let outcome = vault.save_essay_draft(request)?;
+            to_rpc_json(outcome, "essay draft")
+        }
+        "ingest_v8_pulse" => {
+            let outcome = vault.ingest_v8_pulse(params)?;
+            to_rpc_json(outcome, "pulse outcome")
+        }
+        "settle_edition" => {
+            let request: SettleEditionRequest = parse_params(params)?;
+            let outcome = vault.settle_edition(request)?;
+            to_rpc_json(outcome, "settle edition")
+        }
+        "set_visibility" | "set_node_visibility" => {
+            let input: SetVisibilityParams = parse_params(params)?;
+            let node = vault.set_visibility(&input.node_id, input.visibility)?;
+            to_rpc_json(node, "node")
+        }
+        "update_local_meta" => {
+            let input: UpdateLocalMetaParams = parse_params(params)?;
+            let node = vault.update_local_meta(&input.node_id, input.patch)?;
+            to_rpc_json(node, "node")
+        }
+        "set_ui_state" => {
+            let input: SetUiStateParams = parse_params(params)?;
+            let node =
+                vault.update_local_meta(&input.node_id, json!({"ui_state": input.ui_state}))?;
+            to_rpc_json(node, "node")
+        }
+        "prune_node" => {
+            let input: PruneNodeParams = parse_params(params)?;
+            let (node, attestation) = vault.prune_or_restore_node(&input.node_id, input.restore)?;
+            Ok(json!({
+                "node": node,
+                "attestation": attestation,
+            }))
+        }
+        "create_arrow" => {
+            let request: CreateArrowRequest = parse_params(params)?;
+            let arrow = vault.create_arrow(request)?;
+            to_rpc_json(arrow, "arrow")
+        }
+        "attest_arrow" | "attest_standing" => {
+            let input: FlexibleAttestParams = parse_params(params)?;
+            let standing = input.standing.or(input.status).ok_or_else(|| {
+                RpcError::new(
+                    "invalid_params",
+                    "standing (`canon`, `pruned`, or `revoked`) is required",
+                )
+            })?;
+            if let Some(arrow_id) = input
+                .arrow_id
+                .or(input.target_id.clone())
+                .filter(|s| !s.trim().is_empty())
+            {
+                if vault.arrow(&arrow_id)?.is_some() || input.node_id.is_none() {
+                    let outcome = vault.attest_arrow(AttestArrowRequest {
+                        arrow_id,
+                        standing,
+                        valid_until: input.valid_until,
+                    })?;
+                    return to_rpc_json(outcome, "attestation outcome");
+                }
+            }
+            let node_id = input
+                .node_id
+                .or(input.target_id)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| RpcError::new("invalid_params", "arrow_id or target_id required"))?;
+            let restore = standing == AttestationStanding::Canon;
+            let (_, attestation) = vault.prune_or_restore_node(&node_id, restore)?;
+            to_rpc_json(attestation, "attestation")
+        }
+        "vote_arrow" => {
+            let input: VoteArrowParams = parse_params(params)?;
+            let arrow = vault.vote_arrow(&input.arrow_id, input.delta)?;
+            to_rpc_json(arrow, "arrow")
+        }
+        "resolve_margin_card" => {
+            let request: ResolveMarginCardRequest = parse_params(params)?;
+            let outcome = vault.resolve_margin_card(request)?;
+            to_rpc_json(outcome, "margin card resolution")
+        }
+        "import_dsh_turn" => {
+            let request: ImportDshTurnRequest = parse_params(params)?;
+            let outcome = vault.import_dsh_turn(request)?;
+            to_rpc_json(outcome, "DSH turn import")
+        }
+        "seed_census" => {
+            let state = vault.seed_genesis_census()?;
+            to_rpc_json(state, "census state")
+        }
+        "census_state" => {
+            let state = vault.census_state()?;
+            to_rpc_json(state, "census state")
+        }
+        "answer_census" | "census_respond" => {
+            let raw: FlexibleCensusAnswerParams = parse_params(params)?;
+            let req = resolve_flexible_census_request(raw)?;
+            let outcome = vault.answer_census(req)?;
+            to_rpc_json(outcome, "census answer outcome")
+        }
+        "render_credo" => {
+            let input: RenderCredoParams = if params.is_null() {
+                RenderCredoParams::default()
+            } else {
+                parse_params(params)?
+            };
+            let format = input.format.unwrap_or(CredoFormat::Markdown);
+            let credo = vault.render_living_credo(format, input.include_staged)?;
+            to_rpc_json(credo, "living credo")
+        }
+        "diff_census" | "credo_diff" => {
+            let input: DiffCensusParams = parse_params(params)?;
+            let local_jsonl = vault.export_jsonl_with_options(input.include_staged)?.jsonl;
+            let report = diff_census_jsonl(&local_jsonl, &input.peer_jsonl)?;
+            to_rpc_json(report, "census diff")
+        }
+        "export_nostr" => {
+            let input: ExportToggleParams = if params.is_null() {
+                ExportToggleParams::default()
+            } else {
+                parse_params(params)?
+            };
+            let events = vault.export_nostr_events(input.include_staged)?;
+            to_rpc_json(events, "nostr events")
+        }
+        "export_jsonl" => {
+            let input: ExportToggleParams = if params.is_null() {
+                ExportToggleParams::default()
+            } else {
+                parse_params(params)?
+            };
+            let mut outcome = to_rpc_json(
+                vault.export_jsonl_with_options(input.include_staged)?,
+                "jsonl export",
+            )?;
+            if let Ok(credo) =
+                vault.render_living_credo(CredoFormat::Markdown, input.include_staged)
+            {
+                if let Value::Object(ref mut map) = outcome {
+                    map.insert("markdown".into(), Value::String(credo.content));
+                }
+            }
+            Ok(outcome)
+        }
+        "import_jsonl" => {
+            let input: ImportJsonlParams = parse_params(params)?;
+            if let Some(slice_id) = input.slice_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                let report = vault.import_peer_jsonl(slice_id, &input.jsonl)?;
+                return to_rpc_json(report, "peer import report");
+            }
+            let outcome =
+                vault.import_jsonl(super::protocol::ImportJsonlRequest { jsonl: input.jsonl })?;
+            to_rpc_json(outcome, "jsonl import")
+        }
+        "import_peer_jsonl" => {
+            let input: ImportJsonlParams = parse_params(params)?;
+            let slice_id = input.slice_id.as_deref().unwrap_or("peer");
+            let report = vault.import_peer_jsonl(slice_id, &input.jsonl)?;
+            to_rpc_json(report, "peer import report")
+        }
+        "upsert_live_projection" => {
+            let input: UpsertProjectionParams = parse_params(params)?;
+            let head_hash = match input.head_hash.as_deref().map(str::trim) {
+                Some(head) if !head.is_empty() => head.to_ascii_lowercase(),
+                _ => content_head_hash(&input.content),
+            };
+            let projection = NewLiveProjection {
+                doc_id: input.doc_id,
+                block_id: input.block_id,
+                kind: input.kind.unwrap_or(ProjectionKind::Paragraph),
+                content: input.content,
+                head_hash,
+                updated_at: now_ms(),
+            };
+            vault.upsert_live_projection(projection.clone())?;
+            Ok(json!({
+                "doc_id": projection.doc_id,
+                "block_id": projection.block_id,
+                "ordinal": 0,
+                "kind": projection.kind,
+                "content": projection.content,
+                "head_hash": projection.head_hash,
+                "updated_at": projection.updated_at,
+            }))
+        }
+        "settle_live_projections" => {
+            let request: SettleRequest = parse_params(params)?;
+            let outcome = vault.settle_live_projections(request)?;
+            to_rpc_json(outcome, "settle outcome")
+        }
+        "delete_live_projection" => {
+            let input: DeleteProjectionParams = parse_params(params)?;
+            let deleted = vault.delete_live_projection(&input.doc_id, &input.block_id)?;
+            Ok(json!({ "doc_id": input.doc_id, "block_id": input.block_id, "deleted": deleted }))
+        }
+        // ---- §10.2 MCP tools ----------------------------------------------------------------
+        "replay_node_lineage" => {
+            let request: LineageRequest = parse_params(params)?;
+            let value = vault.replay_node_lineage(request)?;
+            to_rpc_json(value, "lineage")
+        }
+        "get_recent_friction_events" => {
+            let request: FrictionRequest = parse_params(params)?;
+            let value = vault.get_recent_friction_events(request)?;
+            to_rpc_json(value, "friction events")
+        }
+        "get_taste_profile" => {
+            if params.as_object().is_none_or(|map| !map.is_empty()) {
+                return Err(RpcError::new(
+                    "invalid_params",
+                    "get_taste_profile takes no arguments",
+                ));
+            }
+            let value = vault.get_taste_profile()?;
+            to_rpc_json(value, "taste profile")
+        }
+        "get_cognitive_profile" => {
+            let request: CognitiveProfileRequest = parse_params(params)?;
+            let value = vault.get_cognitive_profile(request)?;
+            to_rpc_json(value, "cognitive profile")
+        }
+        "compute_superposition" => {
+            let request: SuperpositionRequest = parse_params(params)?;
+            let value = vault.compute_superposition(request)?;
+            to_rpc_json(value, "superposition")
+        }
+        "propose_margin_card" => {
+            let input: NewMarginCardProposal = parse_params(params)?;
+            let outcome = vault.propose_margin_card(input)?;
+            to_rpc_json(outcome, "margin card")
+        }
+        _ => Err(RpcError::new(
+            "unknown_method",
+            format!("unknown method `{method}`"),
+        )),
+    }
+}
+
+// ---- Unix-socket server loop with optional idle shutdown ------------------------------------
+
+fn now_epoch_ms_u64() -> u64 {
+    now_ms().max(0) as u64
+}
+
+fn handle_client(
+    mut stream: UnixStream,
+    vault: Arc<Mutex<Vault>>,
+    active_clients: Arc<AtomicUsize>,
+    last_activity_ms: Arc<AtomicU64>,
+) {
+    struct ClientGuard {
+        active_clients: Arc<AtomicUsize>,
+        last_activity_ms: Arc<AtomicU64>,
+    }
+    impl Drop for ClientGuard {
+        fn drop(&mut self) {
+            self.active_clients.fetch_sub(1, Ordering::SeqCst);
+            self.last_activity_ms
+                .store(now_epoch_ms_u64(), Ordering::SeqCst);
+        }
+    }
+
+    active_clients.fetch_add(1, Ordering::SeqCst);
+    last_activity_ms.store(now_epoch_ms_u64(), Ordering::SeqCst);
+    let _guard = ClientGuard {
+        active_clients,
+        last_activity_ms: Arc::clone(&last_activity_ms),
+    };
+
+    let reader_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(reader_stream);
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        last_activity_ms.store(now_epoch_ms_u64(), Ordering::SeqCst);
+        let response = match serde_json::from_str::<Value>(&line) {
+            Ok(Value::Object(request)) => {
+                let id = request.get("id").cloned().unwrap_or(Value::Null);
+                let method = request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+                match vault.lock() {
+                    Ok(vault_guard) => match dispatch_value(&vault_guard, method, params) {
+                        Ok(value) => json!({"id": id, "ok": true, "value": value}),
+                        Err(error) => json!({"id": id, "ok": false, "error": error}),
+                    },
+                    Err(_) => json!({
+                        "id": id, "ok": false,
+                        "error": {"code": "vault_unavailable", "message": "vault lock poisoned"}
+                    }),
+                }
+            }
+            _ => json!({
+                "id": Value::Null, "ok": false,
+                "error": {"code": "invalid_request", "message": "request must be a JSON object"}
+            }),
+        };
+        if let Ok(text) = serde_json::to_string(&response) {
+            if stream.write_all(text.as_bytes()).is_err()
+                || stream.write_all(b"\n").is_err()
+                || stream.flush().is_err()
+            {
+                break;
+            }
+        }
+        last_activity_ms.store(now_epoch_ms_u64(), Ordering::SeqCst);
+    }
+}
+
+/// Run the Unix-socket daemon loop for `config`. Returns an OS exit code (`0` on clean idle
+/// shutdown, `1` on vault/bind error, `2` on config error, `3` when another daemon already owns
+/// the socket).
+pub fn serve_daemon(config: VaultRuntimeConfig, create_key_on_missing: bool) -> i32 {
+    let _ = create_key_on_missing;
+    if let Some(parent) = config.socket_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                eprintln!("stet-vaultd: cannot create socket directory: {error}");
+                return 2;
+            }
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    if config.socket_path.exists() {
+        match UnixStream::connect(&config.socket_path) {
+            Ok(_) => {
+                eprintln!(
+                    "stet-vaultd: another daemon is already serving {}",
+                    config.socket_path.display()
+                );
+                return 3;
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&config.socket_path);
+            }
+        }
+    }
+
+    let vault = match open_configured_vault(&config) {
+        Ok(vault) => vault,
+        Err(error) => {
+            eprintln!("stet-vaultd: {error}");
+            return 1;
+        }
+    };
+
+    let listener = match UnixListener::bind(&config.socket_path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!(
+                "stet-vaultd: cannot bind {}: {error}",
+                config.socket_path.display()
+            );
+            return 1;
+        }
+    };
+    let _ = fs::set_permissions(&config.socket_path, fs::Permissions::from_mode(0o600));
+    eprintln!("stet-vaultd listening on {}", config.socket_path.display());
+
+    let vault = Arc::new(Mutex::new(vault));
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    let last_activity_ms = Arc::new(AtomicU64::new(now_epoch_ms_u64()));
+
+    if let Some(idle_timeout) = config.idle_timeout {
+        if let Err(err) = listener.set_nonblocking(true) {
+            eprintln!("stet-vaultd: failed to set nonblocking listener: {err}");
+            return 1;
+        }
+        let idle_ms = idle_timeout.as_millis().min(u64::MAX as u128) as u64;
+        let started = Instant::now();
+        let stop = AtomicBool::new(false);
+        while !stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let vault = Arc::clone(&vault);
+                    let active = Arc::clone(&active_clients);
+                    let last = Arc::clone(&last_activity_ms);
+                    thread::spawn(move || handle_client(stream, vault, active, last));
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    if active_clients.load(Ordering::SeqCst) == 0 {
+                        let elapsed_since_last = now_epoch_ms_u64()
+                            .saturating_sub(last_activity_ms.load(Ordering::SeqCst));
+                        if started.elapsed() >= idle_timeout && elapsed_since_last >= idle_ms {
+                            stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => {
+                    eprintln!("stet-vaultd: accept failed: {error}");
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+        let _ = fs::remove_file(&config.socket_path);
+        return 0;
+    }
+
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                let vault = Arc::clone(&vault);
+                let active = Arc::clone(&active_clients);
+                let last = Arc::clone(&last_activity_ms);
+                thread::spawn(move || handle_client(stream, vault, active, last));
+            }
+            Err(error) => eprintln!("stet-vaultd: accept failed: {error}"),
+        }
+    }
+    0
+}
+
+/// Parse `stet daemon` / `stet-vaultd` CLI arguments (`--vault`, `--socket`, `--idle-timeout-ms`)
+/// and run the daemon loop, returning the process exit code.
+pub fn run_with_cli_args(
+    default_vault_override: Option<&Path>,
+    args: &[String],
+    create_key_if_missing: bool,
+) -> i32 {
+    let mut vault_override = default_vault_override.map(Path::to_path_buf);
+    let mut socket_override: Option<PathBuf> = None;
+    let mut idle_timeout: Option<Duration> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: stet daemon [--vault <path>] [--socket <path>] [--idle-timeout-ms <ms>]"
+                );
+                return 0;
+            }
+            "--vault" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("stet-vaultd: --vault requires a path");
+                    return 2;
+                };
+                vault_override = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--socket" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("stet-vaultd: --socket requires a path");
+                    return 2;
+                };
+                socket_override = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--idle-timeout-ms" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("stet-vaultd: --idle-timeout-ms requires milliseconds");
+                    return 2;
+                };
+                match val.parse::<u64>() {
+                    Ok(ms) if ms > 0 => idle_timeout = Some(Duration::from_millis(ms)),
+                    _ => {
+                        eprintln!("stet-vaultd: --idle-timeout-ms must be a positive integer");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            other => {
+                eprintln!("stet-vaultd: unknown argument `{other}`");
+                return 2;
+            }
+        }
+    }
+
+    let mut config = match resolve_vault_runtime_config(
+        vault_override.as_deref(),
+        idle_timeout,
+        create_key_if_missing,
+    ) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("stet-vaultd: {err}");
+            return 2;
+        }
+    };
+    if let Some(sock) = socket_override {
+        config.socket_path = sock;
+    }
+    serve_daemon(config, create_key_if_missing)
+}

@@ -11,6 +11,7 @@ import { existsSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 
+import { daemonCommandCandidates, resolveDaemonCommand } from './binary-resolver.js'
 import { createStetHandler, DEFAULT_MAX_BODY_BYTES } from './route.js'
 import { resolveVaultSettings } from './vault.js'
 
@@ -231,32 +232,21 @@ class V8SocketClient {
   }
 }
 
-export function vaultdCandidates({ config = {}, env = process.env, packageDir } = {}) {
-  const out = []
-  const add = (value) => { if (typeof value === 'string' && value.length > 0) out.push(resolve(value)) }
-  add(config.vaultdPath)
-  add(config.daemonPath)
-  add(env.STET_VAULTD_BIN)
-  if (env.CARGO_TARGET_DIR) {
-    add(join(resolve(env.CARGO_TARGET_DIR), 'debug', 'stet-vaultd'))
-    add(join(resolve(env.CARGO_TARGET_DIR), 'release', 'stet-vaultd'))
-  }
-  let directory = resolve(packageDir ?? join(dirname(new URL(import.meta.url).pathname), '..'))
-  for (let depth = 0; depth < 6; depth += 1) {
-    add(join(directory, 'target', 'debug', 'stet-vaultd'))
-    add(join(directory, 'target', 'release', 'stet-vaultd'))
-    const parent = dirname(directory)
-    if (parent === directory) break
-    directory = parent
-  }
-  add(join(process.cwd(), 'target', 'debug', 'stet-vaultd'))
-  add(join(process.cwd(), 'target', 'release', 'stet-vaultd'))
-  return [...new Set(out)]
+export function vaultdCandidates(options = {}) {
+  return [
+    ...new Set(
+      daemonCommandCandidates(options)
+        .filter((item) => item.args.length === 0)
+        .map((item) => item.command),
+    ),
+  ]
 }
 
 export function resolveVaultdBinary(options = {}) {
-  const candidates = vaultdCandidates(options)
-  for (const candidate of candidates) if (existsSync(candidate)) return candidate
+  const exists = typeof options.existsSync === 'function' ? options.existsSync : existsSync
+  for (const candidate of vaultdCandidates(options)) {
+    if (exists(candidate)) return candidate
+  }
   return null
 }
 
@@ -291,10 +281,10 @@ export function createStetV8Route({
 
   const spawnDaemon = async () => {
     if (spawnPromise !== null) return spawnPromise
-    const binary = resolveVaultdBinary({ config, env })
-    if (binary === null) throw Object.assign(new Error('stet-vaultd binary was not found'), { code: 'vault_unavailable' })
+    const resolved = resolveDaemonCommand({ config, env })
+    if (resolved === null) throw Object.assign(new Error('stet-vaultd binary was not found'), { code: 'vault_unavailable' })
     spawnPromise = (async () => {
-      spawned = spawn(binary, [], {
+      spawned = spawn(resolved.command, resolved.args, {
         env: {
           ...env,
           STET_VAULT_DB: settings.vaultPath,

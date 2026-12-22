@@ -115,7 +115,7 @@ fn shallow_merge_json_object(current_json: &str, patch: &Value) -> Result<String
         .map_err(|err| StoreError::Internal(format!("serialize local_meta_json: {err}")))
 }
 
-fn insert_root_attestation_in_tx(
+pub(crate) fn insert_root_attestation_in_tx(
     tx: &Transaction<'_>,
     target_id: &str,
     standing: AttestationStanding,
@@ -160,7 +160,7 @@ fn insert_root_attestation_in_tx(
     })
 }
 
-fn upsert_witness_if_source_node_in_tx(
+pub(crate) fn upsert_witness_if_source_node_in_tx(
     tx: &Transaction<'_>,
     source_id: &str,
     arrow_id: &str,
@@ -2171,7 +2171,18 @@ impl Vault {
     /// `Delegation`s authorizing derived child authors of those public records, and
     /// `Attestation`s targeting those public nodes/arrows.
     pub fn export_jsonl(&self) -> Result<ExportJsonlOutcome, StoreError> {
-        self.writer.read(export_jsonl_in)
+        self.export_jsonl_with_options(false)
+    }
+
+    /// `export_jsonl_with_options`: export canonical RFC 8785 JCS `.stet.jsonl` lines for `public`
+    /// records (and optionally `staged` records when `include_staged` is `true`). `vault_only`,
+    /// `obfuscated`, and pruned records are always hard-blocked.
+    pub fn export_jsonl_with_options(
+        &self,
+        include_staged: bool,
+    ) -> Result<ExportJsonlOutcome, StoreError> {
+        self.writer
+            .read(move |conn| export_jsonl_in_conn(conn, include_staged))
     }
 
     /// `import_jsonl`: parse and cryptographically verify `.stet.jsonl` records (`domain_content_id`
@@ -2181,6 +2192,201 @@ impl Vault {
         request: ImportJsonlRequest,
     ) -> Result<ImportJsonlOutcome, StoreError> {
         Ok(verify_jsonl_stream(&request.jsonl))
+    }
+
+    /// `import_peer_jsonl`: verify every record in a peer `.stet.jsonl` stream (failing closed on
+    /// tampered signatures or invalid digests) and store verified envelopes idempotently inside the
+    /// isolated `peer_slice_records` ledger under `<slice_context trust="untrusted_peer">`.
+    pub fn import_peer_jsonl(
+        &self,
+        slice_id: &str,
+        jsonl: &str,
+    ) -> Result<PeerImportReport, StoreError> {
+        let slice = slice_id.trim().to_owned();
+        if slice.is_empty() || slice == "solo" {
+            return Err(StoreError::InvalidInput(
+                "peer slice_id must be a non-empty name other than `solo`".into(),
+            ));
+        }
+        let outcome = verify_jsonl_stream(jsonl);
+        if let Some(bad) = outcome.invalid_lines.first() {
+            return Err(StoreError::InvalidInput(format!(
+                "invalid peer record at line {}: {}",
+                bad.line, bad.reason
+            )));
+        }
+        let all_records: Vec<(String, String, String, String)> = outcome
+            .delegations
+            .iter()
+            .chain(outcome.nodes.iter())
+            .chain(outcome.arrows.iter())
+            .chain(outcome.attestations.iter())
+            .filter_map(|val| {
+                let obj = val.as_object()?;
+                let id = obj.get("id")?.as_str()?.to_owned();
+                let kind = obj.get("record")?.as_str()?.to_owned();
+                let signer = if kind == "delegation" {
+                    obj.get("operator_pubkey")?.as_str()?.to_owned()
+                } else {
+                    obj.get("author_pubkey")?.as_str()?.to_owned()
+                };
+                Some((id, kind, signer, signing::canonicalize_jcs(val)))
+            })
+            .collect();
+        let peer_pubkey = outcome.peer_pubkey.clone();
+        self.writer.write_value(move |tx| {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS peer_slice_records (
+                   slice_id      TEXT NOT NULL CHECK (length(slice_id) > 0),
+                   record_id     TEXT NOT NULL CHECK (length(record_id) = 64),
+                   record_kind   TEXT NOT NULL CHECK (record_kind IN ('node','arrow','delegation','attestation')),
+                   signer_pubkey TEXT NOT NULL CHECK (length(signer_pubkey) = 64),
+                   jcs_json      TEXT NOT NULL,
+                   imported_at   INTEGER NOT NULL CHECK (imported_at >= 0),
+                   PRIMARY KEY (slice_id, record_id)
+                 ) STRICT;",
+            )?;
+            let now = now_ms();
+            let mut imported_nodes = 0usize;
+            let mut imported_arrows = 0usize;
+            let mut imported_delegations = 0usize;
+            let mut imported_attestations = 0usize;
+            let mut skipped_duplicates = 0usize;
+            for (rec_id, rec_kind, signer, jcs) in all_records {
+                let inserted = tx.execute(
+                    "INSERT INTO peer_slice_records(slice_id, record_id, record_kind, signer_pubkey, jcs_json, imported_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                     ON CONFLICT(slice_id, record_id) DO NOTHING",
+                    params![slice, rec_id, rec_kind, signer, jcs, now],
+                )?;
+                if inserted == 0 {
+                    skipped_duplicates += 1;
+                } else {
+                    match rec_kind.as_str() {
+                        "node" => imported_nodes += 1,
+                        "arrow" => imported_arrows += 1,
+                        "delegation" => imported_delegations += 1,
+                        "attestation" => imported_attestations += 1,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(PeerImportReport {
+                slice_id: slice,
+                peer_pubkey,
+                trust: "untrusted_peer".to_owned(),
+                imported_nodes,
+                imported_arrows,
+                imported_delegations,
+                imported_attestations,
+                skipped_duplicates,
+            })
+        })
+    }
+
+    /// Prune or restore a node (`local_meta_json.ui_state = "pruned" | "canon"`) and record a
+    /// root-signed `stet.attestation.v1` standing transition without invalidating `author_sig`.
+    pub fn prune_or_restore_node(
+        &self,
+        node_id: &str,
+        restore: bool,
+    ) -> Result<(Node, Attestation), StoreError> {
+        let target_id = node_id.trim().to_owned();
+        if target_id.is_empty() {
+            return Err(StoreError::InvalidInput("node_id must not be empty".into()));
+        }
+        let ui_state = if restore { "canon" } else { "pruned" };
+        let standing = if restore {
+            AttestationStanding::Canon
+        } else {
+            AttestationStanding::Pruned
+        };
+        self.writer.write_value(move |tx| {
+            let existing = node_in_tx(tx, &target_id)?
+                .ok_or_else(|| StoreError::PostNotFound(target_id.clone()))?;
+            let merged = shallow_merge_json_object(
+                &existing.local_meta_json,
+                &json!({"ui_state": ui_state}),
+            )?;
+            tx.execute(
+                "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+                params![merged, target_id],
+            )?;
+            let att = insert_root_attestation_in_tx(tx, &target_id, standing, None, now_ms())?;
+            let updated = node_in_tx(tx, &target_id)?
+                .ok_or_else(|| StoreError::Internal("updated node vanished".into()))?;
+            Ok((updated, att))
+        })
+    }
+
+    /// Content-addressed idempotent node insertion for `stet ingest`: computes the 64-hex RFC 8785
+    /// JCS content ID; if already present, returns `(id, false)` without error; otherwise signs
+    /// and inserts the node, returning `(id, true)`.
+    pub fn insert_content_node_idempotent(
+        &self,
+        mut input: NewNode,
+        local_meta_json: String,
+    ) -> Result<(String, bool), StoreError> {
+        self.writer.write_value(move |tx| {
+            input.id.clear();
+            let author_role = super::author_role_in_tx(tx, &input.author_pubkey)?;
+            let canonical = canonical_heads(&input.heads);
+            let base = json!({
+                "head_hash": canonical.head_hash,
+                "heads": canonical.heads,
+            });
+            let merged_meta = super::merge_meta(base, input.meta_json.as_deref())?;
+            let expected_id = signing::compute_node_id(&input, author_role, &merged_meta);
+            if node_in_tx(tx, &expected_id)?.is_some() {
+                return Ok((expected_id, false));
+            }
+            let inserted_id = insert_node_with_local_meta_in_tx(tx, &input, &local_meta_json)?;
+            Ok((inserted_id, true))
+        })
+    }
+
+    /// Content-addressed idempotent arrow insertion for `stet ingest`: computes the 64-hex RFC 8785
+    /// JCS content ID; if already present, returns `(id, false)`; otherwise signs, inserts, and
+    /// records a root attestation when human-canon, returning `(id, true)`.
+    pub fn insert_content_arrow_idempotent(
+        &self,
+        mut input: NewArrow,
+    ) -> Result<(String, bool), StoreError> {
+        self.writer.write_value(move |tx| {
+            input.id.clear();
+            let base = match &input.rationale {
+                Some(r) => json!({"rationale": r}),
+                None => json!({}),
+            };
+            let merged_meta = super::merge_meta(base, input.meta_json.as_deref())?;
+            let expected_id = signing::compute_arrow_id(&input, &merged_meta);
+            if arrow_in_tx(tx, &expected_id)?.is_some() {
+                return Ok((expected_id, false));
+            }
+            let (root_pubkey, _) = root_seed(tx)?;
+            let is_root_canon =
+                input.author_pubkey == root_pubkey && input.status == ArrowStatus::Canon;
+            let created_at = input.created_at;
+            let source_id = input.source_id.clone();
+            let inserted_id = insert_arrow_returning_id_in_tx(tx, &input)?;
+            if is_root_canon {
+                insert_root_attestation_in_tx(
+                    tx,
+                    &inserted_id,
+                    AttestationStanding::Canon,
+                    None,
+                    created_at,
+                )?;
+                upsert_witness_if_source_node_in_tx(
+                    tx,
+                    &source_id,
+                    &inserted_id,
+                    true,
+                    created_at,
+                )?;
+            }
+            Ok((inserted_id, true))
+        })
     }
 }
 
@@ -2208,15 +2414,36 @@ fn public_arrow_closure(
     candidates.into_keys().collect()
 }
 
-fn export_jsonl_in(conn: &Connection) -> Result<ExportJsonlOutcome, StoreError> {
+/// Outcome of `import_peer_jsonl`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerImportReport {
+    pub slice_id: String,
+    pub peer_pubkey: Option<String>,
+    pub trust: String,
+    pub imported_nodes: usize,
+    pub imported_arrows: usize,
+    pub imported_delegations: usize,
+    pub imported_attestations: usize,
+    pub skipped_duplicates: usize,
+}
+
+pub(crate) fn export_jsonl_in_conn(
+    conn: &Connection,
+    include_staged: bool,
+) -> Result<ExportJsonlOutcome, StoreError> {
     let (author_pubkey, _) = root_seed(conn)?;
-    let mut stmt = conn.prepare(
+    let vis_clause = if include_staged {
+        "ev.effective_visibility IN ('public', 'staged')"
+    } else {
+        "ev.effective_visibility = 'public'"
+    };
+    let sql = format!(
         "SELECT n.id, n.kind, n.author_pubkey, n.author_role, n.parent_id, n.span_start, \
                 n.span_end, n.content, n.visibility, n.publish_after, n.meta_json, n.created_at, \
                 n.author_sig, n.local_meta_json \
          FROM nodes n \
          JOIN node_effective_visibility ev ON ev.node_id = n.id \
-         WHERE ev.effective_visibility = 'public' \
+         WHERE {vis_clause} \
            AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
            AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
            AND NOT EXISTS ( \
@@ -2224,8 +2451,9 @@ fn export_jsonl_in(conn: &Connection) -> Result<ExportJsonlOutcome, StoreError> 
              WHERE prune_a.source_id = n.id AND prune_a.role = 'causal' \
                AND prune_a.type = 'replies_to' AND prune_a.status = 'pruned' \
            ) \
-         ORDER BY n.created_at, n.id",
-    )?;
+         ORDER BY n.created_at, n.id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], row_to_node)?;
     let mut public_nodes: BTreeMap<String, Node> = BTreeMap::new();
     let mut ordered_nodes: Vec<Node> = Vec::new();
@@ -2502,6 +2730,14 @@ fn verify_jsonl_stream(jsonl: &str) -> ImportJsonlOutcome {
 
 fn is_lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Verify a single `stet-core/v1` wire JSON [`Value`] (`node`, `arrow`, `delegation`, `attestation`).
+pub fn verify_wire_record(value: &Value) -> Result<(), String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "record must be a JSON object".to_owned())?;
+    verify_one_wire_object(obj)
 }
 
 fn verify_one_wire_object(obj: &Map<String, Value>) -> Result<(), String> {

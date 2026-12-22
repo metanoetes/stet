@@ -26,14 +26,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::{DurableAck, Key, PragmaState, StoreError};
 
+pub mod census;
+pub mod daemon;
 pub mod embedding;
 pub mod identity;
 pub mod mcp_tools;
 pub mod model;
+pub mod nostr;
 pub mod protocol;
 pub mod retrieval;
 pub mod schema;
 pub mod signing;
+pub mod trace;
 mod writer;
 
 use schema::{apply_pragmas, read_pragma_state, set_busy_timeout, unlock};
@@ -55,8 +59,8 @@ pub use protocol::{
     AttestArrowOutcome, AttestArrowRequest, CreateArrowRequest, CreateDocumentRequest,
     EssayDraftBlockInput, ExportJsonlOutcome, ImportDshTurnOutcome, ImportDshTurnRequest,
     ImportJsonlOutcome, ImportJsonlRequest, IngestV8PulseOutcome, InvalidJsonlLine,
-    ProposeArrowRequest, SaveEssayDraftOutcome, SaveEssayDraftRequest, SettleEditionOutcome,
-    SettleEditionRequest, TraceSummary,
+    PeerImportReport, ProposeArrowRequest, SaveEssayDraftOutcome, SaveEssayDraftRequest,
+    SettleEditionOutcome, SettleEditionRequest, TraceSummary,
 };
 pub use schema::{MigrationReport, SCHEMA_VERSION_V7, SCHEMA_VERSION_V8};
 
@@ -213,7 +217,10 @@ fn configure(
             schema::ensure_signature_columns(conn)?;
             schema::verify_schema(conn)?;
         }
-        SCHEMA_VERSION_V7 => {
+        1..=SCHEMA_VERSION_V7 => {
+            if version < SCHEMA_VERSION_V7 {
+                crate::store::schema::setup_schema(conn)?;
+            }
             schema::migrate_v7_to_v8(conn)?;
         }
         0 => {
@@ -880,7 +887,7 @@ pub(crate) fn ensure_derived_actor_in_tx(
 }
 
 /// The author's stored role, looked up by pubkey. Actor role is never trusted from a caller.
-fn author_role_in_tx(conn: &Connection, pubkey: &str) -> Result<AuthorRole, StoreError> {
+pub(crate) fn author_role_in_tx(conn: &Connection, pubkey: &str) -> Result<AuthorRole, StoreError> {
     let role: String = conn
         .query_row(
             "SELECT author_role FROM actors WHERE pubkey = ?1",
@@ -893,7 +900,10 @@ fn author_role_in_tx(conn: &Connection, pubkey: &str) -> Result<AuthorRole, Stor
 }
 
 /// Merge an optional caller JSON object into a base object; refuses a non-object.
-fn merge_meta(base: serde_json::Value, extra: Option<&str>) -> Result<String, StoreError> {
+pub(crate) fn merge_meta(
+    base: serde_json::Value,
+    extra: Option<&str>,
+) -> Result<String, StoreError> {
     let mut meta = match base {
         serde_json::Value::Object(map) => map,
         _ => return Err(StoreError::Internal("meta base is not an object".into())),

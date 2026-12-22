@@ -1,5 +1,38 @@
 # STATUS — DSH-first disk handoff
 
+## Unified `v8` Protocol (`stet-core/v1`), Three-Audience Distribution & Two-Surface Workbench (2026-12-22)
+
+`main` now unifies the **Stage 2 Two-Surface `v8` Workbench** and the **Three-Audience `stet/v1` Protocol Distribution Ladder** ([`docs/PROTOCOL.md`](PROTOCOL.md)) into a single workspace (`crates/stet-vault`, `crates/stet-mcp`, `crates/stet-cli`, `packages/dsh-plugin-stet`, `packages/stet-bin`, `apps/desktop`, and `contract/`):
+
+- **Three-Audience Distribution Surfaces:**
+  - **Tier 3 — Unified `stet` Protocol Engine (`crates/stet-cli` → `stet` binary):** zero-config `0700`/`0600` vault bootstrap (`stet daemon` with `--idle-timeout-ms`, `stet mcp`, content-addressed idempotent `stet ingest`, `stet census` [`seed` | `status` | `list` | `vote` | `state` | `fork` | `credo` | `diff`], `stet export` / `stet import` [`.stet.jsonl` & Nostr NIP-01], `stet setup` [`claude-code` | `cursor` | `antigravity` | `codex` | `dsh`], and `stet serve` localhost HTTP studio).
+  - **Tier 2 — Distributable DSH Plugin (`packages/dsh-plugin-stet` + `packages/stet-bin`):** 5-tier binary resolver (`host/binary-resolver.js`), 5 `@stet/bin-<platform>-<arch>` platform packages + `stage-binaries.mjs`, linked into `$DSH_HOME/profiles/web` alongside `@local/dsh-chat-columns`.
+  - **Tier 1 — `Stet.app` Desktop Shell (`apps/desktop`):** dual-mode `DesktopSupervisor` (embedded DSH or standalone localhost `/api/stet-v8` host with constant-time session cookie auth), atomic Essay/Credo `NativeBridge`, and Tauri v2 bundler (`scripts/bundle-desktop.mjs`).
+- **Unified Wire, Trace, Nostr, Migration & Cross-Language Conformance:**
+  - **`v8::trace` (`crates/stet-vault/src/v8/trace.rs`):** binary SHA-256 Merkle tree (`stet.trace.leaf.v1` / `stet.trace.branch.v1`) and selective-disclosure `TraceInclusionProof` generation/verification.
+  - **`v8::nostr` (`crates/stet-vault/src/v8/nostr.rs`):** lossless bidirectional `wire_to_nostr` / `nostr_to_wire` NIP-01 event projection (kinds `4881`–`4884`) and relay WebSocket frame codecs (`EVENT`, `REQ`, `CLOSE`, `OK`, `EOSE`, `NOTICE`).
+  - **`v8::census` (`crates/stet-vault/src/v8/census.rs`):** unified 30-prompt *Genesis Census v1* (`T1.01`..`T3.10`, Options A/B) sharing bit-for-bit identical RFC 8785 JCS manifest, prompt, and option IDs with `packages/dsh-plugin-stet/src/v8-census.js`.
+  - **Automatic `v1..v6 → v7 → v8` Migration (`crates/stet-vault/src/v8/mod.rs`):** `v8::Vault::open` now automatically runs `store::schema::setup_schema` on `v1..v6` SQLCipher vaults (verified on a copy of the live `v4` `$DSH_HOME/profiles/web/stet/vault.db`) before migrating `v7 → v8`.
+  - **Cross-Language Conformance Vectors (`contract/`):** Rust-generated `contract/stet-core-v1-vectors.json` verified by zero-dependency `contract/verify-stet-core-v1.test.mjs` (NIP-06 keys, RFC 8785 JCS, uniform content-addressed `Node` / traced `Node` + Merkle proof / `Delegation` / `Arrow` / `Attestation`, NIP-01 Nostr wrapper, and 30-prompt Census JCS IDs).
+
+### Unified Verification Gate (measured 2026-12-22)
+
+| command | result |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | exit 0 — 0 warnings across `stet-vault`, `stet-mcp`, `stet-cli` |
+| `cargo fmt --all -- --check` | exit 0 |
+| `cargo test -p stet-vault` | exit 0 — **243 passed** (62 unit + `v8_conformance_vectors` 1 + `v8_protocol_editions` 7 + `v8_settle` 7 + `v8_schema_identity` 9 + `v8_retrieval` 12 + `v8_mcp_tools` 6 + `stet-vaultd` RPC dispatch 1 + all legacy suites + 2 doctests) |
+| `cargo test -p stet-cli --test cli_e2e` | exit 0 — **5/5 passed** (zero-config `0700`/`0600` bootstrap, Tier 3 privacy gate, 2-vault Census diff + `.stet.jsonl` + Nostr round-trip, idempotent JCS `stet ingest` + `stet setup`, `stet daemon --idle-timeout-ms` + `stet mcp`, `stet serve`) |
+| `cargo test -p stet-mcp --test stdio` | exit 0 — **2/2 passed** over real Unix socket |
+| `node --test contract/verify-stet-core-v1.test.mjs` | exit 0 — **6/6 passed** (including bit-for-bit Rust ↔ `v8-census.js` JCS ID match) |
+| `node --test apps/desktop/tests/supervisor.test.mjs` | exit 0 — **7/7 passed** |
+| `node --test packages/dsh-plugin-stet/tests/*.test.mjs` | exit 0 — **164/164 passed** (including real-daemon `v8-cutover.test.mjs` 7/7 and `binary-resolver.test.mjs` 5/5) |
+| `pnpm test` (`vitest run`) | exit 0 — **45 files / 501 passed** |
+| `pnpm exec tsc --noEmit` | exit 0 |
+| `stage-binaries.mjs` & `bundle-desktop.mjs` | exit 0 — `@stet/bin-darwin-arm64` & `Stet.app` bundle manifest verified |
+
+---
+
 ## Stage 2 Cutover — `stet-core/v1` Protocol Freeze & Always-Split Two-Surface Workbench (2026-12-22)
 
 The `stet-core/v1` + `stet-trace/v1` wire primitives and the **Two-Surface `v8` User Journey** are now implemented and green across `crates/stet-vault`, `@local/dsh-chat-columns`, and `@stet/dsh-plugin-stet`:
