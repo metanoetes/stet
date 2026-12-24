@@ -195,6 +195,9 @@ export function normalizeFieldState(value) {
   const modelPosture = value.model_posture && typeof value.model_posture === 'object' && !Array.isArray(value.model_posture)
     ? value.model_posture
     : null
+  const modelRouting = value.model_routing && typeof value.model_routing === 'object' && !Array.isArray(value.model_routing)
+    ? value.model_routing
+    : null
   return {
     author_pubkey: typeof value.author_pubkey === 'string' ? value.author_pubkey : null,
     schema_version: Number.isFinite(Number(value.schema_version)) ? Number(value.schema_version) : 8,
@@ -207,6 +210,7 @@ export function normalizeFieldState(value) {
     attestations,
     dpo_pairs: dpoPairs,
     model_posture: modelPosture,
+    model_routing: modelRouting,
   }
 }
 

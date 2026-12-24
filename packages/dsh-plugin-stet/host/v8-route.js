@@ -64,6 +64,8 @@ export const STET_V8_METHODS = Object.freeze([
   'get_model_posture_policies',
   'set_model_posture_policy',
   'delete_model_posture_policy',
+  'get_model_routing',
+  'set_model_routing',
   'reanalyze_taste',
   'add_taste_rule',
   'set_taste_rule_active',
@@ -304,6 +306,7 @@ export function createStetV8Route({
   ontologyCompiler = null,
   activeOrchestrator = null,
   onVaultActivity = null,
+  onModelRoutingChanged = null,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
 } = {}) {
   if (webServer === undefined || webServer === null || typeof webServer.register !== 'function') {
@@ -385,6 +388,22 @@ export function createStetV8Route({
 
     const isTraceIngest = method === 'ingest_trace' || method === 'ingest_v8_pulse'
     const result = await baseRequest(method, params)
+    if (
+      typeof onModelRoutingChanged === 'function' &&
+      (method === 'set_model_routing' || method === 'get_model_routing') &&
+      result &&
+      typeof result === 'object'
+    ) {
+      try { onModelRoutingChanged(result) } catch { /* ignore */ }
+    }
+    if (
+      typeof onModelRoutingChanged === 'function' &&
+      method === 'field_state' &&
+      result?.model_routing &&
+      typeof result.model_routing === 'object'
+    ) {
+      try { onModelRoutingChanged(result.model_routing) } catch { /* ignore */ }
+    }
     if (
       typeof onVaultActivity === 'function' &&
       (method === 'create_document' ||

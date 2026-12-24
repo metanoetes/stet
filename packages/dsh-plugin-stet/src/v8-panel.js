@@ -826,6 +826,50 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     )
   }
 
+  const MODEL_ROLE_SPECS = [
+    {
+      role: 'gate',
+      title: 'Gate & Burst Gloss (gate)',
+      hint: 'Ultra-cheap/fast model for Active Mode G1 NO_OP filtering & high-friction burst glosses. Inherits compile when unset; never hijacks chat.',
+      placeholder: 'e.g. google/gemini-2.5-flash-lite or deepseek/deepseek-chat',
+    },
+    {
+      role: 'compile',
+      title: 'Ontology & Formula Compiler (compile)',
+      hint: 'Cheap structured-JSON model for #meme + 1-line structural formula & arrow extraction. Never hijacks your active chat model.',
+      placeholder: 'e.g. deepseek/deepseek-chat or anthropic/claude-haiku-4-5',
+    },
+    {
+      role: 'draft',
+      title: 'Margin Synthesis & Distillation (draft)',
+      hint: 'Mid/strong model invoked only after gate approves a margin card or on manual sweeps.',
+      placeholder: 'e.g. anthropic/claude-sonnet-4-5 (blank = chat fallback)',
+    },
+    {
+      role: 'embed',
+      title: 'Semantic Vector Embedder (embed)',
+      hint: 'Optional 384-d semantic embedder; falls back to free local Rust FNV-1a vectors when unset.',
+      placeholder: 'e.g. text-embedding-3-small',
+    },
+  ]
+
+  function extractRoleDrafts(overview) {
+    const cfg = overview?.config || {}
+    const makeSlot = (s) => ({
+      route: typeof s?.route === 'string' ? s.route : '',
+      endpoint: typeof s?.endpoint === 'string' ? s.endpoint : '',
+      api_key_env: typeof s?.api_key_env === 'string' ? s.api_key_env : '',
+      enabled: s?.enabled !== false,
+    })
+    return {
+      gate: makeSlot(cfg.gate),
+      compile: makeSlot(cfg.compile),
+      draft: makeSlot(cfg.draft),
+      embed: makeSlot(cfg.embed),
+      allow_chat_fallback_for_draft: cfg.allow_chat_fallback_for_draft !== false,
+    }
+  }
+
   function CredoWireTab({ state, busy, callV8, setError, setNotice }) {
     const [exportData, setExportData] = useState(null)
     const [exportLoading, setExportLoading] = useState(false)
@@ -833,6 +877,9 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     const [peerReport, setPeerReport] = useState(null)
     const [importing, setImporting] = useState(false)
     const [postureOverview, setPostureOverview] = useState(() => state?.model_posture || null)
+    const [routingOverview, setRoutingOverview] = useState(() => state?.model_routing || null)
+    const [roleDrafts, setRoleDrafts] = useState(() => extractRoleDrafts(state?.model_routing || null))
+    const [routingSaving, setRoutingSaving] = useState(false)
     const [newPolicyModel, setNewPolicyModel] = useState('')
     const [newPolicyProfile, setNewPolicyProfile] = useState('')
     const [newPolicyCommentOnly, setNewPolicyCommentOnly] = useState(false)
@@ -844,6 +891,82 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         setPostureOverview(state.model_posture)
       }
     }, [state?.model_posture])
+
+    useEffect(() => {
+      if (state?.model_routing) {
+        setRoutingOverview(state.model_routing)
+        setRoleDrafts(extractRoleDrafts(state.model_routing))
+      }
+    }, [state?.model_routing])
+
+    const updateRoleDraftField = (role, field, value) => {
+      setRoleDrafts((prev) => ({
+        ...prev,
+        [role]: { ...prev[role], [field]: value },
+      }))
+    }
+
+    const saveRoleRouting = async (role, customSlot = null) => {
+      if (routingSaving) return
+      setRoutingSaving(true)
+      setError(null)
+      try {
+        const src = customSlot || roleDrafts[role]
+        const slot = {
+          ...(src.route && src.route.trim() ? { route: src.route.trim() } : {}),
+          ...(src.endpoint && src.endpoint.trim() ? { endpoint: src.endpoint.trim() } : {}),
+          ...(src.api_key_env && src.api_key_env.trim() ? { api_key_env: src.api_key_env.trim() } : {}),
+          enabled: src.enabled !== false,
+        }
+        const latest = await callV8('set_model_routing', { [role]: slot })
+        if (latest && typeof latest === 'object') {
+          setRoutingOverview(latest)
+          setRoleDrafts(extractRoleDrafts(latest))
+        }
+        setNotice(`Saved ${role} model routing.`)
+      } catch (err) {
+        setError(errorMessage(err))
+      } finally {
+        setRoutingSaving(false)
+      }
+    }
+
+    const clearRoleRouting = async (role) => {
+      if (routingSaving) return
+      setRoutingSaving(true)
+      setError(null)
+      try {
+        const latest = await callV8('set_model_routing', { clear_roles: [role] })
+        if (latest && typeof latest === 'object') {
+          setRoutingOverview(latest)
+          setRoleDrafts(extractRoleDrafts(latest))
+        }
+        setNotice(`Cleared explicit ${role} model override.`)
+      } catch (err) {
+        setError(errorMessage(err))
+      } finally {
+        setRoutingSaving(false)
+      }
+    }
+
+    const toggleDraftChatFallback = async () => {
+      if (routingSaving) return
+      setRoutingSaving(true)
+      setError(null)
+      try {
+        const nextVal = !roleDrafts.allow_chat_fallback_for_draft
+        const latest = await callV8('set_model_routing', { allow_chat_fallback_for_draft: nextVal })
+        if (latest && typeof latest === 'object') {
+          setRoutingOverview(latest)
+          setRoleDrafts(extractRoleDrafts(latest))
+        }
+        setNotice(`Set draft chat-model fallback to ${nextVal ? 'ON' : 'OFF'}.`)
+      } catch (err) {
+        setError(errorMessage(err))
+      } finally {
+        setRoutingSaving(false)
+      }
+    }
 
     const saveModelPolicy = async (payload, label) => {
       if (policySaving) return
@@ -966,6 +1089,99 @@ export function createV8FieldPanel(React, panelOptions = {}) {
 
       h('h3', { className: 'stet-v8-sectionTitle' }, 'Living Credo Preview (Credo.md)'),
       h('pre', { className: 'stet-v8-pre', 'data-stet-v8-credo-preview': '' }, credo.markdown),
+
+      h('div', { className: 'stet-v8-section', 'data-stet-v8-model-routing': '' },
+        h('h3', { className: 'stet-v8-sectionTitle' },
+          'Model Routing by Role (Cheap Plumbing vs. Synthesis)',
+          h('button', {
+            type: 'button',
+            className: 'stet-v8-btn stet-v8-btnSm' + (roleDrafts.allow_chat_fallback_for_draft ? ' stet-v8-btnPrimary' : ''),
+            'data-stet-v8-draft-chat-fallback': '',
+            disabled: routingSaving || busy,
+            onClick: () => { void toggleDraftChatFallback() },
+          }, roleDrafts.allow_chat_fallback_for_draft ? 'Draft chat fallback: ON' : 'Draft chat fallback: OFF')),
+        h('p', { style: { fontSize: '12px', opacity: 0.78, margin: '4px 0 10px' } },
+          'Assign cheap models to background gate & compile work. Inside DSH, enter provider/model (e.g. deepseek/deepseek-chat) to reuse DSH credentials; optional endpoint + api_key_env power headless `stet compile --llm` without storing raw secrets.'),
+        MODEL_ROLE_SPECS.map((spec) => {
+          const draftSlot = roleDrafts[spec.role] || { route: '', endpoint: '', api_key_env: '', enabled: true }
+          const eff = routingOverview?.effective?.[spec.role] || null
+          return h('div', {
+            key: spec.role,
+            className: 'stet-v8-censusCard',
+            'data-stet-v8-role-card': spec.role,
+          },
+          h('div', { className: 'stet-v8-meta' },
+            h('strong', null, spec.title),
+            eff ? h('span', { className: 'stet-v8-kicker stet-v8-kicker--traced', 'data-stet-v8-role-source': spec.role },
+              `source: ${eff.source}`) : null,
+            eff?.route ? h('span', { className: 'stet-v8-kicker' }, `active: ${eff.route}`) : null,
+            eff?.api_key_env ? h('span', { className: 'stet-v8-kicker' },
+              `${eff.api_key_env}: ${eff.api_key_present ? 'set' : 'missing'}`) : null,
+          ),
+          h('div', { style: { fontSize: '12px', opacity: 0.75, marginBottom: '6px' } }, spec.hint),
+          h('div', { className: 'stet-v8-newDoc', style: { marginBottom: '6px', flexWrap: 'wrap' } },
+            h('input', {
+              className: 'stet-v8-newDocInput',
+              type: 'text',
+              'aria-label': `${spec.role} provider/model route`,
+              'data-stet-v8-role-route': spec.role,
+              placeholder: spec.placeholder,
+              value: draftSlot.route,
+              disabled: routingSaving || busy,
+              onChange: (ev) => updateRoleDraftField(spec.role, 'route', ev.target.value),
+            }),
+            h('input', {
+              className: 'stet-v8-newDocInput',
+              style: { flex: '1 1 200px' },
+              type: 'text',
+              'aria-label': `${spec.role} headless HTTP endpoint`,
+              'data-stet-v8-role-endpoint': spec.role,
+              placeholder: 'Optional headless URL (https://…/v1/chat/completions)',
+              value: draftSlot.endpoint,
+              disabled: routingSaving || busy,
+              onChange: (ev) => updateRoleDraftField(spec.role, 'endpoint', ev.target.value),
+            }),
+            h('input', {
+              className: 'stet-v8-newDocInput',
+              style: { flex: '0 1 180px' },
+              type: 'text',
+              'aria-label': `${spec.role} API key env var`,
+              'data-stet-v8-role-key-env': spec.role,
+              placeholder: 'Key ENV (e.g. DEEPSEEK_API_KEY)',
+              value: draftSlot.api_key_env,
+              disabled: routingSaving || busy,
+              onChange: (ev) => updateRoleDraftField(spec.role, 'api_key_env', ev.target.value),
+            }),
+          ),
+          h('div', { className: 'stet-v8-actions' },
+            h('button', {
+              type: 'button',
+              className: 'stet-v8-btn stet-v8-btnPrimary stet-v8-btnSm',
+              'data-stet-v8-role-save': spec.role,
+              disabled: routingSaving || busy,
+              onClick: () => { void saveRoleRouting(spec.role) },
+            }, routingSaving ? 'Saving…' : `Save ${spec.role}`),
+            h('button', {
+              type: 'button',
+              className: 'stet-v8-btn stet-v8-btnSm' + (draftSlot.enabled ? '' : ' stet-v8-btnPrimary'),
+              'data-stet-v8-role-toggle': spec.role,
+              disabled: routingSaving || busy,
+              onClick: () => {
+                const nextSlot = { ...draftSlot, enabled: !draftSlot.enabled }
+                updateRoleDraftField(spec.role, 'enabled', nextSlot.enabled)
+                void saveRoleRouting(spec.role, nextSlot)
+              },
+            }, draftSlot.enabled ? 'Enabled ✓' : 'Disabled'),
+            h('button', {
+              type: 'button',
+              className: 'stet-v8-btn stet-v8-btnSm',
+              'data-stet-v8-role-clear': spec.role,
+              disabled: routingSaving || busy,
+              onClick: () => { void clearRoleRouting(spec.role) },
+            }, 'Clear'),
+          ))
+        }),
+      ),
 
       h('div', { className: 'stet-v8-section', 'data-stet-v8-model-posture': '' },
         h('h3', { className: 'stet-v8-sectionTitle' },

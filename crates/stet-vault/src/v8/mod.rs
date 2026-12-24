@@ -42,6 +42,7 @@ pub mod privacy;
 pub mod prompt_essay;
 pub mod protocol;
 pub mod retrieval;
+pub mod routing;
 pub mod schema;
 pub mod settle_gate;
 pub mod signing;
@@ -62,8 +63,9 @@ pub use autowire::{
     ProposeNodeRequest, ProposedNodeArrowInput, MAX_PROPOSED_BOT_NODES_PER_HOUR,
 };
 pub use brief::{
-    BriefCanonItem, BriefDpoContrast, BriefGhostMeme, BriefNegativeSpace, BriefPivotItem,
-    BriefTensionItem, BriefVoiceAndPosture, CachedDistillation, TopicBrief, TopicBriefRequest,
+    BriefCanonItem, BriefDpoContrast, BriefGhostMeme, BriefMemeItem, BriefNegativeSpace,
+    BriefPivotItem, BriefTensionItem, BriefVoiceAndPosture, CachedDistillation, TopicBrief,
+    TopicBriefRequest,
 };
 pub use embedding::{
     EmbedderConfig, EmbedderGate, HttpQueryEmbedder, QueryEmbedder, ACTIVE_EMBEDDING_SPACE_KEY,
@@ -101,19 +103,24 @@ pub use prompt_essay::{
     PRED_CATALYZED_BY, PRED_EDITS_DRAFT, PRED_PROMPTS_ON, PRED_QUOTES,
 };
 pub use protocol::{
-    AttestArrowOutcome, AttestArrowRequest, BurstGraphOutcome, BurstGraphRequest,
-    CiteExternalSourceOutcome, CiteExternalSourceRequest, CreateArrowRequest,
-    CreateDocumentRequest, CreateTraceGlossOutcome, CreateTraceGlossRequest, EnsureMemeOutcome,
-    EnsureMemeRequest, EssayDraftBlockInput, ExportJsonlOutcome, ImportDshTurnOutcome,
-    ImportDshTurnRequest, ImportJsonlOutcome, ImportJsonlRequest, IngestTraceOutcome,
-    IngestV8PulseOutcome, InvalidJsonlLine, LoadEssayAutomergeOutcome, LoadEssayAutomergeRequest,
-    PeerImportReport, ProposeArrowRequest, SaveEssayDraftOutcome, SaveEssayDraftRequest,
-    SettleEditionOutcome, SettleEditionRequest, TraceSummary,
+    extract_meme_formula, sanitize_meme_formula, AttestArrowOutcome, AttestArrowRequest,
+    BurstGraphOutcome, BurstGraphRequest, CiteExternalSourceOutcome, CiteExternalSourceRequest,
+    CreateArrowRequest, CreateDocumentRequest, CreateTraceGlossOutcome, CreateTraceGlossRequest,
+    EnsureMemeOutcome, EnsureMemeRequest, EssayDraftBlockInput, ExportJsonlOutcome,
+    ImportDshTurnOutcome, ImportDshTurnRequest, ImportJsonlOutcome, ImportJsonlRequest,
+    IngestTraceOutcome, IngestV8PulseOutcome, InvalidJsonlLine, LoadEssayAutomergeOutcome,
+    LoadEssayAutomergeRequest, PeerImportReport, ProposeArrowRequest, SaveEssayDraftOutcome,
+    SaveEssayDraftRequest, SettleEditionOutcome, SettleEditionRequest, TraceSummary,
 };
 pub use retrieval::{
     ListUnembeddedNodesOutcome, ListUnembeddedNodesRequest, NodeSubgraph, PendingSemanticNode,
     SearchFieldRequest, SearchFieldResult, SearchHit, SearchRouteRank, TopologyLens,
     UpsertEmbeddingRequest, WalkArrowsRequest, WalkArrowsResult, WalkNode, DEFAULT_RETRIEVAL_KINDS,
+};
+pub use routing::{
+    ensure_compile_meta_table, parse_compiler_json, resolve_effective_routing, EffectiveRoleRoute,
+    EffectiveRoutingTable, ModelRole, ModelRoleSlot, ModelRoutingConfig, ModelRoutingOverview,
+    SetModelRoutingRequest, MODEL_ROUTING_META_KEY,
 };
 pub use schema::{MigrationReport, SCHEMA_VERSION_V7, SCHEMA_VERSION_V8};
 pub use settle_gate::{

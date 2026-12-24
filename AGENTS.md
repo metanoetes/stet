@@ -1,6 +1,10 @@
 # Stet — Agent & GBrain Guide
 
-Stet (`/Users/peterwei/wokshop/stet`) is a local-first writing instrument (`@stet/trace` L0 browser trace → `stet-vault` L1 SQLCipher store / L2 burst / L3 lineage + `stet-mcp` + `stet-cli` → `@stet/dsh-plugin-stet` sole GUI head). Read `SPEC.md`, `docs/STATUS.md`, and `docs/PROTOCOL.md` before changing protocol, schema, or authorship boundaries.
+Stet (`/Users/peterwei/wokshop/stet`) is a local-first writing instrument (`@stet/trace` L0 browser trace → `stet-vault` L1 SQLCipher store / L2 burst / L3 lineage + `stet-mcp` + `stet-cli` → `@stet/dsh-plugin-stet` sole GUI head). Read `SPEC.md`, `docs/STATUS.md`, `docs/PROTOCOL.md`, `docs/TASTE.md`, and `docs/SECURITY.md` before changing protocol, schema, security boundaries, or authorship rules.
+
+## Verification Before Shipping
+
+Run the `verify-stet` skill (`python3 .agents/skills/verify-stet/scripts/verify_stet.py`, documented in `.agents/skills/verify-stet/SKILL.md`) before committing or shipping changes across `crates/`, `packages/`, or `contract/`.
 
 ## GBrain Search Guidance (configured by /sync-gbrain)
 <!-- gstack-gbrain-search-guidance:start -->

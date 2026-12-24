@@ -212,6 +212,142 @@ function raceWithSignal(promise, signal) {
 }
 
 /**
+ * Resolve the LLM route for a specific v8 Stet role (`'gate'`, `'compile'`, `'draft'`, `'embed'`).
+ *
+ * Cost & safety invariants:
+ * - `'compile'` (background ontology + formula extraction) checks vault-persisted `modelRouting.compile`,
+ *   then `config.models.compile` / `config.ontology.model` (supporting both `"provider/model"` strings
+ *   and `{ provider, model }` objects), and NEVER falls back to `agentDefaultModel`.
+ * - `'gate'` (Active Mode G1 `NO_OP` gatekeeper + high-friction burst `trace_gloss`) checks
+ *   `modelRouting.gate`, then `config.models.gate` / `config.activeMode.gateModel`, then inherits
+ *   the resolved `'compile'` route when unset, and NEVER falls back to `agentDefaultModel`.
+ * - `'draft'` (post-gate Active Mode margin card drafting) checks `modelRouting.draft`, then
+ *   `config.models.draft` / `config.activeMode.draftModel`, and falls back to `agentDefaultModel`
+ *   only when `allow_chat_fallback_for_draft !== false`.
+ */
+export function resolveRoleRoute({
+  llm,
+  agentDefaultModel,
+  config,
+  modelRouting = null,
+  role,
+} = {}) {
+  if (!llm || typeof llm.prepareCall !== 'function') return null
+
+  const routingCfg = modelRouting && typeof modelRouting === 'object'
+    ? (modelRouting.config && typeof modelRouting.config === 'object' ? modelRouting.config : modelRouting)
+    : null
+  const modelsCfg = config && typeof config === 'object' && config.models && typeof config.models === 'object'
+    ? config.models
+    : null
+  const activeMode = config && typeof config === 'object' && config.activeMode && typeof config.activeMode === 'object'
+    ? config.activeMode
+    : null
+  const ontologyCfg = config && typeof config === 'object' && config.ontology && typeof config.ontology === 'object'
+    ? config.ontology
+    : null
+
+  const tryCandidate = (raw) => {
+    const parsed = parseRouteCandidate(raw)
+    if (!parsed.present) return { present: false, route: null }
+    if (!parsed.route || !isProviderRegistered(llm, parsed.route.provider)) {
+      return { present: true, route: null }
+    }
+    return { present: true, route: parsed.route }
+  }
+
+  const resolveCompile = () => {
+    const slot = routingCfg?.compile
+    if (slot && typeof slot === 'object') {
+      if (slot.enabled === false) return null
+      if (slot.route !== undefined && slot.route !== null && String(slot.route).trim() !== '') {
+        return tryCandidate(slot.route).route
+      }
+    }
+    if (modelsCfg && modelsCfg.compile !== undefined) {
+      const c = tryCandidate(modelsCfg.compile)
+      if (c.present) return c.route
+    }
+    if (ontologyCfg && ontologyCfg.model !== undefined) {
+      const c = tryCandidate(ontologyCfg.model)
+      if (c.present) return c.route
+    }
+    return null
+  }
+
+  if (role === 'compile') {
+    return resolveCompile()
+  }
+
+  if (role === 'gate') {
+    const slot = routingCfg?.gate
+    if (slot && typeof slot === 'object') {
+      if (slot.enabled === false) return null
+      if (slot.route !== undefined && slot.route !== null && String(slot.route).trim() !== '') {
+        return tryCandidate(slot.route).route
+      }
+    }
+    if (modelsCfg && modelsCfg.gate !== undefined) {
+      const c = tryCandidate(modelsCfg.gate)
+      if (c.present) return c.route
+    }
+    if (activeMode && activeMode.gateModel !== undefined) {
+      const c = tryCandidate(activeMode.gateModel)
+      if (c.present) return c.route
+    }
+    return resolveCompile()
+  }
+
+  if (role === 'draft') {
+    const slot = routingCfg?.draft
+    if (slot && typeof slot === 'object') {
+      if (slot.enabled === false) return null
+      if (slot.route !== undefined && slot.route !== null && String(slot.route).trim() !== '') {
+        return tryCandidate(slot.route).route
+      }
+    }
+    if (modelsCfg && modelsCfg.draft !== undefined) {
+      const c = tryCandidate(modelsCfg.draft)
+      if (c.present) return c.route
+    }
+    if (activeMode && activeMode.draftModel !== undefined) {
+      const c = tryCandidate(activeMode.draftModel)
+      if (c.present) return c.route
+    }
+    const allowChatFallback = routingCfg?.allow_chat_fallback_for_draft !== false
+      && config?.allowChatFallbackForDraft !== false
+    if (!allowChatFallback) return null
+    if (!agentDefaultModel || typeof agentDefaultModel.currentSelection !== 'function') {
+      return null
+    }
+    let selection
+    try {
+      selection = agentDefaultModel.currentSelection()
+    } catch {
+      return null
+    }
+    return tryCandidate(selection).route
+  }
+
+  if (role === 'embed') {
+    const slot = routingCfg?.embed
+    if (slot && typeof slot === 'object') {
+      if (slot.enabled === false) return null
+      if (slot.route !== undefined && slot.route !== null && String(slot.route).trim() !== '') {
+        return tryCandidate(slot.route).route
+      }
+    }
+    if (modelsCfg && modelsCfg.embed !== undefined) {
+      const c = tryCandidate(modelsCfg.embed)
+      if (c.present) return c.route
+    }
+    return null
+  }
+
+  return null
+}
+
+/**
  * Resolve the active LLM route for a given Stet active-mode stage (`'gate'` or `'draft'`).
  *
  * Precedence:

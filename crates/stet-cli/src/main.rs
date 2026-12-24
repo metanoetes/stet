@@ -51,8 +51,9 @@ fn print_top_help() {
          SUBCOMMANDS:\n  \
            daemon    Start the encrypted SQLCipher vault daemon over vault.sock\n  \
            mcp       Start the zero-key stdio MCP gatekeeper\n  \
+           models    Inspect or configure role-based model routing (gate, compile, draft, embed)\n  \
            ingest    Ingest agent turns, Markdown files/folders, or plain text\n  \
-           compile   Run headless L2.5 self-wiring, motif promotion, and optional --align sleep cycle\n  \
+           compile   Run headless L2.5 self-wiring, optional --llm arrow/formula pass, and --align sleep\n  \
            census    Seed, answer, render Living Credo, and diff Genesis Census v1\n  \
            export    Export verified .stet.jsonl, Nostr NIP-01 events, or Living Credo\n  \
            import    Verify and import a peer .stet.jsonl or Nostr event stream\n  \
@@ -827,11 +828,13 @@ fn run_compile_cmd(
 ) -> Result<(), String> {
     let mut align = false;
     let mut dry_run = false;
+    let mut llm = false;
+    let mut limit: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                println!("Usage: stet compile [--align] [--dry-run]");
+                println!("Usage: stet compile [--llm] [--limit <N>] [--align] [--dry-run]");
                 return Ok(());
             }
             "--align" => {
@@ -842,13 +845,33 @@ fn run_compile_cmd(
                 dry_run = true;
                 i += 1;
             }
+            "--llm" => {
+                llm = true;
+                i += 1;
+            }
+            "--limit" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--limit requires a positive integer")?;
+                let n: usize = v.parse().map_err(|_| format!("invalid --limit `{v}`"))?;
+                if n == 0 {
+                    return Err("--limit must be >= 1".into());
+                }
+                limit = Some(n);
+                i += 2;
+            }
             other => return Err(format!("unknown compile flag `{other}`")),
         }
     }
     let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
     let vault = open_configured_vault(&cfg)?;
     let res = vault
-        .compile_ontology(stet_vault::v8::CompileOntologyRequest { align, dry_run })
+        .compile_ontology(stet_vault::v8::CompileOntologyRequest {
+            align,
+            dry_run,
+            llm,
+            limit,
+        })
         .map_err(|e| e.to_string());
     let _ = vault.close();
     let outcome = res?;
@@ -862,6 +885,18 @@ fn run_compile_cmd(
             outcome.created_arrows,
             outcome.promoted_motifs.len()
         );
+        if llm {
+            if let Some(reason) = &outcome.llm_skipped_reason {
+                println!("LLM compiler pass skipped: {reason} (configure via `stet models set compile ...`)");
+            } else {
+                println!(
+                    "LLM compiler pass ({}) processed {} nodes across {} batch(es)",
+                    outcome.llm_model.as_deref().unwrap_or("compile"),
+                    outcome.llm_compiled_nodes,
+                    outcome.llm_batches
+                );
+            }
+        }
         if let Some(a) = &outcome.alignment {
             println!(
                 "Sleep alignment: {} meme pairs folded, {} noise arrows decayed",
@@ -871,6 +906,200 @@ fn run_compile_cmd(
         }
     }
     Ok(())
+}
+
+fn run_models_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    use stet_vault::v8::{ModelRole, ModelRoleSlot, SetModelRoutingRequest};
+
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+
+    match sub {
+        "-h" | "--help" | "help" => {
+            println!(
+                "Usage: stet models <SUBCOMMAND>\n\n\
+                 SUBCOMMANDS:\n  \
+                   status | list\n      \
+                     Show configured and effective models for gate, compile, draft, and embed\n  \
+                   set <gate|compile|draft|embed> <provider/model> [--endpoint <url>] [--api-key-env <ENV>] [--disable|--enable]\n      \
+                     Assign a cheap or specific model route to a role slot\n  \
+                   clear <gate|compile|draft|embed|all>\n      \
+                     Clear explicit vault routing for a role slot\n  \
+                   chat-fallback <on|off>\n      \
+                     Toggle whether `draft` may fall back to the active chat model (`gate` & `compile` never do)"
+            );
+            Ok(())
+        }
+        "status" | "list" => {
+            let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+            let vault = open_configured_vault(&cfg)?;
+            let overview = vault.get_model_routing().map_err(|e| e.to_string())?;
+            let _ = vault.close();
+            if json_out {
+                emit_json(&overview)?;
+            } else {
+                for eff in [
+                    &overview.effective.gate,
+                    &overview.effective.compile,
+                    &overview.effective.draft,
+                    &overview.effective.embed,
+                ] {
+                    println!(
+                        "{:<8} enabled={:<5} route={:<32} source={:<18} endpoint={} key_env={}",
+                        eff.role.as_str(),
+                        eff.enabled,
+                        eff.route.as_deref().unwrap_or("(unset)"),
+                        eff.source,
+                        eff.endpoint.as_deref().unwrap_or("-"),
+                        match (&eff.api_key_env, eff.api_key_present) {
+                            (Some(env_name), true) => format!("{env_name} (set)"),
+                            (Some(env_name), false) => format!("{env_name} (missing)"),
+                            (None, _) => "-".to_owned(),
+                        }
+                    );
+                }
+            }
+            Ok(())
+        }
+        "set" => {
+            let role_raw = rest
+                .first()
+                .ok_or("models set requires <gate|compile|draft|embed> and <route>")?;
+            let role = ModelRole::parse(role_raw).ok_or_else(|| {
+                format!("unknown model role `{role_raw}` (expected gate|compile|draft|embed)")
+            })?;
+            let mut route: Option<String> = None;
+            let mut endpoint: Option<String> = None;
+            let mut api_key_env: Option<String> = None;
+            let mut enabled: Option<bool> = Some(true);
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--endpoint" => {
+                        let v = rest.get(i + 1).ok_or("--endpoint requires a URL")?;
+                        endpoint = Some(v.clone());
+                        i += 2;
+                    }
+                    "--api-key-env" => {
+                        let v = rest
+                            .get(i + 1)
+                            .ok_or("--api-key-env requires an env var name")?;
+                        api_key_env = Some(v.clone());
+                        i += 2;
+                    }
+                    "--disable" => {
+                        enabled = Some(false);
+                        i += 1;
+                    }
+                    "--enable" => {
+                        enabled = Some(true);
+                        i += 1;
+                    }
+                    arg if arg.starts_with("--") => {
+                        return Err(format!("unknown `stet models set` flag `{arg}`"))
+                    }
+                    pos => {
+                        if route.is_some() {
+                            return Err(format!("unexpected extra argument `{pos}`"));
+                        }
+                        route = Some(pos.to_owned());
+                        i += 1;
+                    }
+                }
+            }
+            let slot = ModelRoleSlot {
+                route,
+                endpoint,
+                api_key_env,
+                enabled,
+            };
+            if slot.route.is_none() && slot.endpoint.is_none() && slot.enabled != Some(false) {
+                return Err(
+                    "models set requires a <provider/model> route, --endpoint, or --disable".into(),
+                );
+            }
+            let mut req = SetModelRoutingRequest::default();
+            match role {
+                ModelRole::Gate => req.gate = Some(slot),
+                ModelRole::Compile => req.compile = Some(slot),
+                ModelRole::Draft => req.draft = Some(slot),
+                ModelRole::Embed => req.embed = Some(slot),
+            }
+            let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+            let vault = open_configured_vault(&cfg)?;
+            let res = vault.set_model_routing(req).map_err(|e| e.to_string());
+            let _ = vault.close();
+            let overview = res?;
+            if json_out {
+                emit_json(&overview)?;
+            } else {
+                println!("Updated `{}` model routing.", role.as_str());
+            }
+            Ok(())
+        }
+        "clear" => {
+            let target = rest
+                .first()
+                .ok_or("models clear requires <gate|compile|draft|embed|all>")?;
+            let roles = if target.eq_ignore_ascii_case("all") {
+                ModelRole::ALL.to_vec()
+            } else {
+                vec![ModelRole::parse(target).ok_or_else(|| {
+                    format!("unknown model role `{target}` (expected gate|compile|draft|embed|all)")
+                })?]
+            };
+            let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+            let vault = open_configured_vault(&cfg)?;
+            let res = vault
+                .set_model_routing(SetModelRoutingRequest {
+                    clear_roles: roles,
+                    ..SetModelRoutingRequest::default()
+                })
+                .map_err(|e| e.to_string());
+            let _ = vault.close();
+            let overview = res?;
+            if json_out {
+                emit_json(&overview)?;
+            } else {
+                println!("Cleared model routing for `{target}`.");
+            }
+            Ok(())
+        }
+        "chat-fallback" => {
+            let flag_raw = rest
+                .first()
+                .ok_or("models chat-fallback requires <on|off>")?;
+            let flag = match flag_raw.trim().to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" | "yes" => true,
+                "off" | "false" | "0" | "no" => false,
+                _ => return Err("models chat-fallback expects `on` or `off`".into()),
+            };
+            let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+            let vault = open_configured_vault(&cfg)?;
+            let res = vault
+                .set_model_routing(SetModelRoutingRequest {
+                    allow_chat_fallback_for_draft: Some(flag),
+                    ..SetModelRoutingRequest::default()
+                })
+                .map_err(|e| e.to_string());
+            let _ = vault.close();
+            let overview = res?;
+            if json_out {
+                emit_json(&overview)?;
+            } else {
+                println!(
+                    "Set allow_chat_fallback_for_draft = {}",
+                    overview.config.allow_chat_fallback_for_draft
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown `stet models` subcommand `{other}`")),
+    }
 }
 
 fn run_setup_cmd(
@@ -1251,6 +1480,7 @@ fn run() -> i32 {
         }
         "ingest" => run_ingest_cmd(vault_override.as_deref(), json_out, rest),
         "compile" => run_compile_cmd(vault_override.as_deref(), json_out, rest),
+        "models" => run_models_cmd(vault_override.as_deref(), json_out, rest),
         "census" => run_census_cmd(vault_override.as_deref(), json_out, rest),
         "export" => run_export_cmd(vault_override.as_deref(), json_out, rest),
         "import" => run_import_cmd(vault_override.as_deref(), json_out, rest),

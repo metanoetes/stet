@@ -501,7 +501,7 @@ impl QueryEmbedder for HttpQueryEmbedder {
     }
 }
 
-fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), String> {
+pub(crate) fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), String> {
     let auth = authority.trim();
     if let Some(rest) = auth.strip_prefix('[') {
         let end = rest
@@ -528,7 +528,7 @@ fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
     Ok((auth.to_owned(), default_port))
 }
 
-fn decode_http_response(raw: &[u8]) -> Result<(u16, String), String> {
+pub(crate) fn decode_http_response(raw: &[u8]) -> Result<(u16, String), String> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")

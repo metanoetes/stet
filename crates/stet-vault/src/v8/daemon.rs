@@ -54,6 +54,7 @@ use super::retrieval::{
     ListUnembeddedNodesRequest, NodeSubgraph, SearchFieldRequest, SearchFieldResult,
     UpsertEmbeddingRequest, WalkArrowsRequest, WalkArrowsResult,
 };
+use super::routing::SetModelRoutingRequest;
 use super::settle_gate::PreviewSettleRequest;
 use super::sleep::AlignMemesRequest;
 use super::trace::TraceCommitment;
@@ -714,7 +715,17 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                 "attestations": vault.list_attestations()?,
                 "dpo_pairs": vault.list_dpo_pairs()?,
                 "model_posture": vault.get_model_posture_policies()?,
+                "model_routing": vault.get_model_routing()?,
             }))
+        }
+        "get_model_routing" | "getModelRouting" => {
+            let routing = vault.get_model_routing()?;
+            to_rpc_json(routing, "model routing")
+        }
+        "set_model_routing" | "setModelRouting" => {
+            let request: SetModelRoutingRequest = parse_params(params)?;
+            let routing = vault.set_model_routing(request)?;
+            to_rpc_json(routing, "model routing")
         }
         "get_model_posture_policies" | "getModelPosturePolicies" => {
             let overview = vault.get_model_posture_policies()?;

@@ -12,3 +12,4 @@ src-tauri/gen/
 apps/desktop/dist-bundle/
 packages/stet-bin/*/bin/stet*
 !packages/stet-bin/*/bin/.gitkeep
+__pycache__/

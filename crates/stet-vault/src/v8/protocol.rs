@@ -756,13 +756,16 @@ pub struct ProposeArrowRequest {
     pub rationale: String,
 }
 
-/// `ensure_meme`: atomic case-insensitive lookup-or-mint of a `public` `meme` ontology hub.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// `ensure_meme`: atomic case-insensitive lookup-or-mint of a `public` `meme` ontology hub,
+/// optionally recording a 1-line structural pattern `formula` in `local_meta_json.formula`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnsureMemeRequest {
     pub label: String,
     #[serde(default)]
     pub by_human: bool,
+    #[serde(default)]
+    pub formula: Option<String>,
 }
 
 /// Outcome of `ensure_meme`.
@@ -4305,80 +4308,162 @@ impl Vault {
                 .ok_or_else(|| StoreError::Internal("proposed arrow vanished".into()))
         })
     }
+}
 
+/// Sanitize an optional 1-line structural `#meme` formula (`<= 200` chars). Returns `None` if
+/// blank, shorter than 6 characters, or identical to `meme_label`.
+pub fn sanitize_meme_formula(raw: &str, meme_label: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = cleaned.trim();
+    let len = trimmed.chars().count();
+    if len < 6 || trimmed.eq_ignore_ascii_case(meme_label.trim()) {
+        return None;
+    }
+    if len <= 200 {
+        Some(trimmed.to_owned())
+    } else {
+        Some(trimmed.chars().take(200).collect())
+    }
+}
+
+/// Read a `#meme` or `motif` node's structural `formula` from `local_meta_json` (falling back to `meta_json`).
+pub fn extract_meme_formula(node: &Node) -> Option<String> {
+    if let Ok(Value::Object(local)) = serde_json::from_str::<Value>(&node.local_meta_json) {
+        if let Some(f) = local
+            .get("formula")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(f.to_owned());
+        }
+    }
+    if let Ok(Value::Object(meta)) = serde_json::from_str::<Value>(&node.meta_json) {
+        if let Some(f) = meta
+            .get("formula")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(f.to_owned());
+        }
+    }
+    None
+}
+
+pub(crate) fn ensure_meme_with_formula_in_tx(
+    tx: &Transaction<'_>,
+    raw_label: &str,
+    by_human: bool,
+    raw_formula: Option<&str>,
+    now: i64,
+) -> Result<EnsureMemeOutcome, StoreError> {
+    let collapsed = raw_label
+        .trim()
+        .trim_start_matches('#')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let normalized = collapsed
+        .trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '"' | '\''))
+        .trim()
+        .to_lowercase();
+    if normalized.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "meme label must be non-empty".into(),
+        ));
+    }
+    if normalized.chars().count() > 64 {
+        return Err(StoreError::InvalidInput(
+            "meme label must be at most 64 characters".into(),
+        ));
+    }
+    let clean_formula = raw_formula.and_then(|f| sanitize_meme_formula(f, &normalized));
+
+    let existing: Option<Node> = tx
+        .query_row(
+            &format!(
+                "SELECT {NODE_COLUMNS} FROM nodes \
+                 WHERE kind = 'meme' AND LOWER(TRIM(content)) = ?1 \
+                   AND COALESCE(json_extract(meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                 ORDER BY created_at, id LIMIT 1"
+            ),
+            params![normalized],
+            row_to_node,
+        )
+        .optional()?;
+    if let Some(node) = existing {
+        if let Some(ref f) = clean_formula {
+            let current = extract_meme_formula(&node);
+            if current.is_none() || by_human {
+                let updated_local =
+                    shallow_merge_json_object(&node.local_meta_json, &json!({ "formula": f }))?;
+                tx.execute(
+                    "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+                    params![updated_local, node.id],
+                )?;
+                let refreshed = node_in_tx(tx, &node.id)?
+                    .ok_or_else(|| StoreError::Internal("existing meme vanished".into()))?;
+                return Ok(EnsureMemeOutcome {
+                    node: refreshed,
+                    reused: true,
+                });
+            }
+        }
+        return Ok(EnsureMemeOutcome { node, reused: true });
+    }
+
+    let author_pubkey = if by_human {
+        root_seed(tx)?.0
+    } else {
+        ensure_derived_actor_in_tx(tx, AuthorRole::Bot, "stet:ontology")?.pubkey
+    };
+    let local_meta = match clean_formula {
+        Some(f) => json!({ "formula": f }).to_string(),
+        None => "{}".to_owned(),
+    };
+    let node_id = insert_node_with_local_meta_in_tx(
+        tx,
+        &NewNode {
+            id: String::new(),
+            kind: NodeKind::Meme,
+            author_pubkey,
+            parent_id: None,
+            span: None,
+            content: normalized,
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: now,
+        },
+        &local_meta,
+    )?;
+    let node = node_in_tx(tx, &node_id)?
+        .ok_or_else(|| StoreError::Internal("minted meme vanished".into()))?;
+    Ok(EnsureMemeOutcome {
+        node,
+        reused: false,
+    })
+}
+
+impl Vault {
     /// `ensure_meme`: atomically normalize `label`, reuse an existing unpruned `meme` hub when one
     /// matches case-insensitively, or mint a new `public` `meme` node signed by `root` (when
     /// `by_human` is `true`) or by the derived `bot` ontology child actor.
     pub fn ensure_meme(&self, request: EnsureMemeRequest) -> Result<EnsureMemeOutcome, StoreError> {
-        let collapsed = request
-            .label
-            .trim()
-            .trim_start_matches('#')
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let normalized = collapsed
-            .trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '"' | '\''))
-            .trim()
-            .to_lowercase();
-        if normalized.is_empty() {
-            return Err(StoreError::InvalidInput(
-                "meme label must be non-empty".into(),
-            ));
-        }
-        if normalized.chars().count() > 64 {
-            return Err(StoreError::InvalidInput(
-                "meme label must be at most 64 characters".into(),
-            ));
-        }
+        let label = request.label;
         let by_human = request.by_human;
+        let formula = request.formula;
         self.writer.write_value(move |tx| {
-            let existing: Option<Node> = tx
-                .query_row(
-                    &format!(
-                        "SELECT {NODE_COLUMNS} FROM nodes \
-                         WHERE kind = 'meme' AND LOWER(TRIM(content)) = ?1 \
-                           AND COALESCE(json_extract(meta_json, '$.ui_state'), '') <> 'pruned' \
-                           AND COALESCE(json_extract(local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                         ORDER BY created_at, id LIMIT 1"
-                    ),
-                    params![normalized],
-                    row_to_node,
-                )
-                .optional()?;
-            if let Some(node) = existing {
-                return Ok(EnsureMemeOutcome { node, reused: true });
-            }
-
-            let author_pubkey = if by_human {
-                root_seed(tx)?.0
-            } else {
-                ensure_derived_actor_in_tx(tx, AuthorRole::Bot, "stet:ontology")?.pubkey
-            };
-            let now = now_ms();
-            let node_id = insert_node_with_local_meta_in_tx(
-                tx,
-                &NewNode {
-                    id: String::new(),
-                    kind: NodeKind::Meme,
-                    author_pubkey,
-                    parent_id: None,
-                    span: None,
-                    content: normalized,
-                    visibility: Visibility::Public,
-                    publish_after: None,
-                    heads: Vec::new(),
-                    meta_json: None,
-                    created_at: now,
-                },
-                "{}",
-            )?;
-            let node = node_in_tx(tx, &node_id)?
-                .ok_or_else(|| StoreError::Internal("minted meme vanished".into()))?;
-            Ok(EnsureMemeOutcome {
-                node,
-                reused: false,
-            })
+            ensure_meme_with_formula_in_tx(tx, &label, by_human, formula.as_deref(), now_ms())
         })
     }
 

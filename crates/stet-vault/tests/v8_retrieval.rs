@@ -1242,6 +1242,7 @@ fn stance_polarity_ppr_separates_endorsed_contested_and_superseded_and_align_mem
         .ensure_meme(EnsureMemeRequest {
             label: "ai-safety".into(),
             by_human: true,
+            formula: None,
         })
         .unwrap()
         .node;
@@ -1249,6 +1250,7 @@ fn stance_polarity_ppr_separates_endorsed_contested_and_superseded_and_align_mem
         .ensure_meme(EnsureMemeRequest {
             label: "ai safeties".into(),
             by_human: false,
+            formula: None,
         })
         .unwrap()
         .node;
@@ -1256,6 +1258,7 @@ fn stance_polarity_ppr_separates_endorsed_contested_and_superseded_and_align_mem
         .ensure_meme(EnsureMemeRequest {
             label: "one-off-ephemeral-noise".into(),
             by_human: false,
+            formula: None,
         })
         .unwrap()
         .node;

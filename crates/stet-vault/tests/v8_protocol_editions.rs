@@ -1271,6 +1271,7 @@ fn ensure_meme_converges_ontology_and_collides_disparate_turn_and_essay_via_ppr(
         .ensure_meme(EnsureMemeRequest {
             label: "  #Epistemic Sovereignty  ".into(),
             by_human: false,
+            formula: None,
         })
         .unwrap();
     assert!(!m1.reused);
@@ -1282,6 +1283,7 @@ fn ensure_meme_converges_ontology_and_collides_disparate_turn_and_essay_via_ppr(
         .ensure_meme(EnsureMemeRequest {
             label: "Epistemic   Sovereignty!".into(),
             by_human: true,
+            formula: None,
         })
         .unwrap();
     assert!(m2.reused);

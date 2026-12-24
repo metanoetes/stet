@@ -335,6 +335,7 @@ fn motif_promotion_spread_weighting_publish_after_five_axis_profile_and_cross_sl
         .ensure_meme(EnsureMemeRequest {
             label: "sovereign memory".into(),
             by_human: true,
+            formula: None,
         })
         .unwrap()
         .node;
@@ -342,6 +343,7 @@ fn motif_promotion_spread_weighting_publish_after_five_axis_profile_and_cross_sl
         .ensure_meme(EnsureMemeRequest {
             label: "local first".into(),
             by_human: true,
+            formula: None,
         })
         .unwrap()
         .node;
@@ -349,6 +351,7 @@ fn motif_promotion_spread_weighting_publish_after_five_axis_profile_and_cross_sl
         .ensure_meme(EnsureMemeRequest {
             label: "keystroke physics".into(),
             by_human: true,
+            formula: None,
         })
         .unwrap()
         .node;
@@ -417,6 +420,7 @@ fn motif_promotion_spread_weighting_publish_after_five_axis_profile_and_cross_sl
         .ensure_meme(EnsureMemeRequest {
             label: "sovereign memory".into(),
             by_human: true,
+            formula: None,
         })
         .unwrap()
         .node;
@@ -424,6 +428,7 @@ fn motif_promotion_spread_weighting_publish_after_five_axis_profile_and_cross_sl
         .ensure_meme(EnsureMemeRequest {
             label: "federated relays".into(),
             by_human: true,
+            formula: None,
         })
         .unwrap()
         .node;
@@ -1207,6 +1212,7 @@ fn prompt_to_essay_three_layer_integration_spans_prompt_trace_visibility_and_edi
         .ensure_meme(EnsureMemeRequest {
             label: "asymmetric friction".into(),
             by_human: false,
+            formula: None,
         })
         .unwrap()
         .node;

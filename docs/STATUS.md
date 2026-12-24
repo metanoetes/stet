@@ -1,5 +1,19 @@
 # STATUS — DSH-first disk handoff
 
+## Role-Based Model Routing (`gate` / `compile` / `draft` / `embed`), Headless Remote/Local Compiler & Meme Formulas (2026-12-24)
+
+- **4-Slot Role-Based Model Router (`crates/stet-vault/src/v8/routing.rs`, `host/active-llm.js`, `host/v8-ontology.js`):**
+  - Persists explicit per-role model slots (`gate`, `compile`, `draft`, `embed`) inside SQLCipher `vault_meta['model_routing']` (`get_model_routing` / `set_model_routing` RPCs + `field_state.model_routing` + `stet models` CLI).
+  - Enforces a hard **no-hijack cost guardrail**: background `compile` and `gate` tasks never silently fall back to the active foreground chat model (`gate` inherits `compile` when unset; `draft` optionally falls back to chat when `allow_chat_fallback_for_draft = true`).
+  - Rejects raw secret tokens in `api_key_env` (storing only POSIX env-var identifiers such as `DEEPSEEK_API_KEY` or `OPENROUTER_API_KEY`) and pipes `https://` requests through `curl --config -` over `stdin` so API keys never appear in process `argv`.
+- **Headless Remote/Local LLM Ontology Compiler & Structural Meme Formulas (`v8/routing.rs`, `v8/protocol.rs`, `v8/brief.rs`, `v8/sleep.rs`, `stet compile --llm`):**
+  - `EnsureMemeRequest.formula` and `extract_meme_formula` store 1-line cross-domain structural pattern formulas on `#meme` hubs (`local_meta_json.formula`, preserving BIP-340 `author_sig` immutability), preserved across `align_memes` duplicate folding and surfaced to assisting agents in `get_topic_brief.active_memes`.
+  - `stet compile --llm [--limit <N>] [--align]` batches uncompiled readable macro nodes (`v8_compile_meta` content-hash idempotency) with fail-closed `vault_only` exclusion.
+- **Stet Console UI Controls (`packages/dsh-plugin-stet/src/v8-panel.js`, `src/v8-field.js`):**
+  - Adds **Model Routing by Role** controls to the `Credo & Wire` Console tab (`gate`, `compile`, `draft`, `embed` route/endpoint/key-env inputs, enable/clear actions, and `Draft chat fallback` toggle), synced live into DSH's `ActiveOrchestrator` and `V8OntologyCompiler` without restart.
+
+---
+
 ## DSH Sole-GUI-Head Consolidation & `v8` Completion (2026-12-23)
 
 `@stet/dsh-plugin-stet` (inside DeepSeek Harness) is now the **sole GUI head**, backed by the decoupled headless Rust engine (`crates/stet-vault`, `crates/stet-mcp`, `crates/stet-cli`) and `@stet/trace` (`packages/trace`, unifying the former `pulse` L0 sensor with `trace` provenance under one two-term model: a **`trace`** is a continuous composition stream + Merkle proof, chunked into discrete **`burst`** graph nodes). Both the duplicate standalone desktop clone (`apps/desktop`) and the historical pre-v7 Tauri prototype (`src/`, `src-tauri/`, `index.html`, `dist/`) have been retired, eliminating ~48k lines of duplicate/legacy UI and preventing multi-daemon split-brain.

@@ -18,6 +18,7 @@
 // `config.dshImportEnabled !== false`.
 
 import { createStetRoute } from './host/route.js'
+import { resolveRoleRoute } from './host/active-llm.js'
 import { createStetArrowTools, createStetReadTools } from './host/arrow-tools.js'
 import { STALL_RECHECK_MS, createActiveOrchestrator } from './host/active-orchestrator.js'
 import { createLineageOrchestrator } from './host/lineage-orchestrator.js'
@@ -111,6 +112,8 @@ function mountWebServerRoutes(
   compositionBridge = null,
   ontologyCompiler = null,
   onV8Route = null,
+  getModelRouting = null,
+  onModelRoutingChanged = null,
 ) {
   const profile = ctx.get?.('profileContext')
   const profileDir = typeof profile?.dir === 'string' && profile.dir.length > 0 ? profile.dir : undefined
@@ -133,6 +136,13 @@ function mountWebServerRoutes(
       llm: ctx.get?.('llm'),
       agentDefaultModel: ctx.get?.('agentDefaultModel'),
       config: config ?? {},
+      resolveRoute: ({ llm, agentDefaultModel, config: activeCfg, stage }) => resolveRoleRoute({
+        llm,
+        agentDefaultModel,
+        config: activeCfg,
+        modelRouting: typeof getModelRouting === 'function' ? getModelRouting() : null,
+        role: stage === 'gate' ? 'gate' : 'draft',
+      }),
       logger,
       stallRecheckMs: STALL_RECHECK_MS,
     })
@@ -150,6 +160,7 @@ function mountWebServerRoutes(
       ontologyCompiler,
       activeOrchestrator: orchestrator,
       onVaultActivity: ensureV8TasteLoop,
+      onModelRoutingChanged,
     })
     if (typeof onV8Route === 'function') onV8Route(v8Route)
     dshImport = registerDshImportHook(ctx, {
@@ -239,6 +250,12 @@ export function apply(ctx, config = {}) {
   if (typeof ctx.inject === 'function') {
     const logger = ctx.logger && typeof ctx.logger.warn === 'function' ? ctx.logger : console
     let liveV8Route = null
+    let liveModelRouting = null
+    const updateModelRouting = (next) => {
+      if (next && typeof next === 'object') {
+        liveModelRouting = next
+      }
+    }
     const v8 = isV8Mode(config)
     const compositionBridge = v8
       ? createCompositionBridge({
@@ -258,6 +275,7 @@ export function apply(ctx, config = {}) {
           getHostCall: () => liveV8Route?.hostCall ?? null,
           getLlm: () => ctx.get?.('llm') ?? null,
           getAgentDefaultModel: () => ctx.get?.('agentDefaultModel') ?? null,
+          getModelRouting: () => liveModelRouting,
           config,
           logger,
           semanticEmbedder,
@@ -295,8 +313,15 @@ export function apply(ctx, config = {}) {
         ontologyCompiler,
         (nextRoute) => {
           liveV8Route = nextRoute
+          if (nextRoute?.hostCall) {
+            void nextRoute.hostCall('get_model_routing', {}).then((res) => {
+              if (res?.ok && res.value) updateModelRouting(res.value)
+            }).catch(() => {})
+          }
           semanticEmbedder?.scheduleBackfill?.(500)
         },
+        () => liveModelRouting,
+        updateModelRouting,
       )
     })
     return

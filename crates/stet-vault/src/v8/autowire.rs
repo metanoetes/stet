@@ -600,7 +600,7 @@ pub struct ProposeNodeOutcome {
     pub autowire: AutowireReport,
 }
 
-/// Input to `compile_ontology` (`stet compile [--align]`).
+/// Input to `compile_ontology` (`stet compile [--llm] [--limit <N>] [--align]`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompileOntologyRequest {
@@ -610,6 +610,12 @@ pub struct CompileOntologyRequest {
     /// Dry-run alignment preview only (when `align` is `true`).
     #[serde(default)]
     pub dry_run: bool,
+    /// Also run batched LLM semantic `#meme` + `formula` + associative arrow compilation via the `compile` role slot.
+    #[serde(default)]
+    pub llm: bool,
+    /// Maximum uncompiled nodes to pass to the `compile` LLM (default `24`, cap `200`).
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 /// Outcome of `compile_ontology`.
@@ -620,6 +626,14 @@ pub struct CompileOntologyOutcome {
     pub created_arrows: usize,
     pub promoted_motifs: Vec<String>,
     pub alignment: Option<super::sleep::AlignMemesOutcome>,
+    #[serde(default)]
+    pub llm_compiled_nodes: usize,
+    #[serde(default)]
+    pub llm_batches: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_skipped_reason: Option<String>,
 }
 
 fn is_readable_target_in_tx(tx: &Transaction<'_>, id: &str) -> Result<bool, StoreError> {
@@ -679,7 +693,7 @@ impl Vault {
         &self,
         request: CompileOntologyRequest,
     ) -> Result<CompileOntologyOutcome, StoreError> {
-        let (scanned_nodes, minted_memes, created_arrows, promoted_motifs) =
+        let (scanned_nodes, mut minted_memes, mut created_arrows, mut promoted_motifs) =
             self.writer.write_value(move |tx| {
                 let now = now_ms();
                 let ids: Vec<String> = if request.dry_run {
@@ -712,6 +726,25 @@ impl Vault {
                 Ok((ids.len(), minted, arrows, motifs))
             })?;
 
+        let llm_summary = if request.llm {
+            let s = self.run_llm_ontology_pass(request.limit.unwrap_or(24), request.dry_run)?;
+            minted_memes += s.minted_memes;
+            created_arrows += s.created_arrows;
+            if s.created_arrows > 0 && !request.dry_run {
+                let extra_motifs = self.writer.write_value(|tx| {
+                    super::protocol::promote_recurring_motifs_in_tx(tx, now_ms())
+                })?;
+                for mid in extra_motifs {
+                    if !promoted_motifs.contains(&mid) {
+                        promoted_motifs.push(mid);
+                    }
+                }
+            }
+            s
+        } else {
+            super::routing::LlmCompileSummary::default()
+        };
+
         let alignment = if request.align {
             Some(self.align_memes(super::sleep::AlignMemesRequest {
                 similarity_threshold: None,
@@ -729,6 +762,10 @@ impl Vault {
             created_arrows,
             promoted_motifs,
             alignment,
+            llm_compiled_nodes: llm_summary.compiled_nodes,
+            llm_batches: llm_summary.batches,
+            llm_model: llm_summary.model,
+            llm_skipped_reason: llm_summary.skipped_reason,
         })
     }
 

@@ -403,6 +403,7 @@ fn wp_u3_autowire_ignores_code_elevates_vault_only_refs_and_propose_node_enforce
         .compile_ontology(CompileOntologyRequest {
             align: true,
             dry_run: false,
+            ..Default::default()
         })
         .unwrap();
     assert!(compiled.scanned_nodes >= 1);
@@ -498,6 +499,7 @@ fn wp_u4_and_u5_topic_brief_folds_supersedes_invalidates_distills_and_settle_gat
         .ensure_meme(EnsureMemeRequest {
             label: "local-provenance".into(),
             by_human: true,
+            formula: None,
         })
         .unwrap()
         .node;
@@ -538,6 +540,7 @@ fn wp_u4_and_u5_topic_brief_folds_supersedes_invalidates_distills_and_settle_gat
         .ensure_meme(EnsureMemeRequest {
             label: "abandoned-zk".into(),
             by_human: true,
+            formula: None,
         })
         .unwrap()
         .node;
@@ -900,4 +903,257 @@ fn wp_u4_and_u5_topic_brief_folds_supersedes_invalidates_distills_and_settle_gat
         vault.node("due_staged_leak").unwrap().unwrap().visibility,
         Visibility::Public
     );
+}
+
+#[test]
+fn role_based_model_routing_meme_formulas_and_llm_compiler_batching_with_vault_only_isolation() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use stet_vault::v8::{
+        extract_meme_formula, ModelRole, ModelRoleSlot, SetModelRoutingRequest, TopicBriefRequest,
+    };
+
+    let vault = mem_vault();
+
+    // 1. Default routing: `compile` and `gate` are disabled/unconfigured and NEVER fall back to chat;
+    //    `draft` allows chat fallback by default; `embed` falls back to local FNV-1a hashes.
+    let initial = vault.get_model_routing().unwrap();
+    assert!(!initial.effective.compile.enabled);
+    assert!(!initial.effective.compile.allow_chat_fallback);
+    assert_eq!(initial.effective.compile.source, "autowire_only");
+    assert!(!initial.effective.gate.enabled);
+    assert!(!initial.effective.gate.allow_chat_fallback);
+    assert!(initial.effective.draft.allow_chat_fallback);
+    assert_eq!(initial.effective.embed.source, "local_hash_fallback");
+
+    // 2. Reject raw API keys accidentally passed as `api_key_env`!
+    let rejected_secret = vault.set_model_routing(SetModelRoutingRequest {
+        compile: Some(ModelRoleSlot {
+            route: Some("deepseek/deepseek-chat".into()),
+            endpoint: Some("https://api.deepseek.com/v1/chat/completions".into()),
+            api_key_env: Some("sk-live-raw-secret-12345".into()),
+            enabled: Some(true),
+        }),
+        ..Default::default()
+    });
+    assert!(
+        rejected_secret.is_err(),
+        "raw secret token must be rejected from api_key_env"
+    );
+
+    // 3. Spin up an in-process mock OpenAI-compatible HTTP compiler server to verify:
+    //    - `gate` inherits `compile` when `gate` is unset
+    //    - `compile_ontology` (`llm: true`) batches readable nodes, extracts `#meme` + structural `formula`
+    //      + cross-node `supports` arrows signed by `stet-mcp:<model>` (`AuthorRole::Bot`)
+    //    - `vault_only` secret nodes NEVER enter the HTTP request payload
+    //    - `v8_compile_meta` makes re-running `compile_ontology` idempotent (`0` repeat HTTP calls)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let prior_doc = vault
+        .create_document(CreateDocumentRequest {
+            text: "Lawful coarse-graining requires that evolving-then-lumping matches lumping-then-evolving.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    let target_doc = vault
+        .create_document(CreateDocumentRequest {
+            text: "In Weiqi sabaki, a light group survives across shifting tactical frames because its shape invariant holds.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Staged),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    let _secret_doc = vault
+        .create_document(CreateDocumentRequest {
+            text: "TOP_SECRET_VAULT_ONLY_CANARY_PHRASE_9912 that must never leave SQLCipher."
+                .into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::VaultOnly),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+
+    let captured_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_clone = Arc::clone(&captured_bodies);
+    let prior_id_for_srv = prior_doc.id.clone();
+    let target_id_for_srv = target_doc.id.clone();
+
+    let server_handle = thread::spawn(move || {
+        // Read full HTTP headers + Content-Length body before writing response so macOS TCP never sends RST.
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&raw[..split]);
+                    let content_len = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= split + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            let req_text = String::from_utf8_lossy(&raw).to_string();
+            bodies_clone.lock().unwrap().push(req_text);
+
+            let llm_json = serde_json::json!({
+                "action": "COMPILE",
+                "blocks": [
+                    {
+                        "node_id": prior_id_for_srv,
+                        "memes": [
+                            {
+                                "label": "commutation invariance",
+                                "formula": "coarse_grain(evolve(x)) approx evolve_macro(coarse_grain(x))"
+                            }
+                        ],
+                        "relations": []
+                    },
+                    {
+                        "node_id": target_id_for_srv,
+                        "memes": [
+                            {
+                                "label": "commutation invariance",
+                                "formula": "coarse_grain(evolve(x)) approx evolve_macro(coarse_grain(x))"
+                            }
+                        ],
+                        "relations": [
+                            {
+                                "target_id": prior_id_for_srv,
+                                "type": "supports",
+                                "rationale": "Sabaki illustrates frame-invariant persistence across tactical vantages."
+                            }
+                        ]
+                    }
+                ]
+            });
+            let chat_envelope = serde_json::json!({
+                "choices": [{ "message": { "content": llm_json.to_string() } }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                chat_envelope.len(),
+                chat_envelope
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+
+    let updated_routing = vault
+        .set_model_routing(SetModelRoutingRequest {
+            compile: Some(ModelRoleSlot {
+                route: Some("deepseek/deepseek-chat".into()),
+                endpoint: Some(format!("http://{addr}/v1/chat/completions")),
+                api_key_env: Some("STET_TEST_NONEXISTENT_KEY_ENV".into()),
+                enabled: Some(true),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(updated_routing.effective.compile.enabled);
+    assert_eq!(updated_routing.effective.gate.source, "fallback:compile");
+    assert_eq!(
+        updated_routing.effective.gate.route.as_deref(),
+        Some("deepseek/deepseek-chat")
+    );
+
+    let first_compile = vault
+        .compile_ontology(CompileOntologyRequest {
+            align: true,
+            dry_run: false,
+            llm: true,
+            limit: Some(16),
+        })
+        .unwrap();
+    server_handle.join().unwrap();
+
+    assert_eq!(first_compile.llm_batches, 1);
+    assert_eq!(first_compile.llm_compiled_nodes, 2);
+    assert!(first_compile.minted_memes >= 1);
+    assert!(first_compile.created_arrows >= 3);
+
+    // Verify zero `vault_only` leakage into the HTTP request!
+    let recorded = captured_bodies.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert!(
+        !recorded[0].contains("TOP_SECRET_VAULT_ONLY_CANARY_PHRASE_9912"),
+        "vault_only plaintext must NEVER enter compiler HTTP payload"
+    );
+    drop(recorded);
+
+    // Second pass is idempotent via `v8_compile_meta` (makes 0 HTTP calls even though mock server exited!).
+    let second_compile = vault
+        .compile_ontology(CompileOntologyRequest {
+            align: false,
+            dry_run: false,
+            llm: true,
+            limit: Some(16),
+        })
+        .unwrap();
+    assert_eq!(second_compile.llm_batches, 0);
+    assert_eq!(second_compile.llm_compiled_nodes, 0);
+
+    // Verify `#commutation invariance` stored its structural `formula` without breaking BIP-340 signature
+    // and surfaces in `get_topic_brief.active_memes`!
+    let meme_node = vault
+        .list_nodes()
+        .unwrap()
+        .into_iter()
+        .find(|n| n.kind == NodeKind::Meme && n.content == "commutation invariance")
+        .expect("compiled meme hub exists");
+    assert_eq!(
+        extract_meme_formula(&meme_node).as_deref(),
+        Some("coarse_grain(evolve(x)) approx evolve_macro(coarse_grain(x))")
+    );
+
+    let brief = vault
+        .get_topic_brief(TopicBriefRequest {
+            query: "coarse-graining sabaki".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!brief.abstained);
+    assert!(
+        brief.active_memes.iter().any(|m| {
+            m.label == "commutation invariance"
+                && m.formula.as_deref()
+                    == Some("coarse_grain(evolve(x)) approx evolve_macro(coarse_grain(x))")
+        }),
+        "get_topic_brief must surface active meme structural formula to assisting agents"
+    );
+
+    // Clearing `compile` resets both `compile` and `gate` cleanly.
+    let cleared = vault
+        .set_model_routing(SetModelRoutingRequest {
+            clear_roles: vec![ModelRole::Compile],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!cleared.effective.compile.enabled);
+    assert!(!cleared.effective.gate.enabled);
 }

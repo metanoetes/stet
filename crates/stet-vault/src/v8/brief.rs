@@ -74,11 +74,25 @@ pub struct BriefTensionItem {
     pub rationale: Option<String>,
 }
 
+/// One active `#meme` or `motif` hub (and optional structural `formula`) in [`TopicBrief::active_memes`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefMemeItem {
+    pub meme_id: String,
+    pub kind: NodeKind,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    pub canon_hits: i64,
+    pub ghost_hits: i64,
+}
+
 /// One high-`ghost_hits` `#meme` or `motif` anchor in [`BriefNegativeSpace`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BriefGhostMeme {
     pub meme_id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
     pub ghost_hits: i64,
     pub canon_hits: i64,
 }
@@ -131,6 +145,8 @@ pub struct TopicBrief {
     pub subgraph_watermark: String,
     pub cached_distillation: Option<CachedDistillation>,
     pub live_canon: Vec<BriefCanonItem>,
+    #[serde(default)]
+    pub active_memes: Vec<BriefMemeItem>,
     pub open_tensions: Vec<BriefTensionItem>,
     pub peer_fault_lines: Vec<Value>,
     pub unbacked_claims: Vec<String>,
@@ -392,6 +408,7 @@ impl Vault {
                 subgraph_watermark: wm,
                 cached_distillation: None,
                 live_canon: Vec::new(),
+                active_memes: Vec::new(),
                 open_tensions: Vec::new(),
                 peer_fault_lines,
                 unbacked_claims: Vec::new(),
@@ -728,6 +745,30 @@ impl Vault {
                 });
             }
 
+            let mut active_memes: Vec<BriefMemeItem> = relevant_memes
+                .iter()
+                .filter_map(|mid| {
+                    let m_node = hydrated.get(mid)?;
+                    let (ch, gh) = meme_hit_totals.get(mid).copied().unwrap_or((0, 0));
+                    Some(BriefMemeItem {
+                        meme_id: mid.clone(),
+                        kind: m_node.kind,
+                        label: m_node.content.clone(),
+                        formula: super::protocol::extract_meme_formula(m_node),
+                        canon_hits: ch,
+                        ghost_hits: gh,
+                    })
+                })
+                .collect();
+            active_memes.sort_by(|a, b| {
+                b.formula
+                    .is_some()
+                    .cmp(&a.formula.is_some())
+                    .then_with(|| (b.canon_hits + b.ghost_hits).cmp(&(a.canon_hits + a.ghost_hits)))
+                    .then_with(|| a.label.cmp(&b.label))
+            });
+            active_memes.truncate(12);
+
             let mut ghost_memes: Vec<BriefGhostMeme> = relevant_memes
                 .iter()
                 .filter_map(|mid| {
@@ -739,6 +780,7 @@ impl Vault {
                     Some(BriefGhostMeme {
                         meme_id: mid.clone(),
                         label: m_node.content.clone(),
+                        formula: super::protocol::extract_meme_formula(m_node),
                         ghost_hits: gh,
                         canon_hits: ch,
                     })
@@ -825,6 +867,7 @@ impl Vault {
                 subgraph_watermark,
                 cached_distillation,
                 live_canon,
+                active_memes,
                 open_tensions,
                 peer_fault_lines,
                 unbacked_claims,

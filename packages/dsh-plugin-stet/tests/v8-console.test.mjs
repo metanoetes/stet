@@ -106,6 +106,21 @@ function createConsoleVault() {
     ],
     live_projections: [],
     margin_cards: [],
+    model_routing: {
+      config: {
+        gate: {},
+        compile: {},
+        draft: {},
+        embed: {},
+        allow_chat_fallback_for_draft: true,
+      },
+      effective: {
+        gate: { role: 'gate', enabled: false, route: null, source: 'unconfigured', allow_chat_fallback: false },
+        compile: { role: 'compile', enabled: false, route: null, source: 'autowire_only', allow_chat_fallback: false },
+        draft: { role: 'draft', enabled: true, route: null, source: 'chat_fallback', allow_chat_fallback: true },
+        embed: { role: 'embed', enabled: false, route: null, source: 'local_hash_fallback', allow_chat_fallback: false },
+      },
+    },
   }
 
   const calls = []
@@ -185,6 +200,30 @@ function createConsoleVault() {
       const arrow = state.arrows.find((a) => a.id === arrow_id)
       arrow.votes = (Number(arrow.votes) || 0) + Number(delta)
       return JSON.parse(JSON.stringify(arrow))
+    },
+    get_model_routing() {
+      return JSON.parse(JSON.stringify(state.model_routing))
+    },
+    set_model_routing(patch) {
+      const cfg = state.model_routing.config
+      if (Array.isArray(patch.clear_roles)) {
+        for (const r of patch.clear_roles) cfg[r] = {}
+      }
+      for (const r of ['gate', 'compile', 'draft', 'embed']) {
+        if (patch[r]) cfg[r] = { ...patch[r] }
+      }
+      if (typeof patch.allow_chat_fallback_for_draft === 'boolean') {
+        cfg.allow_chat_fallback_for_draft = patch.allow_chat_fallback_for_draft
+      }
+      state.model_routing.effective.compile = cfg.compile?.route
+        ? { role: 'compile', enabled: cfg.compile.enabled !== false, route: cfg.compile.route, source: 'vault', allow_chat_fallback: false }
+        : { role: 'compile', enabled: false, route: null, source: 'autowire_only', allow_chat_fallback: false }
+      state.model_routing.effective.gate = cfg.gate?.route
+        ? { role: 'gate', enabled: cfg.gate.enabled !== false, route: cfg.gate.route, source: 'vault', allow_chat_fallback: false }
+        : (cfg.compile?.route
+          ? { role: 'gate', enabled: true, route: cfg.compile.route, source: 'fallback:compile', allow_chat_fallback: false }
+          : { role: 'gate', enabled: false, route: null, source: 'unconfigured', allow_chat_fallback: false })
+      return JSON.parse(JSON.stringify(state.model_routing))
     },
     export_jsonl() {
       const pubNodes = state.nodes.filter((n) => n.visibility === 'public')
@@ -440,4 +479,28 @@ test('V8FieldPage 3-tab Console: Field & Arrows curation, Genesis Census v1 resp
   assert.match(diffBox.textContent, /Tensions & Contradictions \(2\)/)
   assert.match(diffBox.textContent, /T1\.01 \(Epistemic Trust\): divergent stated positions/)
   assert.match(diffBox.textContent, /Peer-Only Claims & Census Answers \(1\)/)
+
+  // Verify 4-slot Role-Based Model Routing UI (`gate`, `compile`, `draft`, `embed`)
+  const routingBox = container.querySelector('[data-stet-v8-model-routing]')
+  assert.ok(routingBox, 'Model Routing by Role section renders in Console')
+  assert.equal(container.querySelectorAll('[data-stet-v8-role-card]').length, 4)
+
+  await act(async () => {
+    setVal(container.querySelector('[data-stet-v8-role-route="compile"]'), 'deepseek/deepseek-chat')
+    setVal(container.querySelector('[data-stet-v8-role-key-env="compile"]'), 'DEEPSEEK_API_KEY')
+    await sleep(10)
+  })
+  await act(async () => {
+    click(container.querySelector('[data-stet-v8-role-save="compile"]'))
+    await sleep(25)
+  })
+  const savedRoutingCall = vault.calls.find((c) => c.method === 'set_model_routing')
+  assert.ok(savedRoutingCall)
+  assert.equal(savedRoutingCall.params.compile.route, 'deepseek/deepseek-chat')
+  assert.equal(savedRoutingCall.params.compile.api_key_env, 'DEEPSEEK_API_KEY')
+  assert.match(
+    container.querySelector('[data-stet-v8-role-source="gate"]').textContent,
+    /fallback:compile/,
+    'UI displays gate inheriting cheap compile model when gate is unset',
+  )
 })

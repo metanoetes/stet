@@ -6,7 +6,7 @@
 // ontological graph (`meme` hubs, `trace_gloss` nodes, and `associative` arrows), and surfaces
 // cross-text Personalized PageRank (`walk_arrows`) collisions back to both the agent and GUI.
 
-import { callActiveModel, resolveActiveRoute } from './active-llm.js'
+import { callActiveModel, resolveRoleRoute } from './active-llm.js'
 
 export const STET_FIELD_TOOL_NAME = 'stet_field'
 export const STET_COLLISIONS_PROMPT_NAME = 'stet:collisions'
@@ -139,6 +139,17 @@ function stripJsonFence(text) {
   return fence ? fence[1].trim() : trimmed
 }
 
+export function sanitizeMemeFormula(raw, label = '') {
+  if (typeof raw !== 'string') return ''
+  const cleaned = raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (cleaned.length < 6) return ''
+  if (label && cleaned.toLowerCase() === String(label).trim().toLowerCase()) return ''
+  return cleaned.length <= 200 ? cleaned : cleaned.slice(0, 200).trimEnd()
+}
+
 export function parseOntologyCompileJson(rawText, allowedTargetIds = new Set()) {
   const cleaned = stripJsonFence(rawText)
   if (!cleaned) return { action: 'NO_OP' }
@@ -159,18 +170,33 @@ export function parseOntologyCompileJson(rawText, allowedTargetIds = new Set()) 
   if (obj.action === 'NO_OP') return { action: 'NO_OP' }
   if (obj.action !== 'COMPILE') return { action: 'NO_OP' }
 
-  const sanitizeMemes = (list) => {
-    if (!Array.isArray(list)) return []
-    const out = []
+  const parseMemesWithFormulas = (list) => {
+    if (!Array.isArray(list)) return { memes: [], formulas: null }
+    const memes = []
+    const formulas = {}
+    let hasFormula = false
     const seen = new Set()
-    for (const raw of list) {
-      const norm = normalizeMemeLabel(raw)
+    for (const entry of list) {
+      let rawLabel = ''
+      let rawFormula = ''
+      if (typeof entry === 'string') {
+        rawLabel = entry
+      } else if (entry && typeof entry === 'object') {
+        rawLabel = typeof entry.label === 'string' ? entry.label : (typeof entry.meme === 'string' ? entry.meme : '')
+        rawFormula = typeof entry.formula === 'string' ? entry.formula : ''
+      }
+      const norm = normalizeMemeLabel(rawLabel)
       if (!norm || seen.has(norm)) continue
       seen.add(norm)
-      out.push(norm)
-      if (out.length >= MAX_MEMES_PER_ITEM) break
+      memes.push(norm)
+      const cleanForm = sanitizeMemeFormula(rawFormula, norm)
+      if (cleanForm) {
+        formulas[norm] = cleanForm
+        hasFormula = true
+      }
+      if (memes.length >= MAX_MEMES_PER_ITEM) break
     }
-    return out
+    return { memes, formulas: hasFormula ? formulas : null }
   }
 
   const sanitizeRelations = (list) => {
@@ -201,19 +227,29 @@ export function parseOntologyCompileJson(rawText, allowedTargetIds = new Set()) 
       if (!entry || typeof entry !== 'object') continue
       const nodeId = typeof entry.node_id === 'string' ? entry.node_id.trim() : ''
       if (!nodeId) continue
-      const memes = sanitizeMemes(entry.memes)
+      const { memes, formulas } = parseMemesWithFormulas(entry.memes)
       const relations = sanitizeRelations(entry.relations)
       if (memes.length > 0 || relations.length > 0) {
-        blocks.push({ node_id: nodeId, memes, relations })
+        blocks.push({
+          node_id: nodeId,
+          memes,
+          relations,
+          ...(formulas ? { memeFormulas: formulas } : {}),
+        })
       }
     }
     return blocks.length > 0 ? { action: 'COMPILE', blocks } : { action: 'NO_OP' }
   }
 
-  const memes = sanitizeMemes(obj.memes)
+  const { memes, formulas } = parseMemesWithFormulas(obj.memes)
   const relations = sanitizeRelations(obj.relations)
   if (memes.length === 0 && relations.length === 0) return { action: 'NO_OP' }
-  return { action: 'COMPILE', memes, relations }
+  return {
+    action: 'COMPILE',
+    memes,
+    relations,
+    ...(formulas ? { memeFormulas: formulas } : {}),
+  }
 }
 
 export function parseBurstGlossJson(rawText) {
@@ -451,6 +487,7 @@ export function createV8OntologyCompiler({
   getHostCall,
   getLlm,
   getAgentDefaultModel,
+  getModelRouting = null,
   config = {},
   logger = console,
   callModel = callActiveModel,
@@ -458,7 +495,6 @@ export function createV8OntologyCompiler({
   semanticEmbedder = null,
   onGraphChanged,
 } = {}) {
-  let lastWorkingRoute = null
   let queueTail = Promise.resolve()
   let disposed = false
   const glossedBursts = new Set()
@@ -466,27 +502,32 @@ export function createV8OntologyCompiler({
 
   const resolveHostCall = () => (typeof getHostCall === 'function' ? getHostCall() : null)
 
-  function rememberWorkingRoute(provider, model) {
-    if (typeof provider === 'string' && provider.trim() && typeof model === 'string' && model.trim()) {
-      lastWorkingRoute = { provider: provider.trim(), model: model.trim() }
-    }
+  function rememberWorkingRoute() {
+    // Retained as a harmless no-op for caller compatibility; background ontology & gloss tasks
+    // never hijack the user's foreground chat model (`resolveRoleRoute` enforces explicit slots).
   }
 
-  function resolveRoute(hintRoute = null) {
+  function resolveRoute(role = 'compile') {
     const llm = typeof getLlm === 'function' ? getLlm() : null
-    if (!llm || typeof llm.prepareCall !== 'function') return null
-
-    const configured = config?.ontology?.model
-    if (configured && typeof configured === 'object' && configured.provider && configured.model) {
-      return { provider: String(configured.provider), model: String(configured.model) }
-    }
-    if (hintRoute && typeof hintRoute.provider === 'string' && hintRoute.provider && typeof hintRoute.model === 'string' && hintRoute.model) {
-      return { provider: hintRoute.provider, model: hintRoute.model }
-    }
-    if (lastWorkingRoute) return lastWorkingRoute
-
     const agentDefaultModel = typeof getAgentDefaultModel === 'function' ? getAgentDefaultModel() : null
-    return resolveActiveRoute({ llm, agentDefaultModel, config })
+    const modelRouting = typeof getModelRouting === 'function' ? getModelRouting() : null
+    return resolveRoleRoute({
+      llm,
+      agentDefaultModel,
+      config,
+      modelRouting,
+      role: role === 'gate' ? 'gate' : 'compile',
+    })
+  }
+
+  function isNodeVaultOnly(node, nodesById = null) {
+    if (!node || typeof node !== 'object') return false
+    if (node.visibility === 'vault_only') return true
+    if (node.parent_id && nodesById && nodesById.has(node.parent_id)) {
+      const parent = nodesById.get(node.parent_id)
+      if (parent?.visibility === 'vault_only') return true
+    }
+    return false
   }
 
   async function gatherExistingOntology(hostCall, queryText, excludeNodeIds = new Set(), excludeSessionId = null) {
@@ -539,11 +580,25 @@ export function createV8OntologyCompiler({
     return { existingMemes, candidatePrior }
   }
 
-  async function applyCompiledAssertions(hostCall, sourceTagNodeId, sourceRelationNodeId, memes, relations, rationalePrefix, model = null) {
+  async function applyCompiledAssertions(
+    hostCall,
+    sourceTagNodeId,
+    sourceRelationNodeId,
+    memes,
+    relations,
+    rationalePrefix,
+    model = null,
+    memeFormulas = null,
+  ) {
     let wrote = 0
     const cleanModel = typeof model === 'string' && model.trim() ? model.trim() : null
     for (const label of memes) {
-      const ensured = unwrapOk(await hostCall('ensure_meme', { label, by_human: false }))
+      const formula = memeFormulas && typeof memeFormulas[label] === 'string' ? memeFormulas[label] : undefined
+      const ensured = unwrapOk(await hostCall('ensure_meme', {
+        label,
+        by_human: false,
+        ...(formula ? { formula } : {}),
+      }))
       if (!ensured?.node?.id) continue
       const arrow = unwrapOk(await hostCall('propose_arrow', {
         source_id: sourceTagNodeId,
@@ -611,9 +666,21 @@ export function createV8OntologyCompiler({
     }
     const hostCall = resolveHostCall()
     const llm = typeof getLlm === 'function' ? getLlm() : null
-    const route = resolveRoute(provider && model ? { provider, model } : null)
+    const route = resolveRoute('compile')
     if (typeof hostCall !== 'function' || !llm || !route) {
-      return { skipped: 'no_llm_or_vault' }
+      return { skipped: !route ? 'no_compile_model_configured' : 'no_llm_or_vault' }
+    }
+    const routeModelTag = `${route.provider}/${route.model}`
+
+    const preState = unwrapOk(await hostCall('field_state', {}))
+    if (preState && Array.isArray(preState.nodes)) {
+      const byId = new Map(preState.nodes.map((n) => [n.id, n]))
+      if (
+        (promptNodeId && isNodeVaultOnly(byId.get(promptNodeId), byId))
+        || (responseNodeId && isNodeVaultOnly(byId.get(responseNodeId), byId))
+      ) {
+        return { skipped: 'vault_only' }
+      }
     }
 
     const excludeIds = new Set([promptNodeId, responseNodeId].filter(Boolean))
@@ -653,7 +720,7 @@ export function createV8OntologyCompiler({
       'You are the Stet v8 Ontological Graph Compiler. Your job is to connect substantive ideas across disparate chats and essays so they collide in Personalized PageRank.',
       'STRICT ANTI-NOISE RULE: If this turn is purely operational, mechanical, conversational filler, or a routine edit/command (e.g. renaming words, UI tweaks, greetings, status checks) with no substantive domain concept or thesis, you MUST return {"action":"NO_OP","reason":"operational turn"}.',
       'Otherwise return raw JSON (no markdown fences) matching:',
-      '{"action":"COMPILE","memes":["<1 to 3 concise lowercase domain concepts>"],"relations":[{"target_id":"<exact prior node id>","type":"supports"|"contradicts"|"synthesizes"|"abstracts"|"aliases","rationale":"<one concise sentence>"}]}',
+      '{"action":"COMPILE","memes":[{"label":"<1 to 3 concise lowercase domain concepts>","formula":"<optional 1-line structural pattern invariant across domains>"}],"relations":[{"target_id":"<exact prior node id>","type":"supports"|"contradicts"|"synthesizes"|"abstracts"|"aliases","rationale":"<one concise sentence>"}]}',
       'Rules:',
       '- REUSE an existing meme label verbatim whenever one fits instead of inventing a near-synonym.',
       '- Never emit meta-words like "essay", "composition", "chat", "rewrite", "user request", or "markdown".',
@@ -689,26 +756,32 @@ export function createV8OntologyCompiler({
       parsed.memes,
       parsed.relations,
       `Ontological concept in chat turn #${turn}`,
-      model || route?.model || null,
+      routeModelTag,
+      parsed.memeFormulas || null,
     )
-    return { action: 'COMPILE', memes: parsed.memes, relations: parsed.relations, wrote }
+    return { action: 'COMPILE', memes: parsed.memes, relations: parsed.relations, wrote, model: routeModelTag }
   }
 
   async function compileCommittedEditionNow({ docId, edition, mintedBlocks = [] }) {
     const hostCall = resolveHostCall()
     const llm = typeof getLlm === 'function' ? getLlm() : null
-    const route = resolveRoute()
-    if (typeof hostCall !== 'function' || !llm || !route) return { skipped: 'no_llm_or_vault' }
+    const route = resolveRoute('compile')
+    if (typeof hostCall !== 'function' || !llm || !route) {
+      return { skipped: !route ? 'no_compile_model_configured' : 'no_llm_or_vault' }
+    }
+    const routeModelTag = `${route.provider}/${route.model}`
     if (!Array.isArray(mintedBlocks) || mintedBlocks.length === 0) return { skipped: 'no_minted_blocks' }
 
     const state = unwrapOk(await hostCall('field_state', {}))
     if (!state || !Array.isArray(state.nodes)) return { skipped: 'no_state' }
     const nodesById = new Map(state.nodes.map((n) => [n.id, n]))
+    if (isNodeVaultOnly(nodesById.get(docId), nodesById)) return { skipped: 'vault_only' }
 
     const substantiveBlocks = mintedBlocks
       .map((mb) => {
         const node = nodesById.get(mb.node_id)
-        return node ? { node_id: node.id, block_id: mb.block_id, content: String(node.content ?? '').trim() } : null
+        if (!node || isNodeVaultOnly(node, nodesById)) return null
+        return { node_id: node.id, block_id: mb.block_id, content: String(node.content ?? '').trim() }
       })
       .filter((b) => b && b.content.length >= 24)
       .slice(0, 8)
@@ -729,7 +802,7 @@ export function createV8OntologyCompiler({
       'For each committed paragraph block with a substantive idea/claim, attach 1 to 3 concise lowercase meme concepts (reusing existing meme hubs whenever applicable) and optional cross-text relations to candidate prior nodes.',
       'Return raw JSON only (no markdown fences) in one of these shapes:',
       '{"action":"NO_OP","reason":"..."}',
-      '{"action":"COMPILE","blocks":[{"node_id":"<exact block node_id>","memes":["concept"],"relations":[{"target_id":"<prior node id>","type":"supports"|"contradicts"|"synthesizes"|"abstracts"|"aliases","rationale":"<one sentence>"}]}]}',
+      '{"action":"COMPILE","blocks":[{"node_id":"<exact block node_id>","memes":[{"label":"concept","formula":"<optional 1-line structural invariant>"}],"relations":[{"target_id":"<prior node id>","type":"supports"|"contradicts"|"synthesizes"|"abstracts"|"aliases","rationale":"<one sentence>"}]}]}',
     ].join('\n')
 
     const user = [
@@ -755,9 +828,13 @@ export function createV8OntologyCompiler({
 
     let totalWrote = 0
     const docMemes = new Set()
+    const docFormulas = {}
     for (const entry of parsed.blocks) {
       if (!validBlockIds.has(entry.node_id)) continue
-      for (const m of entry.memes) docMemes.add(m)
+      for (const m of entry.memes) {
+        docMemes.add(m)
+        if (entry.memeFormulas?.[m] && !docFormulas[m]) docFormulas[m] = entry.memeFormulas[m]
+      }
       totalWrote += await applyCompiledAssertions(
         hostCall,
         entry.node_id,
@@ -765,6 +842,8 @@ export function createV8OntologyCompiler({
         entry.memes,
         entry.relations,
         `Committed Edition ${edition} block concept`,
+        routeModelTag,
+        entry.memeFormulas || null,
       )
     }
     // Also mirror the top 3 edition memes onto the parent composition motif (`docId`) so the
@@ -777,16 +856,21 @@ export function createV8OntologyCompiler({
         [...docMemes].slice(0, 3),
         [],
         `Committed Edition ${edition} motif concept`,
+        routeModelTag,
+        docFormulas,
       )
     }
-    return { action: 'COMPILE', wrote: totalWrote }
+    return { action: 'COMPILE', wrote: totalWrote, model: routeModelTag }
   }
 
   async function compileFrictionBurstsNow({ docId }) {
     const hostCall = resolveHostCall()
     const llm = typeof getLlm === 'function' ? getLlm() : null
-    const route = resolveRoute()
-    if (typeof hostCall !== 'function' || !llm || !route || !docId) return { skipped: 'not_ready' }
+    const route = resolveRoute('gate')
+    if (typeof hostCall !== 'function' || !llm || !route || !docId) {
+      return { skipped: !route ? 'no_gate_model_configured' : 'not_ready' }
+    }
+    const routeModelTag = `${route.provider}/${route.model}`
 
     const friction = unwrapOk(await hostCall('get_recent_friction_events', { doc_id: docId, limit: 6 }))
     const items = Array.isArray(friction?.events)
@@ -808,9 +892,12 @@ export function createV8OntologyCompiler({
 
     const { existingMemes } = await gatherExistingOntology(hostCall, '', new Set([docId]), null)
     const state = unwrapOk(await hostCall('field_state', {}))
+    const nodesById = new Map((state?.nodes || []).map((n) => [n.id, n]))
+    if (isNodeVaultOnly(nodesById.get(docId), nodesById)) return { skipped: 'vault_only' }
     const blockProj = (state?.live_projections || []).find(
       (p) => p.doc_id === docId && (!candidate.block_id || p.block_id === candidate.block_id),
     )
+    if (blockProj?.visibility === 'vault_only') return { skipped: 'vault_only' }
     const blockText = blockProj?.content || ''
     if (blockText.trim().length < 20) return { skipped: 'block_too_short' }
 
@@ -875,9 +962,10 @@ export function createV8OntologyCompiler({
         parsed.memes,
         [],
         `Burst gloss (${parsed.kind})`,
+        routeModelTag,
       )
     }
-    return { action: 'GLOSS', kind: parsed.kind, node_id: created?.node?.id ?? null }
+    return { action: 'GLOSS', kind: parsed.kind, node_id: created?.node?.id ?? null, model: routeModelTag }
   }
 
   const compiledBurstNodeIds = new Set()
@@ -885,14 +973,16 @@ export function createV8OntologyCompiler({
   async function compileMintedBurstsNow({ docId, burstNodeIds = [] }) {
     const hostCall = resolveHostCall()
     const llm = typeof getLlm === 'function' ? getLlm() : null
-    const route = resolveRoute()
+    const route = resolveRoute('compile')
     if (typeof hostCall !== 'function' || !llm || !route || !docId) {
-      return { skipped: 'no_llm_or_vault' }
+      return { skipped: !route ? 'no_compile_model_configured' : 'no_llm_or_vault' }
     }
+    const routeModelTag = `${route.provider}/${route.model}`
 
     const state = unwrapOk(await hostCall('field_state', {}))
     if (!state || !Array.isArray(state.nodes)) return { skipped: 'no_state' }
     const nodesById = new Map(state.nodes.map((n) => [n.id, n]))
+    if (isNodeVaultOnly(nodesById.get(docId), nodesById)) return { skipped: 'vault_only' }
 
     const targetIds = (Array.isArray(burstNodeIds) && burstNodeIds.length > 0
       ? burstNodeIds
@@ -904,7 +994,7 @@ export function createV8OntologyCompiler({
     const candidates = []
     for (const id of targetIds) {
       const node = nodesById.get(id)
-      if (!node) continue
+      if (!node || isNodeVaultOnly(node, nodesById)) continue
       compiledBurstNodeIds.add(id)
       const meta = parseJsonObject(node.meta_json)
       const burst = meta.burst || {}
@@ -964,6 +1054,8 @@ export function createV8OntologyCompiler({
           entry.memes,
           entry.relations,
           'Writing burst concept',
+          routeModelTag,
+          entry.memeFormulas || null,
         )
       }
     }

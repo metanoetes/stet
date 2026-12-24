@@ -37,8 +37,18 @@ function createOntologyMockVault() {
       const clean = normalizeMemeLabel(params.label) || String(params.label || '').trim().toLowerCase()
       const existing = state.nodes.find((n) => n.kind === 'meme' && n.content === clean)
       if (existing) {
+        if (typeof params.formula === 'string' && params.formula.trim()) {
+          const local = JSON.parse(existing.local_meta_json || '{}')
+          if (!local.formula || params.by_human) {
+            local.formula = params.formula.trim()
+            existing.local_meta_json = JSON.stringify(local)
+          }
+        }
         return { ok: true, value: { node: JSON.parse(JSON.stringify(existing)), reused: true } }
       }
+      const localMeta = typeof params.formula === 'string' && params.formula.trim()
+        ? JSON.stringify({ formula: params.formula.trim() })
+        : '{}'
       const node = {
         id: nextId('meme'),
         kind: 'meme',
@@ -47,7 +57,7 @@ function createOntologyMockVault() {
         content: clean,
         visibility: 'public',
         meta_json: '{}',
-        local_meta_json: '{}',
+        local_meta_json: localMeta,
         created_at: 1700000000000 + seq,
         author_sig: 'bb'.repeat(64),
       }
@@ -264,6 +274,7 @@ test('v8 Ontological Compiler links turns, committed essay blocks, and high-fric
   const compiler = createV8OntologyCompiler({
     getHostCall: () => hostCall,
     getLlm: () => fakeLlm,
+    config: { models: { compile: 'zai/glm-5.4' } },
     callModel: async ({ prompt }) => {
       modelPrompts.push(prompt.user)
       if (prompt.user.includes('Burst telemetry:')) {
@@ -552,4 +563,155 @@ test('createV8SemanticEmbedder Matryoshka-normalizes 1536-d vectors to 384-d, ba
   assert.ok(Array.isArray(capturedSearchParams?.query_embedding), 'search_field receives 384-d query_embedding')
   assert.equal(capturedSearchParams.query_embedding.length, 384)
   embedder.dispose()
+})
+
+test('role-based model routing prevents frontier chat-model hijack, routes gloss to cheap gate slot, preserves formulas, and skips vault_only', async () => {
+  const { state, hostCall } = createOntologyMockVault()
+  state.nodes.push(
+    {
+      id: 'turn_public_u',
+      kind: 'turn_user',
+      content: 'How does coarse-graining commute with dynamical evolution across scales?',
+      visibility: 'public',
+      meta_json: '{}',
+      local_meta_json: '{"board":"dsh"}',
+      created_at: 1700000000100,
+    },
+    {
+      id: 'turn_secret_u',
+      kind: 'turn_user',
+      content: 'Private journal entry that is marked vault_only and must never hit remote models.',
+      visibility: 'vault_only',
+      meta_json: '{}',
+      local_meta_json: '{"board":"dsh"}',
+      created_at: 1700000000120,
+    },
+    {
+      id: 'essay_pub',
+      kind: 'motif',
+      content: '# Constellation Architecture',
+      visibility: 'public',
+      meta_json: '{}',
+      local_meta_json: JSON.stringify({ essay: true }),
+      created_at: 1700000000200,
+    },
+  )
+  state.live_projections.push({
+    doc_id: 'essay_pub',
+    block_id: 'b_0',
+    ordinal: 0,
+    kind: 'paragraph',
+    content: 'A lawful perspective commutes with the system dynamics on the timescale that matters.',
+  })
+  state.friction.push({
+    doc_id: 'essay_pub',
+    burst_id: 7,
+    block_id: 'b_0',
+    high_friction: true,
+    is_revision: true,
+  })
+
+  const fakeLlm = { prepareCall: () => ({}) }
+  const invokedRoutes = []
+  let dynamicRouting = null
+
+  const compiler = createV8OntologyCompiler({
+    getHostCall: () => hostCall,
+    getLlm: () => fakeLlm,
+    getAgentDefaultModel: () => ({
+      currentSelection: () => ({ provider: 'anthropic', model: 'claude-opus-4-6' }),
+    }),
+    getModelRouting: () => dynamicRouting,
+    callModel: async ({ route, prompt }) => {
+      invokedRoutes.push(`${route.provider}/${route.model}`)
+      if (prompt.user.includes('Burst telemetry:')) {
+        return {
+          ok: true,
+          text: JSON.stringify({
+            action: 'GLOSS',
+            kind: 'refinement',
+            summary: 'Tightened lumpability definition.',
+            memes: ['lumpability'],
+          }),
+        }
+      }
+      return {
+        ok: true,
+        text: JSON.stringify({
+          action: 'COMPILE',
+          memes: [
+            {
+              label: 'lumpability',
+              formula: 'coarse_grain(evolve(s)) == evolve_macro(coarse_grain(s))',
+            },
+          ],
+          relations: [],
+        }),
+      }
+    },
+  })
+
+  // 1. With no `compile` slot configured, foreground `anthropic/claude-opus-4-6` is NEVER hijacked!
+  const skippedHijack = await compiler.enqueueTurn({
+    promptNodeId: 'turn_public_u',
+    responseNodeId: 'turn_public_u',
+    sessionId: 'sess_1',
+    turn: 1,
+    promptText: 'How does coarse-graining commute with dynamical evolution across scales?',
+    responseText: 'Only lumpable partitions predict their own future state.',
+    provider: 'anthropic',
+    model: 'claude-opus-4-6',
+  })
+  assert.equal(skippedHijack.skipped, 'no_compile_model_configured')
+  assert.equal(invokedRoutes.length, 0)
+
+  // 2. Live-update vault routing: cheap `compile` + ultra-cheap `gate` take effect immediately!
+  dynamicRouting = {
+    config: {
+      compile: { route: 'deepseek/deepseek-chat', enabled: true },
+      gate: { route: 'google/gemini-2.5-flash-lite', enabled: true },
+    },
+  }
+
+  // 3. `vault_only` turn is strictly skipped with 0 remote LLM calls!
+  const skippedSecret = await compiler.enqueueTurn({
+    promptNodeId: 'turn_secret_u',
+    responseNodeId: 'turn_secret_u',
+    sessionId: 'sess_secret',
+    turn: 1,
+    promptText: 'Private journal entry that is marked vault_only and must never hit remote models.',
+    responseText: 'Private reflection.',
+    provider: 'anthropic',
+    model: 'claude-opus-4-6',
+  })
+  assert.equal(skippedSecret.skipped, 'vault_only')
+  assert.equal(invokedRoutes.length, 0)
+
+  // 4. Public turn compiles via `deepseek/deepseek-chat` and stores structural `formula` on `#lumpability`!
+  const okTurn = await compiler.enqueueTurn({
+    promptNodeId: 'turn_public_u',
+    responseNodeId: 'turn_public_u',
+    sessionId: 'sess_1',
+    turn: 2,
+    promptText: 'How does coarse-graining commute with dynamical evolution across scales?',
+    responseText: 'Only lumpable partitions predict their own future state.',
+    provider: 'anthropic',
+    model: 'claude-opus-4-6',
+  })
+  assert.equal(okTurn.action, 'COMPILE')
+  assert.equal(okTurn.model, 'deepseek/deepseek-chat')
+  const lumpMeme = state.nodes.find((n) => n.kind === 'meme' && n.content === 'lumpability')
+  assert.ok(lumpMeme)
+  assert.equal(
+    JSON.parse(lumpMeme.local_meta_json).formula,
+    'coarse_grain(evolve(s)) == evolve_macro(coarse_grain(s))',
+  )
+
+  // 5. High-friction burst gloss routes to the ultra-cheap `gate` slot (`google/gemini-2.5-flash-lite`)!
+  const okGloss = await compiler.enqueuePulseFriction({ docId: 'essay_pub' })
+  assert.equal(okGloss.action, 'GLOSS')
+  assert.equal(okGloss.model, 'google/gemini-2.5-flash-lite')
+  assert.deepEqual(invokedRoutes, ['deepseek/deepseek-chat', 'google/gemini-2.5-flash-lite'])
+
+  await compiler.dispose()
 })

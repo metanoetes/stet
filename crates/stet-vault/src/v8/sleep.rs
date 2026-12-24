@@ -577,6 +577,25 @@ impl Vault {
                             &root_pubkey,
                             now,
                         )?;
+                        // Preserve any structural `formula` on `dup` when `canon` lacks one.
+                        if let (Some(canon_node), Some(dup_node)) = (
+                            super::node_in_tx(tx, &canon.id)?,
+                            super::node_in_tx(tx, &dup.id)?,
+                        ) {
+                            if super::protocol::extract_meme_formula(&canon_node).is_none() {
+                                if let Some(dup_formula) =
+                                    super::protocol::extract_meme_formula(&dup_node)
+                                {
+                                    let _ = super::protocol::ensure_meme_with_formula_in_tx(
+                                        tx,
+                                        &canon_node.content,
+                                        false,
+                                        Some(&dup_formula),
+                                        now,
+                                    )?;
+                                }
+                            }
+                        }
                     }
                 } else if auto_fold {
                     rehomed_tag_count = incoming_tags.get(&dup.id).map_or(0, Vec::len);
