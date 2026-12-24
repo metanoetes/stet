@@ -399,6 +399,9 @@ pub fn execute_ingest(
             for file in files {
                 let text = fs::read_to_string(&file)
                     .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
+                if split_markdown_blocks(&text).is_empty() {
+                    continue;
+                }
                 let file_ref = format!("{source_ref}:{}", file.display());
                 ingest_markdown_doc(vault, &file_ref, &text, visibility, &mut report)?;
             }
@@ -601,26 +604,22 @@ fn ingest_markdown_doc(
         "block_count": blocks.len(),
     })
     .to_string();
-    let doc_id = record_node(
-        vault,
-        NewNode {
-            id: String::new(),
-            kind: NodeKind::Block,
-            author_pubkey: root.pubkey.clone(),
-            parent_id: None,
-            span: None,
-            content: title.clone(),
-            visibility,
-            publish_after: None,
-            heads: vec![],
-            meta_json: Some(doc_meta),
-            created_at: INGEST_BASE_EPOCH_MS,
-        },
-        &json!({"ui_state": "canon", "essay": true, "title": title}).to_string(),
-        report,
-    )?;
-    report.root_node_ids.push(doc_id.clone());
+    let doc_node = NewNode {
+        id: String::new(),
+        kind: NodeKind::Block,
+        author_pubkey: root.pubkey.clone(),
+        parent_id: None,
+        span: None,
+        content: title.clone(),
+        visibility,
+        publish_after: None,
+        heads: vec![],
+        meta_json: Some(doc_meta),
+        created_at: INGEST_BASE_EPOCH_MS,
+    };
+    let doc_local_meta = json!({"ui_state": "canon", "essay": true, "title": title}).to_string();
 
+    let mut prepared_blocks = Vec::with_capacity(blocks.len());
     for (ordinal, (block_kind, text)) in blocks.into_iter().enumerate() {
         let blk_meta = json!({
             "source_ref": source_ref,
@@ -629,43 +628,32 @@ fn ingest_markdown_doc(
         })
         .to_string();
         let ts = INGEST_BASE_EPOCH_MS + (ordinal as i64) + 1;
-        let block_node_id = record_node(
-            vault,
-            NewNode {
-                id: String::new(),
-                kind: NodeKind::Block,
-                author_pubkey: root.pubkey.clone(),
-                parent_id: Some(doc_id.clone()),
-                span: None,
-                content: text,
-                visibility,
-                publish_after: None,
-                heads: vec![],
-                meta_json: Some(blk_meta),
-                created_at: ts,
-            },
-            r#"{"ui_state":"canon"}"#,
-            report,
-        )?;
-        record_arrow(
-            vault,
-            NewArrow {
-                id: String::new(),
-                source_id: doc_id.clone(),
-                target_id: block_node_id,
-                role: ArrowRole::Structural,
-                arrow_type: ArrowType::Contains,
-                author_pubkey: root.pubkey.clone(),
-                status: ArrowStatus::Canon,
-                rationale: Some(format!("markdown block #{ordinal}")),
-                meta_json: None,
-                valid_from: ts,
-                valid_until: None,
-                created_at: ts,
-            },
-            report,
-        )?;
+        let blk_node = NewNode {
+            id: String::new(),
+            kind: NodeKind::Block,
+            author_pubkey: root.pubkey.clone(),
+            parent_id: None,
+            span: None,
+            content: text,
+            visibility,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(blk_meta),
+            created_at: ts,
+        };
+        prepared_blocks.push((blk_node, r#"{"ui_state":"canon"}"#.to_owned(), ts, ordinal));
     }
+
+    let (doc_id, n_in, a_in, dup, m_auto, a_auto) = vault
+        .ingest_markdown_document_atomic(doc_node, doc_local_meta, prepared_blocks)
+        .map_err(|e| format!("failed to ingest markdown `{source_ref}`: {e}"))?;
+
+    report.root_node_ids.push(doc_id);
+    report.ingested_nodes += n_in;
+    report.ingested_arrows += a_in;
+    report.skipped_duplicates += dup;
+    report.autowired_memes += m_auto;
+    report.autowired_arrows += a_auto;
 
     Ok(())
 }

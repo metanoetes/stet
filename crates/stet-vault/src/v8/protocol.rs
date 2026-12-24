@@ -5366,6 +5366,104 @@ impl Vault {
             .write_value(move |tx| promote_recurring_motifs_in_tx(tx, now_ms()))
     }
 
+    /// Atomic per-document Markdown ingestion batch: inserts the root essay block, all child
+    /// blocks, `structural.contains` arrows, and L2.5 `autowire` links inside a single SQLCipher
+    /// writer transaction (1 `fsync` per document instead of `3 * N` `fsync`s).
+    pub fn ingest_markdown_document_atomic(
+        &self,
+        doc_node: NewNode,
+        doc_local_meta: String,
+        blocks: Vec<(NewNode, String, i64, usize)>,
+    ) -> Result<(String, usize, usize, usize, usize, usize), StoreError> {
+        self.writer.write_value(move |tx| {
+            let now = now_ms();
+            let (root_pubkey, _) = root_seed(tx)?;
+            let mut ingested_nodes = 0usize;
+            let mut ingested_arrows = 0usize;
+            let mut skipped_duplicates = 0usize;
+            let mut autowired_memes = 0usize;
+            let mut autowired_arrows = 0usize;
+
+            let insert_idem = |tx: &Transaction<'_>,
+                               mut input: NewNode,
+                               local_meta: &str|
+             -> Result<(String, bool), StoreError> {
+                input.id.clear();
+                let author_role = super::author_role_in_tx(tx, &input.author_pubkey)?;
+                let canonical = canonical_heads(&input.heads);
+                let base = json!({
+                    "head_hash": canonical.head_hash,
+                    "heads": canonical.heads,
+                });
+                let merged_meta = super::merge_meta(base, input.meta_json.as_deref())?;
+                let expected_id = signing::compute_node_id(&input, author_role, &merged_meta);
+                if node_in_tx(tx, &expected_id)?.is_some() {
+                    return Ok((expected_id, false));
+                }
+                let inserted_id = insert_node_with_local_meta_in_tx(tx, &input, local_meta)?;
+                Ok((inserted_id, true))
+            };
+
+            let (doc_id, doc_inserted) = insert_idem(tx, doc_node, &doc_local_meta)?;
+            if doc_inserted {
+                ingested_nodes += 1;
+                let auto = super::autowire::autowire_node_in_tx(tx, &doc_id, now)?;
+                autowired_memes += auto.minted_memes + auto.reused_memes;
+                autowired_arrows += auto.created_arrows;
+            } else {
+                skipped_duplicates += 1;
+            }
+
+            for (mut blk_node, blk_local_meta, ts, ordinal) in blocks {
+                blk_node.parent_id = Some(doc_id.clone());
+                let (blk_id, blk_inserted) = insert_idem(tx, blk_node, &blk_local_meta)?;
+                if blk_inserted {
+                    ingested_nodes += 1;
+                    let auto = super::autowire::autowire_node_in_tx(tx, &blk_id, now)?;
+                    autowired_memes += auto.minted_memes + auto.reused_memes;
+                    autowired_arrows += auto.created_arrows;
+                } else {
+                    skipped_duplicates += 1;
+                }
+
+                let rationale = format!("markdown block #{ordinal}");
+                let arrow_input = NewArrow {
+                    id: String::new(),
+                    source_id: doc_id.clone(),
+                    target_id: blk_id,
+                    role: ArrowRole::Structural,
+                    arrow_type: ArrowType::Contains,
+                    author_pubkey: root_pubkey.clone(),
+                    status: ArrowStatus::Canon,
+                    rationale: Some(rationale.clone()),
+                    meta_json: None,
+                    valid_from: ts,
+                    valid_until: None,
+                    created_at: ts,
+                };
+                let merged_arrow_meta = super::merge_meta(json!({ "rationale": rationale }), None)?;
+                let expected_aid = signing::compute_arrow_id(&arrow_input, &merged_arrow_meta);
+                if arrow_in_tx(tx, &expected_aid)?.is_some() {
+                    skipped_duplicates += 1;
+                } else {
+                    let aid = insert_arrow_returning_id_in_tx(tx, &arrow_input)?;
+                    insert_root_attestation_in_tx(tx, &aid, AttestationStanding::Canon, None, ts)?;
+                    upsert_witness_if_source_node_in_tx(tx, &doc_id, &aid, true, ts)?;
+                    ingested_arrows += 1;
+                }
+            }
+
+            Ok((
+                doc_id,
+                ingested_nodes,
+                ingested_arrows,
+                skipped_duplicates,
+                autowired_memes,
+                autowired_arrows,
+            ))
+        })
+    }
+
     /// Content-addressed idempotent node insertion for `stet ingest`: computes the 64-hex RFC 8785
     /// JCS content ID; if already present, returns `(id, false)` without error; otherwise signs
     /// and inserts the node, returning `(id, true)`.
