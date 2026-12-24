@@ -50,6 +50,8 @@ pub struct IngestReport {
     pub ingested_nodes: usize,
     pub ingested_arrows: usize,
     pub skipped_duplicates: usize,
+    pub autowired_memes: usize,
+    pub autowired_arrows: usize,
     pub root_node_ids: Vec<String>,
 }
 
@@ -334,6 +336,11 @@ fn record_node(
         .map_err(|e| format!("failed to insert node: {e}"))?;
     if inserted {
         report.ingested_nodes += 1;
+        let auto = vault
+            .autowire_node(&id)
+            .map_err(|e| format!("failed to autowire node `{id}`: {e}"))?;
+        report.autowired_memes += auto.minted_memes + auto.reused_memes;
+        report.autowired_arrows += auto.created_arrows;
     } else {
         report.skipped_duplicates += 1;
     }
@@ -385,6 +392,8 @@ pub fn execute_ingest(
                 ingested_nodes: 0,
                 ingested_arrows: 0,
                 skipped_duplicates: 0,
+                autowired_memes: 0,
+                autowired_arrows: 0,
                 root_node_ids: Vec::new(),
             };
             for file in files {
@@ -410,6 +419,8 @@ pub fn execute_ingest(
         ingested_nodes: 0,
         ingested_arrows: 0,
         skipped_duplicates: 0,
+        autowired_memes: 0,
+        autowired_arrows: 0,
         root_node_ids: Vec::new(),
     };
 

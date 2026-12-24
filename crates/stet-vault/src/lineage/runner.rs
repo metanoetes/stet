@@ -13,7 +13,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::active::{parse_active_reply, validate_active_card_against_ids, ActiveReply, CardDraft};
-use super::recipe::{select_recipe, select_recipe_manual, ActiveProfile, Recipe, RecipeContext};
+use super::recipe::{
+    select_recipe_filtered, select_recipe_manual_filtered, ActiveProfile, Recipe, RecipeContext,
+};
+
+/// Effective per-dispatch profile and G4 limits (allowing per-model posture overrides).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunnerLimits {
+    pub profile: ActiveProfile,
+    pub comment_only: bool,
+    pub card_budget: usize,
+    pub cooldown_ms: i64,
+}
 
 /// At most three unresolved bot cards per post.
 pub const CARD_BUDGET: usize = 3;
@@ -392,17 +403,34 @@ impl ActiveModeRunner {
 
     /// Try to acquire the single automatic claim for this context. This is the G2 arbitration gate.
     pub fn claim_automatic(&mut self, context: &RecipeContext) -> ClaimOutcome {
-        self.claim_internal(context, false)
+        let limits = RunnerLimits {
+            profile: self.profile,
+            comment_only: false,
+            card_budget: CARD_BUDGET,
+            cooldown_ms: CARD_COOLDOWN_MS,
+        };
+        self.claim_internal(context, false, limits)
     }
 
     /// Explicit manual claim: profile gating is skipped (all five predicates are eligible), and a
     /// post-wide dismissal mute does not block the human-requested sweep. Claim, in-flight,
     /// budget, cooldown and all pre-model checks still apply.
     pub fn claim_manual(&mut self, context: &RecipeContext) -> ClaimOutcome {
-        self.claim_internal(context, true)
+        let limits = RunnerLimits {
+            profile: self.profile,
+            comment_only: false,
+            card_budget: CARD_BUDGET,
+            cooldown_ms: CARD_COOLDOWN_MS,
+        };
+        self.claim_internal(context, true, limits)
     }
 
-    fn claim_internal(&mut self, context: &RecipeContext, manual: bool) -> ClaimOutcome {
+    fn claim_internal(
+        &mut self,
+        context: &RecipeContext,
+        manual: bool,
+        limits: RunnerLimits,
+    ) -> ClaimOutcome {
         if self.in_flight.contains_key(&context.post_id) {
             return ClaimOutcome::InFlight;
         }
@@ -413,9 +441,9 @@ impl ActiveModeRunner {
             return ClaimOutcome::AlreadyClaimed { recipe: *recipe };
         }
         let recipe = match if manual {
-            select_recipe_manual(context)
+            select_recipe_manual_filtered(context, limits.comment_only)
         } else {
-            select_recipe(context, self.profile)
+            select_recipe_filtered(context, limits.profile, limits.comment_only)
         } {
             Some(recipe) => recipe,
             None => return ClaimOutcome::NoCandidate,
@@ -423,9 +451,11 @@ impl ActiveModeRunner {
         if !manual && self.muted_posts.contains(&context.post_id) {
             return ClaimOutcome::Muted;
         }
-        if self.unresolved_card_count(&context.post_id) >= CARD_BUDGET {
+        let effective_budget = limits.card_budget.clamp(1, CARD_BUDGET);
+        if self.unresolved_card_count(&context.post_id) >= effective_budget {
             return ClaimOutcome::OverBudget;
         }
+        let effective_cooldown = limits.cooldown_ms.max(0);
         if let Some(last) = self
             .cards
             .iter()
@@ -433,7 +463,7 @@ impl ActiveModeRunner {
             .map(|card| card.created_at_ms)
             .max()
         {
-            if context.now_ms.saturating_sub(last) < CARD_COOLDOWN_MS {
+            if context.now_ms.saturating_sub(last) < effective_cooldown {
                 return ClaimOutcome::Cooldown;
             }
         }
@@ -452,7 +482,7 @@ impl ActiveModeRunner {
         }
         let claim = ActiveClaim {
             recipe,
-            profile: self.profile,
+            profile: limits.profile,
             post_id: context.post_id.clone(),
             node_id: context.node_id.clone(),
             burst_id,
@@ -525,6 +555,17 @@ impl ActiveModeRunner {
         self.prepare_claim(claim, current)
     }
 
+    /// Phase 1 (automatic) with explicit per-model profile and G4 limits.
+    pub fn prepare_automatic_with_limits(
+        &mut self,
+        context: &RecipeContext,
+        current: (i64, Option<String>),
+        limits: RunnerLimits,
+    ) -> Result<ActiveClaim, RunOutcome> {
+        let claim = Self::map_unclaimed(self.claim_internal(context, false, limits))?;
+        self.prepare_claim(claim, current)
+    }
+
     /// Phase 1 (manual): acquire a manual claim (skipping profile gating and session mute) and run
     /// the pre-gate G3 freshness check.
     ///
@@ -535,6 +576,17 @@ impl ActiveModeRunner {
         current: (i64, Option<String>),
     ) -> Result<ActiveClaim, RunOutcome> {
         let claim = Self::map_unclaimed(self.claim_manual(context))?;
+        self.prepare_claim(claim, current)
+    }
+
+    /// Phase 1 (manual) with explicit per-model `comment_only` and G4 limits.
+    pub fn prepare_manual_with_limits(
+        &mut self,
+        context: &RecipeContext,
+        current: (i64, Option<String>),
+        limits: RunnerLimits,
+    ) -> Result<ActiveClaim, RunOutcome> {
+        let claim = Self::map_unclaimed(self.claim_internal(context, true, limits))?;
         self.prepare_claim(claim, current)
     }
 

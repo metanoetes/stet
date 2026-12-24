@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use ingest::{execute_ingest, IngestFormat};
 use serve::{run_serve, ServeOptions};
 use setup::{execute_setup, McpHost};
+use stet_vault::store::Key;
 use stet_vault::v8::census::{
     diff_census_jsonl, find_census_prompt, CensusAnswerMode, CensusAnswerRequest, CensusPreference,
     CredoFormat,
@@ -33,6 +34,10 @@ use stet_vault::v8::daemon::{
     open_configured_vault, resolve_vault_runtime_config, run_with_cli_args,
 };
 use stet_vault::v8::nostr::{nostr_to_wire, NostrEvent, RelayServerFrame};
+use stet_vault::v8::privacy::{
+    keychain_status_for_key_file, restore_encrypted_snapshot, unwrap_key_file_from_macos_keychain,
+    wrap_key_file_in_macos_keychain, BackupVaultRequest,
+};
 use stet_vault::v8::signing::canonicalize_jcs;
 use stet_vault::v8::Visibility;
 
@@ -47,9 +52,13 @@ fn print_top_help() {
            daemon    Start the encrypted SQLCipher vault daemon over vault.sock\n  \
            mcp       Start the zero-key stdio MCP gatekeeper\n  \
            ingest    Ingest agent turns, Markdown files/folders, or plain text\n  \
+           compile   Run headless L2.5 self-wiring, motif promotion, and optional --align sleep cycle\n  \
            census    Seed, answer, render Living Credo, and diff Genesis Census v1\n  \
            export    Export verified .stet.jsonl, Nostr NIP-01 events, or Living Credo\n  \
            import    Verify and import a peer .stet.jsonl or Nostr event stream\n  \
+           backup    Create a verified, encrypted SQLCipher vault snapshot + manifest\n  \
+           restore   Verify and atomically restore an encrypted SQLCipher vault snapshot\n  \
+           keychain  Wrap, unwrap, or inspect macOS Keychain storage for vault.key\n  \
            setup     Register `stet mcp` for Claude Code, Cursor, Antigravity, Codex, or DSH\n  \
            serve     Launch the standalone localhost web studio and /api/stet-v8 server\n\n\
          GLOBAL FLAGS:\n  \
@@ -619,6 +628,7 @@ fn run_export_cmd(
 ) -> Result<(), String> {
     let mut format = "jsonl".to_owned();
     let mut include_staged = false;
+    let mut include_obfuscated_ghosts = false;
     let mut out_path: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -626,7 +636,7 @@ fn run_export_cmd(
             "-h" | "--help" => {
                 println!(
                     "Usage: stet export [--format <jsonl|nostr|credo-md|credo-html>] \
-                     [--include-staged] [--out <path>]"
+                     [--include-staged] [--include-obfuscated-ghosts] [--out <path>]"
                 );
                 return Ok(());
             }
@@ -637,6 +647,10 @@ fn run_export_cmd(
             }
             "--include-staged" => {
                 include_staged = true;
+                i += 1;
+            }
+            "--include-obfuscated-ghosts" => {
+                include_obfuscated_ghosts = true;
                 i += 1;
             }
             "--out" => {
@@ -654,7 +668,7 @@ fn run_export_cmd(
     let result = match format.as_str() {
         "jsonl" => {
             let bundle = vault
-                .export_jsonl_with_options(include_staged)
+                .export_jsonl_full(include_staged, include_obfuscated_ghosts)
                 .map_err(|e| e.to_string())?;
             if let Some(p) = &out_path {
                 write_out_or_print(Some(p), &bundle.jsonl)?;
@@ -806,6 +820,59 @@ fn run_import_cmd(
     Ok(())
 }
 
+fn run_compile_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let mut align = false;
+    let mut dry_run = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("Usage: stet compile [--align] [--dry-run]");
+                return Ok(());
+            }
+            "--align" => {
+                align = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown compile flag `{other}`")),
+        }
+    }
+    let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+    let vault = open_configured_vault(&cfg)?;
+    let res = vault
+        .compile_ontology(stet_vault::v8::CompileOntologyRequest { align, dry_run })
+        .map_err(|e| e.to_string());
+    let _ = vault.close();
+    let outcome = res?;
+    if json_out {
+        emit_json(&outcome)?;
+    } else {
+        println!(
+            "Compiled ontology across {} readable nodes (+{} memes, +{} arrows, {} motifs promoted)",
+            outcome.scanned_nodes,
+            outcome.minted_memes,
+            outcome.created_arrows,
+            outcome.promoted_motifs.len()
+        );
+        if let Some(a) = &outcome.alignment {
+            println!(
+                "Sleep alignment: {} meme pairs folded, {} noise arrows decayed",
+                a.aligned_pairs.len(),
+                a.decayed_arrow_ids.len() + a.retired_noise_arrow_ids.len()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run_setup_cmd(
     vault_override: Option<&Path>,
     json_out: bool,
@@ -814,6 +881,7 @@ fn run_setup_cmd(
     let mut hosts = McpHost::ALL.to_vec();
     let mut target_dir: Option<PathBuf> = None;
     let mut dry_run = false;
+    let mut with_hooks = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -821,7 +889,7 @@ fn run_setup_cmd(
             "-h" | "--help" => {
                 println!(
                     "Usage: stet setup [--host <all|claude-code|cursor|antigravity|codex|dsh>] \
-                     [--target-dir <dir>] [--dry-run]"
+                     [--target-dir <dir>] [--with-hooks] [--dry-run]"
                 );
                 return Ok(());
             }
@@ -836,6 +904,10 @@ fn run_setup_cmd(
                     .ok_or("--target-dir requires a directory path")?;
                 target_dir = Some(PathBuf::from(v));
                 i += 2;
+            }
+            "--with-hooks" => {
+                with_hooks = true;
+                i += 1;
             }
             "--dry-run" => {
                 dry_run = true;
@@ -864,7 +936,7 @@ fn run_setup_cmd(
         })
     })?;
 
-    let report = execute_setup(&cfg, &hosts, target_dir.as_deref(), dry_run)?;
+    let report = execute_setup(&cfg, &hosts, target_dir.as_deref(), dry_run, with_hooks)?;
     if json_out {
         emit_json(&report)?;
     } else {
@@ -967,6 +1039,148 @@ fn run_serve_cmd(
     res
 }
 
+fn run_backup_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let mut out_path: Option<String> = None;
+    let mut overwrite = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("Usage: stet backup --out <snapshot.db|dir> [--overwrite]");
+                return Ok(());
+            }
+            "--out" => {
+                let v = args.get(i + 1).ok_or("--out requires a destination path")?;
+                out_path = Some(v.clone());
+                i += 2;
+            }
+            "--overwrite" => {
+                overwrite = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && out_path.is_none() => {
+                out_path = Some(other.to_owned());
+                i += 1;
+            }
+            other => return Err(format!("unknown backup flag `{other}`")),
+        }
+    }
+    let dest_path = out_path.ok_or("`stet backup` requires `--out <path>`")?;
+    let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
+    let vault = open_configured_vault(&cfg)?;
+    let res = vault
+        .backup_encrypted_snapshot(BackupVaultRequest {
+            dest_path,
+            overwrite,
+        })
+        .map_err(|e| e.to_string());
+    let _ = vault.close();
+    let outcome = res?;
+    if json_out {
+        emit_json(&outcome)?;
+    } else {
+        println!(
+            "Encrypted snapshot saved: {}\nManifest: {} (sha256: {}, nodes: {}, arrows: {})",
+            outcome.snapshot_path,
+            outcome.manifest_path,
+            outcome.manifest.sha256,
+            outcome.manifest.node_count,
+            outcome.manifest.arrow_count
+        );
+    }
+    Ok(())
+}
+
+fn run_restore_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let mut from_path: Option<PathBuf> = None;
+    let mut overwrite = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("Usage: stet restore --from <snapshot.db> [--overwrite]");
+                return Ok(());
+            }
+            "--from" => {
+                let v = args.get(i + 1).ok_or("--from requires a snapshot path")?;
+                from_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--overwrite" => {
+                overwrite = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && from_path.is_none() => {
+                from_path = Some(PathBuf::from(other));
+                i += 1;
+            }
+            other => return Err(format!("unknown restore flag `{other}`")),
+        }
+    }
+    let snapshot_path = from_path.ok_or("`stet restore` requires `--from <snapshot.db>`")?;
+    let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
+    let key = Key::from_hex(&cfg.key_hex).map_err(|e| format!("invalid vault key: {e}"))?;
+    let outcome = restore_encrypted_snapshot(&snapshot_path, &cfg.db_path, key, overwrite)
+        .map_err(|e| e.to_string())?;
+    if json_out {
+        emit_json(&outcome)?;
+    } else {
+        println!(
+            "Restored vault {} from {} (sha256: {}, nodes: {}, arrows: {})",
+            outcome.target_db_path,
+            outcome.restored_from,
+            outcome.sha256,
+            outcome.node_count,
+            outcome.arrow_count
+        );
+    }
+    Ok(())
+}
+
+fn run_keychain_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    if matches!(sub, "-h" | "--help" | "help") {
+        println!("Usage: stet keychain <status|wrap|unwrap>");
+        return Ok(());
+    }
+    let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
+    let status = match sub {
+        "status" => keychain_status_for_key_file(&cfg.key_file)?,
+        "wrap" => wrap_key_file_in_macos_keychain(&cfg.key_file)?,
+        "unwrap" => unwrap_key_file_from_macos_keychain(&cfg.key_file)?,
+        other => {
+            return Err(format!(
+                "unknown `stet keychain` subcommand `{other}` (expected status|wrap|unwrap)"
+            ))
+        }
+    };
+    if json_out {
+        emit_json(&status)?;
+    } else if status.wrapped_in_keychain {
+        println!(
+            "Keychain wrapped: {} -> service={} account={}",
+            status.key_file,
+            status.service.as_deref().unwrap_or(""),
+            status.account.as_deref().unwrap_or("")
+        );
+    } else {
+        println!("Local 0600 key file: {}", status.key_file);
+    }
+    Ok(())
+}
+
 fn run() -> i32 {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let mut vault_override: Option<PathBuf> = None;
@@ -1036,9 +1250,13 @@ fn run() -> i32 {
             return stet_mcp::run_mcp_stdio_with_socket(sock);
         }
         "ingest" => run_ingest_cmd(vault_override.as_deref(), json_out, rest),
+        "compile" => run_compile_cmd(vault_override.as_deref(), json_out, rest),
         "census" => run_census_cmd(vault_override.as_deref(), json_out, rest),
         "export" => run_export_cmd(vault_override.as_deref(), json_out, rest),
         "import" => run_import_cmd(vault_override.as_deref(), json_out, rest),
+        "backup" => run_backup_cmd(vault_override.as_deref(), json_out, rest),
+        "restore" => run_restore_cmd(vault_override.as_deref(), json_out, rest),
+        "keychain" => run_keychain_cmd(vault_override.as_deref(), json_out, rest),
         "setup" => run_setup_cmd(vault_override.as_deref(), json_out, rest),
         "serve" => run_serve_cmd(vault_override.as_deref(), json_out, rest),
         other => Err(format!("unknown subcommand `{other}` (run `stet --help`)")),

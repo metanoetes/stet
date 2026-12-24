@@ -56,12 +56,32 @@ function createMockV8Vault() {
   }
   const calls = []
   const pulseBatches = []
+  let activeCompositionId = null
+  let agentRevision = 0
   const files = new Map([
     ['/Users/me/notes/essay.md', '# Linked File\n\nBody on disk.\n'],
   ])
 
+  const automergeBlobs = new Map()
   const methods = {
     field_state: () => JSON.parse(JSON.stringify(state)),
+    composition_sync: () => ({
+      active_doc_id: activeCompositionId,
+      agent_revision: agentRevision,
+    }),
+    set_active_composition({ doc_id }) {
+      activeCompositionId = doc_id
+      const doc = state.nodes.find((n) => n.id === doc_id)
+      if (doc) {
+        const prev = JSON.parse(doc.local_meta_json || '{}')
+        doc.local_meta_json = JSON.stringify({ ...prev, last_active_at: 1700000000000 + tick() })
+      }
+      return {
+        doc_id,
+        active_doc_id: activeCompositionId,
+        agent_revision: agentRevision,
+      }
+    },
     create_document({ text, kind = 'block', visibility = 'staged', local_meta = {} }) {
       const id = `doc_${tick()}`
       const node = {
@@ -83,11 +103,14 @@ function createMockV8Vault() {
       state.nodes.push(node)
       return JSON.parse(JSON.stringify(node))
     },
-    save_essay_draft({ doc_id, blocks = [], head_hash, local_meta }) {
+    save_essay_draft({ doc_id, blocks = [], head_hash, automerge_doc_base64, local_meta }) {
       const doc = state.nodes.find((n) => n.id === doc_id)
       if (!doc) throw Object.assign(new Error(`doc not found: ${doc_id}`), { code: 'not_found' })
       const updatedAt = 1700000000000 + tick()
       const computedHead = head_hash || sha256(JSON.stringify(blocks))
+      if (typeof automerge_doc_base64 === 'string' && automerge_doc_base64) {
+        automergeBlobs.set(doc_id, { automerge_doc_base64, head_hash: computedHead })
+      }
       state.live_projections = state.live_projections.filter((p) => p.doc_id !== doc_id)
       const savedBlocks = blocks.map((b, index) => ({
         doc_id,
@@ -111,7 +134,86 @@ function createMockV8Vault() {
         blocks: JSON.parse(JSON.stringify(savedBlocks)),
       }
     },
-    ingest_v8_pulse({ batch }) {
+    load_essay_automerge({ doc_id }) {
+      const found = automergeBlobs.get(doc_id)
+      return {
+        doc_id,
+        automerge_doc_base64: found ? found.automerge_doc_base64 : null,
+        head_hash: found ? found.head_hash : null,
+      }
+    },
+    set_off_the_record({ doc_id, enabled }) {
+      const doc = state.nodes.find((n) => n.id === doc_id)
+      if (!doc) throw Object.assign(new Error(`doc not found: ${doc_id}`), { code: 'not_found' })
+      const prev = JSON.parse(doc.local_meta_json || '{}')
+      if (enabled) prev.off_the_record = true
+      else delete prev.off_the_record
+      doc.local_meta_json = JSON.stringify(prev)
+      if (enabled) doc.visibility = 'vault_only'
+      return { doc_id, off_the_record: Boolean(enabled), purged_trace_batches: 0 }
+    },
+    shred_scratchpad({ doc_id }) {
+      const doc = state.nodes.find((n) => n.id === doc_id)
+      if (!doc) throw Object.assign(new Error(`doc not found: ${doc_id}`), { code: 'not_found' })
+      state.live_projections = state.live_projections.filter((p) => p.doc_id !== doc_id)
+      automergeBlobs.delete(doc_id)
+      doc.visibility = 'vault_only'
+      doc.local_meta_json = JSON.stringify({ ui_state: 'pruned', essay: false, pinned: false, shredded: true })
+      return { doc_id, wiped_blocks: 1, wiped_trace_batches: 0, shredded: true }
+    },
+    cite_external_source({ doc_id, block_id, quote_text, source_title, source_url, stance = 'stet:quotes' }) {
+      const srcId = `src_${tick()}`
+      const source_node = {
+        id: srcId,
+        kind: 'block',
+        author_pubkey: state.author_pubkey,
+        author_role: 'human',
+        parent_id: null,
+        content: quote_text,
+        visibility: 'public',
+        meta_json: JSON.stringify({ external_source: { quoted: true, title: source_title, url: source_url } }),
+        local_meta_json: JSON.stringify({ external_source: true }),
+        created_at: 1700000000000 + tick(),
+        author_sig: 'dd'.repeat(64),
+      }
+      state.nodes.push(source_node)
+      const arrow_id = `arr_${tick()}`
+      state.arrows.push({
+        id: arrow_id,
+        source_id: doc_id,
+        target_id: srcId,
+        role: 'associative',
+        type: stance,
+        status: 'canon',
+        weight: 1.0,
+        votes: 0,
+        author_pubkey: state.author_pubkey,
+        valid_from: 1700000000000 + tick(),
+        valid_until: null,
+        meta_json: JSON.stringify({ origin: 'external_citation', block_id }),
+      })
+      return {
+        doc_id,
+        source_node,
+        arrow_id,
+        stance_type: stance,
+        meme_node_ids: [],
+        reused: false,
+      }
+    },
+    burst_graph({ doc_id }) {
+      const burstNodes = state.nodes.filter((n) => n.kind === 'snapshot' && (!doc_id || n.parent_id === doc_id))
+      return {
+        burst_nodes: JSON.parse(JSON.stringify(burstNodes)),
+        meme_nodes: [],
+        block_nodes: [],
+        arrows: [],
+        witnesses: [],
+        dpo_pairs: state.dpo_pairs || [],
+        open_burst: null,
+      }
+    },
+    ingest_trace({ batch }) {
       pulseBatches.push(batch)
       return {
         doc_id: batch.doc_id,
@@ -119,6 +221,9 @@ function createMockV8Vault() {
         burst_count: pulseBatches.length,
         trace_summary: { schema: 'stet.trace.v1', burst_count: pulseBatches.length },
       }
+    },
+    ingest_v8_pulse({ batch }) {
+      return methods.ingest_trace({ batch })
     },
     settle_edition({ doc_id }) {
       const doc = state.nodes.find((n) => n.id === doc_id)
@@ -244,7 +349,20 @@ function createMockV8Vault() {
     }
   }
 
-  return { state, calls, pulseBatches, files, fetchImpl }
+  return {
+    state,
+    calls,
+    pulseBatches,
+    files,
+    fetchImpl,
+    methods,
+    getActiveCompositionId: () => activeCompositionId,
+    bumpAgentRevision(docId) {
+      if (docId) activeCompositionId = docId
+      agentRevision += 1
+      return agentRevision
+    },
+  }
 }
 
 async function mountV8Bundle({ withWorkbenchHost = true } = {}) {
@@ -284,6 +402,7 @@ async function mountV8Bundle({ withWorkbenchHost = true } = {}) {
   let entry = null
   dom.window.__ModuleLoader__ = { load(spec) { entry = spec } }
   dom.window.__DSH_STET_TEST__ = true
+  dom.window.__DSH_STET_SYNC_MS__ = 80
 
   const sandbox = {
     window: dom.window,
@@ -462,7 +581,8 @@ test('v8 Workbench portals into [data-stet-workbench-host] with NO composer take
   const docId = vault.state.nodes[0].id
   assert.equal(workbenchHost.querySelector('[data-stet-v8-workbench]').getAttribute('data-stet-active-doc'), docId)
   assert.equal(vault.state.nodes[0].kind, 'motif')
-  assert.equal(vault.state.nodes[0].visibility, 'staged')
+  assert.equal(vault.state.nodes[0].visibility, 'public')
+  assert.equal(workbenchHost.querySelector('[data-stet-palette-vis]'), null, 'no Private/Staged visibility toggles in public-only GUI')
 
   const active = plugin.__test.getActiveComposer()
   assert.ok(active && active.editor, 'live CM6 + Automerge editor is mounted')
@@ -494,29 +614,32 @@ test('v8 Workbench portals into [data-stet-workbench-host] with NO composer take
   assert.equal(savedProjections[1].content, 'First anchored paragraph.')
   const thirdBlockId = savedProjections[2].block_id
 
-  // 3. Visibility pill (`🌐 Public` -> `set_visibility`)
-  click(workbenchHost.querySelector('[data-stet-palette-vis="public"]'))
-  await waitFor(() => vault.state.nodes[0].visibility === 'public')
+  // 3. Public-only GUI & no manual `.md` export clutter: essays shoot straight to the prompt for the LLM
+  assert.equal(vault.state.nodes[0].visibility, 'public')
+  assert.equal(workbenchHost.querySelector('[data-stet-palette-md-toggle]'), null, '.md mirror button removed from composer')
+  assert.equal(workbenchHost.querySelector('[data-stet-palette-md-bar]'), null)
 
-  // 4. Optional `.md ⇄` file mirror + graceful `file_changed` protection
-  click(workbenchHost.querySelector('[data-stet-palette-md-toggle]'))
-  await flush()
-  const mdInput = workbenchHost.querySelector('[data-stet-palette-md-input]')
+  // 4. Redundant manual Save button is omitted (autosave + pre-prompt flush + ⌘S handle working saves)
+  assert.equal(workbenchHost.querySelector('[data-stet-palette-save]'), null, 'manual Save button removed')
+
+  // 4b. Markdown formatting toolbar is mounted on the Composition editor (B, I, S, </>, •, 1., →, ←)
+  const formatBar = workbenchHost.querySelector('[data-stet-palette-format-bar]')
+  assert.ok(formatBar, 'formatting toolbar is rendered on the Composition workbench')
+  assert.equal(formatBar.getAttribute('role'), 'toolbar')
+  for (const kind of ['bold', 'italic', 'strikethrough', 'inlineCode', 'bulletList', 'numberedList', 'indent', 'outdent']) {
+    assert.ok(formatBar.querySelector(`[data-stet-format="${kind}"]`), `expected composer format button ${kind}`)
+  }
+  const craftPos = active.editor.view.state.doc.toString().indexOf('Craft')
   await act(async () => {
-    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')
-      .set.call(mdInput, '/Users/me/notes/craft.md')
-    mdInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    active.editor.view.dispatch({ selection: { anchor: craftPos, head: craftPos + 'Craft'.length } })
   })
-  click(workbenchHost.querySelector('[data-stet-palette-md-sync]'))
-  await waitFor(() => vault.files.has('/Users/me/notes/craft.md'))
-  assert.match(vault.files.get('/Users/me/notes/craft.md'), /# Essay on Craft/)
-
-  // Simulate external edit on disk -> next save keeps vault draft safe and does NOT clobber disk!
-  vault.files.set('/Users/me/notes/craft.md', '# External Disk Edit\n')
-  click(workbenchHost.querySelector('[data-stet-palette-save]'))
-  await waitFor(() => Boolean(workbenchHost.querySelector('[role="alert"]')))
-  assert.equal(vault.files.get('/Users/me/notes/craft.md'), '# External Disk Edit\n', 'disk file was never clobbered')
-  assert.match(workbenchHost.querySelector('[role="alert"]').textContent, /changed on disk/)
+  click(formatBar.querySelector('[data-stet-format="bold"]'))
+  await flush()
+  assert.match(active.editor.view.state.doc.toString(), /# Essay on \*\*Craft\*\*/)
+  // Clicking Bold again toggles **Craft** back to Craft so subsequent assertions see clean heading text
+  click(formatBar.querySelector('[data-stet-format="bold"]'))
+  await flush()
+  assert.match(active.editor.view.state.doc.toString(), /# Essay on Craft/)
 
   // 5. Explicit Seam Bridge (`↑ Quote selection to prompt` & `📎 Attach essay to prompt`)
   const fullDocText = active.editor.view.state.doc.toString()
@@ -575,12 +698,13 @@ test('v8 Workbench portals into [data-stet-workbench-host] with NO composer take
   })
   assert.match(active.editor.view.state.doc.toString(), /Author-refined third paragraph\./)
 
-  // 7. Non-destructive `Settle` Edition Checkpoint keeps editor mounted, live, and editable!
+  // 7. Non-destructive `Commit` Edition Checkpoint keeps editor mounted, live, and editable!
+  assert.equal(workbenchHost.querySelector('[data-stet-palette-settle]')?.textContent, 'Commit')
   click(workbenchHost.querySelector('[data-stet-palette-settle]'))
   await waitFor(() => vault.calls.some((c) => c.method === 'settle_edition'))
   await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-palette-notice]')))
-  assert.match(workbenchHost.querySelector('[data-stet-palette-notice]').textContent, /Settled Edition 1 · 3 blocks · traced/)
-  assert.ok(workbenchHost.querySelector('.cm-editor'), 'CM6 editor stays mounted and live after Settle!')
+  assert.match(workbenchHost.querySelector('[data-stet-palette-notice]').textContent, /Committed Edition 1 · 3 blocks · traced/)
+  assert.ok(workbenchHost.querySelector('.cm-editor'), 'CM6 editor stays mounted and live after Commit!')
   assert.equal(plugin.__test.getActiveComposer().editor, active.editor, 'exact same live CM6 instance remains active')
 })
 
@@ -611,4 +735,308 @@ test('narrow fallback (no [data-stet-workbench-host]): renders [✎ Palette (N)]
     createdId,
     'active essay persists globally across DSH chat session switches',
   )
+})
+
+test('pre-prompt flush saves unsaved composition typing on prompter focusin, and live composition_sync hot-applies agent edits (Sally -> Susan) into CM6', async (t) => {
+  const app = await mountV8Bundle({ withWorkbenchHost: true })
+  t.after(() => app.cleanup())
+  const { dom, vault, plugin, workbenchHost, prompterInput, click, waitFor } = app
+
+  // 1. Create a composition in the Workbench
+  click(workbenchHost.querySelector('[data-stet-palette-new]'))
+  await waitFor(() => vault.state.nodes.length === 1 && Boolean(workbenchHost.querySelector('.cm-editor')))
+  await waitFor(() => plugin.__test.getActiveComposer() !== null)
+
+  const docId = vault.state.nodes[0].id
+  await waitFor(() => vault.getActiveCompositionId() === docId)
+
+  const active = plugin.__test.getActiveComposer()
+  const initialDraftSaves = vault.calls.filter((c) => c.method === 'save_essay_draft').length
+
+  // 2. Type unsaved text with "Sally" and IMMEDIATELY focus the Head Prompter (before autosave debounce!)
+  await act(async () => {
+    active.editor.view.dispatch({
+      changes: {
+        from: 0,
+        to: active.editor.view.state.doc.length,
+        insert: '# Sally on the Train\n\nSally waved to Sally from the platform.',
+      },
+      userEvent: 'input.type',
+    })
+    prompterInput.dispatchEvent(new dom.window.FocusEvent('focusin', { bubbles: true }))
+  })
+
+  // Assert immediate pre-prompt flush persisted the draft without waiting for debounce
+  await waitFor(() => vault.calls.filter((c) => c.method === 'save_essay_draft').length > initialDraftSaves, 1500)
+  assert.match(vault.state.nodes[0].content, /Sally waved to Sally/)
+
+  // 3. Simulate the DSH agent calling `stet_composition({ action: "replace", find: "Sally", replace: "Susan" })`
+  const existingProjs = vault.state.live_projections.filter((p) => p.doc_id === docId)
+  vault.methods.save_essay_draft({
+    doc_id: docId,
+    blocks: existingProjs.map((p) => ({
+      block_id: p.block_id,
+      ordinal: p.ordinal,
+      kind: p.kind,
+      content: p.content.split('Sally').join('Susan'),
+    })),
+    local_meta: { essay: true, pinned: true, title: 'Susan on the Train' },
+  })
+  vault.bumpAgentRevision(docId)
+
+  // 4. Live `composition_sync` hot-applies "Susan" into the exact same CM6 instance without remounting!
+  await waitFor(
+    () => active.editor.view.state.doc.toString() === '# Susan on the Train\n\nSusan waved to Susan from the platform.',
+    3000,
+  )
+  assert.equal(plugin.__test.getActiveComposer().editor, active.editor, 'live CM6 instance stayed mounted across agent edit')
+  assert.equal(workbenchHost.querySelector('.stet-wb-title')?.textContent, 'Susan on the Train')
+  const statusDot = workbenchHost.querySelector('[data-stet-palette-status]')
+  assert.equal(statusDot?.textContent, '', 'status indicator is a minimal fixed-width dot with no wrapping text')
+  assert.equal(statusDot?.getAttribute('data-stet-state'), 'saved', 'external agent sync does not mark the editor dirty')
+})
+
+test('composer formatting toolbar wraps/toggles inline Markdown and prefixes/indents multi-line selections in CM6', async (t) => {
+  const app = await mountV8Bundle({ withWorkbenchHost: true })
+  t.after(() => app.cleanup())
+  const { vault, plugin, workbenchHost, click, flush, waitFor } = app
+
+  click(workbenchHost.querySelector('[data-stet-palette-new]'))
+  await waitFor(() => vault.state.nodes.length === 1 && Boolean(workbenchHost.querySelector('.cm-editor')))
+  await waitFor(() => plugin.__test.getActiveComposer() !== null)
+
+  const active = plugin.__test.getActiveComposer()
+  const formatBar = workbenchHost.querySelector('[data-stet-palette-format-bar]')
+  assert.ok(formatBar)
+
+  await act(async () => {
+    active.editor.view.dispatch({
+      changes: {
+        from: 0,
+        to: active.editor.view.state.doc.length,
+        insert: 'Alpha line\nBeta line',
+      },
+      selection: { anchor: 0, head: 5 },
+      userEvent: 'input.type',
+    })
+  })
+
+  // Italic (`*Alpha*`), Strikethrough (`~~*Alpha*~~`), Inline Code (`` `~~*Alpha*~~` ``)
+  click(formatBar.querySelector('[data-stet-format="italic"]'))
+  await flush()
+  assert.equal(active.editor.view.state.doc.toString(), '*Alpha* line\nBeta line')
+  // Toggle italic off while inner text is selected
+  click(formatBar.querySelector('[data-stet-format="italic"]'))
+  await flush()
+  assert.equal(active.editor.view.state.doc.toString(), 'Alpha line\nBeta line')
+
+  click(formatBar.querySelector('[data-stet-format="inlineCode"]'))
+  await flush()
+  assert.equal(active.editor.view.state.doc.toString(), '`Alpha` line\nBeta line')
+
+  // Select across both lines -> Bulleted list -> Numbered list -> Indent -> Outdent
+  await act(async () => {
+    const len = active.editor.view.state.doc.length
+    active.editor.view.dispatch({ selection: { anchor: 0, head: len } })
+  })
+  click(formatBar.querySelector('[data-stet-format="bulletList"]'))
+  await flush()
+  assert.equal(active.editor.view.state.doc.toString(), '- `Alpha` line\n- Beta line')
+
+  click(formatBar.querySelector('[data-stet-format="numberedList"]'))
+  await flush()
+  assert.equal(active.editor.view.state.doc.toString(), '1. `Alpha` line\n2. Beta line')
+
+  click(formatBar.querySelector('[data-stet-format="numberedList"]'))
+  await flush()
+  assert.equal(active.editor.view.state.doc.toString(), '`Alpha` line\nBeta line')
+
+  click(formatBar.querySelector('[data-stet-format="indent"]'))
+  await flush()
+  assert.equal(active.editor.view.state.doc.toString(), '  `Alpha` line\n  Beta line')
+
+  click(formatBar.querySelector('[data-stet-format="outdent"]'))
+  await flush()
+  assert.equal(active.editor.view.state.doc.toString(), '`Alpha` line\nBeta line')
+})
+
+test('streamlined title header omits tab strip and switches essays via the button next to the title', async (t) => {
+  const app = await mountV8Bundle({ withWorkbenchHost: true })
+  t.after(() => app.cleanup())
+  const { vault, plugin, workbenchHost, click, flush, waitFor } = app
+
+  // No tab strip is rendered anywhere in the workbench
+  assert.equal(workbenchHost.querySelector('[role="tablist"]'), null, 'no tablist rendered')
+  assert.equal(workbenchHost.querySelector('[data-stet-palette-tab]'), null, 'no tabs rendered')
+
+  // Create Essay 1 and give it a title
+  click(workbenchHost.querySelector('[data-stet-palette-new]'))
+  await waitFor(() => vault.state.nodes.length === 1 && Boolean(workbenchHost.querySelector('.cm-editor')))
+  await waitFor(() => plugin.__test.getActiveComposer() !== null)
+  const firstDocId = vault.state.nodes[0].id
+  await act(async () => {
+    const ed = plugin.__test.getActiveComposer().editor
+    ed.view.dispatch({
+      changes: { from: 0, to: ed.view.state.doc.length, insert: '# First Essay\n\nOpening notes.' },
+      userEvent: 'input.type',
+    })
+  })
+  await flush()
+
+  const titleGroup = workbenchHost.querySelector('.stet-wb-titleGroup')
+  assert.ok(titleGroup, 'title and switcher button are grouped together')
+  assert.equal(titleGroup.querySelector('.stet-wb-title')?.textContent, 'First Essay')
+  const switcherBtn = titleGroup.querySelector('[data-stet-palette-all-toggle]')
+  assert.ok(switcherBtn, 'essay switcher button sits immediately next to the title')
+
+  // Click the switcher button next to the title and create a second essay from the menu
+  click(switcherBtn)
+  await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-palette-drawer]')))
+  click(workbenchHost.querySelector('[data-stet-palette-drawer-new]'))
+  await waitFor(() => vault.state.nodes.length === 2)
+  const secondDocId = vault.state.nodes[1].id
+  await waitFor(() => workbenchHost.querySelector('[data-stet-v8-workbench]').getAttribute('data-stet-active-doc') === secondDocId)
+  await waitFor(() => plugin.__test.getActiveComposer()?.docId === secondDocId)
+
+  await act(async () => {
+    const ed2 = plugin.__test.getActiveComposer().editor
+    ed2.view.dispatch({
+      changes: { from: 0, to: ed2.view.state.doc.length, insert: '# Second Essay\n\nFresh draft.' },
+      userEvent: 'input.type',
+    })
+  })
+  await flush()
+  assert.equal(titleGroup.querySelector('.stet-wb-title')?.textContent, 'Second Essay')
+
+  // Click the button next to the title to switch back to First Essay (auto-flushing Second Essay!)
+  click(switcherBtn)
+  await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-palette-drawer]')))
+  const items = workbenchHost.querySelectorAll('[data-stet-palette-drawer-item]')
+  assert.equal(items.length, 2)
+  click(workbenchHost.querySelector(`[data-stet-palette-drawer-item="${firstDocId}"]`))
+  await waitFor(() => workbenchHost.querySelector('[data-stet-v8-workbench]').getAttribute('data-stet-active-doc') === firstDocId)
+  assert.equal(workbenchHost.querySelector('[data-stet-palette-drawer]'), null, 'switcher menu closes after selecting an essay')
+  assert.equal(titleGroup.querySelector('.stet-wb-title')?.textContent, 'First Essay')
+  assert.match(vault.state.nodes[1].content, /# Second Essay/, 'switching essays flushes unsaved edits first')
+})
+
+test('cold-boot Automerge hydration and inline Ghost Replay Scrubber + One-Click Resurrect', async (t) => {
+  const app = await mountV8Bundle({ withWorkbenchHost: true })
+  t.after(() => app.cleanup())
+  const { vault, plugin, workbenchHost, click, flush, waitFor } = app
+
+  click(workbenchHost.querySelector('[data-stet-palette-new]'))
+  await waitFor(() => vault.state.nodes.length === 1 && plugin.__test.getActiveComposer() !== null)
+  const docId = vault.state.nodes[0].id
+
+  // Draft two paragraphs, then delete the second paragraph so Automerge CRDT captures a killed anchor cut!
+  await act(async () => {
+    const ed = plugin.__test.getActiveComposer().editor
+    ed.view.dispatch({
+      changes: {
+        from: 0,
+        to: ed.view.state.doc.length,
+        insert: '# Ghost Essay\n\nSurviving argument.\n\nDeleted negative-space insight we want back.',
+      },
+      userEvent: 'input.type',
+    })
+  })
+  await flush(40)
+  await act(async () => {
+    const ed = plugin.__test.getActiveComposer().editor
+    const cur = ed.view.state.doc.toString()
+    const cutIdx = cur.indexOf('\n\nDeleted negative-space')
+    ed.view.dispatch({
+      changes: { from: cutIdx, to: cur.length, insert: '' },
+      userEvent: 'delete.backward',
+    })
+  })
+  await waitFor(() => vault.calls.some((c) => c.method === 'save_essay_draft' && Boolean(c.params.automerge_doc_base64)))
+
+  // Open another essay and switch back to verify cold-boot `load_essay_automerge` preserves CRDT history!
+  click(workbenchHost.querySelector('[data-stet-palette-new]'))
+  await waitFor(() => vault.state.nodes.length === 2 && plugin.__test.getActiveComposer()?.docId === vault.state.nodes[1].id)
+  click(workbenchHost.querySelector('[data-stet-palette-all-toggle]'))
+  await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-palette-drawer]')))
+  click(workbenchHost.querySelector(`[data-stet-palette-drawer-item="${docId}"]`))
+  await waitFor(() => plugin.__test.getActiveComposer()?.docId === docId)
+  assert.ok(vault.calls.some((c) => c.method === 'load_essay_automerge' && c.params.doc_id === docId))
+
+  // Toggle inline Ghost Replay panel -> shows deleted negative-space cut survived across Automerge reload!
+  const ghostBtn = workbenchHost.querySelector('[data-stet-palette-ghost-toggle]')
+  assert.ok(ghostBtn, 'Ghost Replay button renders in Essay Palette header')
+  click(ghostBtn)
+  await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-v8-ghost-panel]')))
+  await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-ghost-resurrect="0"]')))
+
+  const cutRowText = workbenchHost.querySelector('[data-stet-ghost-cut-item="0"]')?.textContent || ''
+  assert.match(cutRowText, /Deleted negative-space insight we want back\./)
+
+  // Step backward one checkpoint in Ghost Replay -> diff preview renders, and clicking Resurrect restores the cut!
+  const prevBtn = workbenchHost.querySelector('[data-stet-ghost-prev]')
+  if (prevBtn && !prevBtn.disabled) {
+    click(prevBtn)
+    await flush()
+    assert.ok(workbenchHost.querySelector('[data-stet-ghost-preview]'), 'inline ghost diff preview renders')
+  }
+
+  click(workbenchHost.querySelector('[data-stet-ghost-resurrect="0"]'))
+  await flush(40)
+  const restoredText = plugin.__test.getActiveComposer().editor.view.state.doc.toString()
+  assert.match(restoredText, /Deleted negative-space insight we want back\./)
+})
+
+test('+ Cite drawer inserts formatted blockquote and calls cite_external_source with epistemic stance', async (t) => {
+  const app = await mountV8Bundle({ withWorkbenchHost: true })
+  t.after(() => app.cleanup())
+  const { vault, plugin, workbenchHost, click, flush, waitFor } = app
+
+  click(workbenchHost.querySelector('[data-stet-palette-new]'))
+  await waitFor(() => vault.state.nodes.length === 1 && plugin.__test.getActiveComposer() !== null)
+
+  click(workbenchHost.querySelector('[data-stet-palette-cite-toggle]'))
+  await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-v8-cite-drawer]')))
+
+  const setInputVal = (el, val) => {
+    const proto = el.tagName === 'TEXTAREA'
+      ? app.dom.window.HTMLTextAreaElement.prototype
+      : el.tagName === 'SELECT'
+        ? app.dom.window.HTMLSelectElement.prototype
+        : app.dom.window.HTMLInputElement.prototype
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set
+    setter.call(el, val)
+    el.dispatchEvent(new app.dom.window.Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+  }
+
+  await act(async () => {
+    setInputVal(workbenchHost.querySelector('[data-stet-cite-quote]'), 'Knowledge is distributed across minds.')
+    setInputVal(workbenchHost.querySelector('[data-stet-cite-title]'), 'Hayek 1945')
+    setInputVal(workbenchHost.querySelector('[data-stet-cite-stance]'), 'supports')
+  })
+  await flush()
+
+  click(workbenchHost.querySelector('[data-stet-cite-submit]'))
+  await waitFor(() => vault.calls.some((c) => c.method === 'cite_external_source'))
+  const citeCall = vault.calls.find((c) => c.method === 'cite_external_source')
+  assert.equal(citeCall.params.stance, 'supports')
+  assert.equal(citeCall.params.source_title, 'Hayek 1945')
+  assert.match(plugin.__test.getActiveComposer().editor.view.state.doc.toString(), /> Knowledge is distributed across minds\./)
+})
+
+test('Off-the-Record Scratch Mode toggle disables Commit and Shred wipes the scratchpad', async (t) => {
+  const app = await mountV8Bundle({ withWorkbenchHost: true })
+  t.after(() => app.cleanup())
+  const { vault, workbenchHost, click, waitFor } = app
+
+  click(workbenchHost.querySelector('[data-stet-palette-new]'))
+  await waitFor(() => vault.state.nodes.length === 1 && Boolean(workbenchHost.querySelector('[data-stet-palette-scratch-toggle]')))
+
+  const scratchBtn = workbenchHost.querySelector('[data-stet-palette-scratch-toggle]')
+  click(scratchBtn)
+  await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-palette-scratch-shred"]'.replace('"', ''))))
+  assert.equal(workbenchHost.querySelector('[data-stet-palette-settle]').disabled, true, 'Commit is disabled while Off-the-Record is active')
+
+  click(workbenchHost.querySelector('[data-stet-palette-scratch-shred]'))
+  await waitFor(() => vault.calls.some((c) => c.method === 'shred_scratchpad'))
+  assert.equal(vault.state.live_projections.length, 0, 'shredded scratchpad projections wiped')
 })

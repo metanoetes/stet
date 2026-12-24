@@ -10,14 +10,15 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::burst::{
-    analyze, BurstEvent, BurstThresholds, L0Event, L0Kind, L1Edit, StructuralSignals,
+    analyze, BurstEvent, BurstThresholds, CloseReason, DiffSnapshot, L0Event, L0Kind, L1Edit,
+    StructuralSignals,
 };
 use crate::store::StoreError;
 
 use super::model::{
-    canonical_heads, Arrow, ArrowRole, ArrowStatus, ArrowType, Attestation, AttestationStanding,
-    AuthorRole, Delegation, DpoPair, LiveProjection, NewArrow, NewNode, Node, NodeKind,
-    ProjectionKind, Visibility,
+    canonical_heads, Arrow, ArrowRole, ArrowStatus, ArrowType, ArrowWitness, Attestation,
+    AttestationStanding, AuthorRole, Delegation, DpoPair, LiveProjection, NewArrow, NewNode, Node,
+    NodeKind, ProjectionKind, Visibility,
 };
 use super::{
     arrow_in_tx, ensure_derived_actor_in_tx, identity, insert_arrow_returning_id_in_tx,
@@ -40,6 +41,29 @@ pub(crate) fn utc_session_day(ms: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, StoreError> {
@@ -92,6 +116,114 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, StoreError> {
         }
     }
     Ok(out)
+}
+
+fn read_block_moves_from_local_meta(raw_json: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_json) {
+        if let Some(Value::Object(moves)) = map.get("block_moves") {
+            for (k, v) in moves {
+                if let Some(orig) = v.as_str() {
+                    let key = k.trim();
+                    let val = orig.trim();
+                    if !key.is_empty() && !val.is_empty() && key != val {
+                        out.insert(key.to_owned(), val.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn write_block_moves_into_local_meta(
+    raw_json: &str,
+    moves: &BTreeMap<String, String>,
+) -> Result<String, StoreError> {
+    let mut map = match serde_json::from_str::<Value>(raw_json) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    if moves.is_empty() {
+        map.remove("block_moves");
+    } else {
+        let mut obj = Map::new();
+        for (k, v) in moves {
+            obj.insert(k.clone(), Value::String(v.clone()));
+        }
+        map.insert("block_moves".into(), Value::Object(obj));
+    }
+    serde_json::to_string(&Value::Object(map))
+        .map_err(|err| StoreError::Internal(format!("serialize local_meta_json: {err}")))
+}
+
+/// True when `text` is non-empty and every non-blank line is a Markdown blockquote (`>` prefix).
+pub fn is_markdown_blockquote(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut saw_non_empty = false;
+    for line in trimmed.lines() {
+        let l = line.trim_start();
+        if l.is_empty() {
+            continue;
+        }
+        if !l.starts_with('>') {
+            return false;
+        }
+        saw_non_empty = true;
+    }
+    saw_non_empty
+}
+
+/// Strip Markdown blockquote lines (`^\s{0,3}>`) so external quotes do not contaminate Author Taste voice metrics.
+pub fn strip_markdown_blockquotes(text: &str) -> String {
+    let mut kept = Vec::new();
+    for line in text.lines() {
+        let trimmed_start = line.trim_start();
+        let lead_spaces = line.len().saturating_sub(trimmed_start.len());
+        if lead_spaces <= 3 && trimmed_start.starts_with('>') {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
+}
+
+pub(crate) fn read_quoted_blocks_from_local_meta(raw_json: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_json) {
+        if let Some(Value::Array(arr)) = map.get("quoted_blocks") {
+            for v in arr {
+                if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.insert(s.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub(crate) fn write_quoted_blocks_into_local_meta(
+    raw_json: &str,
+    quoted: &BTreeSet<String>,
+) -> Result<String, StoreError> {
+    let mut map = match serde_json::from_str::<Value>(raw_json) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    if quoted.is_empty() {
+        map.remove("quoted_blocks");
+    } else {
+        map.insert(
+            "quoted_blocks".into(),
+            Value::Array(quoted.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    serde_json::to_string(&Value::Object(map))
+        .map_err(|err| StoreError::Internal(format!("serialize local_meta_json: {err}")))
 }
 
 fn shallow_merge_json_object(current_json: &str, patch: &Value) -> Result<String, StoreError> {
@@ -184,8 +316,237 @@ pub(crate) fn upsert_witness_if_source_node_in_tx(
                created_at = excluded.created_at",
             params![source_id, arrow_id, survived as i64, day, created_at],
         )?;
+        if survived {
+            reinforce_arrow_spread_weight_in_tx(tx, arrow_id)?;
+        }
     }
     Ok(())
+}
+
+/// Reinforce associative arrow weight across distinct UTC session days (`spread > burstiness`):
+/// single-day repetition yields zero extra weight, whereas returning to a `#meme` or relation across
+/// distinct session days increases `arrows.weight` monotonically.
+pub(crate) fn reinforce_arrow_spread_weight_in_tx(
+    tx: &Transaction<'_>,
+    arrow_id: &str,
+) -> Result<(), StoreError> {
+    let arrow_row: Option<(String, String, i64, f64)> = tx
+        .query_row(
+            "SELECT role, status, votes, weight FROM arrows WHERE id = ?1",
+            params![arrow_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((role, status, votes, current_weight)) = arrow_row else {
+        return Ok(());
+    };
+    if role != "associative" || status == "pruned" {
+        return Ok(());
+    }
+    let distinct_days: i64 = tx.query_row(
+        "SELECT count(DISTINCT session_day) FROM arrow_witnesses \
+         WHERE arrow_id = ?1 AND survived = 1",
+        params![arrow_id],
+        |row| row.get(0),
+    )?;
+    if distinct_days <= 1 {
+        return Ok(());
+    }
+    let base = if status == "canon" { 1.0 } else { 0.25 };
+    let spread_bonus = 0.15 * ((distinct_days - 1).min(10) as f64);
+    let target_weight = (base + 0.05 * (votes as f64) + spread_bonus)
+        .max(current_weight)
+        .max(0.05);
+    if (target_weight - current_weight).abs() > 1e-6 {
+        tx.execute(
+            "UPDATE arrows SET weight = ?1 WHERE id = ?2",
+            params![target_weight, arrow_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Promote `staged` nodes whose `publish_after` timestamp has elapsed (`<= now`) to `public`.
+pub(crate) fn promote_due_staged_nodes_in_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+) -> Result<usize, StoreError> {
+    let candidates: Vec<(String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, content, local_meta_json FROM nodes \
+             WHERE visibility = 'staged' \
+               AND publish_after IS NOT NULL \
+               AND publish_after <= ?1 \
+               AND COALESCE(json_extract(meta_json, '$.ui_state'), '') <> 'pruned' \
+               AND COALESCE(json_extract(local_meta_json, '$.ui_state'), '') <> 'pruned' \
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut promoted = 0usize;
+    for (nid, content, local_meta) in candidates {
+        if super::settle_gate::should_hold_staged_promotion_in_tx(tx, &nid, &content, &local_meta)?
+        {
+            continue;
+        }
+        promoted += tx.execute(
+            "UPDATE nodes SET visibility = 'public' WHERE id = ?1 AND visibility = 'staged'",
+            params![nid],
+        )?;
+    }
+    Ok(promoted)
+}
+
+/// Deterministically promote recurring `#meme` constellations into `kind = 'motif'` nodes when a
+/// pair of readable `#meme` hubs co-occurs via surviving `tagged_with` arrows across `>= 3`
+/// distinct root content contexts (`COALESCE(parent_id, id)`).
+pub(crate) fn promote_recurring_motifs_in_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+) -> Result<Vec<String>, StoreError> {
+    let mut context_memes: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT COALESCE(src.parent_id, src.id) AS root_ctx, m.id, LOWER(TRIM(m.content)) \
+             FROM arrows a \
+             JOIN nodes src ON src.id = a.source_id \
+             JOIN nodes m ON m.id = a.target_id \
+             JOIN node_effective_visibility ev_src ON ev_src.node_id = src.id \
+             JOIN node_effective_visibility ev_m ON ev_m.node_id = m.id \
+             WHERE a.role = 'associative' AND a.type = 'tagged_with' \
+               AND a.status <> 'pruned' AND a.valid_until IS NULL \
+               AND m.kind = 'meme' \
+               AND ev_src.effective_visibility <> 'vault_only' \
+               AND ev_m.effective_visibility <> 'vault_only' \
+               AND COALESCE(json_extract(m.meta_json, '$.ui_state'), '') <> 'pruned' \
+               AND COALESCE(json_extract(m.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+               AND (a.canon_hits > 0 OR a.status = 'canon' OR EXISTS ( \
+                    SELECT 1 FROM arrow_witnesses w \
+                    WHERE w.arrow_id = a.id AND w.survived = 1))",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (ctx_id, meme_id, label) = row?;
+            if !label.is_empty() {
+                context_memes
+                    .entry(ctx_id)
+                    .or_default()
+                    .insert((label, meme_id));
+            }
+        }
+    }
+
+    type LabeledMemeKey = (String, String);
+    type MemePairKey = (LabeledMemeKey, LabeledMemeKey);
+    let mut pair_contexts: BTreeMap<MemePairKey, BTreeSet<String>> = BTreeMap::new();
+    for (ctx_id, memes) in &context_memes {
+        if memes.len() < 2 || memes.len() > 24 {
+            continue;
+        }
+        let ordered: Vec<&(String, String)> = memes.iter().collect();
+        for i in 0..ordered.len() {
+            for j in (i + 1)..ordered.len() {
+                pair_contexts
+                    .entry((ordered[i].clone(), ordered[j].clone()))
+                    .or_default()
+                    .insert(ctx_id.clone());
+            }
+        }
+    }
+
+    let mut minted_motifs = Vec::new();
+    let mut bot_pubkey_opt: Option<String> = None;
+
+    for (((label_a, id_a), (label_b, id_b)), contexts) in pair_contexts {
+        if contexts.len() < 3 {
+            continue;
+        }
+        let motif_key = format!("{id_a}:{id_b}");
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM nodes \
+                 WHERE kind = 'motif' \
+                   AND json_extract(meta_json, '$.motif_key') = ?1 \
+                 LIMIT 1",
+                params![motif_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing_id.is_some() {
+            continue;
+        }
+
+        let bot_pubkey = match bot_pubkey_opt {
+            Some(ref pk) => pk.clone(),
+            None => {
+                let actor = ensure_derived_actor_in_tx(tx, AuthorRole::Bot, "stet:ontology")?;
+                bot_pubkey_opt = Some(actor.pubkey.clone());
+                actor.pubkey
+            }
+        };
+
+        let motif_content = format!("#{label_a} × #{label_b}");
+        let motif_meta = json!({
+            "motif_role": "promoted_subgraph",
+            "motif_key": motif_key,
+            "meme_ids": [id_a, id_b],
+            "meme_labels": [label_a, label_b],
+            "distinct_contexts": contexts.len(),
+        })
+        .to_string();
+
+        let motif_ts = now + minted_motifs.len() as i64;
+        let motif_id = insert_node_with_local_meta_in_tx(
+            tx,
+            &NewNode {
+                id: String::new(),
+                kind: NodeKind::Motif,
+                author_pubkey: bot_pubkey.clone(),
+                parent_id: None,
+                span: None,
+                content: motif_content,
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: Vec::new(),
+                meta_json: Some(motif_meta),
+                created_at: motif_ts,
+            },
+            "{}",
+        )?;
+
+        for meme_id in [&id_a, &id_b] {
+            insert_arrow_returning_id_in_tx(
+                tx,
+                &NewArrow {
+                    id: String::new(),
+                    source_id: meme_id.clone(),
+                    target_id: motif_id.clone(),
+                    role: ArrowRole::Structural,
+                    arrow_type: ArrowType::MemberOf,
+                    author_pubkey: bot_pubkey.clone(),
+                    status: ArrowStatus::Proposed,
+                    rationale: Some(format!(
+                        "recurring motif across {} distinct contexts",
+                        contexts.len()
+                    )),
+                    meta_json: None,
+                    valid_from: motif_ts,
+                    valid_until: None,
+                    created_at: motif_ts,
+                },
+            )?;
+        }
+        minted_motifs.push(motif_id);
+    }
+
+    Ok(minted_motifs)
 }
 
 // ---- Request & Outcome DTOs ---------------------------------------------------------------
@@ -241,6 +602,52 @@ pub struct SaveEssayDraftOutcome {
     pub blocks: Vec<LiveProjection>,
 }
 
+/// `load_essay_automerge`: retrieve the persisted Automerge 3.5.0 CRDT binary for cold-boot hydration.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadEssayAutomergeRequest {
+    pub doc_id: String,
+}
+
+/// Outcome of `load_essay_automerge`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadEssayAutomergeOutcome {
+    pub doc_id: String,
+    pub automerge_doc_base64: Option<String>,
+    pub head_hash: Option<String>,
+}
+
+/// `cite_external_source`: mint (or reuse) a first-class external quote/source `block` node,
+/// wire an epistemic stance arrow (`supports`, `contradicts`, `synthesizes`, or `stet:quotes`),
+/// extract `#meme` concepts, and record `origin = 'quoted'` taste provenance without polluting human voice.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CiteExternalSourceRequest {
+    pub doc_id: String,
+    #[serde(default)]
+    pub block_id: Option<String>,
+    pub quote_text: String,
+    #[serde(default)]
+    pub source_title: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub author_label: Option<String>,
+    #[serde(default)]
+    pub stance: Option<String>,
+}
+
+/// Outcome of `cite_external_source`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CiteExternalSourceOutcome {
+    pub doc_id: String,
+    pub source_node: Node,
+    pub arrow_id: String,
+    pub stance_type: String,
+    pub meme_node_ids: Vec<String>,
+    pub reused: bool,
+}
+
 /// `stet-trace/v1` privacy-preserving composition summary (`docs/PROTOCOL.md` §3.4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TraceSummary {
@@ -252,13 +659,53 @@ pub struct TraceSummary {
     pub trace_root_hash: String,
 }
 
-/// Outcome of `ingest_v8_pulse`.
+/// Outcome of `ingest_trace` (aliased as `IngestV8PulseOutcome` for backwards compatibility).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct IngestV8PulseOutcome {
+pub struct IngestTraceOutcome {
     pub doc_id: String,
     pub accepted_events: usize,
     pub burst_count: usize,
     pub trace_summary: TraceSummary,
+    #[serde(default)]
+    pub burst_ids: Vec<i64>,
+    #[serde(default)]
+    pub minted_burst_ids: Vec<i64>,
+    #[serde(default)]
+    pub burst_node_ids: Vec<String>,
+    #[serde(default)]
+    pub minted_burst_node_ids: Vec<String>,
+    #[serde(default)]
+    pub meme_node_ids: Vec<String>,
+}
+
+/// Compatibility alias for [`IngestTraceOutcome`].
+pub type IngestV8PulseOutcome = IngestTraceOutcome;
+
+/// `burst_graph`: query the compiled L2 burst trajectory DAG, per-burst semantic `#meme`
+/// subgraphs, witness survival (`canon` vs negative-space `ghost`), `dpo_pairs`, and any live
+/// unsealed open burst.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BurstGraphRequest {
+    #[serde(default)]
+    pub doc_id: Option<String>,
+}
+
+/// Outcome of `burst_graph`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BurstGraphOutcome {
+    pub doc_id: Option<String>,
+    pub burst_nodes: Vec<Node>,
+    pub meme_nodes: Vec<Node>,
+    pub block_nodes: Vec<Node>,
+    #[serde(default)]
+    pub prompt_nodes: Vec<Node>,
+    #[serde(default)]
+    pub meme_prompt_hits: BTreeMap<String, usize>,
+    pub arrows: Vec<Arrow>,
+    pub witnesses: Vec<ArrowWitness>,
+    pub dpo_pairs: Vec<DpoPair>,
+    pub open_burst: Option<Value>,
 }
 
 /// `settle_edition`: non-destructive Essay Palette checkpoint.
@@ -307,6 +754,46 @@ pub struct ProposeArrowRequest {
     #[serde(rename = "type")]
     pub arrow_type: ArrowType,
     pub rationale: String,
+}
+
+/// `ensure_meme`: atomic case-insensitive lookup-or-mint of a `public` `meme` ontology hub.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnsureMemeRequest {
+    pub label: String,
+    #[serde(default)]
+    pub by_human: bool,
+}
+
+/// Outcome of `ensure_meme`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnsureMemeOutcome {
+    pub node: Node,
+    pub reused: bool,
+}
+
+/// `create_trace_gloss`: idempotent `trace_gloss` node + `proposed` `compilation.interprets` arrow
+/// summarizing a high-friction or revision burst on a document (or specific burst snapshot node).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateTraceGlossRequest {
+    pub doc_id: String,
+    #[serde(default)]
+    pub block_id: Option<String>,
+    #[serde(default)]
+    pub burst_id: Option<i64>,
+    #[serde(default)]
+    pub burst_node_id: Option<String>,
+    pub gloss_kind: String,
+    pub summary: String,
+}
+
+/// Outcome of `create_trace_gloss`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTraceGlossOutcome {
+    pub node: Node,
+    pub arrow_id: Option<String>,
+    pub already_exists: bool,
 }
 
 /// `attest_arrow`: human standing transition over an `Arrow`.
@@ -400,22 +887,39 @@ pub struct ImportJsonlOutcome {
     pub trust: String,
 }
 
-// ---- Pulse conversion & trace computation -------------------------------------------------
+// ---- Pulse conversion, burst compilation & trace computation ------------------------------
 
-struct ParsedPulseEvents {
-    burst_events: Vec<BurstEvent>,
-    paste_bytes: i64,
-    typed_bytes: i64,
-    min_hw_ts_us: Option<i64>,
-    max_hw_ts_us: Option<i64>,
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PulseEventTextMeta {
+    pub(crate) real_inserted: String,
+    pub(crate) real_deleted: String,
+    pub(crate) block_text: Option<String>,
+    pub(crate) backspace_chars: usize,
+    pub(crate) is_agent_session: bool,
+    pub(crate) modality: Option<String>,
 }
 
-fn convert_pulse_events(doc_id: &str, events: &[Value]) -> Result<ParsedPulseEvents, StoreError> {
-    let has_explicit_edits = events.iter().any(|ev| {
-        ev.get("edit").is_some() || ev.get("kind").and_then(Value::as_str) == Some("beforeinput")
-    });
+pub(crate) struct ParsedPulseEvents {
+    pub(crate) burst_events: Vec<BurstEvent>,
+    pub(crate) text_meta: Vec<PulseEventTextMeta>,
+    pub(crate) paste_bytes: i64,
+    pub(crate) typed_bytes: i64,
+    pub(crate) min_hw_ts_us: Option<i64>,
+    pub(crate) max_hw_ts_us: Option<i64>,
+}
+
+pub(crate) fn convert_pulse_events(
+    doc_id: &str,
+    events: &[Value],
+) -> Result<ParsedPulseEvents, StoreError> {
+    let has_cm_l1_edits = events.iter().any(|ev| ev.get("edit").is_some());
+    let has_explicit_edits = has_cm_l1_edits
+        || events
+            .iter()
+            .any(|ev| ev.get("kind").and_then(Value::as_str) == Some("beforeinput"));
 
     let mut burst_events = Vec::with_capacity(events.len());
+    let mut text_meta = Vec::with_capacity(events.len());
     let mut paste_bytes: u64 = 0;
     let mut typed_bytes: u64 = 0;
     let mut min_ts: Option<u64> = None;
@@ -476,47 +980,128 @@ fn convert_pulse_events(doc_id: &str, events: &[Value]) -> Result<ParsedPulseEve
             .map_err(|err| StoreError::InvalidPulse(format!("event {idx} signals: {err}")))?
             .unwrap_or_default();
 
-        let mut edit: Option<L1Edit> = obj
+        let explicit_edit: Option<L1Edit> = obj
             .get("edit")
             .filter(|v| !v.is_null())
             .map(|v| serde_json::from_value(v.clone()))
             .transpose()
             .map_err(|err| StoreError::InvalidPulse(format!("event {idx} edit: {err}")))?;
+        let mut edit = explicit_edit.clone();
+
+        let block_text = obj
+            .get("block_text")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let raw_modality = obj
+            .get("modality")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_ascii_lowercase);
+        let mut meta = PulseEventTextMeta {
+            real_inserted: explicit_edit
+                .as_ref()
+                .map(|e| e.inserted.clone())
+                .unwrap_or_default(),
+            real_deleted: explicit_edit
+                .as_ref()
+                .map(|e| e.deleted.clone())
+                .unwrap_or_default(),
+            block_text,
+            backspace_chars: 0,
+            is_agent_session: false,
+            modality: raw_modality.clone(),
+        };
 
         let payload_obj = obj.get("payload").and_then(Value::as_object);
+        let is_blockquote_edit = meta
+            .modality
+            .as_deref()
+            .is_some_and(|m| m == "quoted_source")
+            || (!meta.real_inserted.is_empty() && is_markdown_blockquote(&meta.real_inserted))
+            || (meta.real_inserted.is_empty()
+                && meta
+                    .block_text
+                    .as_deref()
+                    .is_some_and(is_markdown_blockquote));
+        if is_blockquote_edit && meta.modality.is_none() {
+            meta.modality = Some("quoted_source".into());
+        }
 
         if let Some(ref l0) = pulse {
             match l0.kind {
                 L0Kind::Paste => {
+                    let opt_text = payload_obj
+                        .and_then(|p| p.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let is_quote_paste = is_blockquote_edit
+                        || opt_text.as_deref().is_some_and(is_markdown_blockquote);
+                    if is_quote_paste {
+                        meta.modality = Some("quoted_source".into());
+                    }
                     let bytes = payload_obj
                         .and_then(|p| p.get("byte_length"))
                         .and_then(Value::as_u64)
-                        .or_else(|| {
-                            payload_obj
-                                .and_then(|p| p.get("text"))
-                                .and_then(Value::as_str)
-                                .map(|s| s.len() as u64)
-                        })
+                        .or_else(|| opt_text.as_ref().map(|s| s.len() as u64))
                         .or_else(|| edit.as_ref().map(|e| e.inserted.len() as u64))
                         .unwrap_or(0);
-                    paste_bytes = paste_bytes.saturating_add(bytes);
-                    if edit.is_none() && bytes > 0 {
-                        let inserted = payload_obj
-                            .and_then(|p| p.get("text"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| "p".repeat(bytes.min(4096) as usize));
+                    // External quoted sources (`> ...` blockquotes / `quoted_source`) and external file diffs
+                    // are excluded from `paste_bytes` so citing literature never inflates `paste_ratio`.
+                    if !is_quote_paste
+                        && !matches!(
+                            meta.modality.as_deref(),
+                            Some("dictation" | "external_file_diff")
+                        )
+                    {
+                        paste_bytes = paste_bytes.saturating_add(bytes);
+                    } else if matches!(
+                        meta.modality.as_deref(),
+                        Some("dictation" | "external_file_diff")
+                    ) {
+                        typed_bytes = typed_bytes.saturating_add(bytes);
+                    }
+                    if !has_cm_l1_edits && edit.is_none() && bytes > 0 {
+                        if let Some(ref real_paste) = opt_text {
+                            meta.real_inserted.clone_from(real_paste);
+                        }
+                        let inserted =
+                            opt_text.unwrap_or_else(|| "p".repeat(bytes.min(4096) as usize));
                         edit = Some(L1Edit {
                             inserted,
                             deleted: String::new(),
                         });
                     }
                 }
-                L0Kind::BeforeInput => {
+                L0Kind::CompositionEnd => {
+                    if meta.modality.is_none() {
+                        meta.modality = Some("dictation".into());
+                    }
+                    if !has_cm_l1_edits {
+                        let data = payload_obj
+                            .and_then(|p| p.get("data"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !data.is_empty() {
+                            typed_bytes = typed_bytes.saturating_add(data.len() as u64);
+                            if edit.is_none() {
+                                meta.real_inserted = data.to_owned();
+                                edit = Some(L1Edit {
+                                    inserted: data.to_owned(),
+                                    deleted: String::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+                L0Kind::BeforeInput if !has_cm_l1_edits => {
                     let input_type = payload_obj
                         .and_then(|p| p.get("input_type"))
                         .and_then(Value::as_str)
                         .unwrap_or("");
+                    if input_type == "insertFromDictation" && meta.modality.is_none() {
+                        meta.modality = Some("dictation".into());
+                    }
                     let data = payload_obj
                         .and_then(|p| p.get("data"))
                         .and_then(Value::as_str)
@@ -525,14 +1110,15 @@ fn convert_pulse_events(doc_id: &str, events: &[Value]) -> Result<ParsedPulseEve
                         signals.enter = true;
                         typed_bytes = typed_bytes.saturating_add(1);
                         if edit.is_none() {
+                            meta.real_inserted = "\n".into();
                             edit = Some(L1Edit {
                                 inserted: "\n".into(),
                                 deleted: String::new(),
                             });
                         }
                     } else if input_type.starts_with("insertFromPaste") {
-                        // Tracked by `paste` event; if standalone beforeinput carries data:
                         if !data.is_empty() && edit.is_none() {
+                            meta.real_inserted = data.to_owned();
                             edit = Some(L1Edit {
                                 inserted: data.to_owned(),
                                 deleted: String::new(),
@@ -541,6 +1127,7 @@ fn convert_pulse_events(doc_id: &str, events: &[Value]) -> Result<ParsedPulseEve
                     } else if input_type.starts_with("insert") && !data.is_empty() {
                         typed_bytes = typed_bytes.saturating_add(data.len() as u64);
                         if edit.is_none() {
+                            meta.real_inserted = data.to_owned();
                             edit = Some(L1Edit {
                                 inserted: data.to_owned(),
                                 deleted: String::new(),
@@ -548,6 +1135,7 @@ fn convert_pulse_events(doc_id: &str, events: &[Value]) -> Result<ParsedPulseEve
                         }
                     } else if input_type.starts_with("delete") && edit.is_none() {
                         let del_chars = selection_span_chars(payload_obj).max(1);
+                        meta.backspace_chars = del_chars;
                         edit = Some(L1Edit {
                             inserted: String::new(),
                             deleted: "x".repeat(del_chars.min(4096)),
@@ -559,11 +1147,13 @@ fn convert_pulse_events(doc_id: &str, events: &[Value]) -> Result<ParsedPulseEve
                     if key == "Enter" {
                         signals.enter = true;
                         typed_bytes = typed_bytes.saturating_add(1);
+                        meta.real_inserted = "\n".into();
                         edit = Some(L1Edit {
                             inserted: "\n".into(),
                             deleted: String::new(),
                         });
                     } else if key == "Backspace" || key == "Delete" {
+                        meta.backspace_chars = 1;
                         edit = Some(L1Edit {
                             inserted: String::new(),
                             deleted: "x".into(),
@@ -574,6 +1164,9 @@ fn convert_pulse_events(doc_id: &str, events: &[Value]) -> Result<ParsedPulseEve
                             && !l0.payload.modifiers.meta
                             && !l0.payload.modifiers.alt)
                     {
+                        if !key.is_empty() {
+                            meta.real_inserted = key.to_owned();
+                        }
                         let ins = if key.is_empty() { "x" } else { key };
                         typed_bytes = typed_bytes.saturating_add(ins.len() as u64);
                         edit = Some(L1Edit {
@@ -585,7 +1178,9 @@ fn convert_pulse_events(doc_id: &str, events: &[Value]) -> Result<ParsedPulseEve
                 _ => {}
             }
         } else if let Some(ref e) = edit {
-            typed_bytes = typed_bytes.saturating_add(e.inserted.len() as u64);
+            if meta.modality.as_deref() != Some("quoted_source") {
+                typed_bytes = typed_bytes.saturating_add(e.inserted.len() as u64);
+            }
         }
 
         burst_events.push(BurstEvent {
@@ -597,10 +1192,12 @@ fn convert_pulse_events(doc_id: &str, events: &[Value]) -> Result<ParsedPulseEve
             edit,
             signals,
         });
+        text_meta.push(meta);
     }
 
     Ok(ParsedPulseEvents {
         burst_events,
+        text_meta,
         paste_bytes: paste_bytes.min(i64::MAX as u64) as i64,
         typed_bytes: typed_bytes.min(i64::MAX as u64) as i64,
         min_hw_ts_us: min_ts.map(|v| v.min(i64::MAX as u64) as i64),
@@ -640,11 +1237,492 @@ fn selection_span_chars(payload_obj: Option<&Map<String, Value>>) -> usize {
     }
 }
 
-fn rebuild_bursts_and_trace_in_tx(
+const BURST_CONCEPT_STOPWORDS: &[&str] = &[
+    "about",
+    "above",
+    "across",
+    "after",
+    "again",
+    "against",
+    "almost",
+    "along",
+    "already",
+    "also",
+    "although",
+    "always",
+    "among",
+    "another",
+    "around",
+    "assistant",
+    "because",
+    "become",
+    "becomes",
+    "been",
+    "before",
+    "being",
+    "below",
+    "between",
+    "block",
+    "both",
+    "cannot",
+    "chapter",
+    "chat",
+    "composition",
+    "concluding",
+    "could",
+    "does",
+    "doing",
+    "done",
+    "down",
+    "draft",
+    "during",
+    "each",
+    "edit",
+    "edited",
+    "editing",
+    "either",
+    "enough",
+    "essay",
+    "even",
+    "every",
+    "first",
+    "from",
+    "further",
+    "given",
+    "going",
+    "hand",
+    "have",
+    "having",
+    "heading",
+    "here",
+    "however",
+    "into",
+    "itself",
+    "just",
+    "keep",
+    "keeps",
+    "like",
+    "made",
+    "make",
+    "makes",
+    "making",
+    "many",
+    "markdown",
+    "might",
+    "more",
+    "most",
+    "much",
+    "must",
+    "need",
+    "needs",
+    "never",
+    "next",
+    "note",
+    "notes",
+    "nothing",
+    "often",
+    "once",
+    "only",
+    "opening",
+    "other",
+    "others",
+    "over",
+    "page",
+    "paragraph",
+    "prompt",
+    "quite",
+    "rather",
+    "really",
+    "reply",
+    "response",
+    "rewritten",
+    "right",
+    "same",
+    "second",
+    "section",
+    "seem",
+    "seems",
+    "sentence",
+    "several",
+    "shall",
+    "should",
+    "since",
+    "some",
+    "something",
+    "stet",
+    "still",
+    "such",
+    "take",
+    "taken",
+    "takes",
+    "than",
+    "that",
+    "their",
+    "theirs",
+    "them",
+    "themselves",
+    "then",
+    "there",
+    "therefore",
+    "these",
+    "they",
+    "thing",
+    "things",
+    "think",
+    "this",
+    "those",
+    "though",
+    "three",
+    "through",
+    "thus",
+    "today",
+    "together",
+    "turn",
+    "typed",
+    "typing",
+    "under",
+    "until",
+    "untitled",
+    "upon",
+    "user",
+    "using",
+    "very",
+    "want",
+    "wants",
+    "well",
+    "were",
+    "what",
+    "whatever",
+    "when",
+    "where",
+    "whether",
+    "which",
+    "while",
+    "whose",
+    "will",
+    "with",
+    "within",
+    "without",
+    "word",
+    "words",
+    "work",
+    "works",
+    "would",
+    "write",
+    "writing",
+    "written",
+    "your",
+    "yours",
+];
+
+fn is_burst_stopword(word: &str) -> bool {
+    word.chars().count() < 3
+        || word.chars().all(|c| c.is_ascii_digit())
+        || BURST_CONCEPT_STOPWORDS.binary_search(&word).is_ok()
+}
+
+/// Deterministic, zero-LLM concept/bigram extractor run on every sealed burst's text delta so
+/// fluent bursts and negative-space cuts immediately populate per-burst `#meme` subgraphs.
+pub(crate) fn extract_burst_concepts(raw_text: &str, max_concepts: usize) -> Vec<String> {
+    if max_concepts == 0 || raw_text.trim().is_empty() {
+        return Vec::new();
+    }
+    let cleaned: String = raw_text
+        .chars()
+        .map(|c| {
+            if matches!(c, '#' | '*' | '_' | '`' | '~' | '>') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    let mut bigram_scores: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unigram_scores: BTreeMap<String, usize> = BTreeMap::new();
+    let mut first_order: BTreeMap<String, usize> = BTreeMap::new();
+    let mut order_seq = 0usize;
+
+    for clause in cleaned.split([
+        '.', ',', '!', '?', ';', ':', '\n', '\r', '(', ')', '[', ']', '{', '}', '"', '“', '”', '—',
+        '–', '/',
+    ]) {
+        let mut clause_words: Vec<String> = Vec::new();
+        for raw_word in clause.split_whitespace() {
+            if raw_word.starts_with("http://") || raw_word.starts_with("https://") {
+                continue;
+            }
+            let norm: String = raw_word
+                .chars()
+                .filter(|c| c.is_alphabetic() || *c == '-')
+                .collect::<String>()
+                .trim_matches('-')
+                .to_lowercase();
+            if (3..=32).contains(&norm.chars().count()) {
+                clause_words.push(norm);
+            }
+        }
+
+        for pair in clause_words.windows(2) {
+            let a = &pair[0];
+            let b = &pair[1];
+            if a == b || is_burst_stopword(a) || is_burst_stopword(b) {
+                continue;
+            }
+            let total_chars = a.chars().count() + b.chars().count();
+            if (8..=48).contains(&total_chars) {
+                let phrase = format!("{a} {b}");
+                *bigram_scores.entry(phrase.clone()).or_insert(0) += 3 + total_chars.min(12);
+                first_order.entry(phrase).or_insert_with(|| {
+                    order_seq += 1;
+                    order_seq
+                });
+            }
+        }
+
+        for w in &clause_words {
+            if is_burst_stopword(w) || w.chars().count() < 5 {
+                continue;
+            }
+            *unigram_scores.entry(w.clone()).or_insert(0) += 1 + w.chars().count().min(10);
+            first_order.entry(w.clone()).or_insert_with(|| {
+                order_seq += 1;
+                order_seq
+            });
+        }
+    }
+
+    let mut ranked_bigrams: Vec<(String, usize, usize)> = bigram_scores
+        .into_iter()
+        .map(|(k, score)| {
+            let ord = first_order.get(&k).copied().unwrap_or(usize::MAX);
+            (k, score, ord)
+        })
+        .collect();
+    ranked_bigrams.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+
+    let mut out: Vec<String> = Vec::new();
+    let mut covered_words: BTreeSet<String> = BTreeSet::new();
+    for (phrase, _, _) in ranked_bigrams {
+        if out.len() >= max_concepts {
+            break;
+        }
+        let parts: Vec<&str> = phrase.split_whitespace().collect();
+        if parts.iter().all(|p| covered_words.contains(*p)) {
+            continue;
+        }
+        for p in parts {
+            covered_words.insert(p.to_owned());
+        }
+        out.push(phrase);
+    }
+
+    if out.len() < max_concepts {
+        let mut ranked_unigrams: Vec<(String, usize, usize)> = unigram_scores
+            .into_iter()
+            .filter(|(w, _)| !covered_words.contains(w))
+            .map(|(k, score)| {
+                let ord = first_order.get(&k).copied().unwrap_or(usize::MAX);
+                (k, score, ord)
+            })
+            .collect();
+        ranked_unigrams.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        for (word, _, _) in ranked_unigrams {
+            if out.len() >= max_concepts {
+                break;
+            }
+            out.push(word);
+        }
+    }
+
+    out
+}
+
+fn compact_burst_text(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let truncated: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        format!("{}…", truncated.trim_end())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ExtractedBurstSlice {
+    inserted_text: String,
+    deleted_text: String,
+    after_block_text: String,
+    is_pure_agent: bool,
+    modality: Option<String>,
+}
+
+pub(crate) struct CompiledBurstsSummary {
+    pub(crate) trace_summary: TraceSummary,
+    pub(crate) burst_ids: Vec<i64>,
+    pub(crate) minted_burst_ids: Vec<i64>,
+    pub(crate) burst_node_ids: Vec<String>,
+    pub(crate) minted_burst_node_ids: Vec<String>,
+    pub(crate) meme_node_ids: Vec<String>,
+}
+
+fn ensure_scoped_meme_in_tx(
+    tx: &Transaction<'_>,
+    raw_label: &str,
+    visibility: Visibility,
+    bot_pubkey: &str,
+    now: i64,
+) -> Result<Option<String>, StoreError> {
+    let collapsed = raw_label
+        .trim()
+        .trim_start_matches('#')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let normalized = collapsed
+        .trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '"' | '\''))
+        .trim()
+        .to_lowercase();
+    if normalized.len() < 2 || normalized.chars().count() > 64 {
+        return Ok(None);
+    }
+
+    let existing_id: Option<String> = if visibility == Visibility::VaultOnly {
+        tx.query_row(
+            "SELECT id FROM nodes \
+             WHERE kind = 'meme' AND LOWER(TRIM(content)) = ?1 \
+               AND COALESCE(json_extract(meta_json, '$.ui_state'), '') <> 'pruned' \
+               AND COALESCE(json_extract(local_meta_json, '$.ui_state'), '') <> 'pruned' \
+             ORDER BY CASE visibility WHEN 'vault_only' THEN 0 ELSE 1 END, created_at, id LIMIT 1",
+            params![normalized],
+            |row| row.get(0),
+        )
+        .optional()?
+    } else {
+        tx.query_row(
+            "SELECT n.id FROM nodes n \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.kind = 'meme' AND LOWER(TRIM(n.content)) = ?1 \
+               AND ev.effective_visibility <> 'vault_only' \
+               AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+               AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+             ORDER BY n.created_at, n.id LIMIT 1",
+            params![normalized],
+            |row| row.get(0),
+        )
+        .optional()?
+    };
+    if let Some(id) = existing_id {
+        return Ok(Some(id));
+    }
+
+    let mut created_at = now;
+    let mut input = NewNode {
+        id: String::new(),
+        kind: NodeKind::Meme,
+        author_pubkey: bot_pubkey.to_owned(),
+        parent_id: None,
+        span: None,
+        content: normalized,
+        visibility,
+        publish_after: None,
+        heads: Vec::new(),
+        meta_json: None,
+        created_at,
+    };
+    let default_meta = r#"{"head_hash":"","heads":[]}"#;
+    loop {
+        let candidate_id = signing::compute_node_id(&input, AuthorRole::Bot, default_meta);
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM nodes WHERE id = ?1",
+                params![candidate_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            break;
+        }
+        created_at += 1;
+        input.created_at = created_at;
+    }
+    let minted_id = insert_node_with_local_meta_in_tx(tx, &input, "{}")?;
+    Ok(Some(minted_id))
+}
+
+fn attach_burst_meme_witness_in_tx(
+    tx: &Transaction<'_>,
+    burst_node_id: &str,
+    meme_node_id: &str,
+    bot_pubkey: &str,
+    survived: bool,
+    rationale: &str,
+    now: i64,
+) -> Result<String, StoreError> {
+    let existing_arrow_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM arrows \
+             WHERE source_id = ?1 AND target_id = ?2 \
+               AND role = 'associative' AND type = 'tagged_with' \
+               AND status <> 'pruned' AND valid_until IS NULL \
+             LIMIT 1",
+            params![burst_node_id, meme_node_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    let arrow_id = match existing_arrow_id {
+        Some(id) => id,
+        None => {
+            let meta_str = json!({
+                "origin": if survived { "burst_concept" } else { "negative_space_cut" },
+                "survived": survived,
+            })
+            .to_string();
+            insert_arrow_returning_id_in_tx(
+                tx,
+                &NewArrow {
+                    id: String::new(),
+                    source_id: burst_node_id.to_owned(),
+                    target_id: meme_node_id.to_owned(),
+                    role: ArrowRole::Associative,
+                    arrow_type: ArrowType::TaggedWith,
+                    author_pubkey: bot_pubkey.to_owned(),
+                    status: ArrowStatus::Proposed,
+                    rationale: Some(rationale.to_owned()),
+                    meta_json: Some(meta_str),
+                    valid_from: now,
+                    valid_until: None,
+                    created_at: now,
+                },
+            )?
+        }
+    };
+
+    upsert_witness_if_source_node_in_tx(tx, burst_node_id, &arrow_id, survived, now)?;
+    if survived {
+        tx.execute(
+            "UPDATE arrows SET canon_hits = canon_hits + 1 WHERE id = ?1",
+            params![arrow_id],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE arrows SET ghost_hits = ghost_hits + 1 WHERE id = ?1",
+            params![arrow_id],
+        )?;
+    }
+    Ok(arrow_id)
+}
+
+pub(crate) fn rebuild_bursts_and_trace_in_tx(
     tx: &Transaction<'_>,
     doc_id: &str,
     now: i64,
-) -> Result<TraceSummary, StoreError> {
+    seal_trailing_burst: bool,
+) -> Result<CompiledBurstsSummary, StoreError> {
     struct StoredBatch {
         session_id: String,
         paste_bytes: i64,
@@ -658,7 +1736,7 @@ fn rebuild_bursts_and_trace_in_tx(
     let mut stmt = tx.prepare(
         "SELECT session_id, paste_bytes, typed_bytes, min_hw_ts_us, max_hw_ts_us, \
                 batch_hash, events_json \
-         FROM v8_pulse_batches WHERE doc_id = ?1 ORDER BY id",
+         FROM v8_trace_batches WHERE doc_id = ?1 ORDER BY id",
     )?;
     let batches: Vec<StoredBatch> = stmt
         .query_map(params![doc_id], |row| {
@@ -675,39 +1753,150 @@ fn rebuild_bursts_and_trace_in_tx(
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut all_events: Vec<BurstEvent> = Vec::new();
+    let mut all_meta: Vec<PulseEventTextMeta> = Vec::new();
     let mut session_spans: BTreeMap<String, (i64, i64)> = BTreeMap::new();
     let mut total_paste_bytes: i64 = 0;
     let mut total_typed_bytes: i64 = 0;
     let mut max_ts_us: u64 = 0;
 
     for batch in &batches {
+        let is_agent = batch.session_id.starts_with("stet_agent");
         total_paste_bytes = total_paste_bytes.saturating_add(batch.paste_bytes);
         total_typed_bytes = total_typed_bytes.saturating_add(batch.typed_bytes);
-        if let (Some(b_min), Some(b_max)) = (batch.min_hw_ts_us, batch.max_hw_ts_us) {
-            session_spans
-                .entry(batch.session_id.clone())
-                .and_modify(|(s_min, s_max)| {
-                    *s_min = (*s_min).min(b_min);
-                    *s_max = (*s_max).max(b_max);
-                })
-                .or_insert((b_min, b_max));
+        if !is_agent {
+            if let (Some(b_min), Some(b_max)) = (batch.min_hw_ts_us, batch.max_hw_ts_us) {
+                session_spans
+                    .entry(batch.session_id.clone())
+                    .and_modify(|(s_min, s_max)| {
+                        *s_min = (*s_min).min(b_min);
+                        *s_max = (*s_max).max(b_max);
+                    })
+                    .or_insert((b_min, b_max));
+            }
         }
         let raw_events: Vec<Value> = serde_json::from_str(&batch.events_json)
             .map_err(|err| StoreError::InvalidStoredValue(err.to_string()))?;
         let parsed = convert_pulse_events(doc_id, &raw_events)?;
-        for ev in parsed.burst_events {
+        for (ev, mut em) in parsed.burst_events.into_iter().zip(parsed.text_meta) {
             max_ts_us = max_ts_us.max(ev.hw_ts_us);
+            em.is_agent_session = is_agent;
             all_events.push(ev);
+            all_meta.push(em);
         }
     }
 
     let thresholds = BurstThresholds::default();
     let flush_hw_us = max_ts_us.saturating_add(thresholds.pause_us + 1);
-    let drafts = if all_events.is_empty() {
+    let drafts: Vec<DiffSnapshot> = if all_events.is_empty() {
         Vec::new()
     } else {
         analyze(&all_events, &thresholds, flush_hw_us)
     };
+
+    // Run an identical indexed pass where `tx_id` is 1..=all_events.len() so each burst's exact
+    // event slice `[start_idx..end_idx]` is recovered without altering `draft` JCS or `trace_root_hash`.
+    let slice_bounds: Vec<(usize, usize)> = if all_events.is_empty() {
+        Vec::new()
+    } else {
+        let mut indexed = all_events.clone();
+        for (i, ev) in indexed.iter_mut().enumerate() {
+            ev.tx_id = Some((i + 1) as i64);
+        }
+        analyze(&indexed, &thresholds, flush_hw_us)
+            .into_iter()
+            .map(|sd| {
+                let first = sd.tx_first.unwrap_or(1).max(1) as usize - 1;
+                let last = sd.tx_last.unwrap_or((first + 1) as i64).max(1) as usize;
+                (first.min(all_meta.len()), last.min(all_meta.len()))
+            })
+            .collect()
+    };
+
+    // Reconstruct per-burst inserted/deleted text and simulated/explicit block state.
+    let live_block_texts: BTreeMap<String, String> = {
+        let mut stmt =
+            tx.prepare("SELECT block_id, content FROM live_projections WHERE doc_id = ?1")?;
+        let rows = stmt.query_map(params![doc_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()?
+    };
+
+    let mut running_block_text: BTreeMap<String, String> = BTreeMap::new();
+    let mut extracted_slices: Vec<ExtractedBurstSlice> = Vec::with_capacity(drafts.len());
+    for (idx, draft) in drafts.iter().enumerate() {
+        let block_id = draft.node_id.clone().unwrap_or_default();
+        let before_block_text = running_block_text
+            .get(&block_id)
+            .cloned()
+            .unwrap_or_default();
+        let (start_i, end_i) = slice_bounds.get(idx).copied().unwrap_or((0, 0));
+        let mut inserted_text = String::new();
+        let mut deleted_text = String::new();
+        let mut explicit_after: Option<String> = None;
+        let mut simulated = before_block_text.clone();
+        let mut saw_human_event = false;
+        let mut burst_modality: Option<String> = None;
+
+        for em in all_meta.get(start_i..end_i).unwrap_or(&[]) {
+            if !em.is_agent_session {
+                saw_human_event = true;
+            }
+            if let Some(ref m) = em.modality {
+                if m != "keyboard" && burst_modality.is_none() {
+                    burst_modality = Some(m.clone());
+                }
+            }
+            if !em.real_deleted.is_empty() {
+                deleted_text.push_str(&em.real_deleted);
+            } else if em.backspace_chars > 0 {
+                let mut popped = Vec::new();
+                for _ in 0..em.backspace_chars {
+                    if let Some(ch) = simulated.pop() {
+                        popped.push(ch);
+                    }
+                }
+                popped.reverse();
+                let popped_str: String = popped.into_iter().collect();
+                if !popped_str.is_empty() {
+                    deleted_text.push_str(&popped_str);
+                } else if !inserted_text.is_empty() {
+                    for _ in 0..em.backspace_chars {
+                        if let Some(ch) = inserted_text.pop() {
+                            deleted_text.push(ch);
+                        }
+                    }
+                }
+            }
+            if !em.real_inserted.is_empty() {
+                inserted_text.push_str(&em.real_inserted);
+                simulated.push_str(&em.real_inserted);
+            }
+            if let Some(ref bt) = em.block_text {
+                explicit_after = Some(bt.clone());
+                simulated.clone_from(bt);
+            }
+        }
+
+        let after_block_text = explicit_after.unwrap_or_else(|| {
+            if !simulated.trim().is_empty() {
+                simulated
+            } else {
+                live_block_texts.get(&block_id).cloned().unwrap_or_default()
+            }
+        });
+        if !block_id.is_empty() && !after_block_text.is_empty() {
+            running_block_text.insert(block_id, after_block_text.clone());
+        }
+
+        extracted_slices.push(ExtractedBurstSlice {
+            inserted_text,
+            deleted_text,
+            after_block_text,
+            is_pure_agent: !saw_human_event && start_i < end_i,
+            modality: burst_modality,
+        });
+    }
 
     // Replace `doc_id`'s rows in `v8_bursts` with the deterministic snapshots.
     tx.execute("DELETE FROM v8_bursts WHERE doc_id = ?1", params![doc_id])?;
@@ -738,13 +1927,24 @@ fn rebuild_bursts_and_trace_in_tx(
         let t_start = draft.t_start_hw_us.min(i64::MAX as u64) as i64;
         let t_end = draft.t_end_hw_us.min(i64::MAX as u64) as i64;
 
-        // Commit draft JCS into trace_root_hash before assigning DB burst_id so root hash is
-        // pure over the document's edits regardless of table rowids.
-        let draft_val = serde_json::to_value(draft)
+        // Commit pure draft JCS into trace_root_hash before attaching local text summary.
+        let mut draft_val = serde_json::to_value(draft)
             .map_err(|err| StoreError::Internal(format!("serialize burst draft: {err}")))?;
         let draft_jcs = signing::canonicalize_jcs(&draft_val);
         hasher.update(draft_jcs.as_bytes());
         hasher.update(b"\n");
+
+        if let (Some(obj), Some(slice)) = (draft_val.as_object_mut(), extracted_slices.get(idx)) {
+            obj.insert(
+                "text".into(),
+                json!({
+                    "inserted": slice.inserted_text,
+                    "deleted": slice.deleted_text,
+                    "block_text": slice.after_block_text,
+                }),
+            );
+        }
+        let stored_snapshot_json = signing::canonicalize_jcs(&draft_val);
 
         tx.execute(
             "INSERT INTO v8_bursts(doc_id, block_id, tx_first, tx_last, t_start_hw_us, \
@@ -761,7 +1961,7 @@ fn rebuild_bursts_and_trace_in_tx(
                 close_reason,
                 draft.high_friction as i64,
                 is_rev as i64,
-                draft_jcs,
+                stored_snapshot_json,
                 now + idx as i64
             ],
         )?;
@@ -781,30 +1981,443 @@ fn rebuild_bursts_and_trace_in_tx(
     };
     let trace_root_hash = hex::encode(hasher.finalize());
 
-    Ok(TraceSummary {
-        schema: "stet.trace.v1".to_owned(),
-        edit_span_ms,
-        burst_count: drafts.len() as i64,
-        revision_count,
-        paste_ratio,
-        trace_root_hash,
+    // Compile every closed L2 burst into an immutable `kind = 'snapshot'` graph node, trajectory
+    // DAG arrows (`replies_to` / `forks_from` / `supersedes`), `burst_rewrite` DPO contrast pairs,
+    // and deterministic per-burst `#meme` semantic subgraphs (`canon_hits` vs `ghost_hits`).
+    let sealed_len = if seal_trailing_burst
+        || drafts
+            .last()
+            .is_some_and(|d| d.close_reason != CloseReason::Pause)
+    {
+        drafts.len()
+    } else {
+        drafts.len().saturating_sub(1)
+    };
+
+    let doc_eff_vis: String = tx.query_row(
+        "SELECT effective_visibility FROM node_effective_visibility WHERE node_id = ?1",
+        params![doc_id],
+        |row| row.get(0),
+    )?;
+    let burst_visibility = if doc_eff_vis == "vault_only" {
+        Visibility::VaultOnly
+    } else {
+        Visibility::Staged
+    };
+
+    let mut burst_ids = Vec::new();
+    let mut minted_burst_ids = Vec::new();
+    let mut burst_node_ids = Vec::new();
+    let mut minted_burst_node_ids = Vec::new();
+    let mut meme_id_set = BTreeSet::new();
+
+    if sealed_len > 0 {
+        let (root_pubkey, _) = root_seed(tx)?;
+        let mut bot_pubkey_opt: Option<String> = None;
+        let mut prev_burst_node_id: Option<String> = None;
+        let mut prev_block_burst: BTreeMap<String, (String, String)> = BTreeMap::new();
+
+        for idx in 0..sealed_len {
+            let draft = &drafts[idx];
+            let slice = &extracted_slices[idx];
+            if slice.is_pure_agent {
+                continue;
+            }
+            let block_id = draft.node_id.clone().unwrap_or_default();
+
+            let existing_burst_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM nodes \
+                     WHERE parent_id = ?1 AND kind = 'snapshot' \
+                       AND json_extract(meta_json, '$.snapshot_role') = 'l2_burst' \
+                       AND CAST(json_extract(meta_json, '$.burst.burst_ord') AS INTEGER) = ?2 \
+                     ORDER BY created_at, id LIMIT 1",
+                    params![doc_id, idx as i64],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if let Some(existing_id) = existing_burst_id {
+                prev_burst_node_id = Some(existing_id.clone());
+                if !block_id.is_empty() && !slice.after_block_text.is_empty() {
+                    prev_block_burst.insert(
+                        block_id,
+                        (existing_id.clone(), slice.after_block_text.clone()),
+                    );
+                }
+                burst_ids.push((idx + 1) as i64);
+                burst_node_ids.push(existing_id);
+                continue;
+            }
+
+            let is_rev = draft.is_revision() || draft.undo_count > 0;
+            let close_reason = serde_json::to_value(draft.close_reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "pause".to_owned());
+            let duration_ms =
+                (draft.t_end_hw_us.saturating_sub(draft.t_start_hw_us) / 1_000) as i64;
+            let posture = if draft.chars_inserted == 0 && draft.chars_deleted > 0 {
+                "cut"
+            } else if draft.high_friction {
+                "friction"
+            } else if is_rev {
+                "revision"
+            } else if draft.rollover_rate.unwrap_or(0.0) >= 0.20 {
+                "rollover"
+            } else {
+                "fluent"
+            };
+
+            let ins_clean = compact_burst_text(&slice.inserted_text, 280);
+            let del_clean = compact_burst_text(&slice.deleted_text, 160);
+            let after_clean = compact_burst_text(&slice.after_block_text, 240);
+            let burst_content = if !ins_clean.is_empty() && !del_clean.is_empty() {
+                format!("+ {ins_clean}  (− {del_clean})")
+            } else if !ins_clean.is_empty() {
+                ins_clean.clone()
+            } else if !del_clean.is_empty() {
+                format!("[cut] − {del_clean}")
+            } else if !after_clean.is_empty() {
+                after_clean.clone()
+            } else {
+                format!(
+                    "[burst #{} · +{} / -{} chars · {}]",
+                    idx + 1,
+                    draft.chars_inserted,
+                    draft.chars_deleted,
+                    close_reason
+                )
+            };
+
+            let burst_ts = now + idx as i64;
+            let burst_modality_str = slice.modality.as_deref().unwrap_or("keyboard");
+            let burst_meta = json!({
+                "snapshot_role": "l2_burst",
+                "burst": {
+                    "burst_ord": idx,
+                    "burst_doc_id": doc_id,
+                    "block_id": block_id,
+                    "modality": burst_modality_str,
+                    "t_start_hw_us": draft.t_start_hw_us,
+                    "t_end_hw_us": draft.t_end_hw_us,
+                    "duration_ms": duration_ms,
+                    "close_reason": close_reason,
+                    "chars_inserted": draft.chars_inserted,
+                    "chars_deleted": draft.chars_deleted,
+                    "rewrite_count": draft.rewrite_count,
+                    "undo_count": draft.undo_count,
+                    "high_friction": draft.high_friction,
+                    "is_revision": is_rev,
+                    "rollover_rate": draft.rollover_rate,
+                    "dwell_p50_us": draft.dwell.p50_us,
+                    "flight_p50_us": draft.flight.p50_us,
+                    "rhythm_breaks": draft.rhythm_breaks,
+                    "stall_gaps": draft.stall_gaps,
+                    "posture": posture,
+                    "inserted_text": slice.inserted_text,
+                    "deleted_text": slice.deleted_text,
+                }
+            })
+            .to_string();
+
+            let burst_node_id = insert_node_with_local_meta_in_tx(
+                tx,
+                &NewNode {
+                    id: String::new(),
+                    kind: NodeKind::Snapshot,
+                    author_pubkey: root_pubkey.clone(),
+                    parent_id: Some(doc_id.to_owned()),
+                    span: None,
+                    content: burst_content,
+                    visibility: burst_visibility,
+                    publish_after: None,
+                    heads: Vec::new(),
+                    meta_json: Some(burst_meta),
+                    created_at: burst_ts,
+                },
+                r#"{"board":"burst"}"#,
+            )?;
+
+            // 1. Causal trajectory DAG edge from previous burst (`forks_from` on pivot/cut/undo, else `replies_to`)
+            let is_branch_pivot = draft.undo_count > 0
+                || matches!(
+                    draft.close_reason,
+                    CloseReason::Undo | CloseReason::BigDelete
+                )
+                || (is_rev && draft.chars_deleted >= 8);
+            if let Some(ref prev_id) = prev_burst_node_id {
+                let traj_type = if is_branch_pivot {
+                    ArrowType::ForksFrom
+                } else {
+                    ArrowType::RepliesTo
+                };
+                let traj_arrow_id = insert_arrow_returning_id_in_tx(
+                    tx,
+                    &NewArrow {
+                        id: String::new(),
+                        source_id: burst_node_id.clone(),
+                        target_id: prev_id.clone(),
+                        role: ArrowRole::Causal,
+                        arrow_type: traj_type,
+                        author_pubkey: root_pubkey.clone(),
+                        status: ArrowStatus::Canon,
+                        rationale: Some(format!("burst #{} ({posture})", idx + 1)),
+                        meta_json: Some(
+                            json!({
+                                "origin": "burst_trajectory",
+                                "burst_ord": idx,
+                                "posture": posture,
+                            })
+                            .to_string(),
+                        ),
+                        valid_from: burst_ts,
+                        valid_until: None,
+                        created_at: burst_ts,
+                    },
+                )?;
+                let survived_flag = !(draft.chars_inserted == 0 && draft.chars_deleted > 0);
+                upsert_witness_if_source_node_in_tx(
+                    tx,
+                    &burst_node_id,
+                    &traj_arrow_id,
+                    survived_flag,
+                    burst_ts,
+                )?;
+            }
+
+            // 2. Same-block rewrite superseding + `burst_rewrite` DPO contrast pair harvesting
+            if !block_id.is_empty() && (is_rev || draft.chars_deleted >= 6) {
+                if let Some((prev_blk_burst_id, prev_blk_text)) = prev_block_burst.get(&block_id) {
+                    if prev_blk_burst_id != &burst_node_id
+                        && !prev_blk_text.trim().is_empty()
+                        && !slice.after_block_text.trim().is_empty()
+                        && prev_blk_text.trim() != slice.after_block_text.trim()
+                    {
+                        let sup_vf = burst_ts + 1;
+                        let sup_arrow_id = insert_arrow_returning_id_in_tx(
+                            tx,
+                            &NewArrow {
+                                id: String::new(),
+                                source_id: burst_node_id.clone(),
+                                target_id: prev_blk_burst_id.clone(),
+                                role: ArrowRole::Associative,
+                                arrow_type: ArrowType::Supersedes,
+                                author_pubkey: root_pubkey.clone(),
+                                status: ArrowStatus::Canon,
+                                rationale: Some(format!(
+                                    "burst #{} rewrote block `{block_id}`",
+                                    idx + 1
+                                )),
+                                meta_json: Some(
+                                    json!({
+                                        "origin": "burst_rewrite",
+                                        "block_id": block_id,
+                                        "burst_ord": idx,
+                                    })
+                                    .to_string(),
+                                ),
+                                valid_from: sup_vf,
+                                valid_until: None,
+                                created_at: sup_vf,
+                            },
+                        )?;
+                        upsert_witness_if_source_node_in_tx(
+                            tx,
+                            &burst_node_id,
+                            &sup_arrow_id,
+                            true,
+                            sup_vf,
+                        )?;
+
+                        let dpo_id = schema::sha256_hex(
+                            format!("dpo:burst_rewrite:{doc_id}:{burst_node_id}").as_bytes(),
+                        );
+                        tx.execute(
+                            "INSERT INTO dpo_pairs(id, meme_or_node_id, prompt_context, \
+                                                   preferred_text, rejected_text, signal_source, \
+                                                   weight, created_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, 'burst_rewrite', 1.0, ?6) \
+                             ON CONFLICT(id) DO NOTHING",
+                            params![
+                                dpo_id,
+                                burst_node_id,
+                                format!("block:{block_id} burst:{}", idx + 1),
+                                slice.after_block_text.trim(),
+                                prev_blk_text.trim(),
+                                sup_vf
+                            ],
+                        )?;
+                    }
+                }
+            }
+
+            // 3. Deterministic per-burst semantic `#meme` subgraph (for EVERY burst with words:
+            //    surviving text -> `canon_hits`, deleted negative-space text -> `ghost_hits`)
+            let surviving_source = if !slice.inserted_text.trim().is_empty() {
+                slice.inserted_text.as_str()
+            } else {
+                slice.after_block_text.as_str()
+            };
+            let surviving_concepts = extract_burst_concepts(surviving_source, 3);
+            let surviving_set: BTreeSet<String> = surviving_concepts.iter().cloned().collect();
+            let ghost_concepts: Vec<String> = extract_burst_concepts(&slice.deleted_text, 2)
+                .into_iter()
+                .filter(|c| !surviving_set.contains(c))
+                .collect();
+
+            if burst_visibility != Visibility::VaultOnly
+                && (!surviving_concepts.is_empty() || !ghost_concepts.is_empty())
+            {
+                let bot_pubkey = match bot_pubkey_opt {
+                    Some(ref pk) => pk.clone(),
+                    None => {
+                        let actor =
+                            ensure_derived_actor_in_tx(tx, AuthorRole::Bot, "stet:ontology")?;
+                        bot_pubkey_opt = Some(actor.pubkey.clone());
+                        actor.pubkey
+                    }
+                };
+
+                for label in &surviving_concepts {
+                    if let Some(meme_id) = ensure_scoped_meme_in_tx(
+                        tx,
+                        label,
+                        burst_visibility,
+                        &bot_pubkey,
+                        burst_ts,
+                    )? {
+                        attach_burst_meme_witness_in_tx(
+                            tx,
+                            &burst_node_id,
+                            &meme_id,
+                            &bot_pubkey,
+                            true,
+                            &format!("burst #{} concept: #{label}", idx + 1),
+                            burst_ts,
+                        )?;
+                        meme_id_set.insert(meme_id);
+                    }
+                }
+
+                for label in &ghost_concepts {
+                    if let Some(meme_id) = ensure_scoped_meme_in_tx(
+                        tx,
+                        label,
+                        burst_visibility,
+                        &bot_pubkey,
+                        burst_ts,
+                    )? {
+                        attach_burst_meme_witness_in_tx(
+                            tx,
+                            &burst_node_id,
+                            &meme_id,
+                            &bot_pubkey,
+                            false,
+                            &format!("burst #{} negative-space cut: #{label}", idx + 1),
+                            burst_ts,
+                        )?;
+                        meme_id_set.insert(meme_id);
+                    }
+                }
+            }
+
+            prev_burst_node_id = Some(burst_node_id.clone());
+            if !block_id.is_empty() && !slice.after_block_text.is_empty() {
+                prev_block_burst.insert(
+                    block_id,
+                    (burst_node_id.clone(), slice.after_block_text.clone()),
+                );
+            }
+            burst_ids.push((idx + 1) as i64);
+            minted_burst_ids.push((idx + 1) as i64);
+            burst_node_ids.push(burst_node_id.clone());
+            minted_burst_node_ids.push(burst_node_id);
+        }
+    }
+
+    Ok(CompiledBurstsSummary {
+        trace_summary: TraceSummary {
+            schema: "stet.trace.v1".to_owned(),
+            edit_span_ms,
+            burst_count: drafts.len() as i64,
+            revision_count,
+            paste_ratio,
+            trace_root_hash,
+        },
+        burst_ids,
+        minted_burst_ids,
+        burst_node_ids,
+        minted_burst_node_ids,
+        meme_node_ids: meme_id_set.into_iter().collect(),
     })
+}
+
+pub(crate) fn read_agent_blocks_from_local_meta(local_meta_json: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(local_meta_json) else {
+        return out;
+    };
+    match map.get("agent_blocks") {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.insert(s.to_owned());
+                }
+            }
+        }
+        Some(Value::Object(obj)) => {
+            for (k, v) in obj {
+                if v.as_bool() == Some(true) && !k.trim().is_empty() {
+                    out.insert(k.trim().to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn write_agent_blocks_into_local_meta(
+    local_meta_json: &str,
+    agent_blocks: &BTreeSet<String>,
+) -> Result<String, StoreError> {
+    let mut map = match serde_json::from_str::<Value>(local_meta_json) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    map.remove("agent_blocks_patch");
+    if agent_blocks.is_empty() {
+        map.remove("agent_blocks");
+    } else {
+        map.insert(
+            "agent_blocks".into(),
+            Value::Array(
+                agent_blocks
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    serde_json::to_string(&Value::Object(map)).map_err(|e| StoreError::Internal(e.to_string()))
 }
 
 fn compute_existing_doc_trace_in_tx(
     tx: &Transaction<'_>,
     doc_id: &str,
 ) -> Result<Option<Value>, StoreError> {
-    let batch_count: i64 = tx.query_row(
-        "SELECT count(*) FROM v8_pulse_batches WHERE doc_id = ?1",
+    let human_batch_count: i64 = tx.query_row(
+        "SELECT count(*) FROM v8_trace_batches \
+         WHERE doc_id = ?1 AND session_id NOT LIKE 'stet_agent%'",
         params![doc_id],
         |row| row.get(0),
     )?;
-    if batch_count == 0 {
+    if human_batch_count == 0 {
         return Ok(None);
     }
-    let summary = rebuild_bursts_and_trace_in_tx(tx, doc_id, now_ms())?;
-    let val = serde_json::to_value(summary)
+    let compiled = rebuild_bursts_and_trace_in_tx(tx, doc_id, now_ms(), true)?;
+    let val = serde_json::to_value(compiled.trace_summary)
         .map_err(|err| StoreError::Internal(format!("serialize trace summary: {err}")))?;
     Ok(Some(val))
 }
@@ -862,26 +2475,7 @@ impl Vault {
 
     /// List all local `dpo_pairs` rows in creation order.
     pub fn list_dpo_pairs(&self) -> Result<Vec<DpoPair>, StoreError> {
-        self.writer.read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, meme_or_node_id, prompt_context, preferred_text, rejected_text, \
-                        signal_source, weight, created_at \
-                 FROM dpo_pairs ORDER BY created_at, id",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok(DpoPair {
-                    id: row.get(0)?,
-                    meme_or_node_id: row.get(1)?,
-                    prompt_context: row.get(2)?,
-                    preferred_text: row.get(3)?,
-                    rejected_text: row.get(4)?,
-                    signal_source: row.get(5)?,
-                    weight: row.get(6)?,
-                    created_at: row.get(7)?,
-                })
-            })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })
+        self.writer.read(super::posture::load_dpo_pairs_in)
     }
 
     /// `create_document`: create a root human-signed content-addressed `Node`.
@@ -1061,12 +2655,52 @@ impl Vault {
                 )?;
             }
 
+            let mut agent_blocks = read_agent_blocks_from_local_meta(&current_local_meta);
+            let prev_agent_blocks = agent_blocks.clone();
+            let mut block_moves = read_block_moves_from_local_meta(&current_local_meta);
+            let prev_block_moves = block_moves.clone();
+
+            if automerge_bytes.is_some() {
+                if let Some(first_block) = request.blocks.first() {
+                    tx.execute(
+                        "UPDATE live_projections SET automerge_doc = NULL \
+                         WHERE doc_id = ?1 AND block_id != ?2",
+                        params![doc_id, first_block.block_id.trim()],
+                    )?;
+                }
+            }
+
+            if let Some(Value::Object(ref patch_moves)) = request
+                .local_meta
+                .as_ref()
+                .and_then(|v| v.get("block_moves"))
+            {
+                for (raw_bid, raw_orig) in patch_moves {
+                    let bid = raw_bid.trim();
+                    let Some(orig) = raw_orig.as_str().map(str::trim) else {
+                        continue;
+                    };
+                    if bid.is_empty() || orig.is_empty() || bid == orig {
+                        continue;
+                    }
+                    let root_orig = prev_block_moves
+                        .get(orig)
+                        .cloned()
+                        .unwrap_or_else(|| orig.to_owned());
+                    if root_orig != bid {
+                        block_moves.insert(bid.to_owned(), root_orig);
+                    }
+                }
+            }
+
             if !request.blocks.is_empty() {
                 let keep_ids: BTreeSet<String> = request
                     .blocks
                     .iter()
                     .map(|b| b.block_id.trim().to_owned())
                     .collect();
+                agent_blocks.retain(|bid| keep_ids.contains(bid));
+                block_moves.retain(|bid, _| keep_ids.contains(bid));
                 let existing_ids: Vec<String> = {
                     let mut stmt = tx
                         .prepare("SELECT block_id FROM live_projections WHERE doc_id = ?1")?;
@@ -1083,14 +2717,63 @@ impl Vault {
                 }
             }
 
-            if let Some(ref patch) = request.local_meta {
-                if !patch.is_null() {
-                    let merged = shallow_merge_json_object(&current_local_meta, patch)?;
-                    tx.execute(
-                        "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
-                        params![merged, doc_id],
-                    )?;
+            if let Some(Value::Object(ref patch_obj)) = request
+                .local_meta
+                .as_ref()
+                .and_then(|v| v.get("agent_blocks_patch"))
+            {
+                for (raw_bid, flag) in patch_obj {
+                    let bid = raw_bid.trim();
+                    if bid.is_empty() {
+                        continue;
+                    }
+                    match flag.as_bool() {
+                        Some(true) => {
+                            if request.blocks.is_empty()
+                                || request.blocks.iter().any(|b| b.block_id.trim() == bid)
+                            {
+                                agent_blocks.insert(bid.to_owned());
+                            }
+                        }
+                        Some(false) => {
+                            agent_blocks.remove(bid);
+                        }
+                        None => {}
+                    }
                 }
+            }
+
+            let has_local_patch = request.local_meta.as_ref().is_some_and(|p| !p.is_null());
+            if has_local_patch
+                || agent_blocks != prev_agent_blocks
+                || block_moves != prev_block_moves
+            {
+                let (prov, distills) = super::prompt_essay::update_provenance_on_save_draft(
+                    &current_local_meta,
+                    request.local_meta.as_ref(),
+                    &request.blocks,
+                    &agent_blocks,
+                );
+                let base_meta = if let Some(ref patch) = request.local_meta {
+                    if !patch.is_null() {
+                        shallow_merge_json_object(&current_local_meta, patch)?
+                    } else {
+                        current_local_meta.clone()
+                    }
+                } else {
+                    current_local_meta.clone()
+                };
+                let with_blocks = write_agent_blocks_into_local_meta(&base_meta, &agent_blocks)?;
+                let with_prov = super::prompt_essay::write_provenance_and_distills_into_local_meta(
+                    &with_blocks,
+                    &prov,
+                    &distills,
+                )?;
+                let final_meta = write_block_moves_into_local_meta(&with_prov, &block_moves)?;
+                tx.execute(
+                    "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+                    params![final_meta, doc_id],
+                )?;
             }
 
             let blocks = {
@@ -1122,9 +2805,54 @@ impl Vault {
         })
     }
 
-    /// `ingest_v8_pulse`: persist a `@stet/pulse` `PulseBatch`, run deterministic burst analysis,
+    /// `load_essay_automerge`: load the persisted Automerge 3.5.0 CRDT binary (`automerge_doc`)
+    /// for an essay's live projection scratchpad so cold-boot editor mounts retain full CRDT DAG history.
+    pub fn load_essay_automerge(
+        &self,
+        request: LoadEssayAutomergeRequest,
+    ) -> Result<LoadEssayAutomergeOutcome, StoreError> {
+        let doc_id = request.doc_id.trim().to_owned();
+        if doc_id.is_empty() {
+            return Err(StoreError::InvalidInput("doc_id must not be empty".into()));
+        }
+        self.writer.read(move |conn| {
+            let exists: Option<i64> = conn
+                .query_row("SELECT 1 FROM nodes WHERE id = ?1", params![doc_id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if exists.is_none() {
+                return Err(StoreError::PostNotFound(doc_id));
+            }
+            let row: Option<(Vec<u8>, String)> = conn
+                .query_row(
+                    "SELECT automerge_doc, head_hash FROM live_projections \
+                     WHERE doc_id = ?1 AND automerge_doc IS NOT NULL \
+                     ORDER BY ordinal ASC, updated_at DESC LIMIT 1",
+                    params![doc_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (automerge_doc_base64, head_hash) = match row {
+                Some((bytes, hh)) if !bytes.is_empty() => (Some(encode_base64(&bytes)), Some(hh)),
+                _ => (None, None),
+            };
+            Ok(LoadEssayAutomergeOutcome {
+                doc_id,
+                automerge_doc_base64,
+                head_hash,
+            })
+        })
+    }
+
+    /// `ingest_trace`: persist a `@stet/trace` `TraceBatch`, run deterministic burst analysis,
+    /// compile closed bursts into `kind = 'snapshot'` DAG nodes + per-burst `#meme` subgraphs,
     /// store `v8_bursts`, and return the updated `stet.trace.v1` summary.
-    pub fn ingest_v8_pulse(&self, params: Value) -> Result<IngestV8PulseOutcome, StoreError> {
+    pub fn ingest_trace(&self, params: Value) -> Result<IngestTraceOutcome, StoreError> {
+        let explicit_seal = params
+            .get("seal_open_burst")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let batch_val = match params.get("batch") {
             Some(inner) if inner.is_object() => inner.clone(),
             _ => params,
@@ -1148,6 +2876,12 @@ impl Vault {
             }
             None => "default".to_owned(),
         };
+        let close_reason = batch_obj
+            .get("close_reason")
+            .and_then(Value::as_str)
+            .map(str::trim);
+        let seal_trailing =
+            explicit_seal || !matches!(close_reason, Some("interval" | "threshold"));
         let explicit_batch_seq = match batch_obj.get("batch_seq") {
             Some(v) => {
                 let seq = v.as_i64().ok_or_else(|| {
@@ -1160,68 +2894,612 @@ impl Vault {
             }
             None => None,
         };
+        let batch_modality = batch_obj
+            .get("modality")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
         let events_val = batch_obj
             .get("events")
             .ok_or_else(|| StoreError::InvalidPulse("events array is required".into()))?;
-        let events = events_val
+        let mut events = events_val
             .as_array()
             .ok_or_else(|| StoreError::InvalidPulse("events must be a JSON array".into()))?
             .clone();
+        if let Some(ref b_mod) = batch_modality {
+            for ev in &mut events {
+                if let Some(obj) = ev.as_object_mut() {
+                    obj.entry("modality".to_owned())
+                        .or_insert_with(|| Value::String(b_mod.clone()));
+                }
+            }
+        }
 
         let parsed = convert_pulse_events(&doc_id, &events)?;
         let accepted_events = parsed.burst_events.len();
+        let mut human_edit_chars_by_block: BTreeMap<String, usize> = BTreeMap::new();
+        if !session_id.starts_with("stet_agent") {
+            for (ev, em) in parsed.burst_events.iter().zip(parsed.text_meta.iter()) {
+                let is_paste = matches!(ev.pulse.as_ref().map(|p| &p.kind), Some(L0Kind::Paste))
+                    && !matches!(
+                        em.modality.as_deref(),
+                        Some("dictation" | "external_file_diff")
+                    );
+                let is_external_quote = em.modality.as_deref() == Some("quoted_source");
+                if !is_paste && !is_external_quote {
+                    if let Some(ref e) = ev.edit {
+                        let edit_chars = e.inserted.chars().count() + e.deleted.chars().count();
+                        if edit_chars > 0 {
+                            if let Some(ref bid) = ev.node_id {
+                                *human_edit_chars_by_block.entry(bid.clone()).or_insert(0) +=
+                                    edit_chars;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let events_jcs = signing::canonicalize_jcs(&Value::Array(events));
         let batch_hash = schema::sha256_hex(events_jcs.as_bytes());
 
         self.writer.write_value(move |tx| {
-            let exists: Option<String> = tx
+            let doc_local_meta: Option<String> = tx
                 .query_row(
-                    "SELECT id FROM nodes WHERE id = ?1",
+                    "SELECT local_meta_json FROM nodes WHERE id = ?1",
                     params![doc_id],
                     |row| row.get(0),
                 )
                 .optional()?;
-            if exists.is_none() {
+            let Some(current_local_meta) = doc_local_meta else {
                 return Err(StoreError::PostNotFound(doc_id.clone()));
-            }
-            let batch_seq = match explicit_batch_seq {
-                Some(seq) => seq,
-                None => tx.query_row(
-                    "SELECT COALESCE(MAX(batch_seq), -1) + 1 FROM v8_pulse_batches \
-                     WHERE session_id = ?1 AND doc_id = ?2",
-                    params![session_id, doc_id],
-                    |row| row.get(0),
-                )?,
             };
-            let now = now_ms();
-            tx.execute(
-                "INSERT INTO v8_pulse_batches(doc_id, session_id, batch_seq, event_count, \
-                                              paste_bytes, typed_bytes, min_hw_ts_us, \
-                                              max_hw_ts_us, batch_hash, events_json, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
-                 ON CONFLICT(session_id, doc_id, batch_seq) DO NOTHING",
-                params![
+            if super::privacy::is_off_the_record_local_meta(&current_local_meta) {
+                return Ok(IngestTraceOutcome {
                     doc_id,
-                    session_id,
-                    batch_seq,
-                    accepted_events as i64,
-                    parsed.paste_bytes,
-                    parsed.typed_bytes,
-                    parsed.min_hw_ts_us,
-                    parsed.max_hw_ts_us,
-                    batch_hash,
-                    events_jcs,
+                    accepted_events: 0,
+                    burst_count: 0,
+                    trace_summary: TraceSummary {
+                        schema: "stet.trace.v1".into(),
+                        edit_span_ms: 0,
+                        burst_count: 0,
+                        revision_count: 0,
+                        paste_ratio: 0.0,
+                        trace_root_hash: "0".repeat(64),
+                    },
+                    burst_ids: Vec::new(),
+                    minted_burst_ids: Vec::new(),
+                    burst_node_ids: Vec::new(),
+                    minted_burst_node_ids: Vec::new(),
+                    meme_node_ids: Vec::new(),
+                });
+            }
+            if !human_edit_chars_by_block.is_empty() {
+                let mut agent_blocks = read_agent_blocks_from_local_meta(&current_local_meta);
+                if !agent_blocks.is_empty() {
+                    let mut prov = super::prompt_essay::read_agent_provenance_map(&current_local_meta);
+                    let mut distills =
+                        super::prompt_essay::read_pending_distills_map(&current_local_meta);
+                    let before_len = agent_blocks.len();
+                    let reclaim_now = now_ms();
+                    for (bid, batch_chars) in &human_edit_chars_by_block {
+                        if !agent_blocks.contains(bid) {
+                            continue;
+                        }
+                        let block_content: String = tx
+                            .query_row(
+                                "SELECT content FROM live_projections WHERE doc_id = ?1 AND block_id = ?2",
+                                params![doc_id, bid],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .optional()?
+                            .unwrap_or_default();
+                        let block_len = block_content.chars().count();
+                        // Require >= 12 chars of human typing (or >= 25% of a short block) so a
+                        // 1-character punctuation tweak never falsely reclaims an AI block as human-traced.
+                        let min_reclaim_chars = if block_len > 0 && block_len < 48 {
+                            (block_len / 4).max(3)
+                        } else {
+                            12
+                        };
+                        if *batch_chars >= min_reclaim_chars {
+                            agent_blocks.remove(bid);
+                            super::prompt_essay::on_human_reclaim_agent_block_in_tx(
+                                tx,
+                                &doc_id,
+                                bid,
+                                &block_content,
+                                &mut prov,
+                                &mut distills,
+                                reclaim_now,
+                            )?;
+                        }
+                    }
+                    if agent_blocks.len() != before_len {
+                        let with_blocks =
+                            write_agent_blocks_into_local_meta(&current_local_meta, &agent_blocks)?;
+                        let updated_meta =
+                            super::prompt_essay::write_provenance_and_distills_into_local_meta(
+                                &with_blocks,
+                                &prov,
+                                &distills,
+                            )?;
+                        tx.execute(
+                            "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+                            params![updated_meta, doc_id],
+                        )?;
+                    }
+                }
+            }
+            let now = now_ms();
+            if accepted_events > 0 {
+                let batch_seq = match explicit_batch_seq {
+                    Some(seq) => seq,
+                    None => tx.query_row(
+                        "SELECT COALESCE(MAX(batch_seq), -1) + 1 FROM v8_trace_batches \
+                         WHERE session_id = ?1 AND doc_id = ?2",
+                        params![session_id, doc_id],
+                        |row| row.get(0),
+                    )?,
+                };
+                tx.execute(
+                    "INSERT INTO v8_trace_batches(doc_id, session_id, batch_seq, event_count, \
+                                                  paste_bytes, typed_bytes, min_hw_ts_us, \
+                                                  max_hw_ts_us, batch_hash, events_json, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                     ON CONFLICT(session_id, doc_id, batch_seq) DO NOTHING",
+                    params![
+                        doc_id,
+                        session_id,
+                        batch_seq,
+                        accepted_events as i64,
+                        parsed.paste_bytes,
+                        parsed.typed_bytes,
+                        parsed.min_hw_ts_us,
+                        parsed.max_hw_ts_us,
+                        batch_hash,
+                        events_jcs,
+                        now
+                    ],
+                )?;
+            }
+
+            let compiled = rebuild_bursts_and_trace_in_tx(tx, &doc_id, now, seal_trailing)?;
+            let burst_count = compiled.trace_summary.burst_count.max(0) as usize;
+            Ok(IngestTraceOutcome {
+                doc_id,
+                accepted_events,
+                burst_count,
+                trace_summary: compiled.trace_summary,
+                burst_ids: compiled.burst_ids,
+                minted_burst_ids: compiled.minted_burst_ids,
+                burst_node_ids: compiled.burst_node_ids,
+                minted_burst_node_ids: compiled.minted_burst_node_ids,
+                meme_node_ids: compiled.meme_node_ids,
+            })
+        })
+    }
+
+    /// Backwards-compatible alias for [`Vault::ingest_trace`].
+    pub fn ingest_v8_pulse(&self, params: Value) -> Result<IngestTraceOutcome, StoreError> {
+        self.ingest_trace(params)
+    }
+
+    /// `cite_external_source`: mint (or reuse) an immutable external source/quote node, link it
+    /// to `doc_id` with an epistemic stance arrow (`supports`, `contradicts`, `synthesizes`, or
+    /// `stet:quotes`), extract `#meme` hubs, and record `origin = 'quoted'` in `taste_evidence`.
+    pub fn cite_external_source(
+        &self,
+        request: CiteExternalSourceRequest,
+    ) -> Result<CiteExternalSourceOutcome, StoreError> {
+        let doc_id = request.doc_id.trim().to_owned();
+        if doc_id.is_empty() {
+            return Err(StoreError::InvalidInput("doc_id must not be empty".into()));
+        }
+        let quote_text = request.quote_text.trim().to_owned();
+        if quote_text.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "quote_text must not be empty".into(),
+            ));
+        }
+        let source_title = request
+            .source_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let source_url = request
+            .source_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let author_label = request
+            .author_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let block_id_opt = request
+            .block_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let stance_norm = request
+            .stance
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "stet:quotes".into());
+        let arrow_type = match stance_norm.as_str() {
+            "supports" => ArrowType::Supports,
+            "contradicts" => ArrowType::Contradicts,
+            "synthesizes" => ArrowType::Synthesizes,
+            "quotes" | "stet:quotes" => ArrowType::Namespaced("stet:quotes".into()),
+            other => {
+                return Err(StoreError::InvalidInput(format!(
+                    "unsupported citation stance `{other}` (expected supports, contradicts, synthesizes, or quotes)"
+                )))
+            }
+        };
+        let stance_type_str = arrow_type.as_str().to_owned();
+
+        self.writer.write_value(move |tx| {
+            let doc_local_meta: Option<String> = tx
+                .query_row(
+                    "SELECT local_meta_json FROM nodes WHERE id = ?1",
+                    params![doc_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(current_local_meta) = doc_local_meta else {
+                return Err(StoreError::PostNotFound(doc_id.clone()));
+            };
+            if super::privacy::is_off_the_record_local_meta(&current_local_meta) {
+                return Err(StoreError::InvalidInput(
+                    "cannot cite external source into permanent graph while Off-the-Record scratch mode is enabled"
+                        .into(),
+                ));
+            }
+            let effective: String = tx.query_row(
+                "SELECT effective_visibility FROM node_effective_visibility WHERE node_id = ?1",
+                params![doc_id],
+                |row| row.get(0),
+            )?;
+            let visibility = Visibility::from_stored(&effective)?;
+            let (root_pubkey, _) = root_seed(tx)?;
+            let now = now_ms();
+
+            let ext_meta_obj = json!({
+                "external_source": {
+                    "quoted": true,
+                    "origin": "external_quote",
+                    "title": source_title,
+                    "url": source_url,
+                    "author": author_label,
+                }
+            });
+            let ext_meta_str = signing::canonicalize_jcs(&ext_meta_obj);
+
+            // Reuse existing identical external source node under matching visibility if present.
+            let existing_source_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM nodes \
+                     WHERE kind = 'block' AND content = ?1 AND visibility = ?2 \
+                       AND json_extract(meta_json, '$.external_source.quoted') = 1 \
+                     ORDER BY created_at, id LIMIT 1",
+                    params![quote_text, visibility.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let (source_node_id, reused) = match existing_source_id {
+                Some(id) => (id, true),
+                None => {
+                    let minted = insert_node_with_local_meta_in_tx(
+                        tx,
+                        &NewNode {
+                            id: String::new(),
+                            kind: NodeKind::Block,
+                            author_pubkey: root_pubkey.clone(),
+                            parent_id: None,
+                            span: None,
+                            content: quote_text.clone(),
+                            visibility,
+                            publish_after: None,
+                            heads: Vec::new(),
+                            meta_json: Some(ext_meta_str),
+                            created_at: now,
+                        },
+                        r#"{"external_source":true}"#,
+                    )?;
+                    (minted, false)
+                }
+            };
+            let source_node = node_in_tx(tx, &source_node_id)?
+                .ok_or_else(|| StoreError::PostNotFound(source_node_id.clone()))?;
+
+            let (arrow_id, _) = super::prompt_essay::ensure_canon_or_proposed_arrow_in_tx(
+                tx,
+                &doc_id,
+                &source_node_id,
+                ArrowRole::Associative,
+                arrow_type,
+                &root_pubkey,
+                ArrowStatus::Canon,
+                Some(format!(
+                    "essay `{doc_id}` {} external source",
+                    stance_type_str
+                )),
+                Some(
+                    json!({
+                        "origin": "external_citation",
+                        "block_id": block_id_opt,
+                        "source_title": source_title,
+                        "source_url": source_url,
+                    })
+                    .to_string(),
+                ),
+                true,
+                now,
+            )?;
+
+            // Extract deterministic #meme concepts from the cited passage and link `source_node -> #meme`.
+            let candidates = extract_burst_concepts(&quote_text, 4);
+            let mut meme_node_ids = Vec::new();
+            let bot = ensure_derived_actor_in_tx(tx, AuthorRole::Bot, "stet:ontology")?;
+            for label in candidates {
+                let Some(meme_id) =
+                    ensure_scoped_meme_in_tx(tx, &label, visibility, &bot.pubkey, now)?
+                else {
+                    continue;
+                };
+                let _ = super::prompt_essay::ensure_canon_or_proposed_arrow_in_tx(
+                    tx,
+                    &source_node_id,
+                    &meme_id,
+                    ArrowRole::Associative,
+                    ArrowType::TaggedWith,
+                    &bot.pubkey,
+                    ArrowStatus::Proposed,
+                    Some(format!("cited source tagged with #{label}")),
+                    Some(r#"{"origin":"external_citation"}"#.to_owned()),
+                    false,
+                    now,
+                )?;
+                meme_node_ids.push(meme_id);
+            }
+
+            // Record block_id in `quoted_blocks` if provided, and log `origin = 'quoted'` in `taste_evidence`.
+            if let Some(ref bid) = block_id_opt {
+                let mut quoted_blocks = read_quoted_blocks_from_local_meta(&current_local_meta);
+                if quoted_blocks.insert(bid.clone()) {
+                    let next_local =
+                        write_quoted_blocks_into_local_meta(&current_local_meta, &quoted_blocks)?;
+                    tx.execute(
+                        "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+                        params![next_local, doc_id],
+                    )?;
+                }
+            }
+            super::active::ensure_v8_taste_tables(tx)?;
+            let ev_id = format!(
+                "tev_quote_{}",
+                &schema::sha256_hex(format!("{doc_id}:{source_node_id}").as_bytes())[..20]
+            );
+            let subject = source_title
+                .as_deref()
+                .or(author_label.as_deref())
+                .unwrap_or("external citation");
+            let detail = json!({
+                "source_node_id": source_node_id,
+                "stance": stance_type_str,
+                "source_title": source_title,
+                "source_url": source_url,
+                "author": author_label,
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO taste_evidence(evidence_id, kind, polarity, scope, scope_ref, subject, \
+                                            detail_json, post_id, node_id, tx_id, origin, observed_at) \
+                 VALUES (?1, 'diction', 'positive', 'document', ?2, ?3, ?4, ?2, ?5, ?6, 'quoted', ?6) \
+                 ON CONFLICT(evidence_id) DO NOTHING",
+                params![
+                    ev_id,
+                    doc_id,
+                    subject,
+                    detail,
+                    block_id_opt.as_deref().unwrap_or("quote"),
                     now
                 ],
             )?;
 
-            let trace_summary = rebuild_bursts_and_trace_in_tx(tx, &doc_id, now)?;
-            let burst_count = trace_summary.burst_count.max(0) as usize;
-            Ok(IngestV8PulseOutcome {
+            Ok(CiteExternalSourceOutcome {
                 doc_id,
-                accepted_events,
-                burst_count,
-                trace_summary,
+                source_node,
+                arrow_id,
+                stance_type: stance_type_str,
+                meme_node_ids,
+                reused,
+            })
+        })
+    }
+
+    /// `burst_graph`: return the compiled L2 burst trajectory DAG, per-burst `#meme` hubs,
+    /// settled blocks/glosses, witness survival flags (`canon` vs negative-space `ghost`),
+    /// `dpo_pairs`, and any currently unsealed open burst.
+    pub fn burst_graph(&self, request: BurstGraphRequest) -> Result<BurstGraphOutcome, StoreError> {
+        let doc_filter = request
+            .doc_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        self.writer.read(move |conn| {
+            let burst_nodes: Vec<Node> = if let Some(ref doc_id) = doc_filter {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes \
+                     WHERE parent_id = ?1 AND kind = 'snapshot' \
+                       AND json_extract(meta_json, '$.snapshot_role') = 'l2_burst' \
+                     ORDER BY CAST(json_extract(meta_json, '$.burst.burst_ord') AS INTEGER), created_at, id"
+                ))?;
+                let rows = stmt.query_map(params![doc_id], row_to_node)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes \
+                     WHERE kind = 'snapshot' \
+                       AND json_extract(meta_json, '$.snapshot_role') = 'l2_burst' \
+                     ORDER BY created_at, id"
+                ))?;
+                let rows = stmt.query_map([], row_to_node)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+
+            let block_nodes: Vec<Node> = if let Some(ref doc_id) = doc_filter {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes \
+                     WHERE id = ?1 OR (parent_id = ?1 AND kind IN ('block', 'trace_gloss')) \
+                     ORDER BY created_at, id"
+                ))?;
+                let rows = stmt.query_map(params![doc_id], row_to_node)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes \
+                     WHERE kind IN ('block', 'trace_gloss', 'motif') \
+                     ORDER BY created_at, id LIMIT 200"
+                ))?;
+                let rows = stmt.query_map([], row_to_node)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+
+            let mut focal_ids: BTreeSet<String> = BTreeSet::new();
+            for n in &burst_nodes {
+                focal_ids.insert(n.id.clone());
+            }
+            for n in &block_nodes {
+                focal_ids.insert(n.id.clone());
+            }
+            let prompt_nodes = super::prompt_essay::load_engaged_prompt_nodes_in(
+                conn,
+                doc_filter.as_deref(),
+                &focal_ids,
+            )?;
+            let prompt_id_set: BTreeSet<String> =
+                prompt_nodes.iter().map(|n| n.id.clone()).collect();
+            for n in &prompt_nodes {
+                focal_ids.insert(n.id.clone());
+            }
+
+            let all_arrows: Vec<Arrow> = {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {ARROW_COLUMNS} FROM arrows \
+                     WHERE status <> 'pruned' ORDER BY created_at, id"
+                ))?;
+                let rows = stmt.query_map([], row_to_arrow)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+
+            let arrows: Vec<Arrow> = all_arrows
+                .into_iter()
+                .filter(|a| focal_ids.contains(&a.source_id) || focal_ids.contains(&a.target_id))
+                .collect();
+
+            let mut connected_ids: BTreeSet<String> = BTreeSet::new();
+            let mut meme_prompt_hits: BTreeMap<String, usize> = BTreeMap::new();
+            for a in &arrows {
+                if !focal_ids.contains(&a.source_id) {
+                    connected_ids.insert(a.source_id.clone());
+                }
+                if !focal_ids.contains(&a.target_id) {
+                    connected_ids.insert(a.target_id.clone());
+                }
+                if a.arrow_type == ArrowType::TaggedWith && prompt_id_set.contains(&a.source_id) {
+                    *meme_prompt_hits.entry(a.target_id.clone()).or_default() += 1;
+                }
+            }
+
+            let mut meme_nodes = Vec::new();
+            for cid in &connected_ids {
+                if let Some(node) = conn
+                    .query_row(
+                        &format!("SELECT {NODE_COLUMNS} FROM nodes WHERE id = ?1"),
+                        params![cid],
+                        row_to_node,
+                    )
+                    .optional()?
+                {
+                    meme_nodes.push(node);
+                }
+            }
+
+            let witnesses: Vec<ArrowWitness> = {
+                let mut stmt = conn.prepare(
+                    "SELECT content_node_id, arrow_id, survived, session_day, created_at \
+                     FROM arrow_witnesses ORDER BY created_at, content_node_id, arrow_id",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok(ArrowWitness {
+                        content_node_id: row.get(0)?,
+                        arrow_id: row.get(1)?,
+                        survived: row.get::<_, i64>(2)? != 0,
+                        session_day: row.get(3)?,
+                        created_at: row.get(4)?,
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .filter(|w| focal_ids.contains(&w.content_node_id))
+                    .collect()
+            };
+
+            let dpo_pairs: Vec<DpoPair> = {
+                let all_dpo = super::posture::load_dpo_pairs_in(conn)?;
+                if doc_filter.is_some() {
+                    all_dpo
+                        .into_iter()
+                        .filter(|p| focal_ids.contains(&p.meme_or_node_id))
+                        .collect()
+                } else {
+                    all_dpo
+                }
+            };
+
+            let open_burst: Option<Value> = if let Some(ref doc_id) = doc_filter {
+                let total_bursts: i64 = conn.query_row(
+                    "SELECT count(*) FROM v8_bursts WHERE doc_id = ?1",
+                    params![doc_id],
+                    |row| row.get(0),
+                )?;
+                if (total_bursts as usize) > burst_nodes.len() {
+                    conn.query_row(
+                        "SELECT snapshot_json FROM v8_bursts WHERE doc_id = ?1 \
+                         ORDER BY burst_id DESC LIMIT 1",
+                        params![doc_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            Ok(BurstGraphOutcome {
+                doc_id: doc_filter,
+                burst_nodes,
+                meme_nodes,
+                block_nodes,
+                prompt_nodes,
+                meme_prompt_hits,
+                arrows,
+                witnesses,
+                dpo_pairs,
+                open_burst,
             })
         })
     }
@@ -1252,16 +3530,29 @@ impl Vault {
         };
 
         self.writer.write_value(move |tx| {
-            let doc_exists: Option<String> = tx
+            let doc_local_meta: Option<String> = tx
                 .query_row(
-                    "SELECT id FROM nodes WHERE id = ?1",
+                    "SELECT local_meta_json FROM nodes WHERE id = ?1",
                     params![doc_id],
                     |row| row.get(0),
                 )
                 .optional()?;
-            if doc_exists.is_none() {
+            let Some(doc_local_meta) = doc_local_meta else {
                 return Err(StoreError::PostNotFound(doc_id.clone()));
+            };
+            if super::privacy::is_off_the_record_local_meta(&doc_local_meta) {
+                return Err(StoreError::InvalidInput(
+                    "cannot commit an edition while Off-the-Record scratch mode is enabled; disable Off-the-Record first"
+                        .into(),
+                ));
             }
+            let agent_blocks = read_agent_blocks_from_local_meta(&doc_local_meta);
+            let block_moves = read_block_moves_from_local_meta(&doc_local_meta);
+            let quoted_blocks = read_quoted_blocks_from_local_meta(&doc_local_meta);
+            let agent_provenance = super::prompt_essay::read_agent_provenance_map(&doc_local_meta);
+            let mut pending_distills =
+                super::prompt_essay::read_pending_distills_map(&doc_local_meta);
+            let had_pending_distills = !pending_distills.is_empty();
 
             let effective: String = tx.query_row(
                 "SELECT effective_visibility FROM node_effective_visibility WHERE node_id = ?1",
@@ -1363,9 +3654,17 @@ impl Vault {
                 }
             }
 
-            let trace = match explicit_trace {
+            let any_human_live_block = live_blocks
+                .iter()
+                .any(|b| !agent_blocks.contains(&b.block_id));
+            let raw_trace = match explicit_trace {
                 Some(val) => Some(val),
                 None => compute_existing_doc_trace_in_tx(tx, &doc_id)?,
+            };
+            let trace = if any_human_live_block {
+                raw_trace
+            } else {
+                None
             };
 
             let max_prior_ts: i64 = tx.query_row(
@@ -1379,6 +3678,7 @@ impl Vault {
             )?;
             let now = now_ms().max(max_prior_ts + 1);
             let (root_pubkey, _) = root_seed(tx)?;
+            let mut ai_actor_pubkey: Option<String> = None;
 
             let mut minted_blocks = Vec::new();
             let mut reused_block_ids = Vec::new();
@@ -1386,9 +3686,31 @@ impl Vault {
             let mut edition_block_ids = Vec::with_capacity(live_blocks.len());
             let mut edition_block_node_ids = Vec::with_capacity(live_blocks.len());
 
+            let live_block_id_set: BTreeSet<String> =
+                live_blocks.iter().map(|b| b.block_id.clone()).collect();
+            let mut claimed_prior_origins: BTreeSet<String> = BTreeSet::new();
+
             for live in &live_blocks {
                 edition_block_ids.push(live.block_id.clone());
-                if let Some(prior_node) = prior_blocks.get(&live.block_id) {
+                let moved_origin = block_moves
+                    .get(&live.block_id)
+                    .filter(|orig| {
+                        !live_block_id_set.contains(*orig) && !claimed_prior_origins.contains(*orig)
+                    })
+                    .cloned();
+                let matched_prior = if let Some(direct) = prior_blocks.get(&live.block_id) {
+                    Some(direct)
+                } else if let Some(ref orig_id) = moved_origin {
+                    let found = prior_blocks.get(orig_id);
+                    if found.is_some() {
+                        claimed_prior_origins.insert(orig_id.clone());
+                    }
+                    found
+                } else {
+                    None
+                };
+
+                if let Some(prior_node) = matched_prior {
                     if prior_node.content == live.content {
                         reused_block_ids.push(prior_node.id.clone());
                         edition_block_node_ids.push(prior_node.id.clone());
@@ -1404,31 +3726,79 @@ impl Vault {
                     .map(str::to_owned)
                     .collect();
                 let canonical = canonical_heads(&heads);
+                let is_agent_block = agent_blocks.contains(&live.block_id);
+                let is_quoted_block =
+                    quoted_blocks.contains(&live.block_id) || is_markdown_blockquote(&live.content);
+                let block_prov = agent_provenance.get(&live.block_id);
+                let mut settled_from = json!({
+                    "doc_id": doc_id,
+                    "block_id": live.block_id,
+                    "edition": edition,
+                    "kind": live.kind.as_str(),
+                    "ordinal": live.ordinal,
+                    "projection_updated_at": live.updated_at,
+                    "projection_head_hash": live.head_hash,
+                });
+                if is_quoted_block {
+                    if let Value::Object(ref mut sf_map) = settled_from {
+                        sf_map.insert("quoted".into(), Value::Bool(true));
+                    }
+                }
+                if let Some(ref orig_id) = moved_origin {
+                    if let Value::Object(ref mut sf_map) = settled_from {
+                        sf_map.insert("moved_from_block_id".into(), Value::String(orig_id.clone()));
+                    }
+                }
+                if is_agent_block {
+                    if let Value::Object(ref mut sf_map) = settled_from {
+                        sf_map.insert("origin".into(), Value::String("agent".into()));
+                        if let Some(m) = block_prov.and_then(|p| p.model.as_deref()) {
+                            sf_map.insert("model".into(), Value::String(m.to_owned()));
+                        }
+                        if let Some(tid) = block_prov.and_then(|p| p.source_turn_id.as_deref()) {
+                            sf_map.insert("source_turn_id".into(), Value::String(tid.to_owned()));
+                        }
+                    }
+                }
                 let mut meta_map = Map::new();
-                meta_map.insert(
-                    "settled_from".into(),
-                    json!({
-                        "doc_id": doc_id,
-                        "block_id": live.block_id,
-                        "edition": edition,
-                        "kind": live.kind.as_str(),
-                        "ordinal": live.ordinal,
-                        "projection_updated_at": live.updated_at,
-                        "projection_head_hash": live.head_hash,
-                    }),
-                );
-                if let Some(ref trace_val) = trace {
-                    meta_map.insert("trace".into(), trace_val.clone());
+                meta_map.insert("settled_from".into(), settled_from);
+                if !is_agent_block {
+                    if let Some(ref trace_val) = trace {
+                        meta_map.insert("trace".into(), trace_val.clone());
+                    }
                 }
                 let meta_str = serde_json::to_string(&Value::Object(meta_map))
                     .map_err(|err| StoreError::Internal(err.to_string()))?;
+
+                let block_author_pubkey = if is_agent_block {
+                    if let Some(model_id) = block_prov.and_then(|p| p.model.as_deref()) {
+                        ensure_derived_actor_in_tx(
+                            tx,
+                            AuthorRole::HumanAcceptedAi,
+                            &format!("stet:composition:{model_id}"),
+                        )?
+                        .pubkey
+                    } else if let Some(ref pk) = ai_actor_pubkey {
+                        pk.clone()
+                    } else {
+                        let actor = ensure_derived_actor_in_tx(
+                            tx,
+                            AuthorRole::HumanAcceptedAi,
+                            "stet:composition",
+                        )?;
+                        ai_actor_pubkey = Some(actor.pubkey.clone());
+                        actor.pubkey
+                    }
+                } else {
+                    root_pubkey.clone()
+                };
 
                 let block_node_id = insert_node_with_local_meta_in_tx(
                     tx,
                     &NewNode {
                         id: String::new(),
                         kind: NodeKind::Block,
-                        author_pubkey: root_pubkey.clone(),
+                        author_pubkey: block_author_pubkey,
                         parent_id: Some(doc_id.clone()),
                         span: None,
                         content: live.content.clone(),
@@ -1477,7 +3847,115 @@ impl Vault {
                 )?;
                 upsert_witness_if_source_node_in_tx(tx, &doc_id, &contains_arrow_id, true, now)?;
 
-                if let Some(prior_node) = prior_blocks.get(&live.block_id) {
+                // Link settled block back to its L2 burst `snapshot` nodes via `compilation.compiles_from`
+                // (`role = 'compilation'` does not alter `node_effective_visibility` of public blocks).
+                let block_burst_ids: Vec<String> = {
+                    let origin_param = moved_origin.as_deref().unwrap_or(&live.block_id);
+                    let mut bstmt = tx.prepare(
+                        "SELECT id FROM nodes \
+                         WHERE parent_id = ?1 AND kind = 'snapshot' \
+                           AND json_extract(meta_json, '$.snapshot_role') = 'l2_burst' \
+                           AND (json_extract(meta_json, '$.burst.block_id') = ?2 \
+                                OR json_extract(meta_json, '$.burst.block_id') = ?3) \
+                         ORDER BY CAST(json_extract(meta_json, '$.burst.burst_ord') AS INTEGER), created_at, id",
+                    )?;
+                    let rows = bstmt.query_map(
+                        params![doc_id, live.block_id, origin_param],
+                        |row| row.get(0),
+                    )?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                for burst_nid in block_burst_ids {
+                    let cf_id = insert_arrow_returning_id_in_tx(
+                        tx,
+                        &NewArrow {
+                            id: String::new(),
+                            source_id: block_node_id.clone(),
+                            target_id: burst_nid,
+                            role: ArrowRole::Compilation,
+                            arrow_type: ArrowType::CompilesFrom,
+                            author_pubkey: root_pubkey.clone(),
+                            status: ArrowStatus::Canon,
+                            rationale: Some(format!(
+                                "edition {edition} block `{}` compiled from L2 burst",
+                                live.block_id
+                            )),
+                            meta_json: Some(
+                                json!({
+                                    "edition": edition,
+                                    "block_id": live.block_id,
+                                })
+                                .to_string(),
+                            ),
+                            valid_from: now,
+                            valid_until: None,
+                            created_at: now,
+                        },
+                    )?;
+                    upsert_witness_if_source_node_in_tx(tx, &block_node_id, &cf_id, true, now)?;
+                }
+
+                // Wire prompt/turn lineage onto the settled block (`WP-A`):
+                // - Agent-authored block -> `compilation.compiles_from` -> `source_turn_id`
+                // - Human-synthesized block -> `compilation.distills` -> `pending_distills[block_id]`
+                if is_agent_block {
+                    if let Some(turn_id) = block_prov.and_then(|p| p.source_turn_id.as_deref()) {
+                        if node_in_tx(tx, turn_id)?.is_some() {
+                            let _ = super::prompt_essay::ensure_canon_or_proposed_arrow_in_tx(
+                                tx,
+                                &block_node_id,
+                                turn_id,
+                                ArrowRole::Compilation,
+                                ArrowType::CompilesFrom,
+                                &root_pubkey,
+                                ArrowStatus::Canon,
+                                Some(format!(
+                                    "edition {edition} agent block `{}` compiled from assistant turn",
+                                    live.block_id
+                                )),
+                                Some(
+                                    json!({
+                                        "edition": edition,
+                                        "block_id": live.block_id,
+                                        "origin": "stet_composition",
+                                    })
+                                    .to_string(),
+                                ),
+                                true,
+                                now,
+                            )?;
+                        }
+                    }
+                } else if let Some(turn_ids) = pending_distills.remove(&live.block_id) {
+                    for turn_id in turn_ids {
+                        if node_in_tx(tx, &turn_id)?.is_some() {
+                            let _ = super::prompt_essay::ensure_canon_or_proposed_arrow_in_tx(
+                                tx,
+                                &block_node_id,
+                                &turn_id,
+                                ArrowRole::Compilation,
+                                ArrowType::Distills,
+                                &root_pubkey,
+                                ArrowStatus::Canon,
+                                Some(format!(
+                                    "edition {edition} human block `{}` distilled from sparred turn",
+                                    live.block_id
+                                )),
+                                Some(
+                                    json!({
+                                        "edition": edition,
+                                        "block_id": live.block_id,
+                                    })
+                                    .to_string(),
+                                ),
+                                true,
+                                now,
+                            )?;
+                        }
+                    }
+                }
+
+                if let Some(prior_node) = matched_prior {
                     let max_prior_arrow_vf: i64 = tx.query_row(
                         "SELECT COALESCE(MAX(valid_from), 0) FROM arrows WHERE source_id = ?1",
                         params![prior_node.id],
@@ -1613,6 +4091,26 @@ impl Vault {
                 )?;
             }
 
+            let _ = promote_recurring_motifs_in_tx(tx, now)?;
+
+            if had_pending_distills {
+                let refreshed_local_meta: String = tx.query_row(
+                    "SELECT local_meta_json FROM nodes WHERE id = ?1",
+                    params![doc_id],
+                    |row| row.get(0),
+                )?;
+                let cleaned_meta =
+                    super::prompt_essay::write_provenance_and_distills_into_local_meta(
+                        &refreshed_local_meta,
+                        &agent_provenance,
+                        &pending_distills,
+                    )?;
+                tx.execute(
+                    "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+                    params![cleaned_meta, doc_id],
+                )?;
+            }
+
             Ok(SettleEditionOutcome {
                 doc_id,
                 edition,
@@ -1742,8 +4240,19 @@ impl Vault {
         })
     }
 
-    /// `propose_arrow`: mint a derived-bot signed content-addressed `proposed` `Arrow`.
+    /// `propose_arrow`: mint a derived-bot signed content-addressed `proposed` `Arrow` (idempotent
+    /// when an active unpruned arrow with identical `(source_id, target_id, role, type)` exists).
     pub fn propose_arrow(&self, request: ProposeArrowRequest) -> Result<Arrow, StoreError> {
+        self.propose_arrow_for_model(request, None)
+    }
+
+    /// Create a proposal-only `Arrow` (`status = 'proposed'`) attributed to a derived per-model
+    /// bot actor (`stet-mcp:<model>`, or `stet-mcp` when `model` is `None`).
+    pub fn propose_arrow_for_model(
+        &self,
+        request: ProposeArrowRequest,
+        model: Option<&str>,
+    ) -> Result<Arrow, StoreError> {
         let source_id = request.source_id.trim().to_owned();
         let target_id = request.target_id.trim().to_owned();
         let rationale = request.rationale.trim().to_owned();
@@ -1752,8 +4261,28 @@ impl Vault {
                 "source_id, target_id, and rationale must be non-empty".into(),
             ));
         }
+        let bot_label = super::posture::derived_bot_label("stet-mcp", model)?;
         self.writer.write_value(move |tx| {
-            let bot = ensure_derived_actor_in_tx(tx, AuthorRole::Bot, "stet-mcp")?;
+            let existing_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM arrows \
+                     WHERE source_id = ?1 AND target_id = ?2 AND role = ?3 AND type = ?4 \
+                       AND status <> 'pruned' AND valid_until IS NULL \
+                     ORDER BY CASE status WHEN 'canon' THEN 0 ELSE 1 END, created_at, id LIMIT 1",
+                    params![
+                        source_id,
+                        target_id,
+                        request.role.as_str(),
+                        request.arrow_type.as_str()
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing_id {
+                return arrow_in_tx(tx, &id)?
+                    .ok_or_else(|| StoreError::Internal("existing arrow vanished".into()));
+            }
+            let bot = ensure_derived_actor_in_tx(tx, AuthorRole::Bot, &bot_label)?;
             let now = now_ms();
             let arrow_id = insert_arrow_returning_id_in_tx(
                 tx,
@@ -1774,6 +4303,306 @@ impl Vault {
             )?;
             arrow_in_tx(tx, &arrow_id)?
                 .ok_or_else(|| StoreError::Internal("proposed arrow vanished".into()))
+        })
+    }
+
+    /// `ensure_meme`: atomically normalize `label`, reuse an existing unpruned `meme` hub when one
+    /// matches case-insensitively, or mint a new `public` `meme` node signed by `root` (when
+    /// `by_human` is `true`) or by the derived `bot` ontology child actor.
+    pub fn ensure_meme(&self, request: EnsureMemeRequest) -> Result<EnsureMemeOutcome, StoreError> {
+        let collapsed = request
+            .label
+            .trim()
+            .trim_start_matches('#')
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let normalized = collapsed
+            .trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '"' | '\''))
+            .trim()
+            .to_lowercase();
+        if normalized.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "meme label must be non-empty".into(),
+            ));
+        }
+        if normalized.chars().count() > 64 {
+            return Err(StoreError::InvalidInput(
+                "meme label must be at most 64 characters".into(),
+            ));
+        }
+        let by_human = request.by_human;
+        self.writer.write_value(move |tx| {
+            let existing: Option<Node> = tx
+                .query_row(
+                    &format!(
+                        "SELECT {NODE_COLUMNS} FROM nodes \
+                         WHERE kind = 'meme' AND LOWER(TRIM(content)) = ?1 \
+                           AND COALESCE(json_extract(meta_json, '$.ui_state'), '') <> 'pruned' \
+                           AND COALESCE(json_extract(local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                         ORDER BY created_at, id LIMIT 1"
+                    ),
+                    params![normalized],
+                    row_to_node,
+                )
+                .optional()?;
+            if let Some(node) = existing {
+                return Ok(EnsureMemeOutcome { node, reused: true });
+            }
+
+            let author_pubkey = if by_human {
+                root_seed(tx)?.0
+            } else {
+                ensure_derived_actor_in_tx(tx, AuthorRole::Bot, "stet:ontology")?.pubkey
+            };
+            let now = now_ms();
+            let node_id = insert_node_with_local_meta_in_tx(
+                tx,
+                &NewNode {
+                    id: String::new(),
+                    kind: NodeKind::Meme,
+                    author_pubkey,
+                    parent_id: None,
+                    span: None,
+                    content: normalized,
+                    visibility: Visibility::Public,
+                    publish_after: None,
+                    heads: Vec::new(),
+                    meta_json: None,
+                    created_at: now,
+                },
+                "{}",
+            )?;
+            let node = node_in_tx(tx, &node_id)?
+                .ok_or_else(|| StoreError::Internal("minted meme vanished".into()))?;
+            Ok(EnsureMemeOutcome {
+                node,
+                reused: false,
+            })
+        })
+    }
+
+    /// `create_trace_gloss`: idempotently record a bot-signed `trace_gloss` node under `doc_id`
+    /// with a `proposed` `compilation.interprets` arrow back to `doc_id`.
+    pub fn create_trace_gloss(
+        &self,
+        request: CreateTraceGlossRequest,
+    ) -> Result<CreateTraceGlossOutcome, StoreError> {
+        self.create_trace_gloss_with_catalyst(request, None)
+    }
+
+    /// `create_trace_gloss` with optional `catalyzed_by_turn_id` (`stet:catalyzed_by` arrow).
+    pub fn create_trace_gloss_with_catalyst(
+        &self,
+        request: CreateTraceGlossRequest,
+        catalyzed_by_turn_id: Option<&str>,
+    ) -> Result<CreateTraceGlossOutcome, StoreError> {
+        let catalyzed_turn = catalyzed_by_turn_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let doc_id = request.doc_id.trim().to_owned();
+        let gloss_kind = request.gloss_kind.trim().to_owned();
+        let summary = request.summary.trim().to_owned();
+        if doc_id.is_empty() {
+            return Err(StoreError::InvalidInput("doc_id must not be empty".into()));
+        }
+        if gloss_kind.is_empty() || gloss_kind.chars().count() > 64 {
+            return Err(StoreError::InvalidInput(
+                "gloss_kind must be 1..=64 characters".into(),
+            ));
+        }
+        if summary.is_empty() || summary.chars().count() > 1024 {
+            return Err(StoreError::InvalidInput(
+                "summary must be 1..=1024 characters".into(),
+            ));
+        }
+        let block_id = request
+            .block_id
+            .map(|b| b.trim().to_owned())
+            .filter(|b| !b.is_empty());
+        let burst_id = request.burst_id;
+        let burst_node_id = request
+            .burst_node_id
+            .map(|b| b.trim().to_owned())
+            .filter(|b| !b.is_empty());
+
+        self.writer.write_value(move |tx| {
+            let doc_exists: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM nodes WHERE id = ?1",
+                    params![doc_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if doc_exists.is_none() {
+                return Err(StoreError::PostNotFound(doc_id));
+            }
+            let interprets_target = match burst_node_id {
+                Some(ref bnid) => {
+                    let exists: Option<String> = tx
+                        .query_row("SELECT id FROM nodes WHERE id = ?1", params![bnid], |r| {
+                            r.get(0)
+                        })
+                        .optional()?;
+                    exists.unwrap_or_else(|| doc_id.clone())
+                }
+                None => doc_id.clone(),
+            };
+
+            if let Some(ref bnid) = burst_node_id {
+                let existing: Option<Node> = tx
+                    .query_row(
+                        &format!(
+                            "SELECT {NODE_COLUMNS} FROM nodes \
+                             WHERE kind = 'trace_gloss' AND parent_id = ?1 \
+                               AND json_extract(meta_json, '$.burst_node_id') = ?2 \
+                             ORDER BY created_at, id LIMIT 1"
+                        ),
+                        params![doc_id, bnid],
+                        row_to_node,
+                    )
+                    .optional()?;
+                if let Some(node) = existing {
+                    let arrow_id: Option<String> = tx
+                        .query_row(
+                            "SELECT id FROM arrows WHERE source_id = ?1 AND target_id = ?2 \
+                               AND role = 'compilation' AND type = 'interprets' LIMIT 1",
+                            params![node.id, interprets_target],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    return Ok(CreateTraceGlossOutcome {
+                        node,
+                        arrow_id,
+                        already_exists: true,
+                    });
+                }
+            }
+
+            if let Some(bid) = burst_id {
+                let existing: Option<Node> = tx
+                    .query_row(
+                        &format!(
+                            "SELECT {NODE_COLUMNS} FROM nodes \
+                             WHERE kind = 'trace_gloss' AND parent_id = ?1 \
+                               AND CAST(json_extract(meta_json, '$.burst_id') AS INTEGER) = ?2 \
+                             ORDER BY created_at, id LIMIT 1"
+                        ),
+                        params![doc_id, bid],
+                        row_to_node,
+                    )
+                    .optional()?;
+                if let Some(node) = existing {
+                    let arrow_id: Option<String> = tx
+                        .query_row(
+                            "SELECT id FROM arrows WHERE source_id = ?1 AND target_id = ?2 \
+                               AND role = 'compilation' AND type = 'interprets' LIMIT 1",
+                            params![node.id, interprets_target],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    return Ok(CreateTraceGlossOutcome {
+                        node,
+                        arrow_id,
+                        already_exists: true,
+                    });
+                }
+            }
+
+            let doc_eff_vis: String = tx.query_row(
+                "SELECT effective_visibility FROM node_effective_visibility WHERE node_id = ?1",
+                params![doc_id],
+                |row| row.get(0),
+            )?;
+            let gloss_vis = if doc_eff_vis == "vault_only" {
+                Visibility::VaultOnly
+            } else if burst_node_id.is_some() {
+                Visibility::Staged
+            } else {
+                Visibility::Public
+            };
+
+            let bot = ensure_derived_actor_in_tx(tx, AuthorRole::Bot, "stet:ontology")?;
+            let now = now_ms();
+            let mut meta_map = Map::new();
+            meta_map.insert("doc_id".into(), Value::String(doc_id.clone()));
+            meta_map.insert("gloss_kind".into(), Value::String(gloss_kind.clone()));
+            if let Some(ref b) = block_id {
+                meta_map.insert("block_id".into(), Value::String(b.clone()));
+            }
+            if let Some(bid) = burst_id {
+                meta_map.insert("burst_id".into(), json!(bid));
+            }
+            if let Some(ref bnid) = burst_node_id {
+                meta_map.insert("burst_node_id".into(), Value::String(bnid.clone()));
+            }
+            let meta_str = serde_json::to_string(&Value::Object(meta_map))
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+            let node_id = insert_node_with_local_meta_in_tx(
+                tx,
+                &NewNode {
+                    id: String::new(),
+                    kind: NodeKind::TraceGloss,
+                    author_pubkey: bot.pubkey.clone(),
+                    parent_id: Some(doc_id.clone()),
+                    span: None,
+                    content: summary.clone(),
+                    visibility: gloss_vis,
+                    publish_after: None,
+                    heads: Vec::new(),
+                    meta_json: Some(meta_str),
+                    created_at: now,
+                },
+                "{}",
+            )?;
+            let arrow_id = insert_arrow_returning_id_in_tx(
+                tx,
+                &NewArrow {
+                    id: String::new(),
+                    source_id: node_id.clone(),
+                    target_id: interprets_target,
+                    role: ArrowRole::Compilation,
+                    arrow_type: ArrowType::Interprets,
+                    author_pubkey: bot.pubkey.clone(),
+                    status: ArrowStatus::Proposed,
+                    rationale: Some(format!("burst gloss ({gloss_kind})")),
+                    meta_json: None,
+                    valid_from: now,
+                    valid_until: None,
+                    created_at: now,
+                },
+            )?;
+            if gloss_vis != Visibility::VaultOnly {
+                if let Some(ref turn_id) = catalyzed_turn {
+                    let turn_vis = super::prompt_essay::effective_visibility_in(tx, turn_id)?;
+                    if turn_vis.is_some() && turn_vis != Some(Visibility::VaultOnly) {
+                        let _ = super::prompt_essay::ensure_canon_or_proposed_arrow_in_tx(
+                            tx,
+                            &node_id,
+                            turn_id,
+                            ArrowRole::Associative,
+                            ArrowType::Namespaced(
+                                super::prompt_essay::PRED_CATALYZED_BY.to_owned(),
+                            ),
+                            &bot.pubkey,
+                            ArrowStatus::Proposed,
+                            Some(format!("burst gloss ({gloss_kind}) catalyzed by chat turn")),
+                            None,
+                            false,
+                            now,
+                        )?;
+                    }
+                }
+            }
+            let node = node_in_tx(tx, &node_id)?
+                .ok_or_else(|| StoreError::Internal("minted trace_gloss vanished".into()))?;
+            Ok(CreateTraceGlossOutcome {
+                node,
+                arrow_id: Some(arrow_id),
+                already_exists: false,
+            })
         })
     }
 
@@ -1911,6 +4740,19 @@ impl Vault {
         &self,
         request: ImportDshTurnRequest,
     ) -> Result<ImportDshTurnOutcome, StoreError> {
+        self.import_dsh_turn_with_engagement(
+            request,
+            super::prompt_essay::ImportDshTurnEngagement::default(),
+        )
+    }
+
+    /// `import_dsh_turn` with explicit Essay engagement refs, tool events, and staged prompt-trace
+    /// correlation (`WP-A` / `WP-B`).
+    pub fn import_dsh_turn_with_engagement(
+        &self,
+        request: ImportDshTurnRequest,
+        engagement: super::prompt_essay::ImportDshTurnEngagement,
+    ) -> Result<ImportDshTurnOutcome, StoreError> {
         let session_id = request.session_id.trim().to_owned();
         if session_id.is_empty() {
             return Err(StoreError::InvalidInput(
@@ -1938,6 +4780,9 @@ impl Vault {
                 "outcome must be a non-empty string".into(),
             ));
         }
+        let merged_refs =
+            super::prompt_essay::merge_engaged_refs(&prompt_text, &engagement.engaged_refs);
+        let staged_prompt_trace = self.prompt_traces.take_matching(&prompt_text, now_ms());
 
         self.writer.write_value(move |tx| {
             let existing_prompt: Option<String> = tx
@@ -2000,7 +4845,10 @@ impl Vault {
                 )
                 .optional()?;
 
-            let prompt_meta = json!({
+            let turn_visibility =
+                super::prompt_essay::compute_turn_visibility_in_tx(tx, &merged_refs)?;
+
+            let mut prompt_meta_obj = json!({
                 "dsh": {
                     "session_id": session_id,
                     "turn": request.turn,
@@ -2015,8 +4863,17 @@ impl Vault {
                     "message_ids": request.prompt_message_ids,
                     "extractor_version": request.extractor_version,
                 }
-            })
-            .to_string();
+            });
+            if let (Some(ref staged), Some(map)) =
+                (&staged_prompt_trace, prompt_meta_obj.as_object_mut())
+            {
+                map.insert(
+                    "trace".into(),
+                    serde_json::to_value(&staged.commitment)
+                        .map_err(|e| StoreError::Internal(e.to_string()))?,
+                );
+            }
+            let prompt_meta = prompt_meta_obj.to_string();
 
             let prompt_node_id = insert_node_with_local_meta_in_tx(
                 tx,
@@ -2027,7 +4884,7 @@ impl Vault {
                     parent_id: None,
                     span: None,
                     content: prompt_text,
-                    visibility: Visibility::Staged,
+                    visibility: turn_visibility,
                     publish_after: None,
                     heads: Vec::new(),
                     meta_json: Some(prompt_meta),
@@ -2059,11 +4916,11 @@ impl Vault {
                 &NewNode {
                     id: String::new(),
                     kind: NodeKind::TurnAssistant,
-                    author_pubkey: bot_actor.pubkey,
+                    author_pubkey: bot_actor.pubkey.clone(),
                     parent_id: Some(prompt_node_id.clone()),
                     span: None,
                     content: response_text,
-                    visibility: Visibility::Staged,
+                    visibility: turn_visibility,
                     publish_after: None,
                     heads: Vec::new(),
                     meta_json: Some(response_meta),
@@ -2123,7 +4980,7 @@ impl Vault {
                         target_id: prev_id,
                         role: ArrowRole::Causal,
                         arrow_type: ArrowType::RepliesTo,
-                        author_pubkey: root_pubkey,
+                        author_pubkey: root_pubkey.clone(),
                         status: ArrowStatus::Canon,
                         rationale: Some(format!(
                             "DSH turn {}: user prompt continues session {}",
@@ -2157,6 +5014,22 @@ impl Vault {
                     request.started_at_ms,
                 )?;
             }
+
+            super::prompt_essay::wire_imported_turn_engagement_in_tx(
+                tx,
+                &prompt_node_id,
+                &response_node_id,
+                &root_pubkey,
+                &bot_actor.pubkey,
+                request.model.as_deref(),
+                &session_id,
+                request.turn,
+                request.started_at_ms,
+                request.ended_at_ms,
+                staged_prompt_trace,
+                &merged_refs,
+                &engagement.tool_events,
+            )?;
 
             Ok(ImportDshTurnOutcome {
                 prompt_node_id,
@@ -2312,11 +5185,100 @@ impl Vault {
                 "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
                 params![merged, target_id],
             )?;
-            let att = insert_root_attestation_in_tx(tx, &target_id, standing, None, now_ms())?;
+            let now = now_ms();
+            let att = insert_root_attestation_in_tx(tx, &target_id, standing, None, now)?;
+
+            // Harvest `branch_prune` DPO preference pair when pruning a content node that has an
+            // unpruned superseding, sibling, or parent counterpart with distinct text.
+            if !restore
+                && matches!(
+                    existing.kind,
+                    NodeKind::Block
+                        | NodeKind::TurnUser
+                        | NodeKind::TurnAssistant
+                        | NodeKind::Snapshot
+                )
+                && !existing.content.trim().is_empty()
+            {
+                let preferred: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT n.id, n.content FROM arrows a JOIN nodes n ON n.id = a.source_id \
+                         WHERE a.target_id = ?1 AND a.type = 'supersedes' AND a.status <> 'pruned' \
+                           AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                           AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                         ORDER BY a.created_at DESC, n.id LIMIT 1",
+                        params![target_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+                    .or(match existing.parent_id.as_deref() {
+                        Some(pid) => tx
+                            .query_row(
+                                "SELECT n.id, n.content FROM nodes n \
+                                 WHERE n.parent_id = ?1 AND n.id <> ?2 AND n.kind = ?3 \
+                                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                                 ORDER BY n.created_at DESC, n.id LIMIT 1",
+                                params![pid, target_id, existing.kind.as_str()],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )
+                            .optional()?
+                            .or(tx
+                                .query_row(
+                                    "SELECT n.id, n.content FROM nodes n \
+                                     WHERE n.id = ?1 \
+                                       AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                                       AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned'",
+                                    params![pid],
+                                    |row| Ok((row.get(0)?, row.get(1)?)),
+                                )
+                                .optional()?),
+                        None => None,
+                    });
+
+                if let Some((pref_node_id, pref_text)) = preferred {
+                    let pref_trimmed = pref_text.trim();
+                    let rej_trimmed = existing.content.trim();
+                    if !pref_trimmed.is_empty() && pref_trimmed != rej_trimmed {
+                        let dpo_id = schema::sha256_hex(
+                            format!("dpo:branch_prune:{target_id}:{pref_node_id}").as_bytes(),
+                        );
+                        tx.execute(
+                            "INSERT INTO dpo_pairs(id, meme_or_node_id, prompt_context, \
+                                                   preferred_text, rejected_text, signal_source, \
+                                                   weight, created_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, 'branch_prune', 1.0, ?6) \
+                             ON CONFLICT(id) DO NOTHING",
+                            params![
+                                dpo_id,
+                                pref_node_id,
+                                format!("branch_prune:{target_id}"),
+                                pref_trimmed,
+                                rej_trimmed,
+                                now
+                            ],
+                        )?;
+                    }
+                }
+            }
+
             let updated = node_in_tx(tx, &target_id)?
                 .ok_or_else(|| StoreError::Internal("updated node vanished".into()))?;
             Ok((updated, att))
         })
+    }
+
+    /// Promote any `staged` nodes whose `publish_after <= as_of_ms` to `public`.
+    pub fn promote_due_staged_nodes(&self, as_of_ms: Option<i64>) -> Result<usize, StoreError> {
+        let cutoff = as_of_ms.unwrap_or_else(now_ms);
+        self.writer
+            .write_value(move |tx| promote_due_staged_nodes_in_tx(tx, cutoff))
+    }
+
+    /// Deterministically promote recurring `#meme` pairs (`>= 3` distinct contexts) into `motif` hubs.
+    pub fn promote_motifs(&self) -> Result<Vec<String>, StoreError> {
+        self.writer
+            .write_value(move |tx| promote_recurring_motifs_in_tx(tx, now_ms()))
     }
 
     /// Content-addressed idempotent node insertion for `stet ingest`: computes the 64-hex RFC 8785

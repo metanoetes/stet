@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::model::{
-    canonical_heads, Actor, Arrow, ArrowStatus, AuthorRole, LiveProjection, Node, ProjectionKind,
+    canonical_heads, Actor, Arrow, ArrowRole, ArrowStatus, ArrowType, AuthorRole, KeyOrigin,
+    LiveProjection, Node, NodeKind, ProjectionKind, Visibility,
 };
 use super::{now_ms, row_to_node, signing, Vault};
 use crate::store::StoreError;
@@ -134,7 +135,7 @@ fn readable_node(conn: &Connection, node_id: &str) -> Result<Option<Node>, Store
         .optional()?)
 }
 
-fn readable_nodes(conn: &Connection) -> Result<BTreeMap<String, Node>, StoreError> {
+pub(crate) fn readable_nodes(conn: &Connection) -> Result<BTreeMap<String, Node>, StoreError> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {NODE_COLUMNS} FROM nodes n \
          JOIN node_effective_visibility ev ON ev.node_id = n.id \
@@ -355,6 +356,145 @@ fn lineage_in(conn: &Connection, request: &LineageRequest) -> Result<NodeLineage
             lineage.push(row?);
         }
     }
+
+    // Native v8 lineage entries: `trace_gloss` nodes and high-friction/revision/cut `l2_burst`
+    // snapshot nodes attached to `(doc_id, block_id)`.
+    if lineage.is_empty() {
+        let mut gloss_stmt = conn.prepare(
+            "SELECT n.id, n.content, n.meta_json, n.created_at \
+             FROM nodes n JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.parent_id = ?1 AND n.kind = 'trace_gloss' \
+               AND ev.effective_visibility <> 'vault_only' \
+             ORDER BY n.created_at, n.id",
+        )?;
+        let gloss_rows = gloss_stmt.query_map(params![request.doc_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in gloss_rows {
+            let (id, summary, meta_json, created_at) = row?;
+            let meta = parse_json_object(&meta_json);
+            let meta_blk = meta
+                .get("block_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let matches_block = if !meta_blk.is_empty() {
+                meta_blk == request.block_id
+            } else {
+                block.is_some()
+            };
+            if !matches_block {
+                continue;
+            }
+            let kind = meta
+                .get("gloss_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("refinement")
+                .to_owned();
+            let burst_id = meta.get("burst_id").and_then(Value::as_i64).unwrap_or(0);
+            lineage.push(LineageEntry {
+                lineage_id: id,
+                burst_id,
+                tx_id: block.as_ref().map_or(created_at.max(1), |b| b.updated_at),
+                kind,
+                before_text: String::new(),
+                after_text: String::new(),
+                summary,
+                detail: meta,
+                created_at,
+            });
+        }
+
+        let mut burst_stmt = conn.prepare(
+            "SELECT n.id, n.content, n.meta_json, n.created_at \
+             FROM nodes n JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.parent_id = ?1 AND n.kind = 'snapshot' \
+               AND json_extract(n.meta_json, '$.snapshot_role') = 'l2_burst' \
+               AND ev.effective_visibility <> 'vault_only' \
+             ORDER BY CAST(json_extract(n.meta_json, '$.burst.burst_ord') AS INTEGER), n.created_at, n.id",
+        )?;
+        let burst_rows = burst_stmt.query_map(params![request.doc_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in burst_rows {
+            let (id, summary, meta_json, created_at) = row?;
+            let meta = parse_json_object(&meta_json);
+            let Some(bobj) = meta.get("burst").and_then(Value::as_object) else {
+                continue;
+            };
+            let blk = bobj
+                .get("block_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let matches_block = if !blk.is_empty() {
+                blk == request.block_id
+            } else {
+                block.is_some()
+            };
+            if !matches_block {
+                continue;
+            }
+            let high_friction = bobj
+                .get("high_friction")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let is_revision = bobj
+                .get("is_revision")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let posture = bobj.get("posture").and_then(Value::as_str).unwrap_or("");
+            if !high_friction && !is_revision && posture != "cut" {
+                continue;
+            }
+            let ord = bobj.get("burst_ord").and_then(Value::as_i64).unwrap_or(0);
+            let undo_count = bobj.get("undo_count").and_then(Value::as_u64).unwrap_or(0);
+            let kind = if undo_count > 0 {
+                "abandoned_branch"
+            } else if posture == "cut" {
+                "structural_cut"
+            } else {
+                "refinement"
+            };
+            let before_text = bobj
+                .get("deleted_text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let after_text = bobj
+                .get("inserted_text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            lineage.push(LineageEntry {
+                lineage_id: id,
+                burst_id: ord + 1,
+                tx_id: block.as_ref().map_or(created_at.max(1), |b| b.updated_at),
+                kind: kind.to_owned(),
+                before_text,
+                after_text,
+                summary,
+                detail: meta,
+                created_at,
+            });
+        }
+        lineage.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.lineage_id.cmp(&b.lineage_id))
+        });
+    }
+
     if block.is_none() && lineage.is_empty() {
         // Neither a live block nor history: indistinguishable from unknown.
         return Err(StoreError::PostNotFound(format!(
@@ -378,6 +518,27 @@ fn lineage_in(conn: &Connection, request: &LineageRequest) -> Result<NodeLineage
                 changed_at: row.get(2)?,
             })
         })?;
+        for row in rows {
+            anchors.push(row?);
+        }
+        anchors.reverse();
+    } else if table_exists(conn, "v8_bursts")? {
+        let mut stmt = conn.prepare(
+            "SELECT burst_id, snapshot_json, created_at FROM v8_bursts \
+             WHERE doc_id = ?1 AND (block_id = ?2 OR block_id = '') \
+             ORDER BY t_start_hw_us DESC, burst_id DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![request.doc_id, request.block_id, MAX_ANCHORS as i64],
+            |row| {
+                let raw_snap: String = row.get(1)?;
+                Ok(LineageAnchor {
+                    tx_id: row.get(0)?,
+                    head_hash: super::schema::sha256_hex(raw_snap.as_bytes()),
+                    changed_at: row.get(2)?,
+                })
+            },
+        )?;
         for row in rows {
             anchors.push(row?);
         }
@@ -518,7 +679,52 @@ fn friction_in(conn: &Connection, request: &FrictionRequest) -> Result<FrictionE
                     lineage: Vec::new(),
                 })
             })?;
-            let events: Vec<FrictionEvent> = rows.collect::<rusqlite::Result<_>>()?;
+            let mut events: Vec<FrictionEvent> = rows.collect::<rusqlite::Result<_>>()?;
+            if !events.is_empty() {
+                let mut gloss_stmt = conn.prepare(
+                    "SELECT n.id, n.content, n.meta_json \
+                     FROM nodes n JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.parent_id = ?1 AND n.kind = 'trace_gloss' \
+                       AND ev.effective_visibility <> 'vault_only' \
+                     ORDER BY n.created_at, n.id",
+                )?;
+                let gloss_rows = gloss_stmt.query_map(params![request.doc_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row in gloss_rows {
+                    let (gid, summary, meta_json) = row?;
+                    let meta = parse_json_object(&meta_json);
+                    let kind = meta
+                        .get("gloss_kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("refinement")
+                        .to_owned();
+                    if let Some(bid) = meta.get("burst_id").and_then(Value::as_i64) {
+                        if let Some(ev) = events.iter_mut().find(|e| e.burst_id == bid) {
+                            ev.lineage.push(FrictionLineage {
+                                lineage_id: gid,
+                                kind,
+                                summary,
+                            });
+                        }
+                    } else if let Some(blk) = meta.get("block_id").and_then(Value::as_str) {
+                        if let Some(ev) = events
+                            .iter_mut()
+                            .find(|e| e.high_friction && e.node_id == blk)
+                        {
+                            ev.lineage.push(FrictionLineage {
+                                lineage_id: gid,
+                                kind,
+                                summary,
+                            });
+                        }
+                    }
+                }
+            }
             return Ok(FrictionEvents {
                 doc_id: request.doc_id.clone(),
                 limit,
@@ -864,6 +1070,27 @@ pub struct ProfileMetrics {
     pub derived_children: usize,
 }
 
+/// One witness-cited empirical axis in `SPEC.md` §8.2 (`get_cognitive_profile.axes`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CognitiveAxis {
+    pub score: f64,
+    pub posture: String,
+    pub summary: String,
+    pub sample_size: usize,
+    pub cited_nodes: Vec<String>,
+    pub cited_arrows: Vec<String>,
+}
+
+/// The five empirical, witness-cited cognitive axes (`SPEC.md` §8.2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CognitiveAxes {
+    pub divergence_vs_convergence: CognitiveAxis,
+    pub epistemic_friction: CognitiveAxis,
+    pub editorial_instinct: CognitiveAxis,
+    pub ai_posture: CognitiveAxis,
+    pub temporal_plasticity: CognitiveAxis,
+}
+
 /// Result of `get_cognitive_profile`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CognitiveProfile {
@@ -873,14 +1100,287 @@ pub struct CognitiveProfile {
     /// `stage1_deterministic`: computed from stored rows only, no model involved.
     pub stage: String,
     pub metrics: ProfileMetrics,
+    pub axes: CognitiveAxes,
+    #[serde(default)]
+    pub ai_posture_by_model: BTreeMap<String, super::posture::ModelAiPosture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_filter: Option<String>,
     pub claims: Vec<ProfileClaim>,
     pub limits: Vec<String>,
+}
+
+fn round4(value: f64) -> f64 {
+    (value * 10_000.0).round() / 10_000.0
+}
+
+fn build_five_cognitive_axes(
+    conn: &Connection,
+    my_nodes: &[&Node],
+    citable_arrows: &[Arrow],
+    metrics: &ProfileMetrics,
+    visible: &BTreeMap<String, Node>,
+) -> Result<CognitiveAxes, StoreError> {
+    let my_node_ids: BTreeSet<&str> = my_nodes.iter().map(|n| n.id.as_str()).collect();
+
+    // 1. Divergence vs Convergence (`[-1.0, 1.0]`): exploratory branching vs synthesis/compression.
+    let mut div_arrows: Vec<String> = Vec::new();
+    let mut conv_arrows: Vec<String> = Vec::new();
+    for arrow in citable_arrows {
+        match arrow.arrow_type {
+            ArrowType::ForksFrom | ArrowType::Contradicts | ArrowType::TaggedWith => {
+                div_arrows.push(arrow.id.clone());
+            }
+            ArrowType::Merges
+            | ArrowType::Synthesizes
+            | ArrowType::Abstracts
+            | ArrowType::CompilesFrom
+            | ArrowType::Supersedes
+            | ArrowType::Distills => {
+                conv_arrows.push(arrow.id.clone());
+            }
+            _ => {}
+        }
+    }
+    let meme_nodes: Vec<String> = my_nodes
+        .iter()
+        .filter(|n| matches!(n.kind, NodeKind::Meme | NodeKind::Motif))
+        .map(|n| n.id.clone())
+        .collect();
+    let div_total = div_arrows.len() + meme_nodes.len();
+    let conv_total = conv_arrows.len();
+    let dc_sample = div_total + conv_total;
+    let dc_score = if dc_sample == 0 {
+        0.0
+    } else {
+        round4(((div_total as f64 - conv_total as f64) / dc_sample as f64).clamp(-1.0, 1.0))
+    };
+    let dc_posture = if dc_score > 0.15 {
+        "divergent"
+    } else if dc_score < -0.15 {
+        "convergent"
+    } else {
+        "balanced"
+    };
+    let divergence_vs_convergence = CognitiveAxis {
+        score: dc_score,
+        posture: dc_posture.to_owned(),
+        summary: format!(
+            "{div_total} exploratory/branching signal(s) vs {conv_total} convergent/synthesis signal(s)"
+        ),
+        sample_size: dc_sample,
+        cited_nodes: cite(meme_nodes.into_iter()),
+        cited_arrows: cite(div_arrows.into_iter().chain(conv_arrows)),
+    };
+
+    // 2. Epistemic Friction (`[0.0, 1.0]`): high-friction bursts, trace glosses, contradictions, cuts.
+    let mut friction_nodes: Vec<String> = Vec::new();
+    let mut burst_or_prose_nodes = 0usize;
+    for node in my_nodes {
+        match node.kind {
+            NodeKind::TraceGloss => {
+                burst_or_prose_nodes += 1;
+                friction_nodes.push(node.id.clone());
+            }
+            NodeKind::Snapshot => {
+                let meta = parse_json_object(&node.meta_json);
+                if meta.get("snapshot_role").and_then(Value::as_str) == Some("l2_burst") {
+                    burst_or_prose_nodes += 1;
+                    let hf = meta
+                        .get("burst")
+                        .and_then(|b| b.get("high_friction"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let rev = meta
+                        .get("burst")
+                        .and_then(|b| b.get("is_revision"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if hf || rev {
+                        friction_nodes.push(node.id.clone());
+                    }
+                }
+            }
+            NodeKind::Block | NodeKind::TurnUser => {
+                burst_or_prose_nodes += 1;
+            }
+            _ => {}
+        }
+    }
+    let contradiction_arrows: Vec<String> = citable_arrows
+        .iter()
+        .filter(|a| matches!(a.arrow_type, ArrowType::Contradicts | ArrowType::Rejects))
+        .map(|a| a.id.clone())
+        .collect();
+    let ef_denom = (burst_or_prose_nodes + contradiction_arrows.len()).max(1);
+    let ef_signals = friction_nodes.len() + contradiction_arrows.len();
+    let ef_score = if burst_or_prose_nodes == 0 && contradiction_arrows.is_empty() {
+        0.0
+    } else {
+        round4((ef_signals as f64 / ef_denom as f64).clamp(0.0, 1.0))
+    };
+    let ef_posture = if ef_score >= 0.45 {
+        "high_friction_deliberate"
+    } else if ef_score >= 0.15 {
+        "measured_revision"
+    } else {
+        "low_friction_fluent"
+    };
+    let epistemic_friction = CognitiveAxis {
+        score: ef_score,
+        posture: ef_posture.to_owned(),
+        summary: format!(
+            "{ef_signals} friction/contradiction witness(es) across {} observed composition unit(s)",
+            burst_or_prose_nodes + contradiction_arrows.len()
+        ),
+        sample_size: burst_or_prose_nodes + contradiction_arrows.len(),
+        cited_nodes: cite(friction_nodes.into_iter()),
+        cited_arrows: cite(contradiction_arrows.into_iter()),
+    };
+
+    // 3. Editorial Instinct (`[0.0, 1.0]`): negative-space cuts, superseded versions, and DPO rewrites.
+    let supersedes_arrows: Vec<String> = citable_arrows
+        .iter()
+        .filter(|a| a.arrow_type == ArrowType::Supersedes || a.status == ArrowStatus::Pruned)
+        .map(|a| a.id.clone())
+        .collect();
+    let mut dpo_editorial_nodes: Vec<String> = Vec::new();
+    let mut dpo_ai_rejections: Vec<String> = Vec::new();
+    if table_exists(conn, "dpo_pairs")? {
+        let mut stmt = conn.prepare(
+            "SELECT meme_or_node_id, signal_source FROM dpo_pairs ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (nid, src) = row?;
+            if visible.contains_key(&nid) && my_node_ids.contains(nid.as_str()) {
+                match src.as_str() {
+                    "burst_rewrite" | "branch_prune" => dpo_editorial_nodes.push(nid),
+                    "ai_rejection" | "human_edit_of_ai" => dpo_ai_rejections.push(nid),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let editorial_cuts =
+        metrics.not_survived_witnesses + supersedes_arrows.len() + dpo_editorial_nodes.len();
+    let editorial_sample =
+        metrics.witness_rows + supersedes_arrows.len() + dpo_editorial_nodes.len();
+    let ei_score = if editorial_sample == 0 {
+        0.0
+    } else {
+        round4((editorial_cuts as f64 / editorial_sample as f64).clamp(0.0, 1.0))
+    };
+    let ei_posture = if ei_score >= 0.40 {
+        "aggressive_sculptor"
+    } else if ei_score >= 0.10 {
+        "selective_editor"
+    } else {
+        "additive_drafter"
+    };
+    let editorial_instinct = CognitiveAxis {
+        score: ei_score,
+        posture: ei_posture.to_owned(),
+        summary: format!(
+            "{editorial_cuts} pruning/superseding/rewrite signal(s) out of {editorial_sample} witnessed step(s)"
+        ),
+        sample_size: editorial_sample,
+        cited_nodes: cite(dpo_editorial_nodes.into_iter()),
+        cited_arrows: cite(supersedes_arrows.clone().into_iter()),
+    };
+
+    // 4. AI Posture (`[-1.0, 1.0]`): sovereign human authorship & AI edits/rejections vs delegation.
+    let human_nodes: Vec<String> = my_nodes
+        .iter()
+        .filter(|n| n.author_role == AuthorRole::Human)
+        .map(|n| n.id.clone())
+        .collect();
+    let sovereign_weight = human_nodes.len() + dpo_ai_rejections.len();
+    let delegation_weight = metrics.derived_children
+        + metrics
+            .arrows_by_status
+            .get(ArrowStatus::Proposed.as_str())
+            .copied()
+            .unwrap_or(0);
+    let ai_sample = sovereign_weight + delegation_weight;
+    let ai_score = if ai_sample == 0 {
+        0.0
+    } else {
+        round4(
+            ((sovereign_weight as f64 - delegation_weight as f64) / ai_sample as f64)
+                .clamp(-1.0, 1.0),
+        )
+    };
+    let ai_posture_label = if ai_score > 0.25 {
+        "sovereign_skeptical"
+    } else if ai_score < -0.25 {
+        "collaborative_delegator"
+    } else {
+        "calibrated_operator"
+    };
+    let ai_posture = CognitiveAxis {
+        score: ai_score,
+        posture: ai_posture_label.to_owned(),
+        summary: format!(
+            "{sovereign_weight} human-sovereign/override signal(s) vs {delegation_weight} derived-agent delegation signal(s)"
+        ),
+        sample_size: ai_sample,
+        cited_nodes: cite(dpo_ai_rejections.into_iter().chain(human_nodes)),
+        cited_arrows: Vec::new(),
+    };
+
+    // 5. Temporal Plasticity (`[0.0, 1.0]`): multi-day concept return & temporal belief superseding.
+    let temporal_arrows: Vec<String> = citable_arrows
+        .iter()
+        .filter(|a| a.arrow_type == ArrowType::Supersedes || a.valid_until.is_some())
+        .map(|a| a.id.clone())
+        .collect();
+    let multi_day_factor = ((metrics.witness_session_days.saturating_sub(1)) as f64 / 4.0).min(0.7);
+    let revision_factor = (temporal_arrows.len() as f64 / 4.0).min(0.3);
+    let tp_score = round4((multi_day_factor + revision_factor).clamp(0.0, 1.0));
+    let tp_posture = if tp_score >= 0.50 {
+        "long_horizon_iterative"
+    } else if tp_score >= 0.15 {
+        "episodic_reviser"
+    } else {
+        "single_session_snapshot"
+    };
+    let endpoint_nodes: Vec<String> = match (metrics.first_visible_at, metrics.last_visible_at) {
+        (Some(first), Some(last)) => my_nodes
+            .iter()
+            .filter(|n| n.created_at == first || n.created_at == last)
+            .map(|n| n.id.clone())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let temporal_plasticity = CognitiveAxis {
+        score: tp_score,
+        posture: tp_posture.to_owned(),
+        summary: format!(
+            "{} distinct witness session day(s) and {} temporal superseding/retired arrow(s)",
+            metrics.witness_session_days,
+            temporal_arrows.len()
+        ),
+        sample_size: metrics.witness_session_days + temporal_arrows.len(),
+        cited_nodes: cite(endpoint_nodes.into_iter()),
+        cited_arrows: cite(temporal_arrows.into_iter()),
+    };
+
+    Ok(CognitiveAxes {
+        divergence_vs_convergence,
+        epistemic_friction,
+        editorial_instinct,
+        ai_posture,
+        temporal_plasticity,
+    })
 }
 
 fn cognitive_in(
     conn: &Connection,
     scope: ProfileScope,
     pubkey: &str,
+    model_filter: Option<&str>,
 ) -> Result<CognitiveProfile, McpToolError> {
     let actor: Actor = match scope {
         ProfileScope::Own => conn
@@ -1122,6 +1622,16 @@ fn cognitive_in(
         });
     }
 
+    let axes = build_five_cognitive_axes(conn, &my_nodes, &citable_arrows, &metrics, &visible)?;
+    let normalized_model_filter = super::posture::normalize_optional_model_id(model_filter)?;
+    let ai_posture_by_model = super::posture::compute_ai_posture_by_model_in(
+        conn,
+        &pubkey,
+        &visible,
+        &all_node_ids,
+        normalized_model_filter.as_deref(),
+    )?;
+
     let limits = vec![
         "Stage 1: computed from this vault's visible rows only; no P2P slice data".to_owned(),
         "vault_only and pruned rows are neither counted nor cited".to_owned(),
@@ -1136,6 +1646,9 @@ fn cognitive_in(
         actor,
         stage: "stage1_deterministic".to_owned(),
         metrics,
+        axes,
+        ai_posture_by_model,
+        model_filter: normalized_model_filter,
         claims,
         limits,
     })
@@ -1207,12 +1720,27 @@ pub struct WitnessOut {
     pub survived: bool,
 }
 
+/// Constructive/destructive cross-slice interference breakdown when comparing `solo` with an
+/// imported peer `.stet.jsonl` slice (`peer_slice_records`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossSliceInterference {
+    /// Shared `#meme` labels present in both slices (constructive interference).
+    pub constructive_memes: Vec<String>,
+    /// Shared `#meme` labels or Genesis Census prompt ids where the two slices diverge.
+    pub fault_lines: Vec<String>,
+    /// `#meme` labels present only in `slice_a` (`A - B`).
+    pub differential_a_minus_b: Vec<String>,
+    /// `#meme` labels present only in `slice_b` (`B - A`).
+    pub differential_b_minus_a: Vec<String>,
+}
+
 /// Result of `compute_superposition`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Superposition {
     pub slice_a: String,
     pub slice_b: String,
-    /// `solo_only`: Stage 1 has no P2P slice data, so both slices are the local view.
+    /// `solo_only` when comparing `solo` against `solo`; `cross_slice` when overlaying an imported
+    /// verified peer slice from `peer_slice_records`.
     pub mode: String,
     pub p2p: bool,
     pub deterministic: bool,
@@ -1223,13 +1751,581 @@ pub struct Superposition {
     pub shared_arrows: Vec<String>,
     pub only_a: SliceIds,
     pub only_b: SliceIds,
-    /// Jaccard similarity of the two node sets (`|A∩B| / |A∪B|`); identical views give `1.0`.
+    /// Jaccard similarity of the two node/concept sets (`|A∩B| / |A∪B|`); identical views give `1.0`.
     pub interference: f64,
     /// Fraction of shared arrows with at least one surviving witness on a visible node.
     pub coherence: f64,
     pub witnesses: Vec<WitnessOut>,
     /// The shared node DTOs, capped.
     pub nodes: Vec<Node>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_slice_diff: Option<CrossSliceInterference>,
+}
+
+struct LoadedSliceGraph {
+    nodes: BTreeMap<String, Node>,
+    arrows: BTreeMap<String, Arrow>,
+    memes_by_label: BTreeMap<String, String>,
+    census_stances: BTreeMap<String, String>,
+    truncated: bool,
+}
+
+fn load_peer_slice_graph(
+    conn: &Connection,
+    slice_id: &str,
+    since: i64,
+    until: i64,
+) -> Result<LoadedSliceGraph, McpToolError> {
+    if !table_exists(conn, "peer_slice_records")? {
+        return Err(McpToolError::SliceUnavailable);
+    }
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM peer_slice_records WHERE slice_id = ?1",
+        params![slice_id],
+        |row| row.get(0),
+    )?;
+    if count <= 0 {
+        return Err(McpToolError::SliceUnavailable);
+    }
+
+    let mut pruned_targets: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT jcs_json FROM peer_slice_records \
+             WHERE slice_id = ?1 AND record_kind = 'attestation'",
+        )?;
+        let rows = stmt.query_map(params![slice_id], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let raw = row?;
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                let standing = val.get("standing").and_then(Value::as_str).unwrap_or("");
+                if matches!(standing, "pruned" | "revoked") {
+                    if let Some(tid) = val.get("target_id").and_then(Value::as_str) {
+                        pruned_targets.insert(tid.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_nodes: BTreeMap<String, Node> = BTreeMap::new();
+    let mut memes_by_label: BTreeMap<String, String> = BTreeMap::new();
+    let mut census_stances: BTreeMap<String, String> = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT jcs_json FROM peer_slice_records \
+             WHERE slice_id = ?1 AND record_kind = 'node' ORDER BY record_id",
+        )?;
+        let rows = stmt.query_map(params![slice_id], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let raw = row?;
+            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let Some(id) = val.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if pruned_targets.contains(id) {
+                continue;
+            }
+            let created_at = val.get("created_at").and_then(Value::as_i64).unwrap_or(0);
+            if created_at < since || created_at > until {
+                continue;
+            }
+            let Some(kind) = val
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(NodeKind::parse)
+            else {
+                continue;
+            };
+            let Some(author_role) = val
+                .get("author_role")
+                .and_then(Value::as_str)
+                .and_then(AuthorRole::parse)
+            else {
+                continue;
+            };
+            let author_pubkey = val
+                .get("author_pubkey")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let content = val
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let parent_id = val
+                .get("parent_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let meta_val = val.get("meta").cloned().unwrap_or_else(|| json!({}));
+            if let Some(prompt_id) = meta_val
+                .get("census_prompt_jcs_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let target_opt = meta_val
+                    .get("census_target_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(content.as_str());
+                let pref = meta_val
+                    .get("census_preference")
+                    .and_then(Value::as_str)
+                    .unwrap_or("state");
+                census_stances.insert(prompt_id.to_owned(), format!("{pref}:{target_opt}"));
+            }
+            let meta_json = serde_json::to_string(&meta_val).unwrap_or_else(|_| "{}".to_owned());
+            if kind == NodeKind::Meme {
+                let norm = content.trim().trim_start_matches('#').to_lowercase();
+                if !norm.is_empty() {
+                    memes_by_label.entry(norm).or_insert_with(|| id.to_owned());
+                }
+            }
+            let node = Node {
+                id: id.to_owned(),
+                kind,
+                author_pubkey,
+                author_role,
+                parent_id,
+                span_start: None,
+                span_end: None,
+                content,
+                visibility: Visibility::Public,
+                publish_after: None,
+                meta_json,
+                created_at,
+                author_sig: val.get("sig").and_then(Value::as_str).map(str::to_owned),
+                local_meta_json: "{}".to_owned(),
+            };
+            all_nodes.insert(id.to_owned(), node);
+        }
+    }
+
+    let mut all_arrows: BTreeMap<String, Arrow> = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT jcs_json FROM peer_slice_records \
+             WHERE slice_id = ?1 AND record_kind = 'arrow' ORDER BY record_id",
+        )?;
+        let rows = stmt.query_map(params![slice_id], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let raw = row?;
+            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let Some(id) = val.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if pruned_targets.contains(id) {
+                continue;
+            }
+            let created_at = val.get("created_at").and_then(Value::as_i64).unwrap_or(0);
+            let valid_from = val.get("valid_from").and_then(Value::as_i64).unwrap_or(0);
+            if created_at < since || valid_from > until {
+                continue;
+            }
+            let source_id = val
+                .get("source_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let target_id = val
+                .get("target_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if !all_nodes.contains_key(&source_id) || !all_nodes.contains_key(&target_id) {
+                continue;
+            }
+            let Some(role) = val
+                .get("role")
+                .and_then(Value::as_str)
+                .and_then(ArrowRole::parse)
+            else {
+                continue;
+            };
+            let Some(arrow_type) = val
+                .get("type")
+                .and_then(Value::as_str)
+                .and_then(ArrowType::parse)
+            else {
+                continue;
+            };
+            let meta_val = val.get("meta").cloned().unwrap_or_else(|| json!({}));
+            let meta_json = serde_json::to_string(&meta_val).unwrap_or_else(|_| "{}".to_owned());
+            all_arrows.insert(
+                id.to_owned(),
+                Arrow {
+                    id: id.to_owned(),
+                    source_id,
+                    target_id,
+                    role,
+                    arrow_type,
+                    votes: 0,
+                    weight: 1.0,
+                    canon_hits: 1,
+                    ghost_hits: 0,
+                    author_pubkey: val
+                        .get("author_pubkey")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    status: ArrowStatus::Canon,
+                    valid_from,
+                    valid_until: None,
+                    meta_json,
+                    created_at,
+                    author_sig: val.get("sig").and_then(Value::as_str).map(str::to_owned),
+                },
+            );
+        }
+    }
+
+    let truncated = all_nodes.len() > MAX_SLICE_NODES || all_arrows.len() > MAX_SLICE_ARROWS;
+    if all_nodes.len() > MAX_SLICE_NODES {
+        let keep_keys: BTreeSet<String> = all_nodes.keys().take(MAX_SLICE_NODES).cloned().collect();
+        all_nodes.retain(|k, _| keep_keys.contains(k));
+        all_arrows
+            .retain(|_, a| keep_keys.contains(&a.source_id) && keep_keys.contains(&a.target_id));
+    }
+    if all_arrows.len() > MAX_SLICE_ARROWS {
+        let keep_arrows: BTreeSet<String> =
+            all_arrows.keys().take(MAX_SLICE_ARROWS).cloned().collect();
+        all_arrows.retain(|k, _| keep_arrows.contains(k));
+    }
+
+    let _ = KeyOrigin::RootSecp256k1;
+    Ok(LoadedSliceGraph {
+        nodes: all_nodes,
+        arrows: all_arrows,
+        memes_by_label,
+        census_stances,
+        truncated,
+    })
+}
+
+fn load_solo_slice_graph(
+    conn: &Connection,
+    visible: &BTreeMap<String, Node>,
+    since: i64,
+    until: i64,
+) -> Result<LoadedSliceGraph, StoreError> {
+    let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
+    let mut memes_by_label: BTreeMap<String, String> = BTreeMap::new();
+    let mut census_stances: BTreeMap<String, String> = BTreeMap::new();
+
+    for (id, node) in visible {
+        if node.created_at < since || node.created_at > until {
+            continue;
+        }
+        if node.kind == NodeKind::Meme {
+            let norm = node.content.trim().trim_start_matches('#').to_lowercase();
+            if !norm.is_empty() {
+                memes_by_label.entry(norm).or_insert_with(|| id.clone());
+            }
+        }
+        let meta = parse_json_object(&node.meta_json);
+        if let Some(prompt_id) = meta
+            .get("census_prompt_jcs_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let target_opt = meta
+                .get("census_target_id")
+                .and_then(Value::as_str)
+                .unwrap_or(node.content.as_str());
+            let pref = meta
+                .get("census_preference")
+                .and_then(Value::as_str)
+                .unwrap_or("state");
+            census_stances.insert(prompt_id.to_owned(), format!("{pref}:{target_opt}"));
+        }
+        nodes.insert(id.clone(), node.clone());
+    }
+
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {} FROM arrows \
+         WHERE status <> 'pruned' AND weight > 0 AND created_at >= ?1 AND valid_from <= ?2 \
+           AND (valid_until IS NULL OR valid_until > ?2) ORDER BY id",
+        super::ARROW_COLUMNS
+    ))?;
+    let rows = stmt.query_map(params![since, until], super::row_to_arrow)?;
+    let mut arrows: BTreeMap<String, Arrow> = BTreeMap::new();
+    for row in rows {
+        let arrow = row?;
+        if nodes.contains_key(&arrow.source_id) && nodes.contains_key(&arrow.target_id) {
+            arrows.insert(arrow.id.clone(), arrow);
+        }
+    }
+
+    let truncated = nodes.len() > MAX_SLICE_NODES || arrows.len() > MAX_SLICE_ARROWS;
+    if nodes.len() > MAX_SLICE_NODES {
+        let keep_keys: BTreeSet<String> = nodes.keys().take(MAX_SLICE_NODES).cloned().collect();
+        nodes.retain(|k, _| keep_keys.contains(k));
+        arrows.retain(|_, a| keep_keys.contains(&a.source_id) && keep_keys.contains(&a.target_id));
+    }
+    if arrows.len() > MAX_SLICE_ARROWS {
+        let keep_arrows: BTreeSet<String> = arrows.keys().take(MAX_SLICE_ARROWS).cloned().collect();
+        arrows.retain(|k, _| keep_arrows.contains(k));
+    }
+
+    Ok(LoadedSliceGraph {
+        nodes,
+        arrows,
+        memes_by_label,
+        census_stances,
+        truncated,
+    })
+}
+
+fn cross_slice_superposition_in(
+    conn: &Connection,
+    request: &SuperpositionRequest,
+    slice_b_name: &str,
+    window: &TimeWindow,
+) -> Result<Superposition, McpToolError> {
+    let visible = readable_nodes(conn)?;
+    let since = window.since.unwrap_or(0);
+    let until = window.until.unwrap_or_else(now_ms);
+    let explicit = window.since.is_some() || window.until.is_some();
+
+    let graph_a = if request.slice_a == "solo" {
+        load_solo_slice_graph(conn, &visible, since, until)?
+    } else {
+        load_peer_slice_graph(conn, &request.slice_a, since, until)?
+    };
+    let graph_b = if slice_b_name == "solo" {
+        load_solo_slice_graph(conn, &visible, since, until)?
+    } else {
+        load_peer_slice_graph(conn, slice_b_name, since, until)?
+    };
+
+    let seed = match request.seed_meme.as_deref() {
+        Some(seed_id) => {
+            if let Some(n) = graph_a
+                .nodes
+                .get(seed_id)
+                .or_else(|| graph_b.nodes.get(seed_id))
+            {
+                Some(SeedMeme {
+                    id: n.id.clone(),
+                    kind: n.kind.as_str().to_owned(),
+                })
+            } else {
+                let local_node = require_readable(conn, seed_id)?;
+                return Err(StoreError::InvalidInput(format!(
+                    "seed_meme `{}` was not created inside time_window",
+                    local_node.id
+                ))
+                .into());
+            }
+        }
+        None => None,
+    };
+
+    // Align identical node IDs AND normalized `#meme` labels across slices.
+    let mut constructive_memes: Vec<String> = Vec::new();
+    let mut aligned_b_meme_ids: BTreeSet<String> = BTreeSet::new();
+    let mut shared_node_set: BTreeSet<String> = BTreeSet::new();
+
+    for id in graph_a.nodes.keys() {
+        if graph_b.nodes.contains_key(id) {
+            shared_node_set.insert(id.clone());
+        }
+    }
+    for (label, id_a) in &graph_a.memes_by_label {
+        if let Some(id_b) = graph_b.memes_by_label.get(label) {
+            constructive_memes.push(label.clone());
+            shared_node_set.insert(id_a.clone());
+            aligned_b_meme_ids.insert(id_b.clone());
+        }
+    }
+
+    let differential_a_minus_b: Vec<String> = graph_a
+        .memes_by_label
+        .keys()
+        .filter(|l| !graph_b.memes_by_label.contains_key(*l))
+        .cloned()
+        .collect();
+    let differential_b_minus_a: Vec<String> = graph_b
+        .memes_by_label
+        .keys()
+        .filter(|l| !graph_a.memes_by_label.contains_key(*l))
+        .cloned()
+        .collect();
+
+    // Detect fault lines: divergent Census prompt stances or conflicting `contradicts`/`rejects` on shared memes.
+    let mut fault_lines: BTreeSet<String> = BTreeSet::new();
+    for (prompt_id, stance_a) in &graph_a.census_stances {
+        if let Some(stance_b) = graph_b.census_stances.get(prompt_id) {
+            if stance_a != stance_b {
+                fault_lines.insert(format!("census:{prompt_id}"));
+            }
+        }
+    }
+    for label in &constructive_memes {
+        let id_a = &graph_a.memes_by_label[label];
+        let id_b = &graph_b.memes_by_label[label];
+        let neg_a = graph_a.arrows.values().any(|a| {
+            (&a.source_id == id_a || &a.target_id == id_a)
+                && matches!(a.arrow_type, ArrowType::Contradicts | ArrowType::Rejects)
+        });
+        let neg_b = graph_b.arrows.values().any(|a| {
+            (&a.source_id == id_b || &a.target_id == id_b)
+                && matches!(a.arrow_type, ArrowType::Contradicts | ArrowType::Rejects)
+        });
+        if neg_a != neg_b {
+            fault_lines.insert(format!("#{label}"));
+        }
+    }
+
+    let shared_arrows: Vec<String> = graph_a
+        .arrows
+        .keys()
+        .filter(|aid| graph_b.arrows.contains_key(*aid))
+        .cloned()
+        .collect();
+
+    let only_a_nodes: Vec<String> = graph_a
+        .nodes
+        .keys()
+        .filter(|id| !shared_node_set.contains(*id))
+        .cloned()
+        .collect();
+    let only_b_nodes: Vec<String> = graph_b
+        .nodes
+        .keys()
+        .filter(|id| !graph_a.nodes.contains_key(*id) && !aligned_b_meme_ids.contains(*id))
+        .cloned()
+        .collect();
+    let only_a_arrows: Vec<String> = graph_a
+        .arrows
+        .keys()
+        .filter(|id| !graph_b.arrows.contains_key(*id))
+        .cloned()
+        .collect();
+    let only_b_arrows: Vec<String> = graph_b
+        .arrows
+        .keys()
+        .filter(|id| !graph_a.arrows.contains_key(*id))
+        .cloned()
+        .collect();
+
+    let union_count = shared_node_set.len() + only_a_nodes.len() + only_b_nodes.len();
+    let interference = if union_count == 0 {
+        0.0
+    } else {
+        round4(shared_node_set.len() as f64 / union_count as f64)
+    };
+
+    let shared_nodes: Vec<String> = shared_node_set.into_iter().collect();
+    let mut witnesses: Vec<WitnessOut> = Vec::new();
+    if !shared_arrows.is_empty() {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT w.content_node_id, w.arrow_id, w.session_day, w.survived \
+             FROM arrow_witnesses w JOIN nodes n ON n.id = w.content_node_id \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE {READABLE_PREDICATE} ORDER BY w.arrow_id, w.content_node_id"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            Ok(WitnessOut {
+                content_node_id: row.get(0)?,
+                arrow_id: row.get(1)?,
+                session_day: row.get(2)?,
+                survived: row.get::<_, i64>(3)? != 0,
+            })
+        })?;
+        for row in rows {
+            let witness = row?;
+            if shared_arrows.contains(&witness.arrow_id) {
+                witnesses.push(witness);
+            }
+        }
+    }
+    let witnessed: BTreeSet<String> = witnesses
+        .iter()
+        .filter(|w| w.survived)
+        .map(|w| w.arrow_id.clone())
+        .collect();
+    witnesses.truncate(MAX_CITED_WITNESSES);
+    let coherence = if shared_arrows.is_empty() {
+        if constructive_memes.is_empty() {
+            0.0
+        } else {
+            1.0
+        }
+    } else {
+        round4(witnessed.len() as f64 / shared_arrows.len() as f64)
+    };
+
+    let mut slices = BTreeMap::new();
+    slices.insert(
+        "a".to_owned(),
+        SliceView {
+            slice_id: request.slice_a.clone(),
+            nodes: graph_a.nodes.len(),
+            arrows: graph_a.arrows.len(),
+            truncated: graph_a.truncated,
+        },
+    );
+    slices.insert(
+        "b".to_owned(),
+        SliceView {
+            slice_id: slice_b_name.to_owned(),
+            nodes: graph_b.nodes.len(),
+            arrows: graph_b.arrows.len(),
+            truncated: graph_b.truncated,
+        },
+    );
+
+    let nodes: Vec<Node> = shared_nodes
+        .iter()
+        .filter_map(|id| {
+            graph_a
+                .nodes
+                .get(id)
+                .or_else(|| graph_b.nodes.get(id))
+                .cloned()
+        })
+        .take(MAX_RETURNED_NODES)
+        .collect();
+
+    Ok(Superposition {
+        slice_a: request.slice_a.clone(),
+        slice_b: slice_b_name.to_owned(),
+        mode: "cross_slice".to_owned(),
+        p2p: true,
+        deterministic: true,
+        seed_meme: seed,
+        time_window: TimeWindowOut {
+            since,
+            until,
+            explicit,
+        },
+        slices,
+        shared_nodes,
+        shared_arrows,
+        only_a: SliceIds {
+            nodes: only_a_nodes,
+            arrows: only_a_arrows,
+        },
+        only_b: SliceIds {
+            nodes: only_b_nodes,
+            arrows: only_b_arrows,
+        },
+        interference,
+        coherence,
+        witnesses,
+        nodes,
+        cross_slice_diff: Some(CrossSliceInterference {
+            constructive_memes,
+            fault_lines: fault_lines.into_iter().collect(),
+            differential_a_minus_b,
+            differential_b_minus_a,
+        }),
+    })
 }
 
 fn superposition_in(
@@ -1371,6 +2467,7 @@ fn superposition_in(
         coherence,
         witnesses,
         nodes,
+        cross_slice_diff: None,
     })
 }
 
@@ -1618,6 +2715,7 @@ fn propose_card_in(
     tx: &rusqlite::Transaction<'_>,
     input: &NewMarginCardProposal,
     author_pubkey: &str,
+    max_open_for_author: usize,
 ) -> Result<MarginCardOutcome, McpToolError> {
     require_readable(tx, &input.node_id)?;
     let block = load_block(tx, &input.node_id, &input.target_block_id)?.ok_or_else(|| {
@@ -1672,6 +2770,21 @@ fn propose_card_in(
             open: open.max(0) as usize,
             max: MAX_OPEN_PROPOSALS_PER_NODE,
         });
+    }
+    if max_open_for_author < MAX_OPEN_PROPOSALS_PER_NODE {
+        let author_open: i64 = tx.query_row(
+            "SELECT count(*) FROM margin_card_proposals \
+             WHERE node_id = ?1 AND author_pubkey = ?2 AND status = 'proposed'",
+            params![input.node_id, author_pubkey],
+            |row| row.get(0),
+        )?;
+        if author_open.max(0) as usize >= max_open_for_author {
+            return Err(McpToolError::OverBudget {
+                node_id: input.node_id.clone(),
+                open: author_open.max(0) as usize,
+                max: max_open_for_author,
+            });
+        }
     }
 
     let card_id = mint_card_id(&input.node_id, &input.target_block_id);
@@ -1859,12 +2972,25 @@ fn resolve_card_in(
                 )?;
             }
             if modified != card.body {
+                super::posture::ensure_dpo_model_columns(tx)?;
+                let card_model = super::posture::model_for_actor_in(tx, &card.author_pubkey)?;
                 let id = mint_dpo_id(card_id, "human_edit_of_ai", now);
                 tx.execute(
                     "INSERT INTO dpo_pairs(id, meme_or_node_id, prompt_context, preferred_text, \
-                                           rejected_text, signal_source, weight, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'human_edit_of_ai', 1.0, ?6)",
-                    params![id, card.node_id, card.rationale, modified, card.body, now],
+                                           rejected_text, signal_source, weight, created_at, \
+                                           card_id, proposer_pubkey, model_id) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'human_edit_of_ai', 1.0, ?6, ?7, ?8, ?9)",
+                    params![
+                        id,
+                        card.node_id,
+                        card.rationale,
+                        modified,
+                        card.body,
+                        now,
+                        card_id,
+                        card.author_pubkey,
+                        card_model
+                    ],
                 )?;
                 dpo_pair_id = Some(id);
             }
@@ -1878,19 +3004,26 @@ fn resolve_card_in(
             if card.action == "INLINE_EDIT" {
                 if let Some(ref block) = current_projection {
                     if block.content != card.body {
+                        super::posture::ensure_dpo_model_columns(tx)?;
+                        let card_model =
+                            super::posture::model_for_actor_in(tx, &card.author_pubkey)?;
                         let id = mint_dpo_id(card_id, "ai_rejection", now);
                         tx.execute(
                             "INSERT INTO dpo_pairs(id, meme_or_node_id, prompt_context, \
                                                    preferred_text, rejected_text, signal_source, \
-                                                   weight, created_at) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, 'ai_rejection', 1.0, ?6)",
+                                                   weight, created_at, card_id, proposer_pubkey, \
+                                                   model_id) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, 'ai_rejection', 1.0, ?6, ?7, ?8, ?9)",
                             params![
                                 id,
                                 card.node_id,
                                 card.rationale,
                                 block.content,
                                 card.body,
-                                now
+                                now,
+                                card_id,
+                                card.author_pubkey,
+                                card_model
                             ],
                         )?;
                         dpo_pair_id = Some(id);
@@ -1907,6 +3040,13 @@ fn resolve_card_in(
             row_to_card,
         )
         .map_err(|_| StoreError::Internal("resolved margin card vanished".into()))?;
+    super::active::record_margin_card_taste_evidence_in_tx(
+        tx,
+        &updated_card,
+        request.decision,
+        request.modified_text.as_deref(),
+        now,
+    )?;
     let updated_projection =
         load_live_projection_row(tx, &updated_card.node_id, &updated_card.target_block_id)?;
     Ok(ResolveMarginCardOutcome {
@@ -1934,13 +3074,18 @@ impl Vault {
     }
 
     /// Resolve a proposed margin card (`accept`, `modify`, or `dismiss`), updating
-    /// `live_projections` and recording `dpo_pairs` preference signals where applicable.
+    /// `live_projections`, recording `dpo_pairs` and `taste_evidence`, and synchronizing the
+    /// session-local `ActiveModeRunner` (budget + post-dismissal mute).
     pub fn resolve_margin_card(
         &self,
         request: ResolveMarginCardRequest,
     ) -> Result<ResolveMarginCardOutcome, StoreError> {
-        self.writer
-            .write_value(move |tx| resolve_card_in(tx, &request))
+        let dismissed = request.decision == MarginCardDecision::Dismiss;
+        let outcome = self
+            .writer
+            .write_value(move |tx| resolve_card_in(tx, &request))?;
+        self.sync_resolved_margin_card_to_runner(&outcome.card.card_id, dismissed);
+        Ok(outcome)
     }
 
     /// Create the margin card proposal table if this file lacks it.
@@ -1986,6 +3131,16 @@ impl Vault {
         &self,
         request: CognitiveProfileRequest,
     ) -> Result<CognitiveProfile, McpToolError> {
+        self.get_cognitive_profile_for_model(request, None)
+    }
+
+    /// `get_cognitive_profile` with optional per-model `ai_posture_by_model` filter.
+    pub fn get_cognitive_profile_for_model(
+        &self,
+        request: CognitiveProfileRequest,
+        model: Option<&str>,
+    ) -> Result<CognitiveProfile, McpToolError> {
+        let model_filter = super::posture::normalize_optional_model_id(model)?;
         let pubkey = match (request.scope, request.pubkey.as_deref()) {
             (ProfileScope::Peer, None) => {
                 return Err(StoreError::InvalidInput("scope `peer` requires pubkey".into()).into())
@@ -2007,24 +3162,29 @@ impl Vault {
         let scope = request.scope;
         flatten(
             self.writer
-                .read(move |conn| Ok(cognitive_in(conn, scope, &pubkey))),
+                .read(move |conn| Ok(cognitive_in(conn, scope, &pubkey, model_filter.as_deref()))),
         )
     }
 
-    /// `compute_superposition`: overlay two slice views of the visible graph. Stage 1 has one
-    /// slice (`solo`), so both views are the local graph and the result says so.
+    /// `compute_superposition`: overlay two slice views of the visible graph (`solo` vs `solo`, or
+    /// `solo` vs a cryptographically verified peer slice imported via `import_peer_jsonl`).
     pub fn compute_superposition(
         &self,
         request: SuperpositionRequest,
     ) -> Result<Superposition, McpToolError> {
-        for slice in [Some(&request.slice_a), request.slice_b.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            if slice != "solo" {
-                return Err(McpToolError::SliceUnavailable);
-            }
+        let slice_a = request.slice_a.trim();
+        if slice_a.is_empty() {
+            return Err(
+                StoreError::InvalidInput("slice_a must be a non-empty string".into()).into(),
+            );
         }
+        let slice_b = request
+            .slice_b
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("solo")
+            .to_owned();
         if let Some(seed) = request.seed_meme.as_deref() {
             validate_id(seed, "seed_meme")?;
         }
@@ -2048,9 +3208,17 @@ impl Vault {
                 .into());
             }
         }
-        self.writer
-            .read(move |conn| superposition_in(conn, &request, &window))
-            .map_err(McpToolError::from)
+        if slice_a == "solo" && slice_b == "solo" {
+            self.writer
+                .read(move |conn| superposition_in(conn, &request, &window))
+                .map_err(McpToolError::from)
+        } else {
+            flatten(self.writer.read(move |conn| {
+                Ok(cross_slice_superposition_in(
+                    conn, &request, &slice_b, &window,
+                ))
+            }))
+        }
     }
 
     /// `propose_margin_card`: write one proposal-only card as the derived bot author. Never
@@ -2059,6 +3227,18 @@ impl Vault {
         &self,
         input: NewMarginCardProposal,
     ) -> Result<MarginCardOutcome, McpToolError> {
+        self.propose_margin_card_for_model(input, "stet-mcp", None)
+    }
+
+    /// `propose_margin_card` attributed to a specific derived actor prefix (`"stet-mcp"` or
+    /// `"active"`) and optional `model`, enforcing per-model `comment_only` and `max_open_cards`
+    /// posture policies when `model` is specified.
+    pub fn propose_margin_card_for_model(
+        &self,
+        input: NewMarginCardProposal,
+        actor_prefix: &str,
+        model: Option<&str>,
+    ) -> Result<MarginCardOutcome, McpToolError> {
         validate_id(&input.node_id, "node_id")?;
         validate_id(&input.target_block_id, "target_block_id")?;
         validate_text(&input.rationale, "rationale", 2048)?;
@@ -2066,12 +3246,30 @@ impl Vault {
         if input.anchor_tx_id < 1 {
             return Err(StoreError::InvalidInput("anchor_tx_id must be >= 1".into()).into());
         }
+        let max_open_for_author = if let Some(raw_model) = model {
+            let eff = self.effective_model_policy(raw_model)?;
+            if eff.comment_only && input.action == MarginCardAction::InlineEdit {
+                return Err(StoreError::InvalidInput(format!(
+                    "model policy restricts `{}` to COMMENT margin cards",
+                    eff.model
+                ))
+                .into());
+            }
+            eff.max_open_cards
+        } else {
+            MAX_OPEN_PROPOSALS_PER_NODE
+        };
+        let label = super::posture::derived_bot_label(actor_prefix, model)?;
         // Derived outside the proposal transaction: the writer is single-threaded, so the actor
         // must not be minted from inside a writer job.
-        let author = self.ensure_derived_actor(AuthorRole::Bot, "stet-mcp")?;
-        flatten(
-            self.writer
-                .write_value(move |tx| Ok(propose_card_in(tx, &input, &author.pubkey))),
-        )
+        let author = self.ensure_derived_actor(AuthorRole::Bot, &label)?;
+        flatten(self.writer.write_value(move |tx| {
+            Ok(propose_card_in(
+                tx,
+                &input,
+                &author.pubkey,
+                max_open_for_author,
+            ))
+        }))
     }
 }

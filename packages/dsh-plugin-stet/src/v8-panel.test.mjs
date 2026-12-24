@@ -134,7 +134,7 @@ describe('v8 Field composer', () => {
       await act(async () => { setValue(container.querySelector('[data-stet-v8-new-document]'), 'Cutover document') })
       await act(async () => { container.querySelector('form.stet-v8-newDoc').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
       expect(vault.calls.map((call) => call.method)).toEqual(['field_state', 'create_document', 'field_state'])
-      expect(vault.calls[1].params).toEqual({ text: 'Cutover document' })
+      expect(vault.calls[1].params).toEqual({ text: 'Cutover document', visibility: 'public' })
       const docId = vault.state.nodes[0].id
       expect(container.querySelector(`[data-node-id="${docId}"]`).textContent).toContain('Cutover document')
       expect(container.textContent).toMatch(/Created document/)

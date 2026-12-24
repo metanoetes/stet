@@ -19,5 +19,5 @@
     "noFallthroughCasesInSwitch": true,
     "types": ["vite/client"]
   },
-  "include": ["src", "packages/pulse", "vite.config.ts"]
+  "include": ["packages/trace", "vite.config.ts"]
 }

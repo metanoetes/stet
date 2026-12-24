@@ -7,89 +7,86 @@ turns it into private context without asking the author to manage keys. The acti
 is **core-first, DSH-first**:
 
 ```text
-@stet/pulse (L0, browser) → stet-vault (L1 store, L2 burst, L3 lineage) → dsh-plugin-stet (GUI head)
+@stet/trace (L0, browser) → stet-vault (L1 store, L2 burst, L3 lineage) → dsh-plugin-stet (GUI head)
 ```
 
-The head can be swapped without changing the data layer. `@stet/pulse` never uses OS-wide key capture;
+The head can be swapped without changing the data layer. `@stet/trace` never uses OS-wide key capture;
 `stet-vault` is the only owner of SQLCipher, the signing key, and the files; the DSH plugin never opens
 the database. Hermes is deferred; the v8 `stet-mcp` stdio gatekeeper is active.
 
-> **Unified `v8` Protocol & 2-Column Workbench update (2026-12-22).** `v8` (`v8Field: true`) is now
-> the full primary head and protocol engine:
+> **Unified `v8` Engine, DSH Sole GUI Head, Burst-to-Graph Semantic Map & Active Mode (2026-12-23).**
+> `@stet/dsh-plugin-stet` (inside DeepSeek Harness) is now the **sole GUI head**, backed by the
+> decoupled headless Rust protocol engine (`stet-vault`, `stet-mcp`, and `stet-cli`):
 > - **Protocol (`stet-core/v1` + `stet-trace/v1`):** NIP-06 (`m/44'/1237'/0'/0/0`) 24-word BIP-39
 >   root identity, RFC 8785 (JCS) content-addressed `Node` / `Arrow` / `Delegation` / `Attestation`
->   IDs with BIP-340 Schnorr signatures, unsigned `local_meta_json` UI split, non-destructive Essay
->   Edition `Settle` (`snapshot` + reused unchanged `block`s + `associative.supersedes` +
->   `stet.trace.v1` commitment), Margin Card resolution (`dpo_pairs`), `v8` DSH turn import, and
->   `.stet.jsonl` public export / peer verification.
-> - **Two-Surface DSH GUI:**
->   1. **Always-Split Left Column** (`@local/dsh-chat-columns` + `packages/dsh-plugin-stet/src/v8-palette.js`):
->      Head 1-off Lexical Prompter + horizontal drag-splitter/collapse seam + vault-global **Essay
->      Palette** (CM6 + Automerge 3.5.0 + `@stet/pulse`, 1.2s autosave, optional `.md` sync,
->      `📎 Attach` / `↑ Quote` seam bridge, inline Margin Cards, and Edition `Settle`).
->   2. **3-Tab Sidebar `Stet` Console** (`src/v8-panel.js`, `src/v8-census.js`): **Field & Arrows**,
->      **Genesis Census v1** (30 Tier 1–3 prompts), and **Credo & `.stet.jsonl` Wire**.
-> - Read [docs/STATUS.md](docs/STATUS.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md) for the exact
->   measured test gates and wire specification.
+>   IDs with BIP-340 Schnorr signatures, unsigned `local_meta_json` UI split, Automerge 3.5.0 CRDT
+>   binary + DAG head persistence on `live_projections`, non-destructive Essay Edition `Commit`
+>   (`settle_edition`), selective-disclosure `stet.trace.v1` Merkle proofs, `.stet.jsonl` + NIP-01
+>   Nostr export/import, and cross-slice `compute_superposition`.
+> - **End-to-End Biometric Burst-to-Graph Pipeline:** Every sealed typing burst in CodeMirror 6
+>   compiles into an immutable `staged` L2 `snapshot` node wired into a trajectory DAG
+>   (`replies_to`, `forks_from`, `supersedes`, `compiles_from`) with per-burst semantic `#meme`
+>   subgraphs (`canon_hits` surviving prose vs. `ghost_hits` negative-space deletions), recurring
+>   `motif` promotion, all 4 `dpo_pairs` preference sources (`burst_rewrite`, `ai_rejection`,
+>   `human_edit_of_ai`, `branch_prune`), deterministic Author Taste Profile reanalysis, G1–G4
+>   Active Mode margin proposals, and 5-axis witness-cited `get_cognitive_profile`.
+> - **Two-Surface Workbench + Interactive 2D Graph Map:**
+>   1. **Always-Split Left Column** (`packages/dsh-plugin-stet/src/v8-palette.js`): Head Prompter +
+>      vault-global **Essay Palette** (CM6 + Automerge 3.5.0 + `@stet/trace`, Active Mode profile
+>      selector, live `◈ Map` 2D Burst & Semantic Graph drawer, inline Margin Cards, `📎 Attach` /
+>      `↑ Quote` seam bridge, and Edition `Commit`).
+>   2. **4-Tab `Stet` Console** (`src/v8-panel.js`, `src/v8-burst-map.js`, `src/v8-census.js`):
+>      **Field & Arrows**, **Burst & Semantic Map** (2D SVG trajectory & `#meme` graph), **Genesis
+>      Census v1** (30 Tier 1–3 prompts), and **Credo & `.stet.jsonl` Wire** (`Reanalyze Voice`,
+>      Living Credo, peer diff).
+> - Read [SPEC.md](SPEC.md), [docs/STATUS.md](docs/STATUS.md), and [docs/PROTOCOL.md](docs/PROTOCOL.md)
+>   for the full architecture, measured test gates, and wire specification.
 
-## Status (2026-12-20)
-
-**WP0, WP1, WP2, and WP3 are complete. WP4 is in progress — its deterministic taste foundation,
-semantic-lineage record/parser/storage, in-memory Active Mode guardrail runner, and persistent
-margin-card store are landed; the manual whole-work sweep engine is implemented. The host DSH-`llm`
-gate/draft orchestrator and high-friction lineage classifier are wired after `ingestPulse`; a
-live-provider smoke test, L1 burst facts, and manual-summon wiring are next.
-The margin-card host API + DSH Accept/Modify/Dismiss UI and deterministic reanalysis due policy are
-implemented, and reanalysis now runs at host startup/every five minutes plus a manual button; the
-scripted headless ACTIVE_MODE test floor is green.** The
-`@stet/dsh-plugin-stet` bundle is installed
-and its `stet` main panel and sidebar launcher are active. The host owns a Rust vault sidecar and the
-`POST /api/stet` route; the installed head renders nested posts, pruned stubs, Reply/Prune/Cue Turn,
-flair pills and Reader Mode. Its single active composer is the real CodeMirror 6 + Automerge 3.5.0 +
-`@stet/pulse` stack, with live anchors and batched pulse delivery. The browser layout and the
-authenticated route have not been visually exercised; 31 host/client tests and the real sidecar cover
-the gate behavior. WP4 is now unlocked.
-
-The complete prior implementation remains in `src/` and `src-tauri/` as **migration material** from
-the pre-core-first model. Its 401 tests still pass, but they encode the old document/thread model and
-the old recipe order; they are not acceptance tests for the current WP1–WP4 contracts. Do not treat
-that tree as the new structure. `docs/STATUS.md` has the measured commands and the exact boundary.
-
-## Run the existing checks
+## Verification commands
 
 ```sh
-pnpm test                                             # 42 files, 485 tests: 401 legacy + 84 WP1
-pnpm -r test                                          # pulse 84 + DSH plugin 31 tests
-pnpm exec tsc --noEmit                               # TypeScript 7.0.2 / Vite 8
-cargo test --workspace                               # 47 functions + 2 doctests (WP2 + sidecar)
-cargo test --manifest-path src-tauri/Cargo.toml      # preserved legacy engine: 315 + 1 + 1 tests
-pnpm install --lockfile-only --frozen-lockfile --ignore-scripts --offline
+cargo test -p stet-vault                              # 249 passed (v8 graph, bursts, taste, active mode, MCP, migration)
+cargo clippy --workspace --all-targets -- -D warnings # 0 warnings across stet-vault, stet-mcp, stet-cli
+cargo fmt --all -- --check                            # rustfmt clean
+node --test contract/verify-stet-core-v1.test.mjs     # 6/6 cross-language JCS + BIP-340 + NIP-06 + Census vectors
+pnpm exec tsc --noEmit                                # TypeScript 7.0.2 clean (@stet/trace)
+pnpm test                                             # Vitest (@stet/trace + dsh-plugin-stet view models)
+node --test packages/dsh-plugin-stet/tests/v8-*.test.mjs
 ```
 
-The root package is the pnpm workspace root (`packages/pulse`, `packages/dsh-plugin-stet`). Cargo has
-`crates/stet-vault` as its member and explicitly excludes the legacy `src-tauri/` workspace.
+The root package is the pnpm workspace root (`packages/trace`, `packages/dsh-plugin-stet`,
+`packages/stet-bin/*`). Cargo manages `crates/stet-vault`, `crates/stet-mcp`, and
+`crates/stet-cli`. Both the standalone `apps/desktop` shell and the historical pre-v7 `src/` +
+`src-tauri/` Tauri prototype have been retired in favor of DSH as the sole GUI head.
 
 ## Core invariants
 
-- **Strict authorship boundary.** Bots may create replies, margin cards, and proposed `post_edges`;
-  they may never mutate human-authored post text. Only a human Accept/Modify enters prose.
-- **Strict causal tree + associative graph.** `posts.parent_post_id` is an acyclic reply tree.
-  `post_edges` are cyclic cross-links, never conversation ancestry. Human edges default `canon`;
-  bot edges start `proposed`.
-- **One Automerge 3.5.0 document per post**, with persistent paragraph/ATX-heading `node_id` anchors
-  and `ImmutableString` ids, enums, and cursors. The CM6 binding is vendored, not wrapped.
-- **SQLCipher at rest** with WAL, one async write queue, `synchronous=FULL`, and durability shown only
-  on a real `DurableAck`. Tests use an injected key and never prompt the OS Keychain.
-- **Silent identity.** Local secp256k1 root plus NIP-06 bot children; recovery export is Settings-only.
-- **`vault_only` fails closed**, including the post's whole causal subtree, before any export.
-- **Only the active composer** mounts CM6 + Automerge + `@stet/pulse`; settled posts are Markdown.
+- **Strict authorship & attribution boundary.** Autonomous bots (`stet-mcp`, Active Mode) may only
+  create reply nodes, proposal-only `margin_card_proposals`, and `proposed` `arrows` — never
+  mutating human prose directly. Foreground AI edits explicitly requested via `stet_composition`
+  are signed by a derived `human_accepted_ai` child key unless substantively rewritten by hand.
+- **Typed bi-temporal DAG & associative field.** `nodes` are immutable and JCS content-addressed;
+  `arrows` enforce 5 closed roles (`causal`, `structural`, `compilation` strictly acyclic;
+  `associative`, `preference` cyclic + namespaced `prefix:name` predicates) with `valid_from` /
+  `valid_until` and `arrow_witnesses` provenance.
+- **CodeMirror 6 + Automerge 3.5.0 + `@stet/trace`**, with persistent paragraph/heading/code
+  `ImmutableString` anchors, vendored CM6 binding, and binary Automerge CRDT snapshots on
+  `live_projections`.
+- **SQLCipher at rest** with WAL, one async write queue, `synchronous=FULL`, and `DurableAck` only
+  after transaction commit. Tests use injected entropy/keys and never prompt the OS Keychain.
+- **Silent NIP-06 identity.** Local 24-word BIP-39 / `m/44'/1237'/0'/0/0` `secp256k1` root plus
+  deterministic derived child actors (`stet.delegation.v1`); recovery export is Settings/CLI-only.
+- **`vault_only` fails closed** through recursive `node_effective_visibility` across store reads,
+  `stet-mcp`, LLM context assembly, taste/cognitive profiling, and `.stet.jsonl` / Nostr exports.
+- **Only the active composer** mounts CM6 + Automerge + `@stet/trace`; settled nodes render as
+  lightweight Markdown and interactive 2D SVG graph nodes.
 
 ## Documents
 
 | file | what it is |
 |---|---|
 | [`SPEC.md`](SPEC.md) | binding v8 architecture, data model, layers, invariants, work packages |
-| [`docs/PULSE_SCHEMA.md`](docs/PULSE_SCHEMA.md) | exact L0 envelope, timing, ring buffer, DiffSnapshot and biometric metrics |
+| [`docs/TRACE_SCHEMA.md`](docs/TRACE_SCHEMA.md) | exact L0 trace envelope, timing, ring buffer, DiffSnapshot and biometric metrics |
 | [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md) | locked SQL schema: posts tree, post_edges, Automerge changes, pulse/burst rows, v2 taste ledger |
 | [`docs/TASTE.md`](docs/TASTE.md) | WP4 Author Taste Profile: positive diction/style evidence, explicit pinned rules, full-corpus reanalysis |
 | [`docs/LINEAGE.md`](docs/LINEAGE.md) | WP4 semantic-lineage record and model reply contract; v3 immutable lineage storage |

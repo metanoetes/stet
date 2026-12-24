@@ -22,11 +22,12 @@ import {
   diffPeerImport,
   indexCensusResponses,
 } from './v8-census.js'
+import { createV8BurstMap } from './v8-burst-map.js'
 import {
+  ACTIVE_MODE_PROFILES,
   ARROW_ROLES,
   COMPOSER_DRAFT_BLOCK,
   CORE_ARROW_TYPES_BY_ROLE,
-  VISIBILITY_OPTIONS,
   buildFieldThread,
   draftsByDocument,
   isValidArrowType,
@@ -70,54 +71,271 @@ export function settledNodeIds(outcome) {
 }
 
 const FIELD_CSS = `
- .stet-v8-shell { max-width: 980px; margin: 0 auto; padding: 26px 24px 68px; color: var(--dsh-text, var(--dsw-alias-label-primary, #1f2328)); }
+ .stet-v8-shell {
+   box-sizing: border-box;
+   flex: 1 1 auto;
+   min-height: 0;
+   width: 100%;
+   max-width: 1020px;
+   margin: 0 auto;
+   padding: 28px clamp(18px, 4vw, 32px) 72px;
+   overflow-y: auto;
+   color-scheme: dark;
+   background: var(--dsw-alias-bg-base, rgb(21, 21, 23));
+   color: var(--dsw-alias-label-primary, rgb(249, 250, 251));
+   font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+ }
+ [data-platform="darwin"] .stet-v8-shell { padding-top: calc(28px + var(--dsh-frame-top-clearance, 0px)); }
  .stet-v8-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; }
- .stet-v8-title { font-size: 22px; font-weight: 650; margin: 0 8px 0 0; }
- .stet-v8-sub { opacity: .68; font-size: 12px; margin-right: auto; }
- .stet-v8-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1px solid var(--dsh-border, var(--dsw-alias-border-l1, #d0d7de)); }
- .stet-v8-tab { border: 1px solid var(--dsh-border, #c8cdd1); background: transparent; border-radius: 999px; padding: 5px 13px; cursor: pointer; color: inherit; font: inherit; font-size: 12.5px; font-weight: 500; }
- .stet-v8-tab[aria-selected="true"] { background: var(--dsh-accent, #1f6feb); border-color: transparent; color: #fff; font-weight: 600; }
- .stet-v8-btn { border: 1px solid var(--dsh-border, #c8cdd1); background: transparent; border-radius: 6px; padding: 5px 10px; cursor: pointer; color: inherit; font: inherit; font-size: 12.5px; }
- .stet-v8-btn:disabled { opacity: .5; cursor: default; }
- .stet-v8-btnPrimary { background: var(--dsh-accent, #1f6feb); border-color: transparent; color: #fff; }
- .stet-v8-btnSm { padding: 3px 8px; font-size: 11.5px; }
- .stet-v8-select { border: 1px solid var(--dsh-border, #c8cdd1); background: transparent; border-radius: 6px; padding: 4px 8px; color: inherit; font: inherit; font-size: 12px; }
- .stet-v8-note { padding: 9px 12px; background: var(--dsh-surface, rgba(127,127,127,.07)); border-radius: 6px; margin-bottom: 14px; font-size: 12.5px; line-height: 1.5; }
- .stet-v8-error { padding: 10px 12px; border-left: 3px solid #b42318; background: rgba(180,35,24,.06); margin-bottom: 14px; font-size: 13px; }
- .stet-v8-notice { padding: 9px 12px; border-left: 3px solid #1a7f37; background: rgba(26,127,55,.06); margin-bottom: 14px; font-size: 13px; }
+ .stet-v8-title { font-size: 22px; font-weight: 600; letter-spacing: -0.015em; margin: 0 8px 0 0; }
+ .stet-v8-sub { color: var(--dsw-alias-label-tertiary, rgb(173, 178, 184)); font-size: 12px; margin-right: auto; }
+ .stet-v8-tabs {
+   display: inline-flex;
+   flex-wrap: wrap;
+   gap: 2px;
+   padding: 3px;
+   margin-bottom: 16px;
+   border-radius: var(--dsw-radius-md, 12px);
+   background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08));
+ }
+ .stet-v8-tab {
+   border: 0;
+   background: transparent;
+   border-radius: var(--dsw-radius-sm, 8px);
+   padding: 5px 14px;
+   cursor: pointer;
+   color: var(--dsw-alias-label-secondary, rgb(207, 211, 214));
+   font: inherit;
+   font-size: 12.5px;
+   font-weight: 500;
+   transition: background 120ms ease, color 120ms ease;
+ }
+ .stet-v8-tab:hover { color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
+ .stet-v8-tab[aria-selected="true"] {
+   background: var(--dsw-alias-bg-layer-2, rgb(44, 44, 46));
+   color: var(--dsw-alias-label-primary, rgb(249, 250, 251));
+   box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)), 0 1px 3px rgba(0, 0, 0, 0.28);
+   font-weight: 500;
+ }
+ .stet-v8-btn {
+   border: 0;
+   box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+   background: transparent;
+   border-radius: var(--dsw-radius-sm, 8px);
+   padding: 5px 11px;
+   cursor: pointer;
+   color: var(--dsw-alias-label-primary, rgb(249, 250, 251));
+   font: inherit;
+   font-size: 12.5px;
+   font-weight: 500;
+   transition: background 120ms ease;
+ }
+ .stet-v8-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); }
+ .stet-v8-btn[aria-pressed="true"] {
+   background: var(--dsw-alias-interactive-bg-active, rgba(255, 255, 255, 0.14));
+   box-shadow: inset 0 0 0 1px var(--dsw-alias-state-business-primary, rgb(122, 170, 255));
+ }
+ .stet-v8-btn:disabled { opacity: .45; cursor: not-allowed; }
+ .stet-v8-btnPrimary {
+   background: var(--dsw-alias-button-primary-fill, rgb(249, 250, 251));
+   color: var(--dsw-alias-label-primary-foreground, rgb(15, 17, 21));
+   box-shadow: none;
+   font-weight: 600;
+ }
+ .stet-v8-btnPrimary:hover:not(:disabled) {
+   background: var(--dsw-alias-button-primary-hover, rgb(235, 238, 242));
+ }
+ .stet-v8-btnSm { padding: 3px 9px; font-size: 11.5px; border-radius: 6px; }
+ .stet-v8-select {
+   border: 0;
+   box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+   background: var(--dsw-specific-input-major, rgb(44, 44, 46));
+   border-radius: 6px;
+   padding: 4px 8px;
+   color: var(--dsw-alias-label-primary, rgb(249, 250, 251));
+   font: inherit;
+   font-size: 12px;
+ }
+ .stet-v8-select option {
+   background: var(--dsw-alias-bg-layer-2, rgb(44, 44, 46));
+   color: var(--dsw-alias-label-primary, rgb(249, 250, 251));
+ }
+ .stet-v8-tab:focus-visible, .stet-v8-btn:focus-visible, .stet-v8-select:focus-visible, .stet-v8-newDocInput:focus-visible, .stet-v8-textarea:focus-visible {
+   outline: 2px solid var(--dsw-alias-state-business-primary, rgb(122, 170, 255));
+   outline-offset: -1px;
+ }
+ .stet-v8-note {
+   padding: 10px 13px;
+   background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36));
+   box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06));
+   color: var(--dsw-alias-label-secondary, rgb(207, 211, 214));
+   border-radius: var(--dsw-radius-md, 12px);
+   margin-bottom: 14px;
+   font-size: 12.5px;
+   line-height: 1.55;
+ }
+ .stet-v8-error {
+   padding: 10px 12px;
+   border-radius: var(--dsw-radius-sm, 8px);
+   border-left: 3px solid var(--dsw-alias-state-error-primary, rgb(242, 90, 90));
+   background: rgba(242, 90, 90, 0.12);
+   color: var(--dsw-alias-state-error-primary, rgb(242, 90, 90));
+   margin-bottom: 14px;
+   font-size: 13px;
+ }
+ .stet-v8-notice {
+   padding: 9px 12px;
+   border-radius: var(--dsw-radius-sm, 8px);
+   border-left: 3px solid var(--dsw-alias-state-success-primary, rgb(34, 197, 94));
+   background: rgba(34, 197, 94, 0.12);
+   color: var(--dsw-alias-label-primary, rgb(249, 250, 251));
+   margin-bottom: 14px;
+   font-size: 13px;
+ }
  .stet-v8-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }
  .stet-v8-newDoc { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
- .stet-v8-newDocInput { flex: 1 1 280px; min-width: 0; padding: 7px 10px; border: 1px solid var(--dsh-border, #c8cdd1); border-radius: 6px; font: inherit; font-size: 13.5px; background: transparent; color: inherit; }
- .stet-v8-card { border-left: 2px solid var(--dsh-border, #d0d5d9); padding: 2px 0 8px 12px; margin: 10px 0 10px 2px; }
- .stet-v8-body { white-space: pre-wrap; line-height: 1.55; overflow-wrap: anywhere; font-size: 14px; }
- .stet-v8-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; opacity: .88; margin-bottom: 5px; }
- .stet-v8-kicker { border: 1px solid var(--dsh-border, #c8cdd1); border-radius: 999px; padding: 1px 7px; font-size: 11px; }
- .stet-v8-kicker--traced { border-color: #1a7f37; color: #1a7f37; font-weight: 600; }
- .stet-v8-kicker--signed { border-color: #1f6feb; color: #1f6feb; }
- .stet-v8-kicker--untrusted { border-color: #9a6700; color: #9a6700; font-weight: 600; }
+ .stet-v8-newDocInput {
+   flex: 1 1 280px;
+   min-width: 0;
+   padding: 8px 11px;
+   border: 0;
+   box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+   border-radius: var(--dsw-radius-md, 12px);
+   font: inherit;
+   font-size: 13.5px;
+   background: var(--dsw-specific-input-major, rgb(44, 44, 46));
+   color: var(--dsw-alias-label-primary, rgb(249, 250, 251));
+ }
+ .stet-v8-newDocInput::placeholder, .stet-v8-textarea::placeholder {
+   color: var(--dsw-alias-label-caption, rgb(129, 133, 140));
+ }
+ .stet-v8-card {
+   border-left: 1.5px solid var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+   padding: 4px 0 10px 14px;
+   margin: 10px 0 10px 2px;
+ }
+ .stet-v8-body { white-space: pre-wrap; line-height: 1.6; overflow-wrap: anywhere; font-size: 14px; }
+ .stet-v8-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); margin-bottom: 6px; }
+ .stet-v8-kicker {
+   border: 0.5px solid var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+   background: rgba(255, 255, 255, 0.04);
+   color: var(--dsw-alias-label-secondary, rgb(207, 211, 214));
+   border-radius: 999px;
+   padding: 1px 8px;
+   font-size: 11px;
+ }
+ .stet-v8-kicker--traced {
+   border-color: rgba(78, 209, 126, 0.3);
+   background: rgba(34, 197, 94, 0.12);
+   color: var(--dsw-alias-state-success-secondary, rgb(78, 209, 126));
+   font-weight: 600;
+ }
+ .stet-v8-kicker--signed {
+   border-color: rgba(122, 170, 255, 0.3);
+   background: rgba(122, 170, 255, 0.12);
+   color: var(--dsw-alias-state-business-primary, rgb(122, 170, 255));
+ }
+ .stet-v8-kicker--untrusted {
+   border-color: rgba(247, 173, 49, 0.3);
+   background: rgba(245, 158, 11, 0.12);
+   color: var(--dsw-alias-state-warn-secondary, rgb(247, 173, 49));
+   font-weight: 600;
+ }
  .stet-v8-pruned .stet-v8-body { display: none; }
  .stet-v8-pruned .stet-v8-meta::after { content: ' pruned · stub'; opacity: .75; }
  .stet-v8-kids { margin-left: 10px; }
  .stet-v8-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0 0; }
  .stet-v8-drafts { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
- .stet-v8-draft { padding: 8px 10px; border: 1px dashed var(--dsh-border, #c8cdd1); border-radius: 6px; font-size: 13px; }
- .stet-v8-draftMeta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; font-size: 11.5px; opacity: .8; }
+ .stet-v8-draft { padding: 8px 10px; border: 1px dashed var(--dsw-alias-border-l3, rgba(255, 255, 255, 0.16)); background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); border-radius: 8px; font-size: 13px; }
+ .stet-v8-draftMeta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; font-size: 11.5px; color: var(--dsw-alias-label-tertiary, rgb(173, 178, 184)); }
  .stet-v8-draftText { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 120px; overflow: hidden; }
  .stet-v8-composer { margin-top: 8px; }
- .stet-v8-textarea { box-sizing: border-box; width: 100%; min-height: 92px; padding: 8px 10px; border: 1px solid var(--dsh-border, #c8cdd1); border-radius: 6px; font: inherit; font-size: 13.5px; line-height: 1.5; resize: vertical; background: transparent; color: inherit; }
- .stet-v8-section { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--dsh-border, #d0d7de); }
- .stet-v8-sectionTitle { font-size: 15px; font-weight: 650; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
- .stet-v8-arrowForm { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 10px; border: 1px solid var(--dsh-border, #c8cdd1); border-radius: 8px; margin-bottom: 14px; }
+ .stet-v8-textarea {
+   box-sizing: border-box;
+   width: 100%;
+   min-height: 92px;
+   padding: 9px 11px;
+   border: 0;
+   box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+   border-radius: var(--dsw-radius-md, 12px);
+   font: inherit;
+   font-size: 13.5px;
+   line-height: 1.55;
+   resize: vertical;
+   background: var(--dsw-specific-input-major, rgb(44, 44, 46));
+   color: var(--dsw-alias-label-primary, rgb(249, 250, 251));
+ }
+ .stet-v8-section { margin-top: 24px; padding-top: 16px; border-top: 0.5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); }
+ .stet-v8-sectionTitle { font-size: 15px; font-weight: 600; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+ .stet-v8-arrowForm {
+   display: flex;
+   flex-wrap: wrap;
+   gap: 6px;
+   align-items: center;
+   padding: 12px;
+   background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36));
+   border: 0.5px solid var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+   border-radius: var(--dsw-radius-md, 12px);
+   margin-bottom: 14px;
+ }
  .stet-v8-arrowList { display: flex; flex-direction: column; gap: 8px; }
- .stet-v8-arrowRow { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--dsh-border, #d0d7de); border-radius: 8px; font-size: 12.5px; }
- .stet-v8-arrowRow--proposed { border-color: #1f6feb; background: rgba(31,111,235,.05); }
- .stet-v8-censusCard { padding: 12px 14px; border: 1px solid var(--dsh-border, #d0d7de); border-radius: 10px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 8px; }
- .stet-v8-censusOpt { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 9px; border-radius: 6px; background: var(--dsh-surface, rgba(127,127,127,.06)); font-size: 12.5px; }
- .stet-v8-pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px 14px; border-radius: 8px; border: 1px solid var(--dsh-border, #d0d7de); background: var(--dsh-surface, rgba(127,127,127,.05)); font-family: var(--dsw-font-mono, ui-monospace, monospace); font-size: 12px; line-height: 1.55; max-height: 360px; overflow-y: auto; }
+ .stet-v8-arrowRow {
+   display: flex;
+   flex-wrap: wrap;
+   align-items: center;
+   justify-content: space-between;
+   gap: 8px;
+   padding: 9px 12px;
+   background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36));
+   border: 0.5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06));
+   border-radius: var(--dsw-radius-md, 12px);
+   font-size: 12.5px;
+ }
+ .stet-v8-arrowRow--proposed {
+   border-color: rgba(122, 170, 255, 0.35);
+   background: rgba(122, 170, 255, 0.08);
+ }
+ .stet-v8-censusCard {
+   padding: 14px 16px;
+   background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36));
+   border: 0.5px solid var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+   border-radius: var(--dsw-radius-lg, 16px);
+   margin-bottom: 10px;
+   display: flex;
+   flex-direction: column;
+   gap: 9px;
+ }
+ .stet-v8-censusOpt {
+   display: flex;
+   flex-wrap: wrap;
+   align-items: center;
+   justify-content: space-between;
+   gap: 8px;
+   padding: 8px 11px;
+   border-radius: var(--dsw-radius-sm, 8px);
+   background: var(--dsw-alias-bg-layer-2, rgb(44, 44, 46));
+   border: 0.5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06));
+   font-size: 12.5px;
+ }
+ .stet-v8-pre {
+   white-space: pre-wrap;
+   overflow-wrap: anywhere;
+   padding: 12px 14px;
+   border-radius: var(--dsw-radius-md, 12px);
+   border: 0.5px solid var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+   background: var(--dsw-alias-markdown-code-block, rgb(27, 27, 28));
+   color: var(--dsw-alias-label-secondary, rgb(207, 211, 214));
+   font-family: var(--ds-font-family-code, "SF Mono", "JetBrains Mono", Menlo, monospace);
+   font-size: 12px;
+   line-height: 1.55;
+   max-height: 360px;
+   overflow-y: auto;
+ }
 `
 
 export function createV8FieldPanel(React, panelOptions = {}) {
   const h = React.createElement
+  const BurstSemanticMap = createV8BurstMap(React)
   const { useCallback, useEffect, useMemo, useState } = React
   const paletteStore = panelOptions.paletteStore || null
 
@@ -197,14 +415,6 @@ export function createV8FieldPanel(React, panelOptions = {}) {
       isCollapsed ? null : [
         h('div', { className: 'stet-v8-body', key: 'body' }, visibleBody),
         readerMode ? null : h('div', { className: 'stet-v8-actions', key: 'actions' },
-          h('select', {
-            className: 'stet-v8-select',
-            'aria-label': `Visibility for ${nodeTitle(node, 24)}`,
-            'data-stet-v8-visibility': node.id,
-            value: VISIBILITY_OPTIONS.some((o) => o.value === node.visibility) ? node.visibility : 'staged',
-            disabled: busy,
-            onChange: (event) => { void actions.setVisibility(node.id, event.target.value) },
-          }, VISIBILITY_OPTIONS.map((opt) => h('option', { key: opt.value, value: opt.value }, `${opt.icon} ${opt.label}`))),
           !node.parent_id ? h('button', {
             type: 'button',
             className: 'stet-v8-btn stet-v8-btnSm',
@@ -480,7 +690,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         ` · manifest ${GENESIS_CENSUS_MANIFEST.id.slice(0, 14)}… · `,
         `${censusIndex.answeredCount} / ${censusIndex.totalCount} prompts engaged. `,
         'Every prompt ID is RFC 8785 JCS content-addressed so independent vaults snap together on contact. ',
-        'Tier 1–2 default to staged; Tier 3 Inner Chamber defaults to vault_only.'),
+        'All responses are authored as public records.'),
 
       h('div', { className: 'stet-v8-toolbar' },
         h('button', {
@@ -509,7 +719,6 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         h('div', { className: 'stet-v8-meta', style: { marginBottom: 0 } },
           h('strong', null, `${prompt.code} · ${prompt.topic}`),
           h('span', { className: 'stet-v8-kicker', title: prompt.id }, `jcs ${prompt.id.slice(0, 10)}…`),
-          h('span', { className: 'stet-v8-kicker' }, prompt.defaultVisibility === 'vault_only' ? '🔒 vault_only' : '📝 staged'),
           bucket?.answered ? h('span', { className: 'stet-v8-kicker stet-v8-kicker--traced' }, 'engaged') : null,
         ),
         h('div', { style: { fontSize: '14px', fontWeight: 500, lineHeight: 1.45 } }, prompt.prompt),
@@ -538,10 +747,10 @@ export function createV8FieldPanel(React, panelOptions = {}) {
           })),
 
         // Existing stated answers or forks
-        bucket?.answers?.length > 0 ? h('div', { style: { fontSize: '12.5px', paddingLeft: '8px', borderLeft: '2px solid #1a7f37' } },
+        bucket?.answers?.length > 0 ? h('div', { style: { fontSize: '12.5px', paddingLeft: '8px', borderLeft: '2px solid var(--dsw-alias-state-success-secondary, rgb(78, 209, 126))' } },
           h('strong', null, 'Your stated position: '),
           bucket.answers[0].content) : null,
-        bucket?.forks?.length > 0 ? h('div', { style: { fontSize: '12.5px', paddingLeft: '8px', borderLeft: '2px solid #1f6feb' } },
+        bucket?.forks?.length > 0 ? h('div', { style: { fontSize: '12.5px', paddingLeft: '8px', borderLeft: '2px solid var(--dsw-alias-state-business-primary, rgb(122, 170, 255))' } },
           h('strong', null, 'Your fork: '),
           bucket.forks[0].content) : null,
 
@@ -623,6 +832,50 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     const [peerJsonl, setPeerJsonl] = useState('')
     const [peerReport, setPeerReport] = useState(null)
     const [importing, setImporting] = useState(false)
+    const [postureOverview, setPostureOverview] = useState(() => state?.model_posture || null)
+    const [newPolicyModel, setNewPolicyModel] = useState('')
+    const [newPolicyProfile, setNewPolicyProfile] = useState('')
+    const [newPolicyCommentOnly, setNewPolicyCommentOnly] = useState(false)
+    const [newPolicyAutoAdapt, setNewPolicyAutoAdapt] = useState(true)
+    const [policySaving, setPolicySaving] = useState(false)
+
+    useEffect(() => {
+      if (state?.model_posture) {
+        setPostureOverview(state.model_posture)
+      }
+    }, [state?.model_posture])
+
+    const saveModelPolicy = async (payload, label) => {
+      if (policySaving) return
+      setPolicySaving(true)
+      setError(null)
+      try {
+        await callV8('set_model_posture_policy', payload)
+        const latest = await callV8('get_model_posture_policies', {})
+        if (latest && typeof latest === 'object') setPostureOverview(latest)
+        setNotice(label || `Updated AI posture policy for ${payload.model}.`)
+      } catch (err) {
+        setError(errorMessage(err))
+      } finally {
+        setPolicySaving(false)
+      }
+    }
+
+    const resetModelPolicy = async (modelId) => {
+      if (policySaving) return
+      setPolicySaving(true)
+      setError(null)
+      try {
+        await callV8('delete_model_posture_policy', { model: modelId })
+        const latest = await callV8('get_model_posture_policies', {})
+        if (latest && typeof latest === 'object') setPostureOverview(latest)
+        setNotice(`Reset custom AI posture policy for ${modelId}.`)
+      } catch (err) {
+        setError(errorMessage(err))
+      } finally {
+        setPolicySaving(false)
+      }
+    }
 
     const loadExport = useCallback(async () => {
       setExportLoading(true)
@@ -661,10 +914,11 @@ export function createV8FieldPanel(React, panelOptions = {}) {
 
     return h('section', { 'data-stet-v8-credo-tab': '' },
       h('div', { className: 'stet-v8-note' },
-        'Only records marked ', h('code', null, 'visibility = public'),
-        ' cross the ', h('code', null, '.stet.jsonl'),
-        ' wire. ', h('code', null, 'staged'), ' drafts and ', h('code', null, 'vault_only'),
-        ' telemetry never leave your SQLCipher vault.'),
+        'All authored claims, essays, and Census responses are public and export directly to your signed ',
+        h('code', null, '.stet.jsonl'),
+        ' wire stream and ',
+        h('code', null, 'Credo.md'),
+        '.'),
 
       h('div', { className: 'stet-v8-toolbar' },
         h('span', { className: 'stet-v8-kicker stet-v8-kicker--traced', 'data-stet-v8-credo-traced': '' },
@@ -672,7 +926,6 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         h('span', { className: 'stet-v8-kicker stet-v8-kicker--signed', 'data-stet-v8-credo-signed': '' },
           `signed: ${credo.signedCount}`),
         h('span', { className: 'stet-v8-kicker' }, `records: ${credo.recordCount}`),
-        h('span', { className: 'stet-v8-kicker' }, `withheld: ${credo.stagedCount} staged · ${credo.vaultOnlyCount} vault_only`),
         h('button', {
           type: 'button',
           className: 'stet-v8-btn stet-v8-btnSm',
@@ -714,6 +967,143 @@ export function createV8FieldPanel(React, panelOptions = {}) {
       h('h3', { className: 'stet-v8-sectionTitle' }, 'Living Credo Preview (Credo.md)'),
       h('pre', { className: 'stet-v8-pre', 'data-stet-v8-credo-preview': '' }, credo.markdown),
 
+      h('div', { className: 'stet-v8-section', 'data-stet-v8-model-posture': '' },
+        h('h3', { className: 'stet-v8-sectionTitle' },
+          'AI Posture & Active Mode Tuning by Model',
+          h('span', { className: 'stet-v8-kicker' },
+            `session: ${postureOverview?.session_profile || state?.active_profile || 'summoned'}`)),
+        Array.isArray(postureOverview?.models) && postureOverview.models.length > 0
+          ? postureOverview.models.map((entry) => {
+            const emp = entry.empirical_posture
+            const explicit = entry.explicit_policy
+            return h('div', {
+              key: entry.model,
+              className: 'stet-v8-censusCard',
+              'data-stet-v8-model-row': entry.model,
+            },
+            h('div', { className: 'stet-v8-meta' },
+              h('strong', null, entry.model),
+              emp ? h('span', { className: 'stet-v8-kicker stet-v8-kicker--traced' },
+                `${emp.posture} (${emp.score})`) : h('span', { className: 'stet-v8-kicker' }, 'no samples yet'),
+              h('span', { className: 'stet-v8-kicker' }, `effective: ${entry.effective_profile}`),
+              entry.comment_only ? h('span', { className: 'stet-v8-kicker stet-v8-kicker--untrusted' }, 'comment-only') : null,
+              entry.auto_adapted ? h('span', { className: 'stet-v8-kicker' }, 'auto-adapted') : null,
+              h('span', { className: 'stet-v8-kicker' }, `max ${entry.max_open_cards} card(s) · ${Math.round((entry.cooldown_ms || 0) / 1000)}s cooldown`),
+            ),
+            emp ? h('div', { style: { fontSize: '12px', opacity: 0.78 } }, emp.summary) : null,
+            h('div', { className: 'stet-v8-actions' },
+              h('select', {
+                className: 'stet-v8-select',
+                'aria-label': `Max profile for ${entry.model}`,
+                'data-stet-v8-model-max-profile': entry.model,
+                value: explicit?.max_profile || '',
+                disabled: policySaving || busy,
+                onChange: (ev) => {
+                  void saveModelPolicy({
+                    model: entry.model,
+                    max_profile: ev.target.value,
+                    comment_only: explicit ? explicit.comment_only : false,
+                    auto_adapt: entry.auto_adapt,
+                  })
+                },
+              },
+              h('option', { value: '' }, 'Ceiling: Inherit session'),
+              h('option', { value: 'summoned' }, 'Ceiling: Summoned only'),
+              h('option', { value: 'drafting' }, 'Ceiling: Drafting max'),
+              h('option', { value: 'revising' }, 'Ceiling: Revising max')),
+              h('button', {
+                type: 'button',
+                className: 'stet-v8-btn stet-v8-btnSm' + (explicit?.comment_only ? ' stet-v8-btnPrimary' : ''),
+                'data-stet-v8-model-comment-only': entry.model,
+                disabled: policySaving || busy,
+                onClick: () => {
+                  const nextVal = !(explicit?.comment_only)
+                  void saveModelPolicy({
+                    model: entry.model,
+                    comment_only: nextVal,
+                    auto_adapt: entry.auto_adapt,
+                  })
+                },
+              }, explicit?.comment_only ? 'Comment-only: ON' : 'Comment-only: OFF'),
+              h('button', {
+                type: 'button',
+                className: 'stet-v8-btn stet-v8-btnSm' + (entry.auto_adapt ? ' stet-v8-btnPrimary' : ''),
+                'data-stet-v8-model-auto-adapt': entry.model,
+                disabled: policySaving || busy,
+                onClick: () => {
+                  void saveModelPolicy({
+                    model: entry.model,
+                    auto_adapt: !entry.auto_adapt,
+                  })
+                },
+              }, entry.auto_adapt ? 'Auto-adapt: ON' : 'Auto-adapt: OFF'),
+              explicit ? h('button', {
+                type: 'button',
+                className: 'stet-v8-btn stet-v8-btnSm',
+                'data-stet-v8-model-reset': entry.model,
+                disabled: policySaving || busy,
+                onClick: () => { void resetModelPolicy(entry.model) },
+              }, 'Reset rule') : null,
+            ))
+          })
+          : h('p', { style: { fontSize: '12.5px', opacity: 0.75, margin: '4px 0 8px' } },
+            'No per-model traces or custom rules yet. Add a model rule below or run Active Mode / DSH turns to populate empirical model posture.'),
+        h('form', {
+          className: 'stet-v8-newDoc',
+          style: { marginTop: '8px', flexWrap: 'wrap' },
+          onSubmit: (ev) => {
+            ev.preventDefault()
+            const trimmed = newPolicyModel.trim()
+            if (!trimmed) return
+            void saveModelPolicy({
+              model: trimmed,
+              max_profile: newPolicyProfile,
+              comment_only: newPolicyCommentOnly,
+              auto_adapt: newPolicyAutoAdapt,
+            }).then(() => { setNewPolicyModel('') })
+          },
+        },
+        h('input', {
+          className: 'stet-v8-newDocInput',
+          type: 'text',
+          'aria-label': 'Model ID for posture rule',
+          'data-stet-v8-new-policy-model': '',
+          placeholder: 'Model ID (e.g. claude-sonnet-5-5 or local-llama-8b)…',
+          value: newPolicyModel,
+          disabled: policySaving || busy,
+          onChange: (ev) => setNewPolicyModel(ev.target.value),
+        }),
+        h('select', {
+          className: 'stet-v8-select',
+          'aria-label': 'New model max profile',
+          value: newPolicyProfile,
+          disabled: policySaving || busy,
+          onChange: (ev) => setNewPolicyProfile(ev.target.value),
+        },
+        h('option', { value: '' }, 'Inherit session'),
+        h('option', { value: 'summoned' }, 'Summoned'),
+        h('option', { value: 'drafting' }, 'Drafting'),
+        h('option', { value: 'revising' }, 'Revising')),
+        h('button', {
+          type: 'button',
+          className: 'stet-v8-btn stet-v8-btnSm' + (newPolicyCommentOnly ? ' stet-v8-btnPrimary' : ''),
+          disabled: policySaving || busy,
+          onClick: () => setNewPolicyCommentOnly((v) => !v),
+        }, newPolicyCommentOnly ? 'Comment-only ✓' : 'Comment-only'),
+        h('button', {
+          type: 'button',
+          className: 'stet-v8-btn stet-v8-btnSm' + (newPolicyAutoAdapt ? ' stet-v8-btnPrimary' : ''),
+          disabled: policySaving || busy,
+          onClick: () => setNewPolicyAutoAdapt((v) => !v),
+        }, newPolicyAutoAdapt ? 'Auto-adapt ✓' : 'Auto-adapt'),
+        h('button', {
+          type: 'submit',
+          className: 'stet-v8-btn stet-v8-btnPrimary',
+          'data-stet-v8-save-model-policy': '',
+          disabled: policySaving || busy || newPolicyModel.trim() === '',
+        }, policySaving ? 'Saving…' : 'Save model rule')),
+      ),
+
       h('div', { className: 'stet-v8-section' },
         h('h3', { className: 'stet-v8-sectionTitle' },
           'Verify & Diff Peer .stet.jsonl',
@@ -747,7 +1137,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
           h('strong', null, `Peer ${peerReport.peerPubkey.slice(0, 16)}…`),
           h('span', { className: 'stet-v8-kicker' }, `${peerReport.verifiedCount} verified`),
           peerReport.invalidLines.length > 0
-            ? h('span', { className: 'stet-v8-kicker', style: { color: '#b42318' } }, `${peerReport.invalidLines.length} invalid rejected`)
+            ? h('span', { className: 'stet-v8-kicker', style: { color: 'var(--dsw-alias-state-error-primary, rgb(242, 90, 90))' } }, `${peerReport.invalidLines.length} invalid rejected`)
             : null,
         ),
         h('div', null,
@@ -776,10 +1166,11 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     )
   }
 
-  return function V8FieldPage() {
+  return function V8FieldPage(props = {}) {
     const [rawState, setRawState] = useState(null)
-    const [activeTab, setActiveTab] = useState('field') // 'field' | 'census' | 'credo'
+    const [activeTab, setActiveTab] = useState(() => props.initialTab || 'field') // 'field' | 'graph' | 'census' | 'credo'
     const [showDshTurns, setShowDshTurns] = useState(false)
+    const [showBursts, setShowBursts] = useState(false)
     const [error, setError] = useState(null)
     const [notice, setNotice] = useState(null)
     const [loading, setLoading] = useState(true)
@@ -789,6 +1180,12 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     const [newDocText, setNewDocText] = useState('')
     const [draftTarget, setDraftTarget] = useState(null)
     const [draftText, setDraftText] = useState('')
+
+    useEffect(() => {
+      if (props.initialTab && ['field', 'graph', 'census', 'credo'].includes(props.initialTab)) {
+        setActiveTab(props.initialTab)
+      }
+    }, [props.initialTab])
 
     const fetchImpl = panelOptions.fetchImpl
     const callV8 = useCallback(
@@ -813,9 +1210,11 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     useEffect(() => { void refresh() }, [refresh])
 
     const normalizedState = useMemo(() => (rawState ? normalizeFieldState(rawState) : null), [rawState])
-    const { state: filteredState, dshTurnCount } = useMemo(
-      () => (normalizedState ? splitDshFieldState(normalizedState, showDshTurns) : { state: null, dshTurnCount: 0 }),
-      [normalizedState, showDshTurns],
+    const { state: filteredState, dshTurnCount, burstCount } = useMemo(
+      () => (normalizedState
+        ? splitDshFieldState(normalizedState, showDshTurns, showBursts)
+        : { state: null, dshTurnCount: 0, burstCount: 0 }),
+      [normalizedState, showDshTurns, showBursts],
     )
 
     const view = useMemo(() => (filteredState ? buildFieldThread(filteredState) : null), [filteredState])
@@ -878,7 +1277,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
       return callV8('create_document', {
         text: prompt.prompt,
         kind: 'block',
-        visibility: prompt.defaultVisibility,
+        visibility: 'public',
         meta: censusMeta,
         local_meta: censusMeta,
       })
@@ -888,16 +1287,10 @@ export function createV8FieldPanel(React, panelOptions = {}) {
       async createDocument(text) {
         const trimmed = text.trim()
         if (trimmed === '') return false
-        const node = await run('create_document', () => callV8('create_document', { text: trimmed }))
+        const node = await run('create_document', () => callV8('create_document', { text: trimmed, visibility: 'public' }))
         if (!node) return false
         setNewDocText('')
         setNotice(`Created document ${node.id.slice(0, 14)}… as an immutable node.`)
-        return true
-      },
-      async setVisibility(nodeId, visibility) {
-        const updated = await run('set_visibility', () => callV8('set_visibility', { node_id: nodeId, visibility }))
-        if (!updated) return false
-        setNotice(`Updated visibility on ${nodeId.slice(0, 12)}… to ${visibility}.`)
         return true
       },
       async togglePruneNode(nodeId, currentlyPruned) {
@@ -933,6 +1326,25 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         setNotice(`Recorded vote (${delta > 0 ? '+1' : delta}) on arrow ${arrowId.slice(0, 12)}….`)
         return true
       },
+      async setActiveProfile(profile) {
+        const res = await run('set_active_profile', () => callV8('set_active_profile', { profile }))
+        if (!res) return false
+        setNotice(`Switched Active Mode profile to ${res.active_profile || profile}.`)
+        return true
+      },
+      async reanalyzeVoice() {
+        const res = await run('reanalyze_taste', () => callV8('reanalyze_taste', { manual: true }))
+        if (!res) return false
+        const words = res?.snapshot?.profile?.corpus?.word_count
+        const docs = res?.snapshot?.profile?.corpus?.document_count
+        const detail = Number.isFinite(words)
+          ? ` (${docs || 0} doc(s), ${words} words)`
+          : ''
+        setNotice(res.analyzed
+          ? `Updated Author Taste Profile snapshot${detail}.`
+          : `Author Taste Profile is already up to date${detail}.`)
+        return true
+      },
       async voteCensus(prompt, option, voteType, bucket) {
         const arrow = await run('census_vote', async () => {
           const promptNode = await ensureCensusPromptNode(prompt, bucket)
@@ -948,7 +1360,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
             optNode = await callV8('create_document', {
               text: option.text,
               kind: 'block',
-              visibility: prompt.defaultVisibility,
+              visibility: 'public',
               meta: optMeta,
               local_meta: optMeta,
             })
@@ -979,7 +1391,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
           const created = await callV8('create_document', {
             text: trimmed,
             kind: 'block',
-            visibility: prompt.defaultVisibility,
+            visibility: 'public',
             meta: ansMeta,
             local_meta: ansMeta,
           })
@@ -1020,7 +1432,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
           const created = await callV8('create_document', {
             text: trimmed,
             kind: 'block',
-            visibility: prompt.defaultVisibility,
+            visibility: 'public',
             meta: forkMeta,
             local_meta: forkMeta,
           })
@@ -1041,6 +1453,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         if (bucket?.essays?.length > 0) {
           const existing = bucket.essays[0]
           paletteStore?.openEssay(existing.id)
+          if (typeof panelOptions.onOpenInPalette === 'function') panelOptions.onOpenInPalette(existing.id)
           setNotice(`Opened existing essay for ${prompt.code} in Palette.`)
           return true
         }
@@ -1058,7 +1471,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
           const doc = await callV8('create_document', {
             text: `${heading}\n\n${quote}`,
             kind: 'motif',
-            visibility: prompt.defaultVisibility,
+            visibility: 'public',
             meta: {
               census_id: GENESIS_CENSUS_ID,
               census_code: prompt.code,
@@ -1079,6 +1492,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         })
         if (!created) return false
         paletteStore?.openEssay(created.id)
+        if (typeof panelOptions.onOpenInPalette === 'function') panelOptions.onOpenInPalette(created.id)
         setNotice(`Created & opened essay for ${prompt.code} in the Essay Palette.`)
         return true
       },
@@ -1129,6 +1543,21 @@ export function createV8FieldPanel(React, panelOptions = {}) {
       h('header', { className: 'stet-v8-head' },
         h('h1', { className: 'stet-v8-title' }, 'Stet Field'),
         h('span', { className: 'stet-v8-sub' }, 'v8 · single live vault · immutable nodes, weighted arrows & traced provenance'),
+        h('select', {
+          className: 'stet-v8-select',
+          'aria-label': 'Active Mode profile',
+          'data-stet-v8-console-active-profile': '',
+          value: normalizedState?.active_profile || 'summoned',
+          disabled: loading || busy,
+          onChange: (ev) => { void actions.setActiveProfile(ev.target.value) },
+        }, ACTIVE_MODE_PROFILES.map((opt) => h('option', { key: opt.value, value: opt.value }, `Mode: ${opt.label}`))),
+        h('button', {
+          type: 'button',
+          className: 'stet-v8-btn',
+          'data-stet-v8-reanalyze-taste': '',
+          disabled: loading || busy,
+          onClick: () => { void actions.reanalyzeVoice() },
+        }, pending === 'reanalyze_taste' ? 'Analyzing voice…' : 'Reanalyze Voice'),
         h('button', { type: 'button', className: 'stet-v8-btn', onClick: () => { void refresh() }, disabled: loading || busy },
           loading ? 'Refreshing…' : 'Refresh'),
         activeTab === 'field' ? h('button', {
@@ -1137,10 +1566,11 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         }, readerMode ? 'Reader Mode on' : 'Reader Mode') : null,
       ),
 
-      // 3-Tab Console Bar
+      // 4-Tab Console Bar
       h('nav', { className: 'stet-v8-tabs', role: 'tablist', 'aria-label': 'Stet v8 Console tabs' },
         [
           ['field', 'Field & Arrows'],
+          ['graph', `Burst & Semantic Map${burstCount > 0 ? ` (${burstCount})` : ''}`],
           ['census', 'Genesis Census'],
           ['credo', 'Credo & Wire'],
         ].map(([id, label]) => h('button', {
@@ -1166,6 +1596,13 @@ export function createV8FieldPanel(React, panelOptions = {}) {
             'data-stet-v8-toggle-dsh': '',
             onClick: () => setShowDshTurns((prev) => !prev),
           }, showDshTurns ? `Hide DSH turns (${dshTurnCount})` : `Show DSH turns (${dshTurnCount})`),
+          burstCount > 0 ? h('button', {
+            type: 'button',
+            className: 'stet-v8-btn stet-v8-btnSm' + (showBursts ? ' stet-v8-btnPrimary' : ''),
+            'aria-pressed': showBursts ? 'true' : 'false',
+            'data-stet-v8-toggle-bursts': '',
+            onClick: () => setShowBursts((prev) => !prev),
+          }, showBursts ? `Hide bursts (${burstCount})` : `Show bursts (${burstCount})`) : null,
           h('span', { style: { fontSize: '12px', opacity: 0.72 } },
             `${filteredState?.nodes.length || 0} visible node(s) · ${filteredState?.arrows.length || 0} arrow(s)`),
         ),
@@ -1205,6 +1642,16 @@ export function createV8FieldPanel(React, panelOptions = {}) {
           actions,
         }) : null,
       ) : null,
+
+      // TAB 1.5: Interactive 2D Burst Trajectory & Semantic Meme Graph
+      activeTab === 'graph' && normalizedState
+        ? h(BurstSemanticMap, {
+          state: normalizedState,
+          callV8,
+          onOpenEssay: actions.openInPalette,
+          onGraphMutated: refresh,
+        })
+        : null,
 
       // TAB 2: Genesis Census v1
       activeTab === 'census' && normalizedState

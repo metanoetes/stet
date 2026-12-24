@@ -1,22 +1,33 @@
 # @stet/dsh-plugin-stet
 
-DeepSeek Harness GUI head for Stet. This package is a DSH bundle with a Host half and a browser
-Client half. The browser never opens SQLCipher and never receives the vault key. It calls the Host's
-authenticated `POST /api/stet` port; the Host spawns one `stet-vault-host` sidecar and owns the key.
+Sole GUI & DeepSeek Harness (DSH) head for Stet `v8`. This package is a DSH bundle with a Host half
+and a browser Client half. The browser never opens SQLCipher and never receives the vault key: it calls
+the Host's authenticated `POST /api/stet-field` port (with `POST /api/stet` retained only when
+`v8Field: false`), and the Host connects to the local `stet-vaultd` (`stet daemon`) Unix-socket daemon
+which owns `<profile>/stet/vault.db` and `vault.key`.
 
-## Installed surface
+## Installed surface (`v8` default)
 
-- `main` panel key **`stet`** and a **Stet** entry in `sidebar.panellist`.
-- Nested posts rendered from `parent_post_id`; settled body text from node projections as Markdown.
-- Reply, Prune (collapsed stub with children preserved), Cue Turn (creates an empty child post), edge
-  flair pills, and Reader Mode.
-- One active composer only: CodeMirror 6 with Markdown/history/line wrapping bound to an Automerge post
-  document, with `@stet/pulse` attached for the live anchors and pulses. Settlement and posting use
-  `createPost`; new-thread typing buffers its pulse batch until the created root supplies its id/node.
-- Existing posts open in a document-tab dock and save through `updatePost` with a captured
-  `base_tx_id`; stale-tab saves are rejected instead of overwriting newer text. **Inject document**
-  pastes other Stet posts' text snapshots at the cursor in one undoable CM6 transaction.
-- Live status keeps the burst count from the Host; a load failure shows a Retry state.
+- **Surface 1 — Always-Split Left Column (`src/v8-palette.js`):** Head 1-off Prompter above the
+  vault-global **Essay Palette** (`mountV8EssayEditor`: single active vendored CodeMirror 6 +
+  Automerge 3.5.0 + `@stet/trace` editor, debounced `save_essay_draft` persisting `automerge_doc`
+  binary + DAG heads, live `ingest_trace` L0→L2 burst compilation, Active Mode profile selector
+  [`Summoned` | `Drafting` | `Revising`], live `◈ Map` 2D Burst & Semantic Graph drawer, inline
+  `margin_card_proposals`, `↑ Quote` / `📎 Attach` seam bridge, optional `.md` disk mirror via
+  `POST /api/stet-essay`, and non-destructive Edition `Commit` / `settle_edition`).
+- **Surface 2 — 4-Tab Field Console (`src/v8-console.js`):**
+  1. **Field & Arrows** — DAG thread tree, Reader Mode, arrow canonize/prune/vote, provenance badges.
+  2. **Burst & Semantic Map (`src/v8-burst-map.js`)** — Interactive 2D SVG map of L2 burst `snapshot`
+     nodes, surviving `canon` vs. negative-space `ghost` `#meme` hubs, `dpo_pairs`, and Edition blocks.
+  3. **Genesis Census v1** — 30 deterministic JCS prompts with direct answer drafting & graph linking.
+  4. **Credo & `.stet.jsonl` Wire** — `Reanalyze Voice` (Taste Profile), Living Credo export, and peer
+     `.stet.jsonl` verification/diff.
+- **DSH Agent Tools (`host/v8-tools.js`, `host/composition-tools.js`):**
+  - Automatic `<stet_collisions>` context hook on `turn/start` (3-way RRF + bi-temporal PPR).
+  - Read/proposal tools: `stet_search`, `stet_walk`, `stet_context`, `stet_propose_margin_card`,
+    `stet_propose_arrow`, `stet_taste_profile`, `stet_cognitive_profile`.
+  - Explicit human-directed composition tools (`stet_composition_*`), tracked in
+    `local_meta_json.agent_blocks` and signed on settle by the derived `human_accepted_ai` child actor.
 
 ## Host port
 
@@ -52,9 +63,9 @@ the DSH read tools can find it.
 pnpm --filter @stet/dsh-plugin-stet build:client
 ```
 
-Vite bundles CM6, Automerge 3.5.0 and `@stet/pulse` into one ModuleLoader envelope while React stays
+Vite bundles CM6, Automerge 3.5.0 and `@stet/trace` into one ModuleLoader envelope while React stays
 the host's `require('react')`. Automerge's WASM is base64-inlined for offline use, so the bundle is
-about 5.46 MB. The build prints one `import.meta` warning from an unused Automerge browser-WASM branch.
+about 5.5 MB. The build prints one `import.meta` warning from an unused Automerge browser-WASM branch.
 
 ## Essay mode
 
@@ -104,22 +115,9 @@ It is a composer *takeover*, not a chat draft.
 The file bridge's Host half is `host/essay-file.js` (`read` → `{path, text, sha256, size, mtimeMs}`); the
 browser-side model is `src/essay-model.js` and the UI `src/essay-ui.js`.
 
-## Current limits
-
-- The host side derives bursts only from L0 pulse events (no L1 text-diff stream), so characters
-  inserted/deleted stay zero and repeated same-node/same-tx/pause bursts can collide under the locked
-  UNIQUE constraint. Real divergence will need L1 change events tied to pulse time.
-- Derived bursts only store drafts with a live node anchor. Browser route behaviour is covered by
-  Host/client tests and the mocked-route UI tests; the authenticated browser route has not been driven
-  end-to-end yet.
-- The local human actor is a domain-separated sha256 stub, not a secp256k1 identity. Keys live in a
-  0600 local key file, not an OS keychain. Prune is immediate; edge flairs are display-only; all UI
-  copy is English. Reply pulses bind to the parent's existing node range, not the new child; Reader
-  Mode unmounts the composer and retains only the text draft.
-
 ## Tests
 
 ```sh
-node --test packages/dsh-plugin-stet/tests/*.test.mjs   # 120 tests
-cargo test --workspace                                 # includes the sidecar binary/protocol gate
+node --test packages/dsh-plugin-stet/tests/*.test.mjs
+cargo test -p stet-vault
 ```

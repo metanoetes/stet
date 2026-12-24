@@ -1,0 +1,22 @@
+{
+  "name": "@stet/trace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Stet's zero-dependency, opt-in biometric composition trace sensor (L0) and vendored CM6/Automerge boundary.",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./trace": "./src/trace.ts",
+    "./types": "./src/types.ts",
+    "./codemirror": "./src/codemirror.ts",
+    "./codemirror-trace": "./src/codemirror-trace.ts",
+    "./stet-codemirror-trace": "./src/stet-codemirror-trace.ts"
+  },
+  "scripts": {
+    "test": "vitest run"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

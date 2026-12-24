@@ -413,3 +413,58 @@ test('real daemon: a v7 file migrates 7 → 8 on first open, settles migrated bl
   assert.equal(refused.ok, false)
   assert.match(refused.error.message, /schema version mismatch/i)
 })
+
+test('apply mounts /api/stet-v8 when Cordis provides webServer asynchronously via ctx.inject', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'stet-v8-inject-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+
+  const ws = fakeWebServer()
+  let injectedCallback = null
+  const injectedDeps = []
+  const effects = []
+  t.after(async () => {
+    for (const eff of effects.splice(0)) {
+      await eff.cleanup?.()
+    }
+  })
+  const cordisCtx = {
+    get(name) {
+      if (name === 'profileContext') return { dir: directory }
+      return undefined // webServer is NOT yet available synchronously during apply()!
+    },
+    inject(deps, callback) {
+      injectedDeps.push(deps)
+      if (Array.isArray(deps) && deps[0] === 'webServer') {
+        injectedCallback = callback
+      }
+    },
+    effect(execute, label) {
+      const cleanup = execute()
+      effects.push({ cleanup, label })
+      return () => cleanup?.()
+    },
+  }
+
+  plugin.apply(cordisCtx, { v8Field: true, vaultKeyHex: KEY_HEX })
+  assert.deepEqual(injectedDeps, [['tools'], ['systemPrompt'], ['webServer']])
+  assert.equal(ws.registrations.length, 0, 'nothing registered before webServer settles')
+  assert.equal(typeof injectedCallback, 'function')
+
+  // Simulate @deepseek-ai/dsh-host-webserver providing webServer asynchronously
+  injectedCallback({
+    ...cordisCtx,
+    webServer: ws,
+    get(name) {
+      if (name === 'webServer') return ws
+      return cordisCtx.get(name)
+    },
+  })
+
+  const paths = ws.registrations.map((r) => r.path)
+  assert.ok(paths.includes('/api/stet-v8'), 'must register /api/stet-v8 once webServer settles')
+  assert.ok(paths.includes('/api/stet-essay'), 'must register /api/stet-essay once webServer settles')
+
+  for (const eff of effects) {
+    eff.cleanup?.()
+  }
+})

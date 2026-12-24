@@ -284,7 +284,13 @@ export async function readTurnEvents(session, turnEnd, options = {}) {
  * freely. Every outcome is logged, never thrown. `dispose()` stops admissions and waits for the
  * queues to drain, so the sidecar can be shut down afterwards without dropping an import.
  */
-export function createDshImportHook({ hostCall, logger = console, window } = {}) {
+export function createDshImportHook({
+  hostCall,
+  logger = console,
+  window,
+  onTurnImported,
+  compositionBridge = null,
+} = {}) {
   if (typeof hostCall !== 'function') throw new TypeError('createDshImportHook requires a hostCall function')
   const queues = new Map()
   let disposed = false
@@ -309,7 +315,22 @@ export function createDshImportHook({ hostCall, logger = console, window } = {})
         safeLog(logger, 'info', `[stet] dsh import: skipping ${label}: ${extracted.skip}`)
         return { skipped: extracted.skip }
       }
-      const response = await hostCall('importDshTurn', extracted.params)
+      const importParams = { ...extracted.params }
+      let drainedEngagedDocIds = []
+      if (compositionBridge && typeof compositionBridge.drainTurnTouches === 'function') {
+        const drained = compositionBridge.drainTurnTouches({
+          startedAtMs: extracted.params.started_at_ms,
+          endedAtMs: extracted.params.ended_at_ms,
+        })
+        if (Array.isArray(drained?.engaged_refs) && drained.engaged_refs.length > 0) {
+          importParams.engaged_refs = drained.engaged_refs
+          drainedEngagedDocIds = [...new Set(drained.engaged_refs.map((r) => r.doc_id).filter(Boolean))]
+        }
+        if (Array.isArray(drained?.tool_events) && drained.tool_events.length > 0) {
+          importParams.tool_events = drained.tool_events
+        }
+      }
+      const response = await hostCall('importDshTurn', importParams)
       if (!isPlainObject(response) || response.ok !== true) {
         const error = isPlainObject(response) && isPlainObject(response.error) ? response.error : {}
         const code = typeof error.code === 'string' && error.code !== '' ? error.code : 'invalid_response'
@@ -320,6 +341,27 @@ export function createDshImportHook({ hostCall, logger = console, window } = {})
       const value = isPlainObject(response.value) ? response.value : {}
       safeLog(logger, value.already_imported === true ? 'info' : 'debug',
         `[stet] dsh import of ${label}: ${value.already_imported === true ? 'already imported' : 'imported'}`)
+      if (
+        value.already_imported !== true
+        && typeof value.prompt_node_id === 'string'
+        && typeof onTurnImported === 'function'
+      ) {
+        try {
+          onTurnImported({
+            sessionId,
+            turn: extracted.params.turn,
+            promptNodeId: value.prompt_node_id,
+            responseNodeId: value.response_node_id || null,
+            promptText: extracted.params.prompt_text,
+            responseText: extracted.params.response_text,
+            provider: extracted.params.provider || null,
+            model: extracted.params.model || null,
+            engagedDocIds: drainedEngagedDocIds,
+          })
+        } catch (hookErr) {
+          safeLog(logger, 'warn', `[stet] onTurnImported hook threw for ${label}:`, hookErr)
+        }
+      }
       return { value }
     } catch (error) {
       safeLog(logger, 'warn', `[stet] dsh import of ${label} threw:`, error)
@@ -362,11 +404,18 @@ export function createDshImportHook({ hostCall, logger = console, window } = {})
  * `{ hook, unregister }`, or null when the context has no `on` (a profile without the session
  * bus) or when `config.dshImportEnabled === false`.
  */
-export function registerDshImportHook(ctx, { hostCall, logger, window, config } = {}) {
+export function registerDshImportHook(ctx, {
+  hostCall,
+  logger,
+  window,
+  config,
+  onTurnImported,
+  compositionBridge = null,
+} = {}) {
   if (!ctx || typeof ctx.on !== 'function') return null
   const settings = isPlainObject(config) ? config : {}
   if (settings[DSH_IMPORT_ENABLED_CONFIG_KEY] === false) return null
-  const hook = createDshImportHook({ hostCall, logger, window })
+  const hook = createDshImportHook({ hostCall, logger, window, onTurnImported, compositionBridge })
   const unregister = ctx.on('session/event', hook.listener, { global: true })
   return {
     hook,

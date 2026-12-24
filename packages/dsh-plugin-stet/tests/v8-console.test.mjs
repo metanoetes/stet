@@ -57,7 +57,7 @@ function createConsoleVault() {
         author_role: 'human',
         parent_id: null,
         content: 'Protocols outlast platforms.',
-        visibility: 'staged',
+        visibility: 'public',
         meta_json: '{}',
         local_meta_json: '{}',
         created_at: 2000,
@@ -340,15 +340,8 @@ test('V8FieldPage 3-tab Console: Field & Arrows curation, Genesis Census v1 resp
   await act(async () => { click(container.querySelector('[data-stet-v8-toggle-dsh]')); await sleep(15) })
   assert.equal(container.querySelector('[data-node-id="n_dsh_prompt"]'), null)
 
-  // Flip node visibility (`n_signed` -> `public`) + Open in Palette
-  await act(async () => {
-    setVal(container.querySelector('[data-stet-v8-visibility="n_signed"]'), 'public')
-    await sleep(20)
-  })
-  assert.deepEqual(
-    vault.calls.find((c) => c.method === 'set_visibility').params,
-    { node_id: 'n_signed', visibility: 'public' },
-  )
+  // Public-only GUI: no visibility selector on Field nodes + Open in Palette
+  assert.equal(container.querySelector('[data-stet-v8-visibility="n_signed"]'), null)
 
   await act(async () => { click(container.querySelector('[data-stet-v8-open-palette="n_signed"]')); await sleep(10) })
   assert.equal(paletteStore.getSnapshot().activeDocId, 'n_signed')
@@ -412,19 +405,22 @@ test('V8FieldPage 3-tab Console: Field & Arrows curation, Genesis Census v1 resp
     await sleep(10)
   })
   await act(async () => { click(container.querySelector('[data-stet-census-submit="T1.01:state"]')); await sleep(25) })
-  assert.ok(vault.state.nodes.some((n) => n.content === 'Falsifiable predictions under skin-in-the-game.'))
+  const statedNode = vault.state.nodes.find((n) => n.content === 'Falsifiable predictions under skin-in-the-game.')
+  assert.ok(statedNode)
+  assert.equal(statedNode.visibility, 'public')
 
-  // Craft as Essay in Palette on T2.01
+  // Craft as Essay in Palette on T2.01 -> authored as public
   await act(async () => { click(container.querySelector('[data-stet-census-open-essay="T2.01"]')); await sleep(25) })
   const activeAfterCensusEssay = paletteStore.getSnapshot().activeDocId
   const essayNode = vault.state.nodes.find((n) => n.id === activeAfterCensusEssay)
   assert.ok(essayNode && JSON.parse(essayNode.local_meta_json).essay === true)
+  assert.equal(essayNode.visibility, 'public')
 
   // --- TAB 3: Credo & .stet.jsonl Wire ---
   await act(async () => { click(container.querySelector('[data-stet-v8-tab="credo"]')); await sleep(30) })
   assert.ok(vault.calls.some((c) => c.method === 'export_jsonl'))
   assert.match(container.querySelector('[data-stet-v8-credo-traced]').textContent, /traced: 1/)
-  assert.match(container.querySelector('[data-stet-v8-credo-signed]').textContent, /signed: 1/)
+  assert.ok(Number(container.querySelector('[data-stet-v8-credo-signed]').textContent.replace(/\D+/g, '')) >= 1)
   assert.match(container.querySelector('[data-stet-v8-credo-preview]').textContent, /# Living Credo/)
   assert.match(container.querySelector('[data-stet-v8-credo-preview]').textContent, /\[traced\].*Sovereign Craft/)
 

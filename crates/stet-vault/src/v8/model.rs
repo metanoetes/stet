@@ -568,6 +568,10 @@ pub struct DpoPair {
     pub signal_source: String,
     pub weight: f64,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposer_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
 }
 
 /// Input for a new immutable node.

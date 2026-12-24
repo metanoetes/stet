@@ -20,27 +20,45 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::active::{AddTasteRuleRequest, ReanalyzeTasteRequest, SetTasteRuleActiveRequest};
+use super::autowire::{CompileOntologyRequest, ProposeNodeRequest};
+use super::brief::TopicBriefRequest;
 use super::census::{
     diff_census_jsonl, find_census_prompt, CensusAnswerMode, CensusAnswerRequest, CensusPreference,
     CredoFormat,
 };
+use super::embedding::EmbedderConfig;
 use super::mcp_tools::{
-    CognitiveProfileRequest, FrictionRequest, LineageRequest, McpToolError, NewMarginCardProposal,
-    ResolveMarginCardRequest, SuperpositionRequest,
+    CognitiveProfileRequest, FrictionRequest, LineageRequest, MarginCardAction, McpToolError,
+    NewMarginCardProposal, ProfileScope, ResolveMarginCardRequest, SuperpositionRequest,
 };
 use super::model::{
     ArrowRole, ArrowType, AttestationStanding, NewLiveProjection, NodeKind, ProjectionKind,
     Visibility,
 };
+use super::posture::SetModelPosturePolicyRequest;
+use super::privacy::{
+    parse_keychain_sentinel, read_key_from_macos_keychain, BackupVaultRequest,
+    SetOffTheRecordRequest, ShredScratchpadRequest,
+};
+use super::prompt_essay::{
+    EngagedEssayRef, ImportDshTurnEngagement, ImportedToolEvent, MintQuoteSpanRequest,
+    StagePromptTraceRequest,
+};
 use super::protocol::{
-    AttestArrowRequest, CreateArrowRequest, CreateDocumentRequest, ImportDshTurnRequest,
-    ProposeArrowRequest, SaveEssayDraftRequest, SettleEditionRequest,
+    AttestArrowRequest, BurstGraphRequest, CiteExternalSourceRequest, CreateArrowRequest,
+    CreateDocumentRequest, CreateTraceGlossRequest, EnsureMemeRequest, ImportDshTurnRequest,
+    LoadEssayAutomergeRequest, ProposeArrowRequest, SaveEssayDraftRequest, SettleEditionRequest,
 };
 use super::retrieval::{
-    NodeSubgraph, SearchFieldRequest, SearchFieldResult, WalkArrowsRequest, WalkArrowsResult,
+    ListUnembeddedNodesRequest, NodeSubgraph, SearchFieldRequest, SearchFieldResult,
+    UpsertEmbeddingRequest, WalkArrowsRequest, WalkArrowsResult,
 };
+use super::settle_gate::PreviewSettleRequest;
+use super::sleep::AlignMemesRequest;
 use super::trace::TraceCommitment;
 use super::{now_ms, SettleRequest, Vault};
+use crate::lineage::ActiveProfile;
 use crate::store::{Key, StoreError};
 
 /// Structured JSON-RPC error returned by [`dispatch_value`].
@@ -167,6 +185,9 @@ pub fn read_or_create_key_file(key_file: &Path, create_if_missing: bool) -> Resu
 
     match fs::read_to_string(key_file) {
         Ok(raw) => {
+            if let Some((service, account)) = parse_keychain_sentinel(&raw) {
+                return read_key_from_macos_keychain(&service, &account);
+            }
             let normalized = raw.trim().to_ascii_lowercase();
             Key::from_hex(&normalized)
                 .map_err(|err| format!("invalid vault key in {}: {err}", key_file.display()))?;
@@ -381,6 +402,8 @@ struct PruneNodeParams {
 struct ExportToggleParams {
     #[serde(default)]
     include_staged: bool,
+    #[serde(default)]
+    include_obfuscated_ghosts: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -534,6 +557,137 @@ fn resolve_flexible_census_request(
     })
 }
 
+fn optional_model_param(params: &Value) -> Result<Option<String>, RpcError> {
+    match params.get("model") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let norm = super::posture::normalize_model_id(s)?;
+            Ok(Some(norm))
+        }
+        Some(_) => Err(RpcError::new(
+            "invalid_params",
+            "params.model must be a string",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RpcCognitiveProfileParams {
+    scope: ProfileScope,
+    #[serde(default)]
+    pubkey: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RpcMarginCardParams {
+    node_id: String,
+    target_block_id: String,
+    anchor_tx_id: i64,
+    action: MarginCardAction,
+    rationale: String,
+    body: String,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RpcImportDshTurnParams {
+    pub session_id: String,
+    pub turn: i64,
+    pub prompt_text: String,
+    pub response_text: String,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
+    pub outcome: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub prompt_event_seqs: Vec<i64>,
+    #[serde(default)]
+    pub response_event_seqs: Vec<i64>,
+    #[serde(default)]
+    pub prompt_message_ids: Vec<String>,
+    #[serde(default)]
+    pub response_message_ids: Vec<String>,
+    #[serde(default)]
+    pub extractor_version: Option<String>,
+    #[serde(default)]
+    pub engaged_refs: Vec<EngagedEssayRef>,
+    #[serde(default)]
+    pub tool_events: Vec<ImportedToolEvent>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RpcCreateTraceGlossParams {
+    pub doc_id: String,
+    #[serde(default)]
+    pub block_id: Option<String>,
+    #[serde(default)]
+    pub burst_id: Option<i64>,
+    #[serde(default)]
+    pub burst_node_id: Option<String>,
+    pub gloss_kind: String,
+    pub summary: String,
+    #[serde(default)]
+    pub catalyzed_by_turn_id: Option<String>,
+}
+
+fn parse_active_phase_reply(params: &Value) -> Result<Result<String, String>, RpcError> {
+    let raw_reply = match params.get("raw_reply") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(RpcError::new(
+                "invalid_params",
+                "params.raw_reply must be a string",
+            ))
+        }
+    };
+    let transport_error = match params.get("transport_error") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(RpcError::new(
+                "invalid_params",
+                "params.transport_error must be a string",
+            ))
+        }
+    };
+    match (raw_reply, transport_error) {
+        (Some(reply), None) => Ok(Ok(reply)),
+        (None, Some(err)) => Ok(Err(err)),
+        _ => Err(RpcError::new(
+            "invalid_params",
+            "exactly one of params.raw_reply or params.transport_error is required",
+        )),
+    }
+}
+
+fn doc_or_post_id_param(params: &Value) -> Result<String, RpcError> {
+    params
+        .get("doc_id")
+        .or_else(|| params.get("post_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            RpcError::new(
+                "invalid_params",
+                "doc_id (or post_id) must be a non-empty string",
+            )
+        })
+}
+
 /// Dispatch one JSON-RPC request against an open [`Vault`].
 pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Value, RpcError> {
     match method {
@@ -551,18 +705,213 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             Ok(json!({
                 "author_pubkey": root.pubkey,
                 "schema_version": vault.schema_version()?,
+                "active_profile": vault.active_profile().as_str(),
                 "nodes": vault.list_nodes()?,
                 "arrows": vault.list_arrows()?,
                 "live_projections": vault.list_live_projections()?,
                 "margin_cards": vault.list_margin_cards()?,
                 "delegations": vault.list_delegations()?,
                 "attestations": vault.list_attestations()?,
+                "dpo_pairs": vault.list_dpo_pairs()?,
+                "model_posture": vault.get_model_posture_policies()?,
             }))
+        }
+        "get_model_posture_policies" | "getModelPosturePolicies" => {
+            let overview = vault.get_model_posture_policies()?;
+            to_rpc_json(overview, "model posture policies")
+        }
+        "set_model_posture_policy" | "setModelPosturePolicy" => {
+            let request: SetModelPosturePolicyRequest = parse_params(params)?;
+            let policy = vault.set_model_posture_policy(request)?;
+            to_rpc_json(policy, "effective model posture policy")
+        }
+        "delete_model_posture_policy" | "deleteModelPosturePolicy" => {
+            let model = string_param(&params, "model")?;
+            let deleted = vault.delete_model_posture_policy(&model)?;
+            Ok(json!({"model": model, "deleted": deleted}))
+        }
+        "active_profile" | "activeProfile" => {
+            Ok(json!({"active_profile": vault.active_profile().as_str()}))
+        }
+        "set_active_profile" | "setActiveProfile" => {
+            let name = string_param(&params, "profile")?;
+            let profile = ActiveProfile::parse(&name).ok_or_else(|| {
+                RpcError::new(
+                    "invalid_params",
+                    "params.profile must be summoned, drafting, or revising",
+                )
+            })?;
+            let updated = vault.set_active_profile(profile);
+            Ok(json!({"active_profile": updated.as_str()}))
+        }
+        "active_prepare" | "activePrepare" => {
+            let doc_id = doc_or_post_id_param(&params)?;
+            let burst_id = params
+                .get("burst_id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| RpcError::new("invalid_params", "burst_id must be an integer"))?;
+            let model = optional_model_param(&params)?;
+            Ok(vault.active_prepare_for_model(&doc_id, burst_id, model.as_deref())?)
+        }
+        "active_prepare_manual" | "active_summon" | "activeSummon" => {
+            let doc_id = doc_or_post_id_param(&params)?;
+            let block_id = params
+                .get("block_id")
+                .or_else(|| params.get("node_id"))
+                .and_then(Value::as_str);
+            let burst_id = params.get("burst_id").and_then(Value::as_i64);
+            let model = optional_model_param(&params)?;
+            Ok(vault.active_prepare_manual_for_model(
+                &doc_id,
+                block_id,
+                burst_id,
+                model.as_deref(),
+            )?)
+        }
+        "active_advance_gate" | "activeAdvanceGate" => {
+            let token = string_param(&params, "claim_token")?;
+            let doc_id = doc_or_post_id_param(&params)?;
+            let reply = parse_active_phase_reply(&params)?;
+            let reply_ref = reply.as_ref().map(String::as_str).map_err(String::as_str);
+            Ok(vault.active_advance_gate(&token, &doc_id, reply_ref)?)
+        }
+        "active_commit_draft" | "activeCommitDraft" => {
+            let token = string_param(&params, "claim_token")?;
+            let doc_id = doc_or_post_id_param(&params)?;
+            let reply = parse_active_phase_reply(&params)?;
+            let reply_ref = reply.as_ref().map(String::as_str).map_err(String::as_str);
+            let model = optional_model_param(&params)?;
+            Ok(
+                vault.active_commit_draft_for_model(
+                    &token,
+                    &doc_id,
+                    reply_ref,
+                    model.as_deref(),
+                )?,
+            )
+        }
+        "active_abort" | "activeAbort" => {
+            let token = string_param(&params, "claim_token")?;
+            let doc_id = doc_or_post_id_param(&params)?;
+            Ok(vault.active_abort(&token, &doc_id)?)
+        }
+        "reanalyze_taste" | "reanalyzeTaste" => {
+            let request: ReanalyzeTasteRequest = if params.is_null() {
+                ReanalyzeTasteRequest::default()
+            } else {
+                parse_params(params)?
+            };
+            let outcome = vault.reanalyze_taste(request)?;
+            to_rpc_json(outcome, "taste reanalysis")
+        }
+        "add_taste_rule" | "addTasteRule" => {
+            let request: AddTasteRuleRequest = parse_params(params)?;
+            let rule = vault.add_taste_rule(request)?;
+            to_rpc_json(rule, "taste rule")
+        }
+        "set_taste_rule_active" | "setTasteRuleActive" => {
+            let request: SetTasteRuleActiveRequest = parse_params(params)?;
+            let updated = vault.set_taste_rule_active(&request.rule_id, request.active)?;
+            Ok(json!({"rule_id": request.rule_id, "active": request.active, "updated": updated}))
+        }
+        "promote_motifs" => {
+            let motif_ids = vault.promote_motifs()?;
+            Ok(json!({"motif_ids": motif_ids}))
+        }
+        "promote_due_staged_nodes" => {
+            let as_of = params.get("as_of_ms").and_then(Value::as_i64);
+            let promoted = vault.promote_due_staged_nodes(as_of)?;
+            Ok(json!({"promoted": promoted}))
+        }
+        "burst_graph" => {
+            let request: BurstGraphRequest = if params.is_null() {
+                BurstGraphRequest::default()
+            } else {
+                parse_params(params)?
+            };
+            let outcome = vault.burst_graph(request)?;
+            to_rpc_json(outcome, "burst graph")
         }
         "search_field" => {
             let request: SearchFieldRequest = parse_params(params)?;
             let value: SearchFieldResult = vault.search_field(request)?;
             to_rpc_json(value, "search result")
+        }
+        "upsert_embedding" => {
+            let request: UpsertEmbeddingRequest = parse_params(params)?;
+            match request
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                Some(model) => {
+                    let _ = vault.upsert_semantic_embedding(
+                        &request.node_id,
+                        &request.embedding,
+                        model,
+                    )?;
+                }
+                None => {
+                    let _ = vault.upsert_embedding(&request.node_id, &request.embedding)?;
+                }
+            }
+            Ok(json!({ "ok": true, "node_id": request.node_id }))
+        }
+        "list_unembedded_nodes" => {
+            let request: ListUnembeddedNodesRequest = parse_params(params)?;
+            let outcome = vault.list_unembedded_nodes(request)?;
+            to_rpc_json(outcome, "unembedded nodes")
+        }
+        "configure_embedder" => {
+            let cfg: EmbedderConfig = parse_params(params)?;
+            let active_model = vault.configure_embedder(&cfg)?;
+            let space = vault.active_embedding_space()?;
+            Ok(json!({
+                "ok": true,
+                "configured_model": active_model,
+                "active_embedding_space": space,
+            }))
+        }
+        "backfill_semantic_embeddings" => {
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let written = vault.backfill_semantic_embeddings(limit)?;
+            let space = vault.active_embedding_space()?;
+            Ok(json!({
+                "ok": true,
+                "written": written,
+                "active_embedding_space": space,
+            }))
+        }
+        "active_embedding_space" => {
+            let space = vault.active_embedding_space()?;
+            Ok(json!({
+                "active_embedding_space": space,
+                "configured_model": vault.embedder.active_model(),
+            }))
+        }
+        "align_memes" => {
+            let request: AlignMemesRequest = parse_params(params)?;
+            let outcome = vault.align_memes(request)?;
+            to_rpc_json(outcome, "align memes")
+        }
+        "set_off_the_record" => {
+            let request: SetOffTheRecordRequest = parse_params(params)?;
+            let outcome = vault.set_off_the_record(request)?;
+            to_rpc_json(outcome, "off the record")
+        }
+        "shred_scratchpad" => {
+            let request: ShredScratchpadRequest = parse_params(params)?;
+            let outcome = vault.shred_scratchpad(request)?;
+            to_rpc_json(outcome, "shred scratchpad")
+        }
+        "backup_vault" => {
+            let request: BackupVaultRequest = parse_params(params)?;
+            let outcome = vault.backup_encrypted_snapshot(request)?;
+            to_rpc_json(outcome, "backup vault")
         }
         "walk_arrows" => {
             let request: WalkArrowsRequest = parse_params(params)?;
@@ -577,12 +926,47 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                 None => Err(RpcError::new("not_found", "node not found")),
             }
         }
+        "get_topic_brief" => {
+            let request: TopicBriefRequest = parse_params(params)?;
+            let brief = vault.get_topic_brief(request)?;
+            to_rpc_json(brief, "topic brief")
+        }
+        "propose_node" => {
+            let request: ProposeNodeRequest = parse_params(params)?;
+            let outcome = vault.propose_node(request)?;
+            to_rpc_json(outcome, "proposed node")
+        }
+        "autowire_node" => {
+            let node_id = string_param(&params, "node_id")?;
+            let report = vault.autowire_node(&node_id)?;
+            to_rpc_json(report, "autowire report")
+        }
+        "compile_ontology" => {
+            let request: CompileOntologyRequest = if params.is_null() {
+                CompileOntologyRequest::default()
+            } else {
+                parse_params(params)?
+            };
+            let outcome = vault.compile_ontology(request)?;
+            to_rpc_json(outcome, "compile ontology")
+        }
+        "preview_settle_edition" | "previewSettleEdition" => {
+            let request: PreviewSettleRequest = parse_params(params)?;
+            let outcome = vault.preview_settle_edition(request)?;
+            to_rpc_json(outcome, "preview settle edition")
+        }
+        "approve_public_promotion" => {
+            let node_id = string_param(&params, "node_id")?;
+            vault.approve_public_promotion_override(&node_id)?;
+            Ok(json!({ "ok": true, "node_id": node_id }))
+        }
         "propose_arrow" => {
             let source_id = string_param(&params, "source_id")?;
             let target_id = string_param(&params, "target_id")?;
             let role_text = string_param(&params, "role")?;
             let type_text = string_param(&params, "type")?;
             let rationale = string_param(&params, "rationale")?;
+            let model = optional_model_param(&params)?;
             let role = ArrowRole::parse(&role_text).ok_or_else(|| {
                 RpcError::new(
                     "invalid_params",
@@ -595,13 +979,16 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                     format!("unknown arrow type `{type_text}`"),
                 )
             })?;
-            let arrow = vault.propose_arrow(ProposeArrowRequest {
-                source_id,
-                target_id,
-                role,
-                arrow_type,
-                rationale,
-            })?;
+            let arrow = vault.propose_arrow_for_model(
+                ProposeArrowRequest {
+                    source_id,
+                    target_id,
+                    role,
+                    arrow_type,
+                    rationale,
+                },
+                model.as_deref(),
+            )?;
             to_rpc_json(arrow, "arrow")
         }
         // ---- Stage 2 local UI write path & protocol operations ------------------------------
@@ -648,9 +1035,19 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             let outcome = vault.save_essay_draft(request)?;
             to_rpc_json(outcome, "essay draft")
         }
-        "ingest_v8_pulse" => {
-            let outcome = vault.ingest_v8_pulse(params)?;
-            to_rpc_json(outcome, "pulse outcome")
+        "load_essay_automerge" => {
+            let request: LoadEssayAutomergeRequest = parse_params(params)?;
+            let outcome = vault.load_essay_automerge(request)?;
+            to_rpc_json(outcome, "essay automerge")
+        }
+        "cite_external_source" => {
+            let request: CiteExternalSourceRequest = parse_params(params)?;
+            let outcome = vault.cite_external_source(request)?;
+            to_rpc_json(outcome, "cite external source")
+        }
+        "ingest_trace" | "ingest_v8_pulse" => {
+            let outcome = vault.ingest_trace(params)?;
+            to_rpc_json(outcome, "trace outcome")
         }
         "settle_edition" => {
             let request: SettleEditionRequest = parse_params(params)?;
@@ -727,10 +1124,62 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             let outcome = vault.resolve_margin_card(request)?;
             to_rpc_json(outcome, "margin card resolution")
         }
+        "mint_quote_span" | "mintQuoteSpan" => {
+            let request: MintQuoteSpanRequest = parse_params(params)?;
+            let outcome = vault.mint_quote_span(request)?;
+            to_rpc_json(outcome, "quote span")
+        }
+        "stage_prompt_trace" | "stagePromptTrace" => {
+            let request: StagePromptTraceRequest = parse_params(params)?;
+            let outcome = vault.stage_prompt_trace(request)?;
+            to_rpc_json(outcome, "staged prompt trace")
+        }
         "import_dsh_turn" => {
-            let request: ImportDshTurnRequest = parse_params(params)?;
-            let outcome = vault.import_dsh_turn(request)?;
+            let raw: RpcImportDshTurnParams = parse_params(params)?;
+            let outcome = vault.import_dsh_turn_with_engagement(
+                ImportDshTurnRequest {
+                    session_id: raw.session_id,
+                    turn: raw.turn,
+                    prompt_text: raw.prompt_text,
+                    response_text: raw.response_text,
+                    started_at_ms: raw.started_at_ms,
+                    ended_at_ms: raw.ended_at_ms,
+                    outcome: raw.outcome,
+                    provider: raw.provider,
+                    model: raw.model,
+                    parent_session_id: raw.parent_session_id,
+                    prompt_event_seqs: raw.prompt_event_seqs,
+                    response_event_seqs: raw.response_event_seqs,
+                    prompt_message_ids: raw.prompt_message_ids,
+                    response_message_ids: raw.response_message_ids,
+                    extractor_version: raw.extractor_version,
+                },
+                ImportDshTurnEngagement {
+                    engaged_refs: raw.engaged_refs,
+                    tool_events: raw.tool_events,
+                },
+            )?;
             to_rpc_json(outcome, "DSH turn import")
+        }
+        "ensure_meme" => {
+            let request: EnsureMemeRequest = parse_params(params)?;
+            let outcome = vault.ensure_meme(request)?;
+            to_rpc_json(outcome, "ensure meme")
+        }
+        "create_trace_gloss" => {
+            let raw: RpcCreateTraceGlossParams = parse_params(params)?;
+            let outcome = vault.create_trace_gloss_with_catalyst(
+                CreateTraceGlossRequest {
+                    doc_id: raw.doc_id,
+                    block_id: raw.block_id,
+                    burst_id: raw.burst_id,
+                    burst_node_id: raw.burst_node_id,
+                    gloss_kind: raw.gloss_kind,
+                    summary: raw.summary,
+                },
+                raw.catalyzed_by_turn_id.as_deref(),
+            )?;
+            to_rpc_json(outcome, "trace gloss")
         }
         "seed_census" => {
             let state = vault.seed_genesis_census()?;
@@ -778,7 +1227,7 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                 parse_params(params)?
             };
             let mut outcome = to_rpc_json(
-                vault.export_jsonl_with_options(input.include_staged)?,
+                vault.export_jsonl_full(input.include_staged, input.include_obfuscated_ghosts)?,
                 "jsonl export",
             )?;
             if let Ok(credo) =
@@ -863,8 +1312,14 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             to_rpc_json(value, "taste profile")
         }
         "get_cognitive_profile" => {
-            let request: CognitiveProfileRequest = parse_params(params)?;
-            let value = vault.get_cognitive_profile(request)?;
+            let raw: RpcCognitiveProfileParams = parse_params(params)?;
+            let value = vault.get_cognitive_profile_for_model(
+                CognitiveProfileRequest {
+                    scope: raw.scope,
+                    pubkey: raw.pubkey,
+                },
+                raw.model.as_deref(),
+            )?;
             to_rpc_json(value, "cognitive profile")
         }
         "compute_superposition" => {
@@ -873,8 +1328,19 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             to_rpc_json(value, "superposition")
         }
         "propose_margin_card" => {
-            let input: NewMarginCardProposal = parse_params(params)?;
-            let outcome = vault.propose_margin_card(input)?;
+            let raw: RpcMarginCardParams = parse_params(params)?;
+            let outcome = vault.propose_margin_card_for_model(
+                NewMarginCardProposal {
+                    node_id: raw.node_id,
+                    target_block_id: raw.target_block_id,
+                    anchor_tx_id: raw.anchor_tx_id,
+                    action: raw.action,
+                    rationale: raw.rationale,
+                    body: raw.body,
+                },
+                "stet-mcp",
+                raw.model.as_deref(),
+            )?;
             to_rpc_json(outcome, "margin card")
         }
         _ => Err(RpcError::new(

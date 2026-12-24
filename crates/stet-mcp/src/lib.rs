@@ -36,13 +36,15 @@ const ARROW_ROLES: &[&str] = &[
     "associative",
     "preference",
 ];
+const PROPOSE_NODE_ARROW_ROLES: &[&str] = &["causal", "compilation", "associative"];
+const TOPOLOGY_LENSES: &[&str] = &["default", "spar", "crossover", "lineage"];
 const ARROW_TYPE_PATTERN: &str = "^(replies_to|forks_from|merges|contains|span_of|member_of|compiles_from|interprets|distills|tagged_with|aliases|supports|contradicts|synthesizes|abstracts|supersedes|prefers|rejects|[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*)$";
 
 fn tools() -> Value {
     json!([
         {
             "name": "search_field",
-            "description": "3-way hybrid entry (FTS5 BM25 + sqlite-vec KNN + active meme tags) fused with RRF. Returns immutable nodes with route provenance. Applies the vault_only/prune gates and abstains below min_score.",
+            "description": "3-way hybrid entry (FTS5 BM25 + homogeneous sqlite-vec KNN + active meme tags) fused with RRF over macro/semantic nodes (excludes raw l2_burst snapshots and tool_run logs unless explicitly requested in kinds). Applies the vault_only/prune gates and abstains below min_score.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -61,7 +63,7 @@ fn tools() -> Value {
         },
         {
             "name": "walk_arrows",
-            "description": "Bi-temporal Personalized PageRank over active weighted arrows from content-node seeds. Returns nodes, path provenance and arrow witnesses. Applies the vault_only/prune gates and abstains below an absolute mass floor.",
+            "description": "Stance-aware bi-temporal Personalized PageRank over active weighted arrows from content-node seeds, with optional topological lens (`default` | `spar` | `crossover` | `lineage`). Returns nodes with stance polarity, path provenance, arrow witnesses, and unbacked claims (under `spar`). Applies the vault_only/prune gates and abstains below min_score.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -72,6 +74,7 @@ fn tools() -> Value {
                     "roles": {"type": "array", "uniqueItems": true, "items": {"enum": ARROW_ROLES}},
                     "types": {"type": "array", "maxItems": 64, "uniqueItems": true,
                               "items": {"type": "string", "maxLength": 128, "pattern": ARROW_TYPE_PATTERN}},
+                    "lens": {"enum": TOPOLOGY_LENSES, "default": "default"},
                     "slice_id": {"type": "string", "default": "solo"},
                     "as_of": {"type": "integer", "minimum": 0},
                     "min_score": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.01},
@@ -92,8 +95,27 @@ fn tools() -> Value {
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
         },
         {
+            "name": "get_topic_brief",
+            "description": "Fold a topic neighborhood in one call into a witness-cited epistemic brief: live_canon (automatically walking forward past supersedes chains), open_tensions, optional peer_fault_lines, negative_space_signals (ghost_hits ruts + dpo_pairs contrasts), pivot_trail, voice_and_posture rules, and a subgraph_watermark-validated distills cache.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "slice_id": {"type": "string", "default": "solo"},
+                    "peer_slice_id": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "lens": {"enum": TOPOLOGY_LENSES, "default": "default"},
+                    "as_of": {"type": "integer", "minimum": 0},
+                    "max_canon": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+                    "model": {"type": "string", "minLength": 1, "maxLength": 128}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
             "name": "propose_arrow",
-            "description": "Create a proposal-only Arrow authored by the local derived bot key. Always writes status=proposed; never canonizes, prunes or edits human text.",
+            "description": "Create a proposal-only Arrow authored by the local derived bot key (`stet-mcp:<model>`). Always writes status=proposed; never canonizes, prunes or edits human text.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -103,14 +125,47 @@ fn tools() -> Value {
                     "target_id": {"type": "string", "minLength": 1},
                     "role": {"enum": ARROW_ROLES},
                     "type": {"type": "string", "maxLength": 128, "pattern": ARROW_TYPE_PATTERN},
-                    "rationale": {"type": "string", "minLength": 1, "maxLength": 2048}
+                    "rationale": {"type": "string", "minLength": 1, "maxLength": 2048},
+                    "model": {"type": "string", "minLength": 1, "maxLength": 128}
+                }
+            },
+            "annotations": {"readOnlyHint": false, "openWorldHint": false}
+        },
+        {
+            "name": "propose_node",
+            "description": "Append an immutable bot-signed observation or synthesis node (`stet-mcp:<model>`, author_role=bot) linked strictly via status=proposed arrows to readable targets. Rate-limited by model_posture_policies, excluded from positive human voice taste profiling, and never mutates human prose.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "content", "proposed_arrows"],
+                "properties": {
+                    "kind": {"enum": ["turn_assistant", "block"]},
+                    "content": {"type": "string", "minLength": 1, "maxLength": 16384},
+                    "parent_id": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "model": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "proposed_arrows": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["target_id", "role", "type", "rationale"],
+                            "properties": {
+                                "target_id": {"type": "string", "minLength": 1, "maxLength": 4096},
+                                "role": {"enum": PROPOSE_NODE_ARROW_ROLES},
+                                "type": {"type": "string", "maxLength": 128, "pattern": ARROW_TYPE_PATTERN},
+                                "rationale": {"type": "string", "minLength": 1, "maxLength": 1024}
+                            }
+                        }
+                    }
                 }
             },
             "annotations": {"readOnlyHint": false, "openWorldHint": false}
         },
         {
             "name": "replay_node_lineage",
-            "description": "Replay one visible document block's semantic lineage (classified high-friction bursts from the v7 lineage_nodes archive) with its transaction anchors and current write anchor. Returns current_anchor.value for use as propose_margin_card.anchor_tx_id. A vault_only, pruned or unknown document is not_found; its existence is never confirmed.",
+            "description": "Replay one visible document block's semantic lineage (v8 burst snapshots, trace_gloss classifications, and write anchors). Returns current_anchor.value for use as propose_margin_card.anchor_tx_id. A vault_only, pruned or unknown document is not_found.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -124,7 +179,7 @@ fn tools() -> Value {
         },
         {
             "name": "get_recent_friction_events",
-            "description": "Newest stored writing-friction bursts (stet.burst.v1 snapshots) of one visible document, each with any lineage classification. A vault_only, pruned or unknown document is not_found.",
+            "description": "Newest stored v8 writing-friction bursts and trace_gloss classifications for one visible document. A vault_only, pruned or unknown document is not_found.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -138,7 +193,7 @@ fn tools() -> Value {
         },
         {
             "name": "get_taste_profile",
-            "description": "The latest deterministic taste profile snapshot(s), active taste rules and evidence counts. Document-scoped rows and post-linked evidence are cited only when their document is visible; counts are aggregates.",
+            "description": "The latest deterministic Author Taste Profile snapshot(s), active pinned taste_rules, and evidence counts. Document-scoped rows and post-linked evidence are cited only when their document is visible.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -148,21 +203,22 @@ fn tools() -> Value {
         },
         {
             "name": "get_cognitive_profile",
-            "description": "Deterministic, cited metrics about one actor's visible rows (nodes by kind, arrows by status/role/type, witness days). scope=self is the vault owner (omit pubkey); scope=peer requires a 64-hex actor pubkey. vault_only rows are never counted or cited. Stage 1: no P2P slice data.",
+            "description": "Deterministic 5-axis witness-cited cognitive profile (divergence_vs_convergence, epistemic_friction, editorial_instinct, ai_posture / ai_posture_by_model, temporal_plasticity). scope=self is the vault owner (omit pubkey); scope=peer requires a 64-hex actor pubkey. vault_only rows are never counted or cited.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["scope"],
                 "properties": {
                     "scope": {"enum": ["self", "peer"]},
-                    "pubkey": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+                    "pubkey": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                    "model": {"type": "string", "minLength": 1, "maxLength": 128}
                 }
             },
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
         },
         {
             "name": "compute_superposition",
-            "description": "Overlay two slice views of the visible graph (shared/only nodes and arrows, Jaccard interference, witness-cited coherence). Stage 1 has one slice: slice_a and slice_b must be \"solo\" (anything else is slice_unavailable), so both views are the local graph (mode solo_only). Optional seed_meme restricts the view to a bounded neighbourhood; time_window bounds node creation and arrow validity.",
+            "description": "Overlay two slice views of the visible graph (`solo` or an imported verified peer slice from `peer_slice_records`), returning constructive consensus memes, destructive fault_lines, A - B differentials, and witness-cited coherence.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -196,7 +252,8 @@ fn tools() -> Value {
                     "anchor_tx_id": {"type": "integer", "minimum": 1},
                     "action": {"enum": ["COMMENT", "INLINE_EDIT"]},
                     "rationale": {"type": "string", "minLength": 1, "maxLength": 2048},
-                    "body": {"type": "string", "minLength": 1, "maxLength": 16384}
+                    "body": {"type": "string", "minLength": 1, "maxLength": 16384},
+                    "model": {"type": "string", "minLength": 1, "maxLength": 128}
                 }
             },
             "annotations": {"readOnlyHint": false, "openWorldHint": false}
@@ -328,6 +385,7 @@ fn validate_walk(args: &Value) -> Result<(), String> {
             "seed_ids",
             "roles",
             "types",
+            "lens",
             "slice_id",
             "as_of",
             "min_score",
@@ -368,6 +426,12 @@ fn validate_walk(args: &Value) -> Result<(), String> {
         }
         if types.as_array().unwrap().len() > 64 {
             return Err("types may contain at most 64 entries".into());
+        }
+    }
+    if let Some(lens) = object.get("lens") {
+        let s = lens.as_str().ok_or("lens must be a string")?;
+        if !TOPOLOGY_LENSES.contains(&s) {
+            return Err("lens must be one of default, spar, crossover, lineage".into());
         }
     }
     if let Some(slice) = object.get("slice_id") {
@@ -415,10 +479,32 @@ fn validate_subgraph(args: &Value) -> Result<(), String> {
     )
 }
 
+fn validate_model_arg(value: &Value) -> Result<(), String> {
+    validate_string(value, "model", 128)?;
+    if let Some(s) = value.as_str() {
+        if s.trim()
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("model must not contain whitespace or control characters".into());
+        }
+    }
+    Ok(())
+}
+
 fn validate_propose_arrow(args: &Value) -> Result<(), String> {
     let object = args.as_object().ok_or("arguments must be an object")?;
     for key in object.keys() {
-        if !["source_id", "target_id", "role", "type", "rationale"].contains(&key.as_str()) {
+        if ![
+            "source_id",
+            "target_id",
+            "role",
+            "type",
+            "rationale",
+            "model",
+        ]
+        .contains(&key.as_str())
+        {
             return Err(format!("unknown argument: {key}"));
         }
     }
@@ -441,6 +527,9 @@ fn validate_propose_arrow(args: &Value) -> Result<(), String> {
         return Err("role contains an unknown role".into());
     }
     validate_string(object.get("type").ok_or("type is required")?, "type", 128)?;
+    if let Some(model) = object.get("model") {
+        validate_model_arg(model)?;
+    }
     Ok(())
 }
 
@@ -516,7 +605,10 @@ fn validate_cognitive(args: &Value) -> Validation {
     let object = args
         .as_object()
         .ok_or_else(|| invalid("arguments must be an object"))?;
-    only_keys(object, &["scope", "pubkey"])?;
+    only_keys(object, &["scope", "pubkey", "model"])?;
+    if let Some(model) = object.get("model") {
+        validate_model_arg(model).map_err(invalid)?;
+    }
     let scope = object
         .get("scope")
         .and_then(Value::as_str)
@@ -545,28 +637,152 @@ fn validate_cognitive(args: &Value) -> Validation {
     Ok(())
 }
 
+fn validate_propose_node(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(
+        object,
+        &["kind", "content", "parent_id", "model", "proposed_arrows"],
+    )?;
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("kind is required and must be \"turn_assistant\" or \"block\""))?;
+    if kind != "turn_assistant" && kind != "block" {
+        return Err(invalid("kind must be \"turn_assistant\" or \"block\""));
+    }
+    validate_string(
+        object
+            .get("content")
+            .ok_or_else(|| invalid("content is required"))?,
+        "content",
+        16384,
+    )
+    .map_err(invalid)?;
+    if let Some(pid) = object.get("parent_id") {
+        validate_string(pid, "parent_id", 4096).map_err(invalid)?;
+    }
+    if let Some(model) = object.get("model") {
+        validate_model_arg(model).map_err(invalid)?;
+    }
+    let arrows = object
+        .get("proposed_arrows")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("proposed_arrows must be an array"))?;
+    if arrows.is_empty() || arrows.len() > 8 {
+        return Err(invalid("proposed_arrows must contain 1..=8 entries"));
+    }
+    for item in arrows {
+        let map = item
+            .as_object()
+            .ok_or_else(|| invalid("each proposed_arrows item must be an object"))?;
+        only_keys(map, &["target_id", "role", "type", "rationale"])?;
+        require_id(map, "target_id")?;
+        let role = map
+            .get("role")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("proposed_arrows.role is required"))?;
+        if !PROPOSE_NODE_ARROW_ROLES.contains(&role) {
+            return Err(invalid(
+                "proposed_arrows.role must be causal, compilation, or associative",
+            ));
+        }
+        validate_string(
+            map.get("type")
+                .ok_or_else(|| invalid("proposed_arrows.type is required"))?,
+            "type",
+            128,
+        )
+        .map_err(invalid)?;
+        validate_string(
+            map.get("rationale")
+                .ok_or_else(|| invalid("proposed_arrows.rationale is required"))?,
+            "rationale",
+            1024,
+        )
+        .map_err(invalid)?;
+    }
+    Ok(())
+}
+
+fn validate_topic_brief(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(
+        object,
+        &[
+            "query",
+            "slice_id",
+            "peer_slice_id",
+            "lens",
+            "as_of",
+            "max_canon",
+            "model",
+        ],
+    )?;
+    validate_string(
+        object
+            .get("query")
+            .ok_or_else(|| invalid("query is required"))?,
+        "query",
+        4096,
+    )
+    .map_err(invalid)?;
+    if let Some(slice) = object.get("slice_id") {
+        let s = slice
+            .as_str()
+            .ok_or_else(|| invalid("slice_id must be a string"))?;
+        if s != "solo" {
+            return Err(("slice_unavailable", "slice_id must be \"solo\"".into()));
+        }
+    }
+    if let Some(peer) = object.get("peer_slice_id") {
+        validate_string(peer, "peer_slice_id", 256).map_err(invalid)?;
+    }
+    if let Some(lens) = object.get("lens") {
+        let s = lens
+            .as_str()
+            .ok_or_else(|| invalid("lens must be a string"))?;
+        if !TOPOLOGY_LENSES.contains(&s) {
+            return Err(invalid(
+                "lens must be one of default, spar, crossover, lineage",
+            ));
+        }
+    }
+    if let Some(as_of) = object.get("as_of") {
+        if as_of.as_u64().is_none() {
+            return Err(invalid("as_of must be a non-negative integer"));
+        }
+    }
+    if let Some(max_canon) = object.get("max_canon") {
+        match max_canon.as_u64() {
+            Some(n) if (1..=20).contains(&n) => {}
+            _ => return Err(invalid("max_canon must be an integer in 1..=20")),
+        }
+    }
+    if let Some(model) = object.get("model") {
+        validate_model_arg(model).map_err(invalid)?;
+    }
+    Ok(())
+}
+
 fn validate_superposition(args: &Value) -> Validation {
     let object = args
         .as_object()
         .ok_or_else(|| invalid("arguments must be an object"))?;
     only_keys(object, &["slice_a", "slice_b", "seed_meme", "time_window"])?;
-    let slice_unavailable = |name: &str| -> (&'static str, String) {
-        (
-            "slice_unavailable",
-            format!("{name} is only available for \"solo\" in Stage 1"),
-        )
-    };
-    let slice_a = object
-        .get("slice_a")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("slice_a must be a string"))?;
-    if slice_a != "solo" {
-        return Err(slice_unavailable("slice_a"));
-    }
+    validate_string(
+        object
+            .get("slice_a")
+            .ok_or_else(|| invalid("slice_a is required"))?,
+        "slice_a",
+        256,
+    )
+    .map_err(invalid)?;
     if let Some(slice_b) = object.get("slice_b") {
-        if slice_b.as_str() != Some("solo") {
-            return Err(slice_unavailable("slice_b"));
-        }
+        validate_string(slice_b, "slice_b", 256).map_err(invalid)?;
     }
     if let Some(seed) = object.get("seed_meme") {
         validate_string(seed, "seed_meme", 4096).map_err(invalid)?;
@@ -610,8 +826,12 @@ fn validate_margin_card(args: &Value) -> Validation {
             "action",
             "rationale",
             "body",
+            "model",
         ],
     )?;
+    if let Some(model) = object.get("model") {
+        validate_model_arg(model).map_err(invalid)?;
+    }
     require_id(object, "node_id")?;
     require_id(object, "target_block_id")?;
     match object.get("anchor_tx_id").and_then(Value::as_u64) {
@@ -820,9 +1040,11 @@ fn handle_call(socket_override: Option<&Path>, id: &Value, params: &Value) -> Va
         "get_node_subgraph" => {
             validate_subgraph(&args).map_err(|message| ("invalid_params", message))
         }
+        "get_topic_brief" => validate_topic_brief(&args),
         "propose_arrow" => {
             validate_propose_arrow(&args).map_err(|message| ("invalid_params", message))
         }
+        "propose_node" => validate_propose_node(&args),
         "replay_node_lineage" => validate_lineage(&args),
         "get_recent_friction_events" => validate_friction(&args),
         "get_taste_profile" => validate_taste(&args),

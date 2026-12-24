@@ -1,5 +1,5 @@
 // The WP3 live composer: a real CodeMirror 6 view bound to an Automerge post document through the
-// WP1 primitives, with the @stet/pulse sensor attached only while this composer is mounted.
+// WP1 primitives, with the @stet/trace sensor attached only while this composer is mounted.
 //
 // Only one composer target may be active in the page. Everything here is created in the mount effect
 // and torn down in its cleanup: EditorState/View, the Automerge session, the pulse attachment
@@ -12,11 +12,20 @@ import { markdown } from '@codemirror/lang-markdown'
 import {
   attachStetEditor,
   ensureReady,
+  getDocHeads,
   initDoc,
+  loadDoc,
   mintNodeId,
+  plainAnchors,
+  readDeletedAnchorPassages,
+  readDocHistoryFrames,
+  saveDoc,
   stetExtensions,
-} from '@stet/pulse/codemirror'
-import { attachPulseToStetEditor } from '@stet/pulse/stet-codemirror-pulse'
+} from '@stet/trace/codemirror'
+import { attachTrace } from '@stet/trace'
+import { attachTraceToStetEditor } from '@stet/trace/stet-codemirror-trace'
+
+export { attachTrace as attachPromptTrace }
 
 const RETRY_DELAY_MS = 1500
 
@@ -321,8 +330,9 @@ export function createComposer(React, helpers) {
             view.dispatch({ changes: { from: 0, insert: initial }, userEvent: 'input.type' })
           }
 
-          const attachment = attachPulseToStetEditor(editor, {
+          const attachment = attachTraceToStetEditor(editor, {
             docId: pulseDocId,
+            batchSchema: 'stet.pulse.batch.v1',
             sink: (batch) => bridge.accept(batch),
             flushIntervalUs: 1_000_000,
             captureClipboardText: false,
@@ -523,8 +533,8 @@ export function createComposer(React, helpers) {
         : pulseInfo.error
           ? 'Pulse not saved \u2014 ' + pulseInfo.error
           : pulseInfo.events === 0
-            ? 'Pulse ready \u00b7 live CodeMirror + Automerge \u00b7 only this composer records keystrokes'
-            : 'Pulse live \u00b7 ' + pulseInfo.events + ' ' + (pulseInfo.events === 1 ? 'event' : 'events') +
+            ? 'Trace ready \u00b7 live CodeMirror + Automerge \u00b7 only this composer records keystrokes'
+            : 'Trace live \u00b7 ' + pulseInfo.events + ' ' + (pulseInfo.events === 1 ? 'event' : 'events') +
               ' \u00b7 ' + pulseInfo.sent + ' ' + (pulseInfo.sent === 1 ? 'batch' : 'batches') + ' sent' +
               (pulseInfo.pending > 0 ? ' \u00b7 ' + pulseInfo.pending + ' pending' : '')
 
@@ -612,14 +622,29 @@ export function createComposer(React, helpers) {
 /* ------------------------------------------------ v8 Essay Workbench Editor */
 
 /**
- * Outbox for v8 `@stet/pulse` batches -> `callFieldHost('ingest_v8_pulse', { batch })`.
+ * Outbox for v8 `@stet/trace` batches + CodeMirror 6 Layer-1 text deltas
+ * -> `callFieldHost('ingest_trace', { batch, seal_open_burst? })`.
  */
-export function createV8PulseBridge(callFieldHost, docId) {
+export function createV8TraceBridge(callFieldHost, docId, options = {}) {
   const queue = []
+  const pendingEdits = []
+  let editOrder = 0
+  let nextSyntheticBatchSeq = 100000
+  let editFlushTimer = null
+  let sealIdleTimer = null
+  let hasUnsealedActivity = false
   let draining = null
   let retryTimer = null
   let disposed = false
   let onStats = null
+  const editFlushDelayMs = Number.isFinite(options.editFlushDelayMs) && options.editFlushDelayMs >= 0
+    ? options.editFlushDelayMs
+    : 400
+  const burstSealIdleMs = Number.isFinite(options.burstSealIdleMs) && options.burstSealIdleMs >= 0
+    ? options.burstSealIdleMs
+    : 4100
+  const sessionTag = `cm6_l1_${Math.random().toString(36).slice(2, 10)}`
+
   const stats = {
     batches: 0,
     events: 0,
@@ -627,6 +652,8 @@ export function createV8PulseBridge(callFieldHost, docId) {
     pending: 0,
     acceptedEvents: 0,
     burstCount: 0,
+    burstNodeCount: 0,
+    burstMemeCount: 0,
     traceSummary: null,
     error: null,
   }
@@ -638,31 +665,192 @@ export function createV8PulseBridge(callFieldHost, docId) {
     }
   }
 
+  function clearEditFlushTimer() {
+    if (editFlushTimer !== null) {
+      clearTimeout(editFlushTimer)
+      editFlushTimer = null
+    }
+  }
+
+  function clearSealIdleTimer() {
+    if (sealIdleTimer !== null) {
+      clearTimeout(sealIdleTimer)
+      sealIdleTimer = null
+    }
+  }
+
+  function nowHwTsUs() {
+    const ms = typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now()
+    return Math.max(1, Math.round(ms * 1000))
+  }
+
+  function armSealIdleTimer() {
+    if (disposed || !docId || burstSealIdleMs <= 0) return
+    clearSealIdleTimer()
+    sealIdleTimer = setTimeout(() => {
+      sealIdleTimer = null
+      if (disposed || !hasUnsealedActivity) return
+      flushPendingEdits('manual', true)
+    }, burstSealIdleMs)
+    if (sealIdleTimer && typeof sealIdleTimer.unref === 'function') {
+      sealIdleTimer.unref()
+    }
+  }
+
   function scheduleRetry() {
     if (disposed || retryTimer !== null) return
     retryTimer = setTimeout(() => {
       retryTimer = null
       void drain()
     }, RETRY_DELAY_MS)
+    if (retryTimer && typeof retryTimer.unref === 'function') {
+      retryTimer.unref()
+    }
   }
 
-  function accept(batch) {
-    if (disposed || !docId) return false
-    const normalized = {
-      ...batch,
+  function mergePendingEdits(baseEvents, sessionId) {
+    const l0List = (baseEvents || []).map((event, idx) => ({
+      ...event,
       doc_id: docId,
-      events: (batch.events || []).map((event) => ({
-        ...event,
-        doc_id: docId,
-      })),
-      dropped: (batch.dropped || []).map((range) => ({ ...range })),
+      _mergeOrder: idx,
+    }))
+    if (pendingEdits.length === 0) {
+      return l0List.map(({ _mergeOrder, ...rest }) => rest)
     }
-    queue.push(normalized)
+    const drained = pendingEdits.splice(0, pendingEdits.length).map((entry) => ({
+      session_id: sessionId,
+      doc_id: docId,
+      node_id: entry.node_id,
+      block_id: entry.node_id,
+      hw_ts_us: entry.hw_ts_us,
+      edit: entry.edit,
+      ...(entry.block_text !== undefined ? { block_text: entry.block_text } : {}),
+      ...(entry.signals ? { signals: entry.signals } : {}),
+      ...(entry.modality ? { modality: entry.modality } : {}),
+      _mergeOrder: 1000000 + entry._order,
+    }))
+    // Propagate `quoted_source` / `dictation` modality onto matching L0 `paste` / `compositionend`
+    // events in the same transaction window so `captureClipboardText: false` never inflates `paste_ratio`.
+    for (const l0 of l0List) {
+      if (l0.modality) continue
+      if (l0.kind === 'paste' || l0.kind === 'compositionend' || l0.kind === 'beforeinput') {
+        const match = drained.find(
+          (ed) => ed.modality
+            && (ed.modality === 'quoted_source' || ed.modality === 'dictation')
+            && Math.abs((Number(ed.hw_ts_us) || 0) - (Number(l0.hw_ts_us) || 0)) <= 250_000,
+        )
+        if (match) l0.modality = match.modality
+      }
+    }
+    const combined = [...l0List, ...drained].sort(
+      (a, b) => (Number(a.hw_ts_us) || 0) - (Number(b.hw_ts_us) || 0)
+        || a._mergeOrder - b._mergeOrder,
+    )
+    return combined.map(({ _mergeOrder, ...rest }, idx) => ({
+      ...rest,
+      seq: idx + 1,
+    }))
+  }
+
+  function enqueueBatch(normalized, sealOpenBurst = false) {
+    queue.push({ batch: normalized, sealOpenBurst })
     stats.batches += 1
     stats.events += normalized.events.length
     stats.pending = queue.length
     notify()
     Promise.resolve().then(() => { void drain() })
+  }
+
+  function flushPendingEdits(closeReason = 'interval', forceSeal = false, batchModality = undefined) {
+    clearEditFlushTimer()
+    if (disposed || !docId) return false
+    if (pendingEdits.length === 0 && !forceSeal) return false
+    const hwUs = nowHwTsUs()
+    const events = mergePendingEdits([], sessionTag)
+    const seal = forceSeal || closeReason === 'blur' || closeReason === 'manual' || closeReason === 'detach'
+    if (seal) {
+      hasUnsealedActivity = false
+      clearSealIdleTimer()
+    }
+    if (events.length === 0 && !seal) return false
+    nextSyntheticBatchSeq += 1
+    enqueueBatch({
+      schema: 'stet.trace.batch.v1',
+      session_id: sessionTag,
+      doc_id: docId,
+      batch_seq: nextSyntheticBatchSeq,
+      adapter: 'codemirror6',
+      flushed_at_hw_us: hwUs,
+      close_reason: closeReason,
+      events,
+      dropped: [],
+      ...(batchModality ? { modality: batchModality } : {}),
+    }, seal)
+    return true
+  }
+
+  function recordEdit({
+    blockId,
+    inserted = '',
+    deleted = '',
+    blockText,
+    hwTsUs,
+    signals,
+    modality,
+  } = {}) {
+    if (disposed || !docId) return false
+    const ins = String(inserted ?? '')
+    const del = String(deleted ?? '')
+    if (ins.length === 0 && del.length === 0 && !signals?.undo && !signals?.redo) {
+      return false
+    }
+    editOrder += 1
+    pendingEdits.push({
+      node_id: typeof blockId === 'string' && blockId ? blockId : 'b_0',
+      hw_ts_us: Number.isFinite(hwTsUs) && hwTsUs > 0 ? Math.round(hwTsUs) : nowHwTsUs(),
+      edit: { inserted: ins, deleted: del },
+      block_text: typeof blockText === 'string' ? blockText : undefined,
+      signals: signals || undefined,
+      modality: typeof modality === 'string' && modality ? modality : undefined,
+      _order: editOrder,
+    })
+    hasUnsealedActivity = true
+    if (editFlushTimer === null) {
+      editFlushTimer = setTimeout(() => {
+        editFlushTimer = null
+        flushPendingEdits('interval', false)
+      }, editFlushDelayMs)
+      if (editFlushTimer && typeof editFlushTimer.unref === 'function') {
+        editFlushTimer.unref()
+      }
+    }
+    armSealIdleTimer()
+    return true
+  }
+
+  function accept(batch) {
+    if (disposed || !docId) return false
+    clearEditFlushTimer()
+    const sessId = batch.session_id || sessionTag
+    const mergedEvents = mergePendingEdits(batch.events || [], sessId)
+    const closeReason = batch.close_reason || 'interval'
+    const seal = closeReason === 'blur' || closeReason === 'manual' || closeReason === 'detach'
+    if (seal) {
+      hasUnsealedActivity = false
+      clearSealIdleTimer()
+    } else if (mergedEvents.length > 0) {
+      hasUnsealedActivity = true
+      armSealIdleTimer()
+    }
+    const normalized = {
+      ...batch,
+      doc_id: docId,
+      events: mergedEvents,
+      dropped: (batch.dropped || []).map((range) => ({ ...range })),
+    }
+    enqueueBatch(normalized, seal)
     return true
   }
 
@@ -672,9 +860,12 @@ export function createV8PulseBridge(callFieldHost, docId) {
       try {
         while (queue.length > 0) {
           if (disposed) return false
-          const batch = queue[0]
+          const item = queue[0]
           try {
-            const res = await callFieldHost('ingest_v8_pulse', { batch })
+            const payload = item.sealOpenBurst
+              ? { batch: item.batch, seal_open_burst: true }
+              : { batch: item.batch }
+            const res = await callFieldHost('ingest_trace', payload)
             queue.shift()
             stats.sent += 1
             stats.pending = queue.length
@@ -685,6 +876,12 @@ export function createV8PulseBridge(callFieldHost, docId) {
               }
               if (Number.isFinite(Number(res.burst_count))) {
                 stats.burstCount = Number(res.burst_count)
+              }
+              if (Array.isArray(res.burst_node_ids)) {
+                stats.burstNodeCount = res.burst_node_ids.length
+              }
+              if (Array.isArray(res.meme_node_ids)) {
+                stats.memeNodeCount = res.meme_node_ids.length
               }
               if (res.trace_summary) stats.traceSummary = res.trace_summary
             }
@@ -707,17 +904,106 @@ export function createV8PulseBridge(callFieldHost, docId) {
 
   return {
     accept,
+    recordEdit,
+    flushPendingEdits,
     drain,
     snapshot,
     setStatsListener(fn) { onStats = fn },
     dispose() {
       disposed = true
+      clearEditFlushTimer()
+      clearSealIdleTimer()
       if (retryTimer !== null) {
         clearTimeout(retryTimer)
         retryTimer = null
       }
     },
   }
+}
+
+export const createV8PulseBridge = createV8TraceBridge
+
+function uint8ArrayToBase64(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return ''
+  if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64')
+  }
+  let binary = ''
+  const chunkSize = 0x8000
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize)
+    binary += String.fromCharCode(...slice)
+  }
+  return typeof btoa === 'function' ? btoa(binary) : ''
+}
+
+export function base64ToUint8Array(base64) {
+  if (typeof base64 !== 'string') return null
+  const trimmed = base64.trim()
+  if (!trimmed) return null
+  try {
+    if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+      const buf = Buffer.from(trimmed, 'base64')
+      return buf.byteLength > 0 ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : null
+    }
+    if (typeof atob === 'function') {
+      const binary = atob(trimmed)
+      if (!binary) return null
+      const out = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i)
+      return out
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+/**
+ * Extract cut-and-paste `born === 'move'` lineage map (`{ [currentBlockId]: originBlockId }`)
+ * from the live Automerge CRDT anchors so `save_essay_draft` and `settle_edition` preserve block continuity.
+ */
+export function extractV8BlockMoves(editor) {
+  const out = {}
+  if (!editor || !editor.doc) return out
+  let anchors = null
+  try {
+    anchors = plainAnchors(editor.doc)
+  } catch {
+    return out
+  }
+  if (!anchors || typeof anchors !== 'object') return out
+  const paras = editor.paragraphs() || []
+  for (const entry of paras) {
+    const liveId = String(entry.id)
+    let cur = liveId
+    let origin = null
+    const seen = new Set([cur])
+    while (cur && anchors[cur] && anchors[cur].born === 'move' && typeof anchors[cur].parent === 'string') {
+      const parentId = anchors[cur].parent
+      if (!parentId || seen.has(parentId)) break
+      seen.add(parentId)
+      origin = parentId
+      cur = parentId
+    }
+    if (origin && origin !== liveId) {
+      out[liveId] = origin
+    }
+  }
+  return out
+}
+
+export function isMarkdownBlockquoteText(text) {
+  const trimmed = String(text ?? '').trim()
+  if (!trimmed) return false
+  let sawLine = false
+  for (const rawLine of trimmed.split('\n')) {
+    const line = rawLine.trimStart()
+    if (!line) continue
+    if (!line.startsWith('>')) return false
+    sawLine = true
+  }
+  return sawLine
 }
 
 export function detectV8BlockKind(blockText) {
@@ -749,14 +1035,172 @@ export function extractV8EditorBlocks(editor, fallbackBlockId = 'b_0') {
   })
 }
 
+const V8_INLINE_FORMATS = {
+  bold: { marker: '**', placeholder: 'bold' },
+  italic: { marker: '*', placeholder: 'italic' },
+  strikethrough: { marker: '~~', placeholder: 'strikethrough' },
+  inlineCode: { marker: '`', placeholder: 'code' },
+}
+
+export function applyV8MarkdownFormat(view, kind) {
+  if (!view || !view.state) return false
+  const { state } = view
+  const range = state.selection.main
+  const from = range.from
+  const to = range.to
+
+  if (Object.prototype.hasOwnProperty.call(V8_INLINE_FORMATS, kind)) {
+    const { marker, placeholder: fallback } = V8_INLINE_FORMATS[kind]
+    const mLen = marker.length
+    const selected = state.sliceDoc(from, to)
+
+    const isSelectedWrapped = kind === 'italic'
+      ? (selected.length >= 6 && selected.startsWith('***') && selected.endsWith('***'))
+        || (selected.length >= 2 && selected.startsWith('*') && !selected.startsWith('**') && selected.endsWith('*') && !selected.endsWith('**'))
+      : (selected.length >= mLen * 2 && selected.startsWith(marker) && selected.endsWith(marker))
+
+    if (isSelectedWrapped) {
+      const inner = selected.slice(mLen, selected.length - mLen)
+      view.dispatch({
+        changes: { from, to, insert: inner },
+        selection: { anchor: from, head: from + inner.length },
+        userEvent: 'input.type',
+      })
+      try { view.focus() } catch { /* ignore */ }
+      return true
+    }
+
+    const before = from >= mLen ? state.sliceDoc(from - mLen, from) : ''
+    const after = to + mLen <= state.doc.length ? state.sliceDoc(to, to + mLen) : ''
+    const hasSurroundingMarker = kind === 'italic'
+      ? before === '*' && after === '*' && (
+        (from >= 3 && to + 3 <= state.doc.length && state.sliceDoc(from - 3, from) === '***' && state.sliceDoc(to, to + 3) === '***')
+        || ((from < 2 || state.sliceDoc(from - 2, from) !== '**') && (to + 2 > state.doc.length || state.sliceDoc(to, to + 2) !== '**'))
+      )
+      : (before === marker && after === marker)
+
+    if (hasSurroundingMarker) {
+      view.dispatch({
+        changes: { from: from - mLen, to: to + mLen, insert: selected },
+        selection: { anchor: from - mLen, head: to - mLen },
+        userEvent: 'input.type',
+      })
+      try { view.focus() } catch { /* ignore */ }
+      return true
+    }
+
+    const inner = selected === '' ? fallback : selected
+    view.dispatch({
+      changes: { from, to, insert: `${marker}${inner}${marker}` },
+      selection: { anchor: from + mLen, head: from + mLen + inner.length },
+      userEvent: 'input.type',
+    })
+    try { view.focus() } catch { /* ignore */ }
+    return true
+  }
+
+  const firstLine = state.doc.lineAt(from)
+  const rawLastLine = to > from ? state.doc.lineAt(to) : firstLine
+  const endLineNumber = (to > from && to === rawLastLine.from && rawLastLine.number > firstLine.number)
+    ? rawLastLine.number - 1
+    : rawLastLine.number
+
+  const lines = []
+  for (let n = firstLine.number; n <= endLineNumber; n += 1) {
+    lines.push(state.doc.line(n))
+  }
+
+  const changes = []
+  if (kind === 'indent') {
+    for (const line of lines) {
+      changes.push({ from: line.from, to: line.from, insert: '  ' })
+    }
+  } else if (kind === 'outdent') {
+    for (const line of lines) {
+      if (line.text.startsWith('  ')) {
+        changes.push({ from: line.from, to: line.from + 2, insert: '' })
+      } else if (line.text.startsWith(' ') || line.text.startsWith('\t')) {
+        changes.push({ from: line.from, to: line.from + 1, insert: '' })
+      }
+    }
+  } else if (kind === 'blockquote') {
+    const allQuoted = lines.every((l) => /^\s{0,3}>\s?/.test(l.text))
+    for (const line of lines) {
+      const m = line.text.match(/^(\s{0,3}>\s?)/)
+      if (allQuoted && m) {
+        changes.push({ from: line.from, to: line.from + m[0].length, insert: '' })
+      } else if (!m) {
+        changes.push({ from: line.from, to: line.from, insert: '> ' })
+      }
+    }
+  } else if (kind === 'bulletList') {
+    const allBulleted = lines.every((l) => /^- /.test(l.text))
+    for (const line of lines) {
+      const bullet = line.text.match(/^- /)
+      const numbered = line.text.match(/^\d+\.\s/)
+      if (allBulleted && bullet) {
+        changes.push({ from: line.from, to: line.from + bullet[0].length, insert: '' })
+      } else if (numbered) {
+        changes.push({ from: line.from, to: line.from + numbered[0].length, insert: '- ' })
+      } else if (!bullet) {
+        changes.push({ from: line.from, to: line.from, insert: '- ' })
+      }
+    }
+  } else if (kind === 'numberedList') {
+    const allNumbered = lines.every((l) => /^\d+\.\s/.test(l.text))
+    lines.forEach((line, idx) => {
+      const prefix = `${idx + 1}. `
+      const bullet = line.text.match(/^- /)
+      const numbered = line.text.match(/^\d+\.\s/)
+      if (allNumbered && numbered) {
+        changes.push({ from: line.from, to: line.from + numbered[0].length, insert: '' })
+      } else if (bullet) {
+        changes.push({ from: line.from, to: line.from + bullet[0].length, insert: prefix })
+      } else if (numbered) {
+        changes.push({ from: line.from, to: line.from + numbered[0].length, insert: prefix })
+      } else {
+        changes.push({ from: line.from, to: line.from, insert: prefix })
+      }
+    })
+  } else {
+    return false
+  }
+
+  if (changes.length === 0) {
+    try { view.focus() } catch { /* ignore */ }
+    return true
+  }
+
+  if (range.empty && changes.length === 1) {
+    const ch = changes[0]
+    const delLen = ch.to - ch.from
+    const offsetInContent = Math.max(0, range.head - (firstLine.from + delLen))
+    const nextHead = firstLine.from + ch.insert.length + offsetInContent
+    view.dispatch({
+      changes,
+      selection: { anchor: nextHead, head: nextHead },
+      userEvent: 'input.type',
+    })
+  } else {
+    view.dispatch({
+      changes,
+      userEvent: 'input.type',
+    })
+  }
+  try { view.focus() } catch { /* ignore */ }
+  return true
+}
+
 /**
- * Mount the single active CodeMirror 6 + Automerge 3.5.0 + `@stet/pulse` instance for a v8 Essay.
+ * Mount the single active CodeMirror 6 + Automerge 3.5.0 + `@stet/trace` instance for a v8 Essay.
  */
 export async function mountV8EssayEditor({
   parent,
   docId,
   initialText = '',
   anchorIds = [],
+  initialBlocks = [],
+  initialAutomergeBase64 = null,
   callFieldHost,
   onDocChange,
   onSaveShortcut,
@@ -764,23 +1208,53 @@ export async function mountV8EssayEditor({
   placeholderText = 'Write your essay in Markdown…',
 }) {
   await ensureReady()
-  const seededIds = Array.isArray(anchorIds) ? anchorIds.filter((id) => typeof id === 'string' && id) : []
-  let mintIndex = 0
-  const mint = () => {
-    const seeded = seededIds[mintIndex]
-    mintIndex += 1
-    return seeded || mintNodeId()
-  }
+  const pendingSeedIds = Array.isArray(anchorIds)
+    ? anchorIds.filter((id) => typeof id === 'string' && id)
+    : []
+  const firstSeedId = pendingSeedIds[0] || 'b_0'
+  const mint = () => pendingSeedIds.shift() || mintNodeId()
 
-  const docRef = { doc: initDoc(docId) }
-  const bridge = createV8PulseBridge(callFieldHost, docId)
+  let hydratedFromAutomerge = false
+  let initialDoc = null
+  const savedBytes = base64ToUint8Array(initialAutomergeBase64)
+  if (savedBytes && savedBytes.byteLength > 0) {
+    try {
+      initialDoc = loadDoc(savedBytes)
+      hydratedFromAutomerge = true
+    } catch {
+      initialDoc = null
+      hydratedFromAutomerge = false
+    }
+  }
+  if (!initialDoc) {
+    initialDoc = initDoc(docId)
+  }
+  const docRef = { doc: initialDoc }
+  const bridge = createV8TraceBridge(callFieldHost, docId)
   if (typeof onPulseStats === 'function') bridge.setStatsListener(onPulseStats)
 
   let booting = true
+  let applyingExternal = false
+  let pendingDomModality = null
+  let pendingDomModalityUntilMs = 0
   const extensions = [
     stetExtensions({ mint }),
     history(),
     markdown(),
+    EditorView.domEventHandlers({
+      beforeinput(ev) {
+        if (ev && ev.inputType === 'insertFromDictation') {
+          pendingDomModality = 'dictation'
+          pendingDomModalityUntilMs = Date.now() + 250
+        }
+        return false
+      },
+      compositionend() {
+        pendingDomModality = 'dictation'
+        pendingDomModalityUntilMs = Date.now() + 250
+        return false
+      },
+    }),
     keymap.of([
       {
         key: 'Mod-s',
@@ -788,6 +1262,14 @@ export async function mountV8EssayEditor({
           if (typeof onSaveShortcut === 'function') onSaveShortcut()
           return true
         },
+      },
+      {
+        key: 'Mod-b',
+        run: (targetView) => applyV8MarkdownFormat(targetView, 'bold'),
+      },
+      {
+        key: 'Mod-i',
+        run: (targetView) => applyV8MarkdownFormat(targetView, 'italic'),
       },
       ...defaultKeymap,
       ...historyKeymap,
@@ -801,9 +1283,67 @@ export async function mountV8EssayEditor({
       'data-stet-v8-cm-content': docId,
     }),
     EditorView.updateListener.of((update) => {
-      if (booting || !update.docChanged) return
+      if (booting || applyingExternal || !update.docChanged) return
+      const nextDocText = update.state.doc.toString()
+      try {
+        const hwTsUs = Math.max(
+          1,
+          Math.round(
+            (typeof performance !== 'undefined' && typeof performance.now === 'function'
+              ? performance.now()
+              : Date.now()) * 1000,
+          ),
+        )
+        let isUndo = false
+        let isRedo = false
+        let isPaste = false
+        let isCompose = false
+        for (const tr of update.transactions) {
+          if (tr.isUserEvent('undo')) isUndo = true
+          else if (tr.isUserEvent('redo')) isRedo = true
+          if (tr.isUserEvent('input.paste')) isPaste = true
+          if (tr.isUserEvent('input.type.compose')) isCompose = true
+        }
+        let domModality = null
+        if (pendingDomModality && Date.now() <= pendingDomModalityUntilMs) {
+          domModality = pendingDomModality
+        }
+        pendingDomModality = null
+        const paras = editor ? editor.paragraphs() : []
+        update.changes.iterChanges((fromA, toA, fromB, _toB, inserted) => {
+          const deletedStr = fromA < toA ? update.startState.doc.sliceString(fromA, toA) : ''
+          const insertedStr = inserted.toString()
+          const anchorPt = editor
+            ? (editor.anchorPointAt(fromB) || editor.anchorPointAt(Math.max(0, fromB - 1)))
+            : null
+          const blockId = String(anchorPt?.node_id || paras[0]?.id || firstSeedId)
+          const para = paras.find((entry) => String(entry.id) === blockId) || paras[0] || null
+          const blockText = para ? nextDocText.slice(para.start, para.end) : nextDocText
+          const quoteModality = (isPaste || insertedStr.length > 0)
+            && (isMarkdownBlockquoteText(insertedStr) || isMarkdownBlockquoteText(blockText))
+            ? 'quoted_source'
+            : null
+          const modality = quoteModality || domModality || (isCompose ? 'dictation' : undefined)
+          bridge.recordEdit({
+            blockId,
+            inserted: insertedStr,
+            deleted: deletedStr,
+            blockText,
+            hwTsUs,
+            modality,
+            signals: {
+              enter: insertedStr.includes('\n'),
+              undo: isUndo,
+              redo: isRedo,
+              ai_resolution: false,
+            },
+          })
+        })
+      } catch {
+        // Never allow L1 telemetry capture to disrupt live prose editing.
+      }
       if (typeof onDocChange === 'function') {
-        onDocChange(update.state.doc.toString())
+        onDocChange(nextDocText)
       }
     }),
   ]
@@ -814,37 +1354,151 @@ export async function mountV8EssayEditor({
   })
   const editor = attachStetEditor(docRef, view)
 
-  if (typeof initialText === 'string' && initialText !== '') {
+  if (hydratedFromAutomerge) {
+    // Reconcile any out-of-band text changes made while the editor was closed without discarding CRDT history.
+    if (typeof initialText === 'string' && editor.view.state.doc.toString() !== initialText) {
+      const curText = editor.view.state.doc.toString()
+      let prefix = 0
+      const minLen = Math.min(curText.length, initialText.length)
+      while (prefix < minLen && curText.charCodeAt(prefix) === initialText.charCodeAt(prefix)) {
+        prefix += 1
+      }
+      let suffix = 0
+      while (
+        suffix < (minLen - prefix)
+        && curText.charCodeAt(curText.length - 1 - suffix) === initialText.charCodeAt(initialText.length - 1 - suffix)
+      ) {
+        suffix += 1
+      }
+      editor.view.dispatch({
+        changes: {
+          from: prefix,
+          to: curText.length - suffix,
+          insert: initialText.slice(prefix, initialText.length - suffix),
+        },
+      })
+    }
+    pendingSeedIds.length = 0
+  } else if (typeof initialText === 'string' && initialText !== '') {
     view.dispatch({ changes: { from: 0, insert: initialText }, userEvent: 'input.type' })
   }
   booting = false
 
-  const attachment = attachPulseToStetEditor(editor, {
+  const attachment = attachTraceToStetEditor(editor, {
     docId,
     sink: (batch) => bridge.accept(batch),
     flushIntervalUs: 1_000_000,
     captureClipboardText: false,
   })
 
-  activeComposer = { editor, attachment, bridge, docId }
+  const applyFormat = (kind) => applyV8MarkdownFormat(editor.view, kind)
+  activeComposer = { editor, attachment, bridge, docId, applyFormat }
 
   let disposed = false
   return {
     editor,
     attachment,
     bridge,
+    applyFormat,
     getText() {
       return editor.view.state.doc.toString()
     },
     getBlocks() {
-      return extractV8EditorBlocks(editor, seededIds[0] || 'b_0')
+      return extractV8EditorBlocks(editor, firstSeedId)
+    },
+    getBlockMoves() {
+      return extractV8BlockMoves(editor)
+    },
+    wasHydratedFromAutomerge() {
+      return hydratedFromAutomerge
+    },
+    getGhostHistory() {
+      try {
+        if (!editor.doc) return { frames: [], deletedPassages: [] }
+        return {
+          frames: readDocHistoryFrames(editor.doc, 64),
+          deletedPassages: readDeletedAnchorPassages(editor.doc, 24),
+        }
+      } catch {
+        return { frames: [], deletedPassages: [] }
+      }
+    },
+    resurrectPassage(rawText, mode = 'cursor') {
+      const passage = String(rawText ?? '').trim()
+      if (!passage && mode !== 'replace_all') return false
+      const state = editor.view.state
+      const docLen = state.doc.length
+      if (mode === 'replace_all') {
+        const target = String(rawText ?? '')
+        if (state.doc.toString() === target) return false
+        editor.view.dispatch({
+          changes: { from: 0, to: docLen, insert: target },
+          selection: { anchor: Math.min(target.length, state.selection.main.head) },
+          scrollIntoView: true,
+          userEvent: 'input.type',
+        })
+        try { editor.view.focus() } catch { /* ignore */ }
+        return true
+      }
+      if (mode === 'append' || docLen === 0) {
+        const sep = docLen === 0
+          ? ''
+          : state.doc.sliceString(Math.max(0, docLen - 2), docLen) === '\n\n'
+            ? ''
+            : state.doc.sliceString(Math.max(0, docLen - 1), docLen) === '\n'
+              ? '\n'
+              : '\n\n'
+        const insert = `${sep}${passage}`
+        const nextAnchor = docLen + insert.length
+        editor.view.dispatch({
+          changes: { from: docLen, to: docLen, insert },
+          selection: { anchor: nextAnchor, head: nextAnchor },
+          scrollIntoView: true,
+          userEvent: 'input.type',
+        })
+        try { editor.view.focus() } catch { /* ignore */ }
+        return true
+      }
+      const sel = state.selection.main
+      const from = sel.from
+      const to = sel.to
+      const before = from > 0 ? state.doc.sliceString(Math.max(0, from - 2), from) : ''
+      const needsLeadBreak = from > 0 && from === docLen && !before.endsWith('\n')
+      const insert = needsLeadBreak ? `\n\n${passage}` : passage
+      editor.view.dispatch({
+        changes: { from, to, insert },
+        selection: { anchor: from + insert.length, head: from + insert.length },
+        scrollIntoView: true,
+        userEvent: 'input.type',
+      })
+      try { editor.view.focus() } catch { /* ignore */ }
+      return true
+    },
+    getAutomergeSnapshot() {
+      try {
+        const currentDoc = editor.doc
+        if (!currentDoc) return null
+        const rawBytes = saveDoc(currentDoc)
+        const automergeDocBase64 = uint8ArrayToBase64(rawBytes)
+        const heads = getDocHeads(currentDoc)
+          .filter((h) => typeof h === 'string' && /^[0-9a-f]{64}$/i.test(h))
+          .map((h) => h.toLowerCase())
+          .sort()
+        return {
+          automergeDocBase64: automergeDocBase64 || null,
+          heads,
+          headHash: heads.length === 1 ? heads[0] : null,
+        }
+      } catch {
+        return null
+      }
     },
     getSelectionContext() {
       const state = editor.view.state
       const fullText = state.doc.toString()
       const sel = state.selection.main
       const paras = editor.paragraphs()
-      const fallbackId = String(paras[0]?.id || seededIds[0] || 'b_0')
+      const fallbackId = String(paras[0]?.id || firstSeedId)
 
       if (sel.from !== sel.to) {
         const pt = editor.anchorPointAt(sel.from) || editor.anchorPointAt(sel.to)
@@ -889,8 +1543,120 @@ export async function mountV8EssayEditor({
         userEvent: 'input.type',
       })
     },
+    applyExternalText(nextText, nextBlocks = []) {
+      const normalized = String(nextText ?? '')
+      const current = editor.view.state.doc.toString()
+      if (current === normalized) return false
+      applyingExternal = true
+      try {
+        if (Array.isArray(nextBlocks) && nextBlocks.length > 0) {
+          const paras = editor.paragraphs()
+          if (
+            paras.length === nextBlocks.length
+            && paras.every((p, idx) => String(p.id) === String(nextBlocks[idx]?.block_id))
+          ) {
+            const blockChanges = []
+            for (let i = 0; i < paras.length; i += 1) {
+              const existingSlice = current.slice(paras[i].start, paras[i].end)
+              const targetSlice = String(nextBlocks[i]?.content ?? '')
+              if (existingSlice !== targetSlice) {
+                blockChanges.push({
+                  from: paras[i].start,
+                  to: paras[i].end,
+                  insert: targetSlice,
+                })
+              }
+            }
+            if (blockChanges.length > 0) {
+              editor.view.dispatch({ changes: blockChanges })
+            }
+          }
+        }
+
+        const afterBlockSync = editor.view.state.doc.toString()
+        if (afterBlockSync !== normalized) {
+          if (Array.isArray(nextBlocks) && nextBlocks.length > 0) {
+            const existingIds = new Set(editor.paragraphs().map((entry) => String(entry.id)))
+            pendingSeedIds.length = 0
+            for (const block of nextBlocks) {
+              const id = typeof block === 'string' ? block : block?.block_id
+              if (typeof id === 'string' && id && !existingIds.has(id)) {
+                pendingSeedIds.push(id)
+              }
+            }
+          }
+          let prefix = 0
+          const minLen = Math.min(afterBlockSync.length, normalized.length)
+          while (prefix < minLen && afterBlockSync.charCodeAt(prefix) === normalized.charCodeAt(prefix)) {
+            prefix += 1
+          }
+          let suffix = 0
+          while (
+            suffix < (minLen - prefix)
+            && afterBlockSync.charCodeAt(afterBlockSync.length - 1 - suffix)
+              === normalized.charCodeAt(normalized.length - 1 - suffix)
+          ) {
+            suffix += 1
+          }
+          editor.view.dispatch({
+            changes: {
+              from: prefix,
+              to: afterBlockSync.length - suffix,
+              insert: normalized.slice(prefix, normalized.length - suffix),
+            },
+          })
+        }
+      } finally {
+        applyingExternal = false
+        pendingSeedIds.length = 0
+      }
+      return true
+    },
+    applyExternalFileDiff(nextText, nextBlocks = []) {
+      const normalized = String(nextText ?? '')
+      const before = editor.view.state.doc.toString()
+      if (before === normalized) return false
+      let prefix = 0
+      const minLen = Math.min(before.length, normalized.length)
+      while (prefix < minLen && before.charCodeAt(prefix) === normalized.charCodeAt(prefix)) {
+        prefix += 1
+      }
+      let suffix = 0
+      while (
+        suffix < (minLen - prefix)
+        && before.charCodeAt(before.length - 1 - suffix) === normalized.charCodeAt(normalized.length - 1 - suffix)
+      ) {
+        suffix += 1
+      }
+      const deleted = before.slice(prefix, before.length - suffix)
+      const inserted = normalized.slice(prefix, normalized.length - suffix)
+      const changed = this.applyExternalText(normalized, nextBlocks)
+      if (!changed) return false
+      const paras = editor.paragraphs() || []
+      const pt = editor.anchorPointAt(prefix) || editor.anchorPointAt(Math.max(0, prefix - 1))
+      const blockId = String(pt?.node_id || paras[0]?.id || firstSeedId)
+      const para = paras.find((entry) => String(entry.id) === blockId) || paras[0] || null
+      const blockText = para ? normalized.slice(para.start, para.end) : normalized
+      bridge.recordEdit({
+        blockId,
+        inserted,
+        deleted,
+        blockText,
+        modality: 'external_file_diff',
+        signals: {
+          enter: inserted.includes('\n'),
+          undo: false,
+          redo: false,
+          ai_resolution: false,
+        },
+      })
+      bridge.flushPendingEdits('manual', true, 'external_file_diff')
+      if (typeof onDocChange === 'function') onDocChange(normalized)
+      return true
+    },
     async flushPulse() {
       try { attachment.session.flush('manual') } catch { /* ignore */ }
+      try { bridge.flushPendingEdits('manual', true) } catch { /* ignore */ }
       return bridge.drain()
     },
     focus() {

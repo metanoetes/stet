@@ -1,0 +1,555 @@
+// Tests for Stet v8 Ontological Graph Compiler, PPR Field Collision Loop, `stet_field` tool,
+// and Stet-backed Meme Bridge (`host/v8-ontology.js`).
+
+import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
+import test from 'node:test'
+import { pathToFileURL } from 'node:url'
+
+import {
+  STET_FIELD_TOOL_NAME,
+  computeFieldCollisions,
+  createStetFieldTool,
+  createStetMemeBridge,
+  createV8OntologyCompiler,
+  isTrivialMechanicalTurn,
+  normalizeMemeLabel,
+  parseOntologyCompileJson,
+} from '../host/v8-ontology.js'
+
+function createOntologyMockVault() {
+  let seq = 0
+  const nextId = (prefix) => `${prefix}_${(seq += 1)}`
+  const state = {
+    author_pubkey: 'aa'.repeat(32),
+    schema_version: 8,
+    nodes: [],
+    arrows: [],
+    live_projections: [],
+    friction: [],
+  }
+
+  const hostCall = async (method, params = {}) => {
+    if (method === 'field_state') {
+      return { ok: true, value: JSON.parse(JSON.stringify(state)) }
+    }
+    if (method === 'ensure_meme') {
+      const clean = normalizeMemeLabel(params.label) || String(params.label || '').trim().toLowerCase()
+      const existing = state.nodes.find((n) => n.kind === 'meme' && n.content === clean)
+      if (existing) {
+        return { ok: true, value: { node: JSON.parse(JSON.stringify(existing)), reused: true } }
+      }
+      const node = {
+        id: nextId('meme'),
+        kind: 'meme',
+        author_role: params.by_human ? 'human' : 'bot',
+        parent_id: null,
+        content: clean,
+        visibility: 'public',
+        meta_json: '{}',
+        local_meta_json: '{}',
+        created_at: 1700000000000 + seq,
+        author_sig: 'bb'.repeat(64),
+      }
+      state.nodes.push(node)
+      return { ok: true, value: { node: JSON.parse(JSON.stringify(node)), reused: false } }
+    }
+    if (method === 'propose_arrow' || method === 'create_arrow') {
+      const isHuman = method === 'create_arrow'
+      const dup = state.arrows.find(
+        (a) =>
+          a.source_id === params.source_id
+          && a.target_id === params.target_id
+          && a.role === params.role
+          && a.type === params.type
+          && a.status !== 'pruned',
+      )
+      if (dup && !isHuman) return { ok: true, value: JSON.parse(JSON.stringify(dup)) }
+      const arrow = {
+        id: nextId('arr'),
+        source_id: params.source_id,
+        target_id: params.target_id,
+        role: params.role,
+        type: params.type,
+        status: isHuman ? 'canon' : 'proposed',
+        weight: isHuman ? 1.0 : 0.25,
+        valid_from: 1700000000000 + seq,
+        valid_until: null,
+        meta_json: JSON.stringify({ rationale: params.rationale || '' }),
+        created_at: 1700000000000 + seq,
+      }
+      state.arrows.push(arrow)
+      return { ok: true, value: JSON.parse(JSON.stringify(arrow)) }
+    }
+    if (method === 'attest_arrow') {
+      const arrow = state.arrows.find((a) => a.id === params.arrow_id)
+      if (!arrow) return { ok: false, error: { code: 'not_found', message: 'arrow not found' } }
+      arrow.status = params.standing
+      arrow.weight = params.standing === 'canon' ? 1.0 : 0.0
+      return { ok: true, value: { arrow: JSON.parse(JSON.stringify(arrow)) } }
+    }
+    if (method === 'create_trace_gloss') {
+      const node = {
+        id: nextId('gloss'),
+        kind: 'trace_gloss',
+        author_role: 'bot',
+        parent_id: params.doc_id,
+        content: params.summary,
+        visibility: 'public',
+        meta_json: JSON.stringify({
+          doc_id: params.doc_id,
+          block_id: params.block_id,
+          burst_id: params.burst_id,
+          gloss_kind: params.gloss_kind,
+        }),
+        local_meta_json: '{}',
+        created_at: 1700000000000 + seq,
+        author_sig: 'cc'.repeat(64),
+      }
+      state.nodes.push(node)
+      return { ok: true, value: { node: JSON.parse(JSON.stringify(node)), arrow_id: nextId('arr'), already_exists: false } }
+    }
+    if (method === 'get_recent_friction_events') {
+      return { ok: true, value: { available: true, events: state.friction.filter((f) => f.doc_id === params.doc_id) } }
+    }
+    if (method === 'search_field') {
+      const q = String(params.query || '').toLowerCase()
+      const items = state.nodes
+        .filter((n) => q.split(/\s+/).some((tok) => tok.length >= 3 && n.content.toLowerCase().includes(tok)))
+        .map((node, idx) => ({ node, score: 0.9 - idx * 0.05, confidence: 0.9, routes: [] }))
+      return { ok: true, value: { abstained: items.length === 0, items } }
+    }
+    if (method === 'walk_arrows') {
+      // Simulate undirected 2-hop PPR across active arrows (seed -> shared meme -> colliding disparate text!)
+      const active = state.arrows.filter((a) => a.status !== 'pruned' && !a.valid_until)
+      const seeds = new Set(params.seed_ids || [])
+      const scores = new Map()
+      const paths = new Map()
+      for (const s of seeds) {
+        scores.set(s, 0.4)
+        paths.set(s, { node_ids: [s], arrow_ids: [] })
+      }
+      const neighbors = (id) =>
+        active
+          .filter((a) => a.source_id === id || a.target_id === id)
+          .map((a) => ({ other: a.source_id === id ? a.target_id : a.source_id, arrow: a }))
+
+      for (const s of seeds) {
+        for (const h1 of neighbors(s)) {
+          const s1 = 0.25 * h1.arrow.weight
+          if (s1 > (scores.get(h1.other) || 0)) {
+            scores.set(h1.other, s1)
+            paths.set(h1.other, { node_ids: [s, h1.other], arrow_ids: [h1.arrow.id] })
+          }
+          for (const h2 of neighbors(h1.other)) {
+            if (seeds.has(h2.other)) continue
+            const s2 = 0.16 * h1.arrow.weight * h2.arrow.weight
+            if (s2 > (scores.get(h2.other) || 0)) {
+              scores.set(h2.other, s2)
+              paths.set(h2.other, {
+                node_ids: [s, h1.other, h2.other],
+                arrow_ids: [h1.arrow.id, h2.arrow.id],
+              })
+            }
+          }
+        }
+      }
+      const nodes = [...scores.entries()]
+        .map(([id, score]) => ({
+          node: state.nodes.find((n) => n.id === id),
+          score,
+          path: paths.get(id),
+        }))
+        .filter((item) => item.node)
+        .sort((a, b) => b.score - a.score)
+      return { ok: true, value: { abstained: nodes.length === 0, nodes, arrows: active, witnesses: [] } }
+    }
+    return { ok: false, error: { code: 'unknown_method', message: `unknown ${method}` } }
+  }
+
+  return { state, hostCall }
+}
+
+test('anti-noise pre-filter & meme normalizer reject trivial edits ("Sally to Susan") and meta-chat junk tags', () => {
+  assert.equal(isTrivialMechanicalTurn('ok', 'Done.'), true)
+  assert.equal(
+    isTrivialMechanicalTurn('read the composition and change all the names Sally to Susan', 'Replaced 3 occurrences.'),
+    true,
+  )
+  assert.equal(
+    isTrivialMechanicalTurn(
+      'Why does local-first custody matter for unfinished intellectual drafts?',
+      'Because centralizing rough drafts inside third-party platforms induces self-censorship.',
+    ),
+    false,
+  )
+
+  assert.equal(normalizeMemeLabel('#Essay'), '')
+  assert.equal(normalizeMemeLabel('user request'), '')
+  assert.equal(normalizeMemeLabel('markdown'), '')
+  assert.equal(normalizeMemeLabel('  #Epistemic Sovereignty! '), 'epistemic sovereignty')
+
+  const parsed = parseOntologyCompileJson(
+    '```json\n{"action":"COMPILE","memes":["Essay","Epistemic Sovereignty","epistemic sovereignty"],"relations":[{"target_id":"n_valid","type":"contradicts","rationale":"Challenges central custody."},{"target_id":"n_fake","type":"supports","rationale":"Not in allowed set."}]}\n```',
+    new Set(['n_valid']),
+  )
+  assert.deepEqual(parsed, {
+    action: 'COMPILE',
+    memes: ['epistemic sovereignty'],
+    relations: [{ target_id: 'n_valid', type: 'contradicts', rationale: 'Challenges central custody.' }],
+  })
+})
+
+test('v8 Ontological Compiler links turns, committed essay blocks, and high-friction bursts onto shared #meme hubs and surfaces PPR collisions', async () => {
+  const { state, hostCall } = createOntologyMockVault()
+
+  // Seed an older chat turn in session A and an active essay + committed block in the vault
+  state.nodes.push(
+    {
+      id: 'turn_old_u1',
+      kind: 'turn_user',
+      content: 'How does platform custody distort early-stage writing?',
+      visibility: 'public',
+      meta_json: JSON.stringify({ dsh: { session_id: 'sess_older', turn: 1 } }),
+      local_meta_json: '{"board":"dsh"}',
+      created_at: 1700000000100,
+    },
+    {
+      id: 'turn_old_a1',
+      kind: 'turn_assistant',
+      parent_id: 'turn_old_u1',
+      content: 'Cloud surveillance flattens risky rough drafts into consensus prose.',
+      visibility: 'public',
+      meta_json: JSON.stringify({ dsh: { session_id: 'sess_older', turn: 1 } }),
+      local_meta_json: '{"board":"dsh"}',
+      created_at: 1700000000110,
+    },
+    {
+      id: 'essay_1',
+      kind: 'motif',
+      content: '# Private Cryptography for Rough Thought',
+      visibility: 'public',
+      meta_json: '{}',
+      local_meta_json: JSON.stringify({ essay: true, title: 'Private Cryptography for Rough Thought' }),
+      created_at: 1700000000200,
+    },
+    {
+      id: 'blk_essay_1_b0',
+      kind: 'block',
+      parent_id: 'essay_1',
+      content: 'Owning cryptographic keys protects rough hypotheses before publication.',
+      visibility: 'public',
+      meta_json: JSON.stringify({ settled_from: { doc_id: 'essay_1', block_id: 'b_0', edition: 1 } }),
+      local_meta_json: '{}',
+      created_at: 1700000000250,
+    },
+  )
+  state.live_projections.push({
+    doc_id: 'essay_1',
+    block_id: 'b_0',
+    ordinal: 0,
+    kind: 'paragraph',
+    content: 'Owning cryptographic keys protects rough hypotheses before publication.',
+  })
+  state.friction.push({
+    doc_id: 'essay_1',
+    burst_id: 42,
+    block_id: 'b_0',
+    high_friction: true,
+    is_revision: true,
+  })
+
+  const fakeLlm = { prepareCall: () => ({}) }
+  const modelPrompts = []
+  const compiler = createV8OntologyCompiler({
+    getHostCall: () => hostCall,
+    getLlm: () => fakeLlm,
+    callModel: async ({ prompt }) => {
+      modelPrompts.push(prompt.user)
+      if (prompt.user.includes('Burst telemetry:')) {
+        return {
+          ok: true,
+          text: JSON.stringify({
+            action: 'GLOSS',
+            kind: 'structural_cut',
+            summary: 'Cut hedging caveat to foreground cryptographic custody.',
+            memes: ['epistemic sovereignty'],
+          }),
+        }
+      }
+      if (prompt.user.includes('Committed Edition')) {
+        return {
+          ok: true,
+          text: JSON.stringify({
+            action: 'COMPILE',
+            blocks: [
+              {
+                node_id: 'blk_essay_1_b0',
+                memes: ['epistemic sovereignty'],
+                relations: [],
+              },
+            ],
+          }),
+        }
+      }
+      return {
+        ok: true,
+        text: JSON.stringify({
+          action: 'COMPILE',
+          memes: ['epistemic sovereignty', 'draft privacy'],
+          relations: [],
+        }),
+      }
+    },
+  })
+
+  // 1. Trivial turn ("change Sally to Susan") is skipped with ZERO LLM calls and ZERO bogus tags!
+  const trivial = await compiler.enqueueTurn({
+    promptNodeId: 'turn_trivial',
+    responseNodeId: 'turn_trivial_a',
+    sessionId: 'sess_now',
+    turn: 1,
+    promptText: 'read the composition and change all the names Sally to Susan',
+    responseText: 'Replaced 3 occurrences of Sally with Susan.',
+    provider: 'zai',
+    model: 'glm-5.4',
+  })
+  assert.equal(trivial.skipped, 'trivial_turn')
+  assert.equal(modelPrompts.length, 0)
+
+  // 2. Substantive older turn compiles `#epistemic sovereignty` + `#draft privacy`
+  const compiledTurn = await compiler.enqueueTurn({
+    promptNodeId: 'turn_old_u1',
+    responseNodeId: 'turn_old_a1',
+    sessionId: 'sess_older',
+    turn: 1,
+    promptText: 'How does platform custody distort early-stage writing?',
+    responseText: 'Cloud surveillance flattens risky rough drafts into consensus prose.',
+    provider: 'zai',
+    model: 'glm-5.4',
+  })
+  assert.equal(compiledTurn.action, 'COMPILE')
+
+  // 3. Committing Edition 1 of `essay_1` reuses the exact same `#epistemic sovereignty` meme hub!
+  const compiledEd = await compiler.enqueueCommittedEdition({
+    docId: 'essay_1',
+    edition: 1,
+    mintedBlocks: [{ block_id: 'b_0', node_id: 'blk_essay_1_b0' }],
+  })
+  assert.equal(compiledEd.action, 'COMPILE')
+  const memeNodes = state.nodes.filter((n) => n.kind === 'meme')
+  assert.equal(
+    memeNodes.filter((m) => m.content === 'epistemic sovereignty').length,
+    1,
+    'turn and essay converged onto the single shared #epistemic sovereignty meme node',
+  )
+
+  // 4. High-friction burst compiles an idempotent `trace_gloss` node linked to `#epistemic sovereignty`
+  const glossRes = await compiler.enqueuePulseFriction({ docId: 'essay_1' })
+  assert.equal(glossRes.action, 'GLOSS')
+  assert.equal(state.nodes.filter((n) => n.kind === 'trace_gloss').length, 1)
+
+  // 5. Pre-step PPR collision pass while working on `essay_1` in a brand-new chat `sess_current`
+  //    collides directly with the disparate older chat turn `turn_old_u1` via `#epistemic sovereignty`!
+  const collisions = await compiler.refreshPreStepCollisions({
+    promptText: 'Expand the argument on owning keys.',
+    activeDocId: 'essay_1',
+    sessionId: 'sess_current',
+  })
+  assert.ok(collisions.some((c) => c.node_id === 'turn_old_u1'), 'disparate chat turn surfaced via PPR collision')
+  const hit = collisions.find((c) => c.node_id === 'turn_old_u1')
+  assert.ok(hit.memes.includes('epistemic sovereignty'))
+  assert.match(compiler.getCollisionsPromptText(), /#epistemic sovereignty/)
+
+  // 6. Meme UI bridge lists BOTH the chat turn and the committed essay block under `#epistemic sovereignty`,
+  //    and supports canonizing (`✓`) and pruning (`×`)!
+  const memeBridge = createStetMemeBridge({ getHostCall: () => hostCall })
+  const turnTags = (await memeBridge.getTurnTagsByTurn('sess_older')).get(1)
+  assert.equal(turnTags.length, 2)
+  assert.equal(turnTags[0].status, 'proposed')
+
+  await memeBridge.canonizeTagArrow(turnTags[0].arrowId)
+  const afterCanon = (await memeBridge.getTurnTagsByTurn('sess_older')).get(1)
+  assert.equal(afterCanon.find((t) => t.arrowId === turnTags[0].arrowId)?.status, 'canon')
+  assert.equal(afterCanon.find((t) => t.arrowId === turnTags[0].arrowId)?.source, 'user')
+
+  const dirRows = await memeBridge.listFieldMemeEntries()
+  assert.ok(dirRows.some((r) => r.sessionId === 'sess_older'), 'chat turn appears in Stet meme directory')
+  assert.ok(dirRows.some((r) => r.sessionId === 'stet:essay_1'), 'committed essay collides in the same Stet meme directory')
+
+  await compiler.dispose()
+})
+
+test('stet_field tool passes real @deepseek-ai/dsh-tools schema & output validation', async (t) => {
+  const dshToolsPath = '/Users/peterwei/.nvm/versions/node/v24.24.0/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-tools/lib/index.js'
+  if (!existsSync(dshToolsPath)) {
+    t.skip('@deepseek-ai/dsh-tools not installed')
+    return
+  }
+  const ToolsMod = await import(pathToFileURL(dshToolsPath).href)
+  const { hostCall } = createOntologyMockVault()
+  const tool = createStetFieldTool({ getHostCall: () => hostCall, getActiveDocId: () => null })
+
+  assert.equal(tool.name, STET_FIELD_TOOL_NAME)
+  ToolsMod.assertObjectJsonSchema(tool.parameters)
+  ToolsMod.assertSupportedJsonSchema(tool.output.schema)
+
+  const outMemes = await tool.execute({ action: 'memes' })
+  assert.deepEqual(ToolsMod.validateJsonSchemaValue(tool.output.schema, outMemes, ''), [])
+  const outCollide = await tool.execute({ action: 'collide', query: 'sovereignty' })
+  assert.deepEqual(ToolsMod.validateJsonSchemaValue(tool.output.schema, outCollide, ''), [])
+})
+
+test('enqueueMintedBursts compiles fluent zero-friction bursts into #meme hubs and cross-text relations', async () => {
+  const { state, hostCall } = createOntologyMockVault()
+  state.nodes.push(
+    {
+      id: 'prior_turn_1',
+      kind: 'turn_user',
+      content: 'Why keep biometric writing traces inside encrypted local storage?',
+      visibility: 'public',
+      meta_json: JSON.stringify({ dsh: { session_id: 'sess_1', turn: 1 } }),
+      local_meta_json: '{"board":"dsh"}',
+      created_at: 1700000000100,
+    },
+    {
+      id: 'essay_fluent',
+      kind: 'motif',
+      content: '# Fluent Drafting',
+      visibility: 'public',
+      meta_json: '{}',
+      local_meta_json: JSON.stringify({ essay: true }),
+      created_at: 1700000000200,
+    },
+    {
+      id: 'burst_fluent_1',
+      kind: 'snapshot',
+      parent_id: 'essay_fluent',
+      content: 'Biometric keystroke rhythms belong strictly to the author inside local encrypted storage.',
+      visibility: 'staged',
+      meta_json: JSON.stringify({
+        snapshot_role: 'l2_burst',
+        burst: {
+          burst_ord: 0,
+          block_id: 'b_0',
+          high_friction: false,
+          is_revision: false,
+          posture: 'rollover',
+          inserted_text: 'Biometric keystroke rhythms belong strictly to the author inside local encrypted storage.',
+          deleted_text: '',
+        },
+      }),
+      local_meta_json: '{"board":"burst"}',
+      created_at: 1700000000250,
+    },
+  )
+
+  const fakeLlm = { prepareCall: () => ({}) }
+  const compiler = createV8OntologyCompiler({
+    getHostCall: () => hostCall,
+    getLlm: () => fakeLlm,
+    config: { ontology: { model: { provider: 'deepseek', model: 'deepseek-chat' } } },
+    callModel: async () => ({
+      ok: true,
+      text: JSON.stringify({
+        action: 'COMPILE',
+        blocks: [
+          {
+            node_id: 'burst_fluent_1',
+            memes: ['biometric sovereignty'],
+            relations: [
+              {
+                target_id: 'prior_turn_1',
+                type: 'supports',
+                rationale: 'Reinforces keeping biometric writing traces inside local encrypted storage.',
+              },
+            ],
+          },
+        ],
+      }),
+    }),
+  })
+
+  const res = await compiler.enqueueMintedBursts({
+    docId: 'essay_fluent',
+    burstNodeIds: ['burst_fluent_1'],
+  })
+  assert.equal(res.action, 'COMPILE')
+  assert.equal(res.wrote, 2)
+  assert.ok(state.nodes.some((n) => n.kind === 'meme' && n.content === 'biometric sovereignty'))
+  assert.ok(
+    state.arrows.some(
+      (a) => a.source_id === 'burst_fluent_1' && a.target_id === 'prior_turn_1' && a.type === 'supports',
+    ),
+    'fluent zero-friction burst node is wired directly into cross-text semantic relations',
+  )
+  await compiler.dispose()
+})
+
+test('createV8SemanticEmbedder Matryoshka-normalizes 1536-d vectors to 384-d, backfills, and supplies query_embedding', async () => {
+  const { createV8SemanticEmbedder, projectToUnit384 } = await import('../host/v8-embedder.js')
+  const { computeFieldCollisions } = await import('../host/v8-ontology.js')
+
+  const raw1536 = Array.from({ length: 1536 }, (_, i) => (i === 0 ? 3 : i === 1 ? 4 : 0.01))
+  const unit384 = projectToUnit384(raw1536)
+  assert.equal(unit384.length, 384)
+  const norm = Math.sqrt(unit384.reduce((acc, v) => acc + v * v, 0))
+  assert.ok(Math.abs(norm - 1.0) < 1e-5, 'projected 384-d vector is L2 unit-normalized')
+
+  const upserted = []
+  let capturedSearchParams = null
+  const mockHostCall = async (method, params) => {
+    if (method === 'list_unembedded_nodes') {
+      return {
+        ok: true,
+        value: {
+          model: params.model,
+          items: [{ node_id: 'n_sem_1', kind: 'block', content: 'Leaving the startup behind.' }],
+        },
+      }
+    }
+    if (method === 'upsert_embedding') {
+      upserted.push(params)
+      return { ok: true, value: { ok: true, node_id: params.node_id } }
+    }
+    if (method === 'field_state') {
+      return {
+        ok: true,
+        value: {
+          nodes: [{ id: 'n_sem_1', kind: 'block', content: 'Leaving the startup behind.', visibility: 'public', meta_json: '{}', local_meta_json: '{}' }],
+          arrows: [],
+          live_projections: [],
+        },
+      }
+    }
+    if (method === 'search_field') {
+      capturedSearchParams = params
+      return { ok: true, value: { abstained: false, items: [{ node: { id: 'n_sem_1', kind: 'block', content: 'Leaving the startup behind.' }, score: 0.9 }] } }
+    }
+    if (method === 'walk_arrows') {
+      return { ok: true, value: { abstained: false, nodes: [{ node: { id: 'n_sem_1', kind: 'block', content: 'Leaving the startup behind.', meta_json: '{}', local_meta_json: '{}' }, score: 0.85 }] } }
+    }
+    return { ok: true, value: null }
+  }
+
+  const embedder = createV8SemanticEmbedder({
+    getHostCall: () => mockHostCall,
+    config: { embedding: { model: 'test-mrl-1536' } },
+    embedFn: async (texts) => texts.map(() => raw1536),
+  })
+  assert.equal(embedder.isActive(), true)
+
+  const backfill = await embedder.backfillOnce()
+  assert.equal(backfill.embedded, 1)
+  assert.equal(upserted.length, 1)
+  assert.equal(upserted[0].model, 'test-mrl-1536')
+  assert.equal(upserted[0].embedding.length, 384)
+
+  await computeFieldCollisions(mockHostCall, {
+    queryText: 'walking away from my cofounder',
+    semanticEmbedder: embedder,
+  })
+  assert.ok(Array.isArray(capturedSearchParams?.query_embedding), 'search_field receives 384-d query_embedding')
+  assert.equal(capturedSearchParams.query_embedding.length, 384)
+  embedder.dispose()
+})

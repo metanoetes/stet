@@ -45,6 +45,61 @@ pub fn self_context(visibility: &str, content: &str) -> Result<String, ContextEr
     ))
 }
 
+/// Render a stance-partitioned `<self_context>` separating active commitments from contested
+/// counterarguments (`contradicts` / `rejects`) and superseded drafts (`supersedes`).
+pub fn self_context_partitioned(
+    visibility: &str,
+    endorsed: &[&str],
+    contested: &[&str],
+    superseded: &[&str],
+) -> Result<String, ContextError> {
+    if !valid_visibility(visibility) {
+        return Err(ContextError::Visibility);
+    }
+    let mut inner = String::new();
+    if !endorsed.is_empty() {
+        inner.push_str("<active_commitments>");
+        for (i, item) in endorsed.iter().enumerate() {
+            if i > 0 {
+                inner.push('\n');
+            }
+            inner.push_str(&escape_text(item));
+        }
+        inner.push_str("</active_commitments>");
+    }
+    if !contested.is_empty() {
+        if !inner.is_empty() {
+            inner.push('\n');
+        }
+        inner.push_str("<contested_counterarguments>");
+        for (i, item) in contested.iter().enumerate() {
+            if i > 0 {
+                inner.push('\n');
+            }
+            inner.push_str(&escape_text(item));
+        }
+        inner.push_str("</contested_counterarguments>");
+    }
+    if !superseded.is_empty() {
+        if !inner.is_empty() {
+            inner.push('\n');
+        }
+        inner.push_str("<superseded_drafts>");
+        for (i, item) in superseded.iter().enumerate() {
+            if i > 0 {
+                inner.push('\n');
+            }
+            inner.push_str(&escape_text(item));
+        }
+        inner.push_str("</superseded_drafts>");
+    }
+    Ok(format!(
+        "<self_context visibility=\"{}\">{}</self_context>",
+        escape_attribute(visibility),
+        inner
+    ))
+}
+
 /// Render an external slice context tail. The trust label is fixed to `untrusted_peer`, never
 /// supplied by a peer and never fed into taste/personalization.
 pub fn slice_context(

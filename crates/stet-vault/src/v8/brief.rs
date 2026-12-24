@@ -1,0 +1,841 @@
+//! Non-Destructive Epistemic Briefs (`get_topic_brief`, `SPEC.md` §5.3 & §10.2 Tool #12, `WP-U4`).
+//!
+//! Folds a topic neighborhood in one read-only `ReaderPool` pass into a witness-cited structured
+//! brief (`live_canon`, `open_tensions`, `peer_fault_lines`, `negative_space_signals`,
+//! `pivot_trail`, `voice_and_posture`, plus a `subgraph_watermark`-gated `compilation.distills`
+//! cache)—providing O(1) agent context efficiency with zero destructive overwrites of human canon.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::store::StoreError;
+
+use super::mcp_tools::{McpToolError, SuperpositionRequest};
+use super::model::{ArrowRole, ArrowStatus, ArrowType, AuthorRole, Node, NodeKind};
+use super::posture::{normalize_optional_model_id, ModelAiPosture};
+use super::retrieval::{SearchFieldRequest, TopologyLens, TopologySnapshot, WalkArrowsRequest};
+use super::signing::canonicalize_jcs;
+use super::{now_ms, row_to_node, Vault, NODE_COLUMNS};
+
+/// Input to `get_topic_brief` (`SPEC.md` §5.3, §10.2 Tool #12).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopicBriefRequest {
+    pub query: String,
+    #[serde(default)]
+    pub slice_id: Option<String>,
+    #[serde(default)]
+    pub peer_slice_id: Option<String>,
+    #[serde(default)]
+    pub lens: Option<TopologyLens>,
+    #[serde(default)]
+    pub as_of: Option<i64>,
+    #[serde(default)]
+    pub max_canon: Option<usize>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// Optional watermark-validated `compilation.distills` summary node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedDistillation {
+    pub node_id: String,
+    pub author_role: AuthorRole,
+    pub content: String,
+    pub subgraph_watermark: String,
+    pub created_at: i64,
+}
+
+/// One active canon claim in [`TopicBrief::live_canon`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BriefCanonItem {
+    pub node_id: String,
+    pub kind: NodeKind,
+    pub author_role: AuthorRole,
+    pub parent_id: Option<String>,
+    pub content: String,
+    pub score: f64,
+    pub superseded_ancestors: Vec<String>,
+    pub created_at: i64,
+}
+
+/// One unresolved `associative.contradicts` pair in [`TopicBrief::open_tensions`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefTensionItem {
+    pub arrow_id: String,
+    pub source_id: String,
+    pub target_id: String,
+    pub source_excerpt: String,
+    pub target_excerpt: String,
+    pub status: ArrowStatus,
+    pub rationale: Option<String>,
+}
+
+/// One high-`ghost_hits` `#meme` or `motif` anchor in [`BriefNegativeSpace`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefGhostMeme {
+    pub meme_id: String,
+    pub label: String,
+    pub ghost_hits: i64,
+    pub canon_hits: i64,
+}
+
+/// One harvested preference contrast in [`BriefNegativeSpace`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BriefDpoContrast {
+    pub pair_id: String,
+    pub subject_id: String,
+    pub signal_source: String,
+    pub preferred_text: String,
+    pub rejected_text: String,
+    pub weight: f64,
+}
+
+/// Negative-space signals intersecting the topic neighborhood.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BriefNegativeSpace {
+    pub ghost_memes: Vec<BriefGhostMeme>,
+    pub dpo_contrasts: Vec<BriefDpoContrast>,
+}
+
+/// One `associative.supersedes` pivot step in [`TopicBrief::pivot_trail`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefPivotItem {
+    pub arrow_id: String,
+    pub newer_node_id: String,
+    pub superseded_node_id: String,
+    pub valid_from: i64,
+    pub gloss_summary: Option<String>,
+}
+
+/// Pinned voice rules and per-model posture constraints for the calling agent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BriefVoiceAndPosture {
+    pub taste_watermark: Option<String>,
+    pub pinned_rules: Vec<String>,
+    pub model_posture: Option<ModelAiPosture>,
+}
+
+/// Structured, witness-cited epistemic brief (`SPEC.md` §5.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TopicBrief {
+    pub query: String,
+    pub abstained: bool,
+    pub slice_id: String,
+    pub peer_slice_id: Option<String>,
+    pub lens: String,
+    pub as_of: i64,
+    pub subgraph_watermark: String,
+    pub cached_distillation: Option<CachedDistillation>,
+    pub live_canon: Vec<BriefCanonItem>,
+    pub open_tensions: Vec<BriefTensionItem>,
+    pub peer_fault_lines: Vec<Value>,
+    pub unbacked_claims: Vec<String>,
+    pub negative_space_signals: BriefNegativeSpace,
+    pub pivot_trail: Vec<BriefPivotItem>,
+    pub voice_and_posture: BriefVoiceAndPosture,
+}
+
+fn excerpt(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let head: String = trimmed.chars().take(max_chars).collect();
+    format!("{head}…")
+}
+
+/// Walk active `supersedes` pointers (`old -> newer`) deterministically without looping on cycles.
+fn resolve_terminal_successor(
+    start_id: &str,
+    replaced_by: &BTreeMap<String, String>,
+) -> (String, Vec<String>) {
+    let mut cur = start_id.to_owned();
+    let mut ancestors = Vec::new();
+    let mut visited = BTreeSet::new();
+    visited.insert(cur.clone());
+    while let Some(newer) = replaced_by.get(&cur) {
+        if !visited.insert(newer.clone()) {
+            break;
+        }
+        ancestors.push(cur);
+        cur = newer.clone();
+    }
+    (cur, ancestors)
+}
+
+fn load_voice_and_posture_in_conn(
+    conn: &Connection,
+    model: Option<&str>,
+) -> Result<BriefVoiceAndPosture, StoreError> {
+    let has_rules: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'taste_rules'",
+        [],
+        |r| r.get(0),
+    )?;
+    let pinned_rules = if has_rules > 0 {
+        let mut stmt = conn.prepare(
+            "SELECT polarity, instruction FROM taste_rules \
+             WHERE active = 1 AND scope = 'global' ORDER BY created_at, rule_id LIMIT 24",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let pol: String = r.get(0)?;
+            let instr: String = r.get(1)?;
+            Ok(format!("[{pol}] {instr}"))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+
+    let has_snaps: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'taste_snapshots'",
+        [],
+        |r| r.get(0),
+    )?;
+    let taste_watermark = if has_snaps > 0 {
+        conn.query_row(
+            "SELECT corpus_watermark FROM taste_snapshots \
+             WHERE scope = 'global' ORDER BY created_at DESC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+
+    let model_posture = if let Some(m) = model {
+        let eff = super::posture::resolve_effective_model_policy_in(
+            conn,
+            crate::lineage::ActiveProfile::Revising,
+            m,
+        )?;
+        eff.empirical_posture
+    } else {
+        None
+    };
+
+    Ok(BriefVoiceAndPosture {
+        taste_watermark,
+        pinned_rules,
+        model_posture,
+    })
+}
+
+fn hydrate_nodes_map(
+    conn: &Connection,
+    ids: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Node>, StoreError> {
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let placeholders = (1..=ids.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {NODE_COLUMNS} FROM nodes WHERE id IN ({placeholders})");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(ids.iter()), row_to_node)?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let node = row?;
+        out.insert(node.id.clone(), node);
+    }
+    Ok(out)
+}
+
+fn compute_subgraph_watermark(
+    node_ids: &BTreeSet<String>,
+    arrow_ids: &BTreeSet<String>,
+    taste_watermark: Option<&str>,
+) -> String {
+    let payload = json!({
+        "nodes": node_ids.iter().collect::<Vec<_>>(),
+        "arrows": arrow_ids.iter().collect::<Vec<_>>(),
+        "taste_watermark": taste_watermark.unwrap_or(""),
+    });
+    let canonical = canonicalize_jcs(&payload);
+    format!("sha256:{}", super::schema::sha256_hex(canonical.as_bytes()))
+}
+
+fn find_valid_cached_distillation(
+    conn: &Connection,
+    anchor_ids: &BTreeSet<String>,
+    expected_watermark: &str,
+    as_of: i64,
+    snapshot: &TopologySnapshot,
+) -> Result<Option<CachedDistillation>, StoreError> {
+    if anchor_ids.is_empty() {
+        return Ok(None);
+    }
+    let mut candidate_distill_ids: Vec<(String, i64)> = Vec::new();
+    for arrow in &snapshot.arrows {
+        if arrow.role == ArrowRole::Compilation
+            && arrow.arrow_type == ArrowType::Distills
+            && arrow.status != ArrowStatus::Pruned
+            && arrow.valid_from <= as_of
+            && arrow.valid_until.is_none_or(|u| u > as_of)
+            && anchor_ids.contains(&arrow.target_id)
+        {
+            if let Some(src_meta) = snapshot.readable_node_at(&arrow.source_id, as_of) {
+                candidate_distill_ids.push((src_meta.id.clone(), arrow.created_at));
+            }
+        }
+    }
+    candidate_distill_ids.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    for (nid, _) in candidate_distill_ids {
+        let row: Option<(String, String, String, i64)> = conn
+            .query_row(
+                "SELECT author_role, content, meta_json, created_at FROM nodes WHERE id = ?1",
+                params![nid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((role_raw, content, meta_json, created_at)) = row {
+            if let Ok(meta) = serde_json::from_str::<Value>(&meta_json) {
+                if meta.get("subgraph_watermark").and_then(Value::as_str)
+                    == Some(expected_watermark)
+                {
+                    let author_role =
+                        AuthorRole::from_stored(&role_raw).map_err(super::stored_err)?;
+                    return Ok(Some(CachedDistillation {
+                        node_id: nid,
+                        author_role,
+                        content,
+                        subgraph_watermark: expected_watermark.to_owned(),
+                        created_at,
+                    }));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+impl Vault {
+    /// Fold a topic neighborhood in one read-only pass into a witness-cited [`TopicBrief`] (`WP-U4`).
+    pub fn get_topic_brief(&self, request: TopicBriefRequest) -> Result<TopicBrief, McpToolError> {
+        let query = request.query.trim().to_owned();
+        if query.is_empty() || query.chars().count() > 4096 {
+            return Err(StoreError::InvalidInput(
+                "query must be 1..=4096 non-whitespace characters".into(),
+            )
+            .into());
+        }
+        let slice_id = request
+            .slice_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("solo")
+            .to_owned();
+        if slice_id != "solo" {
+            return Err(McpToolError::SliceUnavailable);
+        }
+        let peer_slice_id = request
+            .peer_slice_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let max_canon = request.max_canon.unwrap_or(5).clamp(1, 20);
+        let lens = request.lens.unwrap_or_default();
+        let as_of = request.as_of.unwrap_or_else(now_ms);
+        let clean_model = normalize_optional_model_id(request.model.as_deref())?;
+
+        // Validate optional `peer_slice_id` up-front if specified.
+        let mut peer_fault_lines: Vec<Value> = Vec::new();
+        if let Some(ref peer_slice) = peer_slice_id {
+            let sup = self.compute_superposition(SuperpositionRequest {
+                slice_a: "solo".into(),
+                slice_b: Some(peer_slice.clone()),
+                seed_meme: None,
+                time_window: None,
+            })?;
+            if let Ok(sup_val) = serde_json::to_value(&sup) {
+                if let Some(fl) = sup_val.get("fault_lines").and_then(Value::as_array) {
+                    peer_fault_lines = fl.iter().take(8).cloned().collect();
+                }
+            }
+        }
+
+        let search = self.search_field(SearchFieldRequest {
+            query: query.clone(),
+            kinds: None,
+            as_of: Some(as_of),
+            min_score: Some(0.05),
+            limit: Some(16),
+            query_embedding: None,
+        })?;
+
+        if search.items.is_empty() {
+            let m_clone = clean_model.clone();
+            let voice = self
+                .read_only(move |conn| load_voice_and_posture_in_conn(conn, m_clone.as_deref()))?;
+            let wm = compute_subgraph_watermark(
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                voice.taste_watermark.as_deref(),
+            );
+            return Ok(TopicBrief {
+                query,
+                abstained: true,
+                slice_id,
+                peer_slice_id,
+                lens: lens.as_str().to_owned(),
+                as_of,
+                subgraph_watermark: wm,
+                cached_distillation: None,
+                live_canon: Vec::new(),
+                open_tensions: Vec::new(),
+                peer_fault_lines,
+                unbacked_claims: Vec::new(),
+                negative_space_signals: BriefNegativeSpace::default(),
+                pivot_trail: Vec::new(),
+                voice_and_posture: voice,
+            });
+        }
+
+        let seed_ids: Vec<String> = search
+            .items
+            .iter()
+            .take(12)
+            .map(|h| h.node.id.clone())
+            .collect();
+        let search_scores: BTreeMap<String, f64> = search
+            .items
+            .iter()
+            .map(|h| (h.node.id.clone(), h.score))
+            .collect();
+
+        let walk = self.walk_arrows(WalkArrowsRequest {
+            seed_ids: seed_ids.clone(),
+            roles: Some(vec![
+                ArrowRole::Causal,
+                ArrowRole::Structural,
+                ArrowRole::Associative,
+                ArrowRole::Preference,
+            ]),
+            types: None,
+            lens: Some(lens),
+            as_of: Some(as_of),
+            min_score: Some(0.005),
+            limit: Some(48),
+        })?;
+
+        let snapshot = self.topology_snapshot()?;
+        let mut neighborhood_ids: BTreeSet<String> =
+            walk.nodes.iter().map(|w| w.node.id.clone()).collect();
+        neighborhood_ids.extend(seed_ids.iter().cloned());
+
+        // Map non-pruned `supersedes` arrows (`newer -> old` means `old` is replaced by `newer`).
+        // Note: when `C` supersedes `B`, Stet retires `B`'s outgoing arrows (`valid_until = C.valid_from`),
+        // including `B -> A`. Historical `supersedes` facts (`valid_from <= as_of`, `status != Pruned`)
+        // remain transitive so `A -> B -> C` collapses all the way to terminal `C`.
+        let mut replaced_by: BTreeMap<String, (String, i64, String)> = BTreeMap::new();
+        for arrow in &snapshot.arrows {
+            if arrow.role == ArrowRole::Associative
+                && arrow.arrow_type == ArrowType::Supersedes
+                && arrow.status != ArrowStatus::Pruned
+                && arrow.valid_from <= as_of
+                && snapshot.readable_node_at(&arrow.source_id, as_of).is_some()
+                && snapshot.readable_node_at(&arrow.target_id, as_of).is_some()
+            {
+                let take = match replaced_by.get(&arrow.target_id) {
+                    None => true,
+                    Some((_, prev_ts, _)) => arrow.valid_from >= *prev_ts,
+                };
+                if take {
+                    replaced_by.insert(
+                        arrow.target_id.clone(),
+                        (arrow.source_id.clone(), arrow.valid_from, arrow.id.clone()),
+                    );
+                }
+            }
+        }
+        let simple_replaced_by: BTreeMap<String, String> = replaced_by
+            .iter()
+            .map(|(old, (newer, _, _))| (old.clone(), newer.clone()))
+            .collect();
+
+        // Collect allDistills source node IDs so cached `compilation.distills` nodes never enter
+        // `live_canon` or mutate `subgraph_watermark` when attached/refreshed!
+        let distill_source_ids: BTreeSet<String> = snapshot
+            .arrows
+            .iter()
+            .filter(|a| {
+                a.role == ArrowRole::Compilation
+                    && a.arrow_type == ArrowType::Distills
+                    && a.status != ArrowStatus::Pruned
+            })
+            .map(|a| a.source_id.clone())
+            .collect();
+
+        // Collect all neighborhood + terminal successor + superseded ancestor IDs + meme hubs.
+        let mut relevant_memes: BTreeSet<String> = BTreeSet::new();
+        for nid in &neighborhood_ids {
+            if let Some(meta) = snapshot.readable_node_at(nid, as_of) {
+                if matches!(meta.kind, NodeKind::Meme | NodeKind::Motif) {
+                    relevant_memes.insert(nid.clone());
+                }
+            }
+        }
+
+        let mut active_subgraph_arrows: BTreeSet<String> = BTreeSet::new();
+        let mut tension_arrows: Vec<(String, String, String, ArrowStatus)> = Vec::new();
+        let mut meme_hit_totals: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+
+        for arrow in &snapshot.arrows {
+            if arrow.status == ArrowStatus::Pruned
+                || arrow.valid_from > as_of
+                || arrow.valid_until.is_some_and(|u| u <= as_of)
+            {
+                continue;
+            }
+            if arrow.role == ArrowRole::Compilation && arrow.arrow_type == ArrowType::Distills {
+                continue;
+            }
+            if distill_source_ids.contains(&arrow.source_id)
+                || distill_source_ids.contains(&arrow.target_id)
+            {
+                continue;
+            }
+            let touches = neighborhood_ids.contains(&arrow.source_id)
+                || neighborhood_ids.contains(&arrow.target_id);
+            if !touches {
+                continue;
+            }
+            if snapshot.readable_node_at(&arrow.source_id, as_of).is_none()
+                || snapshot.readable_node_at(&arrow.target_id, as_of).is_none()
+            {
+                continue;
+            }
+            active_subgraph_arrows.insert(arrow.id.clone());
+
+            if arrow.role == ArrowRole::Associative && arrow.arrow_type == ArrowType::TaggedWith {
+                if let Some(m) = snapshot.readable_node_at(&arrow.target_id, as_of) {
+                    if matches!(m.kind, NodeKind::Meme | NodeKind::Motif) {
+                        relevant_memes.insert(m.id.clone());
+                        let entry = meme_hit_totals.entry(m.id.clone()).or_insert((0, 0));
+                        entry.0 += arrow.canon_hits;
+                        entry.1 += arrow.ghost_hits;
+                    }
+                }
+            }
+            if arrow.role == ArrowRole::Associative && arrow.arrow_type == ArrowType::Contradicts {
+                tension_arrows.push((
+                    arrow.id.clone(),
+                    arrow.source_id.clone(),
+                    arrow.target_id.clone(),
+                    arrow.status,
+                ));
+            }
+        }
+
+        // Also tally total `canon_hits`/`ghost_hits` across the vault for each `relevant_meme`
+        // so ghost ruts on a matched `#meme` surface even when the deleted burst itself isn't in `walk`.
+        for arrow in &snapshot.arrows {
+            if arrow.status == ArrowStatus::Pruned {
+                continue;
+            }
+            if arrow.role == ArrowRole::Associative
+                && arrow.arrow_type == ArrowType::TaggedWith
+                && relevant_memes.contains(&arrow.target_id)
+                && snapshot.readable_node_at(&arrow.source_id, as_of).is_some()
+            {
+                let entry = meme_hit_totals
+                    .entry(arrow.target_id.clone())
+                    .or_insert((0, 0));
+                entry.0 = entry.0.max(arrow.canon_hits);
+                entry.1 = entry.1.max(arrow.ghost_hits);
+            }
+        }
+
+        // Rank candidate `live_canon` nodes (walking forward through `supersedes` chains!).
+        let mut ranked_candidates: Vec<(String, f64, Vec<String>)> = Vec::new();
+        let mut seen_terminals: BTreeSet<String> = BTreeSet::new();
+        let mut pivot_pairs: BTreeSet<(i64, String, String, String)> = BTreeSet::new();
+
+        let mut raw_ranked: Vec<(String, f64)> = walk
+            .nodes
+            .iter()
+            .filter(|w| w.stance != "contested")
+            .map(|w| {
+                let boost = search_scores.get(&w.node.id).copied().unwrap_or(0.0);
+                (w.node.id.clone(), w.score + 0.5 * boost)
+            })
+            .collect();
+        for hit in &search.items {
+            if !raw_ranked.iter().any(|(id, _)| id == &hit.node.id) {
+                raw_ranked.push((hit.node.id.clone(), 0.5 * hit.score));
+            }
+        }
+        raw_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        for (cand_id, score) in raw_ranked {
+            let (terminal_id, chain_ancestors) =
+                resolve_terminal_successor(&cand_id, &simple_replaced_by);
+            // Record any `supersedes` edges traversed along the chain—and any `supersedes` pointing
+            // directly into `terminal_id`.
+            let mut full_chain = chain_ancestors.clone();
+            full_chain.push(terminal_id.clone());
+            for win in full_chain.windows(2) {
+                let old_id = &win[0];
+                let new_id = &win[1];
+                if let Some((_, vf, aid)) = replaced_by.get(old_id) {
+                    pivot_pairs.insert((*vf, aid.clone(), new_id.clone(), old_id.clone()));
+                    active_subgraph_arrows.insert(aid.clone());
+                }
+            }
+            for (old_id, (new_id, vf, aid)) in &replaced_by {
+                if new_id == &terminal_id {
+                    pivot_pairs.insert((*vf, aid.clone(), new_id.clone(), old_id.clone()));
+                    active_subgraph_arrows.insert(aid.clone());
+                }
+            }
+
+            let Some(meta) = snapshot.readable_node_at(&terminal_id, as_of) else {
+                continue;
+            };
+            if distill_source_ids.contains(&terminal_id) {
+                continue;
+            }
+            if !matches!(
+                meta.kind,
+                NodeKind::Block | NodeKind::TurnUser | NodeKind::TurnAssistant | NodeKind::Span
+            ) {
+                continue;
+            }
+            if !matches!(
+                meta.author_role,
+                AuthorRole::Human | AuthorRole::HumanAcceptedAi
+            ) {
+                continue;
+            }
+            if seen_terminals.insert(terminal_id.clone()) {
+                let mut prior_ids: Vec<String> = replaced_by
+                    .iter()
+                    .filter(|(_, (n, _, _))| n == &terminal_id)
+                    .map(|(o, _)| o.clone())
+                    .collect();
+                for anc in chain_ancestors {
+                    if !prior_ids.contains(&anc) {
+                        prior_ids.push(anc);
+                    }
+                }
+                ranked_candidates.push((terminal_id, score, prior_ids));
+                if ranked_candidates.len() >= max_canon {
+                    break;
+                }
+            }
+        }
+
+        let mut ids_to_hydrate: BTreeSet<String> = neighborhood_ids.clone();
+        ids_to_hydrate.extend(relevant_memes.iter().cloned());
+        for (tid, _, anc) in &ranked_candidates {
+            ids_to_hydrate.insert(tid.clone());
+            ids_to_hydrate.extend(anc.iter().cloned());
+        }
+        for (_, src, dst, _) in &tension_arrows {
+            ids_to_hydrate.insert(src.clone());
+            ids_to_hydrate.insert(dst.clone());
+        }
+        for (_, _, new_id, old_id) in &pivot_pairs {
+            ids_to_hydrate.insert(new_id.clone());
+            ids_to_hydrate.insert(old_id.clone());
+        }
+
+        let unbacked_claims = walk.unbacked_claims;
+
+        self.read_only(move |conn| {
+            let voice = load_voice_and_posture_in_conn(conn, clean_model.as_deref())?;
+            let hydrated = hydrate_nodes_map(conn, &ids_to_hydrate)?;
+
+            let mut watermark_nodes: BTreeSet<String> = BTreeSet::new();
+            for (tid, _, _) in &ranked_candidates {
+                watermark_nodes.insert(tid.clone());
+            }
+            watermark_nodes.extend(relevant_memes.iter().cloned());
+            for (_, src, dst, _) in &tension_arrows {
+                watermark_nodes.insert(src.clone());
+                watermark_nodes.insert(dst.clone());
+            }
+            let subgraph_watermark = compute_subgraph_watermark(
+                &watermark_nodes,
+                &active_subgraph_arrows,
+                voice.taste_watermark.as_deref(),
+            );
+
+            let mut anchor_ids = relevant_memes.clone();
+            for (tid, _, _) in &ranked_candidates {
+                anchor_ids.insert(tid.clone());
+            }
+            let cached_distillation = find_valid_cached_distillation(
+                conn,
+                &anchor_ids,
+                &subgraph_watermark,
+                as_of,
+                &snapshot,
+            )?;
+
+            let live_canon: Vec<BriefCanonItem> = ranked_candidates
+                .into_iter()
+                .filter_map(|(nid, score, ancestors)| {
+                    let node = hydrated.get(&nid)?;
+                    let meta = snapshot.readable_node_at(&nid, as_of)?;
+                    Some(BriefCanonItem {
+                        node_id: node.id.clone(),
+                        kind: meta.kind,
+                        author_role: meta.author_role,
+                        parent_id: meta.parent_id.clone(),
+                        content: node.content.clone(),
+                        score,
+                        superseded_ancestors: ancestors,
+                        created_at: meta.created_at,
+                    })
+                })
+                .collect();
+
+            let mut open_tensions = Vec::new();
+            for (aid, src, dst, status) in tension_arrows.into_iter().take(12) {
+                let Some(s_node) = hydrated.get(&src) else {
+                    continue;
+                };
+                let Some(t_node) = hydrated.get(&dst) else {
+                    continue;
+                };
+                let rationale: Option<String> = conn
+                    .query_row(
+                        "SELECT json_extract(meta_json, '$.rationale') FROM arrows WHERE id = ?1",
+                        params![aid],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                open_tensions.push(BriefTensionItem {
+                    arrow_id: aid,
+                    source_id: src,
+                    target_id: dst,
+                    source_excerpt: excerpt(&s_node.content, 180),
+                    target_excerpt: excerpt(&t_node.content, 180),
+                    status,
+                    rationale,
+                });
+            }
+
+            let mut ghost_memes: Vec<BriefGhostMeme> = relevant_memes
+                .iter()
+                .filter_map(|mid| {
+                    let &(ch, gh) = meme_hit_totals.get(mid)?;
+                    if gh <= 0 {
+                        return None;
+                    }
+                    let m_node = hydrated.get(mid)?;
+                    Some(BriefGhostMeme {
+                        meme_id: mid.clone(),
+                        label: m_node.content.clone(),
+                        ghost_hits: gh,
+                        canon_hits: ch,
+                    })
+                })
+                .collect();
+            ghost_memes.sort_by(|a, b| {
+                b.ghost_hits
+                    .cmp(&a.ghost_hits)
+                    .then_with(|| a.label.cmp(&b.label))
+            });
+            ghost_memes.truncate(8);
+
+            // Match up to 3 visible `dpo_pairs` contrasts tied to relevant memes or neighborhood nodes.
+            let mut dpo_subjects: Vec<String> = relevant_memes.iter().cloned().collect();
+            for item in &live_canon {
+                dpo_subjects.push(item.node_id.clone());
+                if let Some(pid) = &item.parent_id {
+                    if snapshot.readable_node_at(pid, as_of).is_some() {
+                        dpo_subjects.push(pid.clone());
+                    }
+                }
+            }
+            dpo_subjects.sort();
+            dpo_subjects.dedup();
+            let mut dpo_contrasts = Vec::new();
+            if !dpo_subjects.is_empty() {
+                let placeholders = (1..=dpo_subjects.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT d.id, d.meme_or_node_id, d.signal_source, d.preferred_text, \
+                            d.rejected_text, d.weight \
+                     FROM dpo_pairs d \
+                     LEFT JOIN node_effective_visibility ev ON ev.node_id = d.meme_or_node_id \
+                     WHERE d.meme_or_node_id IN ({placeholders}) \
+                       AND COALESCE(ev.effective_visibility, 'public') <> 'vault_only' \
+                     ORDER BY d.weight DESC, d.created_at DESC, d.id ASC LIMIT 3"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(dpo_subjects.iter()), |r| {
+                    Ok(BriefDpoContrast {
+                        pair_id: r.get(0)?,
+                        subject_id: r.get(1)?,
+                        signal_source: r.get(2)?,
+                        preferred_text: excerpt(&r.get::<_, String>(3)?, 200),
+                        rejected_text: excerpt(&r.get::<_, String>(4)?, 200),
+                        weight: r.get(5)?,
+                    })
+                })?;
+                dpo_contrasts = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            }
+
+            let mut pivot_trail = Vec::new();
+            for (vf, aid, new_id, old_id) in pivot_pairs {
+                let gloss: Option<String> = conn
+                    .query_row(
+                        "SELECT n.content FROM nodes n \
+                         JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                         WHERE n.kind = 'trace_gloss' \
+                           AND (n.parent_id = ?1 OR n.parent_id = ?2) \
+                           AND ev.effective_visibility <> 'vault_only' \
+                         ORDER BY n.created_at DESC LIMIT 1",
+                        params![new_id, old_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                pivot_trail.push(BriefPivotItem {
+                    arrow_id: aid,
+                    newer_node_id: new_id,
+                    superseded_node_id: old_id,
+                    valid_from: vf,
+                    gloss_summary: gloss.map(|g| excerpt(&g, 160)),
+                });
+            }
+
+            Ok(TopicBrief {
+                query,
+                abstained: live_canon.is_empty() && open_tensions.is_empty(),
+                slice_id,
+                peer_slice_id,
+                lens: lens.as_str().to_owned(),
+                as_of,
+                subgraph_watermark,
+                cached_distillation,
+                live_canon,
+                open_tensions,
+                peer_fault_lines,
+                unbacked_claims,
+                negative_space_signals: BriefNegativeSpace {
+                    ghost_memes,
+                    dpo_contrasts,
+                },
+                pivot_trail,
+                voice_and_posture: voice,
+            })
+        })
+        .map_err(McpToolError::from)
+    }
+}

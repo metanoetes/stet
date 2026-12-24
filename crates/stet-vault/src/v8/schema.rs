@@ -229,6 +229,18 @@ CREATE TABLE vault_meta (
   value TEXT NOT NULL CHECK (json_valid(value))
 ) STRICT;
 
+CREATE TABLE v8_embedding_meta (
+  node_id      TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE RESTRICT,
+  model        TEXT NOT NULL CHECK (length(trim(model)) > 0),
+  content_hash TEXT NOT NULL CHECK (length(content_hash) = 64),
+  updated_at   INTEGER NOT NULL CHECK (updated_at >= 0)
+) STRICT;
+
+CREATE VIRTUAL TABLE nodes_semantic_vec USING vec0(
+  node_id TEXT PRIMARY KEY,
+  embedding float[384]
+);
+
 CREATE TABLE delegations (
   id              TEXT PRIMARY KEY CHECK (length(id) > 0),
   operator_pubkey TEXT NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
@@ -252,7 +264,7 @@ CREATE TABLE attestations (
 ) STRICT;
 CREATE INDEX idx_attestations_target ON attestations(target_id, created_at);
 
-CREATE TABLE v8_pulse_batches (
+CREATE TABLE v8_trace_batches (
   id                INTEGER PRIMARY KEY,
   doc_id            TEXT NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
   session_id        TEXT NOT NULL CHECK (length(session_id) > 0),
@@ -267,7 +279,7 @@ CREATE TABLE v8_pulse_batches (
   created_at        INTEGER NOT NULL CHECK (created_at >= 0),
   UNIQUE (session_id, doc_id, batch_seq)
 ) STRICT;
-CREATE INDEX idx_v8_pulse_doc ON v8_pulse_batches(doc_id, id);
+CREATE INDEX idx_v8_trace_doc ON v8_trace_batches(doc_id, id);
 
 CREATE TABLE v8_bursts (
   burst_id       INTEGER PRIMARY KEY,
@@ -337,8 +349,10 @@ pub const REQUIRED_TABLES_V8: &[&str] = &[
     "vault_meta",
     "delegations",
     "attestations",
-    "v8_pulse_batches",
+    "v8_trace_batches",
     "v8_bursts",
+    "v8_embedding_meta",
+    "nodes_semantic_vec",
 ];
 
 /// Indexes `verify_schema` requires.
@@ -354,7 +368,7 @@ pub const REQUIRED_INDEXES_V8: &[&str] = &[
     "idx_dpo_subject",
     "idx_delegations_child",
     "idx_attestations_target",
-    "idx_v8_pulse_doc",
+    "idx_v8_trace_doc",
     "idx_v8_bursts_doc",
 ];
 
@@ -717,7 +731,7 @@ CREATE TABLE IF NOT EXISTS attestations (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_attestations_target ON attestations(target_id, created_at);
 
-CREATE TABLE IF NOT EXISTS v8_pulse_batches (
+CREATE TABLE IF NOT EXISTS v8_trace_batches (
   id                INTEGER PRIMARY KEY,
   doc_id            TEXT NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
   session_id        TEXT NOT NULL CHECK (length(session_id) > 0),
@@ -732,7 +746,7 @@ CREATE TABLE IF NOT EXISTS v8_pulse_batches (
   created_at        INTEGER NOT NULL CHECK (created_at >= 0),
   UNIQUE (session_id, doc_id, batch_seq)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS idx_v8_pulse_doc ON v8_pulse_batches(doc_id, id);
+CREATE INDEX IF NOT EXISTS idx_v8_trace_doc ON v8_trace_batches(doc_id, id);
 
 CREATE TABLE IF NOT EXISTS v8_bursts (
   burst_id       INTEGER PRIMARY KEY,
@@ -750,6 +764,18 @@ CREATE TABLE IF NOT EXISTS v8_bursts (
   created_at     INTEGER NOT NULL CHECK (created_at >= 0)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_v8_bursts_doc ON v8_bursts(doc_id, created_at DESC, burst_id DESC);
+
+CREATE TABLE IF NOT EXISTS v8_embedding_meta (
+  node_id      TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE RESTRICT,
+  model        TEXT NOT NULL CHECK (length(trim(model)) > 0),
+  content_hash TEXT NOT NULL CHECK (length(content_hash) = 64),
+  updated_at   INTEGER NOT NULL CHECK (updated_at >= 0)
+) STRICT;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS nodes_semantic_vec USING vec0(
+  node_id TEXT PRIMARY KEY,
+  embedding float[384]
+);
 "#;
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
@@ -768,7 +794,30 @@ pub fn ensure_parity_columns(conn: &Connection) -> Result<(), StoreError> {
             conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
         }
     }
+    let has_old_pulse_batches: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'v8_pulse_batches'",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_new_trace_batches: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'v8_trace_batches'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_old_pulse_batches > 0 && has_new_trace_batches == 0 {
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_v8_pulse_doc;
+             ALTER TABLE v8_pulse_batches RENAME TO v8_trace_batches;
+             CREATE INDEX IF NOT EXISTS idx_v8_trace_doc ON v8_trace_batches(doc_id, id);",
+        )?;
+    }
+    let had_semantic_vec_table: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'nodes_semantic_vec'",
+        [],
+        |row| row.get(0),
+    )?;
     conn.execute_batch(PARITY_TABLES_DDL)?;
+    reconcile_homogeneous_vector_tables(conn, had_semantic_vec_table == 0)?;
     let actors_sql: Option<String> = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'actors'",
@@ -778,6 +827,90 @@ pub fn ensure_parity_columns(conn: &Connection) -> Result<(), StoreError> {
         .optional()?;
     if !actors_sql.unwrap_or_default().contains("'ephemeral_ghost'") {
         rebuild_actors_for_ephemeral_ghost(conn)?;
+    }
+    Ok(())
+}
+
+/// Ensure `nodes_vec` (strictly `fnv1a-384-v1` over macro/semantic nodes) and `nodes_semantic_vec`
+/// (strictly one `active_embedding_space` neural model) are disjoint, homogeneous, and pre-populated
+/// before `ReaderPool` opens read-only WAL handles (`WP-U1`, `WP-U2`).
+fn reconcile_homogeneous_vector_tables(
+    conn: &Connection,
+    freshly_created_semantic_vec: bool,
+) -> Result<(), StoreError> {
+    if freshly_created_semantic_vec {
+        // Older v8 files stored neural vectors directly inside `nodes_vec` for rows listed in
+        // `v8_embedding_meta`. Split them cleanly into `nodes_semantic_vec` under one dominant
+        // model, and restore deterministic `hash_embedding_384` vectors into `nodes_vec`.
+        let dominant_model: Option<String> = conn
+            .query_row(
+                "SELECT model FROM v8_embedding_meta GROUP BY model ORDER BY count(*) DESC, model ASC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(model) = dominant_model {
+            conn.execute(
+                "DELETE FROM v8_embedding_meta WHERE model <> ?1",
+                params![model],
+            )?;
+            let pairs: Vec<(String, Vec<u8>, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT em.node_id, nv.embedding, n.content \
+                     FROM v8_embedding_meta em \
+                     JOIN nodes_vec nv ON nv.node_id = em.node_id \
+                     JOIN nodes n ON n.id = em.node_id",
+                )?;
+                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (nid, sem_blob, content) in pairs {
+                conn.execute(
+                    "DELETE FROM nodes_semantic_vec WHERE node_id = ?1",
+                    params![nid],
+                )?;
+                conn.execute(
+                    "INSERT INTO nodes_semantic_vec(node_id, embedding) VALUES (?1, ?2)",
+                    params![nid, sem_blob],
+                )?;
+                let _ = super::retrieval::index_node_vector(conn, &nid, &content)?;
+            }
+            let model_json =
+                serde_json::to_string(&model).map_err(|e| StoreError::Internal(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO vault_meta(key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![super::embedding::ACTIVE_EMBEDDING_SPACE_KEY, model_json],
+            )?;
+        }
+    }
+
+    // Purge any raw `l2_burst` snapshots or `tool_run` rows from both vector tables (`SPEC.md` §5.1).
+    let ineligible_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM nodes \
+             WHERE kind = 'tool_run' \
+                OR COALESCE(json_extract(meta_json, '$.snapshot_role'), '') = 'l2_burst'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for nid in ineligible_ids {
+        conn.execute("DELETE FROM nodes_vec WHERE node_id = ?1", params![nid])?;
+        conn.execute(
+            "DELETE FROM nodes_semantic_vec WHERE node_id = ?1",
+            params![nid],
+        )?;
+        conn.execute(
+            "DELETE FROM v8_embedding_meta WHERE node_id = ?1",
+            params![nid],
+        )?;
+    }
+
+    // Pre-populate missing eligible `nodes_vec` rows at open so `ReaderPool` never needs lazy writes.
+    let missing = super::retrieval::nodes_missing_vectors(conn)?;
+    for (id, content) in &missing {
+        let _ = super::retrieval::index_node_vector(conn, id, content)?;
     }
     Ok(())
 }

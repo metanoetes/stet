@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -26,6 +27,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::{DurableAck, Key, PragmaState, StoreError};
 
+pub mod active;
+pub mod autowire;
+pub mod brief;
 pub mod census;
 pub mod daemon;
 pub mod embedding;
@@ -33,16 +37,38 @@ pub mod identity;
 pub mod mcp_tools;
 pub mod model;
 pub mod nostr;
+pub mod posture;
+pub mod privacy;
+pub mod prompt_essay;
 pub mod protocol;
 pub mod retrieval;
 pub mod schema;
+pub mod settle_gate;
 pub mod signing;
+pub mod sleep;
 pub mod trace;
 mod writer;
 
 use schema::{apply_pragmas, read_pragma_state, set_busy_timeout, unlock};
-use writer::Writer;
+use writer::{ReaderPool, Writer, DEFAULT_READER_POOL_SIZE};
 
+pub use active::{
+    ensure_v8_taste_tables, AddTasteRuleRequest, ReanalyzeTasteOutcome, ReanalyzeTasteRequest,
+    SetTasteRuleActiveRequest,
+};
+pub use autowire::{
+    extract_autowire_signals, normalize_meme_label, strip_code_regions, AutowireReport,
+    AutowireSignals, CompileOntologyOutcome, CompileOntologyRequest, ProposeNodeOutcome,
+    ProposeNodeRequest, ProposedNodeArrowInput, MAX_PROPOSED_BOT_NODES_PER_HOUR,
+};
+pub use brief::{
+    BriefCanonItem, BriefDpoContrast, BriefGhostMeme, BriefNegativeSpace, BriefPivotItem,
+    BriefTensionItem, BriefVoiceAndPosture, CachedDistillation, TopicBrief, TopicBriefRequest,
+};
+pub use embedding::{
+    EmbedderConfig, EmbedderGate, HttpQueryEmbedder, QueryEmbedder, ACTIVE_EMBEDDING_SPACE_KEY,
+    DEFAULT_EMBEDDING_SPACE,
+};
 pub use identity::RootEntropy;
 pub use mcp_tools::{
     ensure_mcp_tables, CognitiveProfile, CognitiveProfileRequest, FrictionEvents, FrictionRequest,
@@ -55,14 +81,46 @@ pub use model::{
     AttestationStanding, AuthorRole, Delegation, DpoPair, KeyOrigin, LiveProjection, NewArrow,
     NewArrowWitness, NewLiveProjection, NewNode, Node, NodeKind, ProjectionKind, Visibility,
 };
+pub use posture::{
+    cap_active_profile, derived_bot_label, ensure_dpo_model_columns, ensure_model_posture_tables,
+    extract_model_from_actor_label, model_matches, normalize_model_id, normalize_optional_model_id,
+    EffectiveModelPolicy, ModelAiPosture, ModelDpoHint, ModelPostureOverview, ModelPosturePolicy,
+    SetModelPosturePolicyRequest,
+};
+pub use privacy::{
+    coarsen_utc_day_ms, keychain_status_for_key_file, parse_keychain_sentinel,
+    read_key_from_macos_keychain, restore_encrypted_snapshot, strip_stylometric_trace_meta,
+    unwrap_key_file_from_macos_keychain, wrap_key_file_in_macos_keychain, BackupManifest,
+    BackupVaultOutcome, BackupVaultRequest, KeychainStatus, RestoreVaultOutcome,
+    SetOffTheRecordOutcome, SetOffTheRecordRequest, ShredScratchpadOutcome, ShredScratchpadRequest,
+    KEYCHAIN_SENTINEL_PREFIX, KEYCHAIN_SERVICE,
+};
+pub use prompt_essay::{
+    parse_stet_refs_from_prompt, EngagedEssayRef, ImportDshTurnEngagement, ImportedToolEvent,
+    MintQuoteSpanOutcome, MintQuoteSpanRequest, StagePromptTraceOutcome, StagePromptTraceRequest,
+    PRED_CATALYZED_BY, PRED_EDITS_DRAFT, PRED_PROMPTS_ON, PRED_QUOTES,
+};
 pub use protocol::{
-    AttestArrowOutcome, AttestArrowRequest, CreateArrowRequest, CreateDocumentRequest,
-    EssayDraftBlockInput, ExportJsonlOutcome, ImportDshTurnOutcome, ImportDshTurnRequest,
-    ImportJsonlOutcome, ImportJsonlRequest, IngestV8PulseOutcome, InvalidJsonlLine,
+    AttestArrowOutcome, AttestArrowRequest, BurstGraphOutcome, BurstGraphRequest,
+    CiteExternalSourceOutcome, CiteExternalSourceRequest, CreateArrowRequest,
+    CreateDocumentRequest, CreateTraceGlossOutcome, CreateTraceGlossRequest, EnsureMemeOutcome,
+    EnsureMemeRequest, EssayDraftBlockInput, ExportJsonlOutcome, ImportDshTurnOutcome,
+    ImportDshTurnRequest, ImportJsonlOutcome, ImportJsonlRequest, IngestTraceOutcome,
+    IngestV8PulseOutcome, InvalidJsonlLine, LoadEssayAutomergeOutcome, LoadEssayAutomergeRequest,
     PeerImportReport, ProposeArrowRequest, SaveEssayDraftOutcome, SaveEssayDraftRequest,
     SettleEditionOutcome, SettleEditionRequest, TraceSummary,
 };
+pub use retrieval::{
+    ListUnembeddedNodesOutcome, ListUnembeddedNodesRequest, NodeSubgraph, PendingSemanticNode,
+    SearchFieldRequest, SearchFieldResult, SearchHit, SearchRouteRank, TopologyLens,
+    UpsertEmbeddingRequest, WalkArrowsRequest, WalkArrowsResult, WalkNode, DEFAULT_RETRIEVAL_KINDS,
+};
 pub use schema::{MigrationReport, SCHEMA_VERSION_V7, SCHEMA_VERSION_V8};
+pub use settle_gate::{
+    evaluate_pinned_rule_on_block, CanonCollisionWarning, PendingAgentBlock, PreviewSettleOutcome,
+    PreviewSettleRequest, TasteRuleViolation, VaultOnlyCollision,
+};
+pub use sleep::{AlignMemesOutcome, AlignMemesRequest, AlignedMemePair};
 
 /// Unix epoch milliseconds, or `0` if the clock is before the epoch.
 pub fn now_ms() -> i64 {
@@ -132,10 +190,16 @@ pub struct SettleOutcome {
     pub remaining: usize,
 }
 
-/// An open v8 encrypted vault. Dropping it drains queued writes, stops the writer thread, and
-/// closes the SQLCipher connection; [`Vault::close`] does the same with an explicit error.
+/// An open v8 encrypted vault. Dropping it closes pooled read-only WAL handles first, then drains
+/// queued writes, checkpoints/stops the writer thread, and closes the writer SQLCipher connection;
+/// [`Vault::close`] does the same with an explicit error.
 pub struct Vault {
+    pub(crate) readers: ReaderPool,
     writer: Writer,
+    pub(crate) topology_cache: Mutex<Option<Arc<retrieval::TopologySnapshot>>>,
+    pub(crate) embedder: Arc<embedding::EmbedderGate>,
+    pub(crate) active: active::V8ActiveSession,
+    pub(crate) prompt_traces: prompt_essay::V8PromptTraceRing,
 }
 
 // ---- open / close ------------------------------------------------------------------------
@@ -286,13 +350,63 @@ impl Vault {
             None => Connection::open_in_memory()?,
         };
         configure(&mut conn, &key, file_backed, entropy)?;
+        let readers = match path {
+            Some(p) if file_backed => {
+                ReaderPool::open_file_backed(p, &key, DEFAULT_READER_POOL_SIZE)?
+            }
+            _ => ReaderPool::in_memory(),
+        };
         Ok(Vault {
+            readers,
             writer: Writer::spawn(conn),
+            topology_cache: Mutex::new(None),
+            embedder: Arc::new(embedding::EmbedderGate::from_env()),
+            active: active::V8ActiveSession::new(),
+            prompt_traces: prompt_essay::V8PromptTraceRing::new(),
         })
     }
 
-    /// Drain queued writes, stop and join the writer thread, and close the connection.
+    /// Execute a read-only SQLite closure on the concurrent WAL [`ReaderPool`] (or on the writer
+    /// connection when `:memory:`), with zero writer-queue blocking on file-backed vaults (`WP-U2`).
+    pub(crate) fn read_only<T, F>(&self, run: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, StoreError> + Send + 'static,
+    {
+        self.readers.read(&self.writer, run)
+    }
+
+    /// Monotonic committed write epoch (`WP-U2`).
+    pub fn graph_epoch(&self) -> u64 {
+        self.writer.epoch()
+    }
+
+    /// Configure (or disable) the daemon-owned HTTP semantic query/backfill embedder (`WP-U1`).
+    pub fn configure_embedder(
+        &self,
+        config: &EmbedderConfig,
+    ) -> Result<Option<String>, StoreError> {
+        self.embedder
+            .configure(config)
+            .map_err(StoreError::InvalidInput)
+    }
+
+    /// Inject a custom/mock [`QueryEmbedder`] (for deterministic tests or local ONNX providers).
+    pub fn set_query_embedder(
+        &self,
+        provider: Option<Arc<dyn QueryEmbedder>>,
+        allow_remote_query_embed: bool,
+    ) {
+        self.embedder
+            .set_provider(provider, allow_remote_query_embed);
+    }
+
+    /// Drain pooled WAL readers, drain queued writes, stop and join the writer thread, and close.
     pub fn close(mut self) -> Result<(), StoreError> {
+        self.readers.close();
+        if let Ok(mut guard) = self.topology_cache.lock() {
+            *guard = None;
+        }
         self.writer.shutdown()
     }
 
@@ -1005,6 +1119,13 @@ pub(crate) fn insert_node_with_local_meta_in_tx(
     tx.execute(
         "INSERT INTO nodes_fts(id, content) VALUES (?1, ?2)",
         params![node_id, input.content],
+    )?;
+    let _ = retrieval::index_node_vector_if_eligible(
+        tx,
+        &node_id,
+        input.kind,
+        &meta_json,
+        &input.content,
     )?;
     Ok(node_id)
 }

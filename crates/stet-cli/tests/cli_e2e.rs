@@ -618,3 +618,63 @@ fn stet_serve_ephemeral_port_auth_and_v8_http_rpc_round_trip() {
     let exit = server.wait().unwrap();
     assert!(exit.success());
 }
+
+#[test]
+fn ingest_autowires_memes_compile_runs_sleep_alignment_and_setup_hooks_never_leak_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_dir = dir.path().join("autowire-vault");
+
+    let md_path = dir.path().join("notes.md");
+    fs::write(
+        &md_path,
+        "# Field Notes\n\nLinking [[Epistemic Agency]] with #negative-space and #negative-spaces.\n",
+    )
+    .unwrap();
+
+    let ing = run_stet(
+        &vault_dir,
+        &[
+            "ingest",
+            "--format",
+            "markdown",
+            "--visibility",
+            "public",
+            md_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ing["ingested_nodes"], 3); // 1 doc + 2 blocks (heading + paragraph)
+    assert!(
+        ing["autowired_memes"].as_u64().unwrap() >= 3,
+        "expected wikilink + hashtags autowired: {ing}"
+    );
+    assert!(ing["autowired_arrows"].as_u64().unwrap() >= 3);
+
+    let comp = run_stet(&vault_dir, &["compile", "--align"]);
+    assert!(comp["scanned_nodes"].as_u64().unwrap() >= 2);
+    assert!(
+        !comp["alignment"]["aligned_pairs"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "plural hashtag #negative-spaces should fold onto #negative-space: {comp}"
+    );
+
+    let hook_dir = dir.path().join("hook-configs");
+    let raw_key_hex = fs::read_to_string(vault_dir.join("vault.key"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let setup = run_stet(
+        &vault_dir,
+        &[
+            "setup",
+            "--with-hooks",
+            "--target-dir",
+            hook_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(setup["with_hooks"], true);
+    let claude_hooks = fs::read_to_string(hook_dir.join(".claude").join("settings.json")).unwrap();
+    assert!(claude_hooks.contains("ingest --format turns"));
+    assert!(!claude_hooks.contains(&raw_key_hex));
+}

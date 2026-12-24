@@ -24,6 +24,15 @@ import { createLineageOrchestrator } from './host/lineage-orchestrator.js'
 import { registerDshImportHook } from './host/dsh-import.js'
 import { createEssayFileRoute } from './host/essay-file.js'
 import { createStetV8Route } from './host/v8-route.js'
+import {
+  createCompositionBridge,
+  registerCompositionAgentIntegration,
+} from './host/composition-tools.js'
+import {
+  createStetMemeBridge,
+  createV8OntologyCompiler,
+} from './host/v8-ontology.js'
+import { createV8SemanticEmbedder } from './host/v8-embedder.js'
 
 export const TASTE_REANALYSIS_INTERVAL_MS = 5 * 60 * 1000
 export const TASTE_REANALYSIS_START_DELAY_MS = 1000
@@ -70,7 +79,12 @@ export function createTasteReanalysisLoop(call, options = {}) {
     if (stopped || inFlight) return false
     inFlight = true
     Promise.resolve()
-      .then(() => call('reanalyzeTaste', {}))
+      .then(async () => {
+        await call('reanalyzeTaste', {})
+        if (options.enableOntologySleep === true) {
+          await call('align_memes', {}).catch(() => {})
+        }
+      })
       .catch(() => {})
       .finally(() => { inFlight = false })
     return true
@@ -90,11 +104,15 @@ export function createTasteReanalysisLoop(call, options = {}) {
   }
 }
 
-export function apply(ctx, config = {}) {
-  const webServer = ctx.get('webServer')
-  if (webServer === undefined || webServer === null) return
-
-  const profile = ctx.get('profileContext')
+function mountWebServerRoutes(
+  ctx,
+  webServer,
+  config = {},
+  compositionBridge = null,
+  ontologyCompiler = null,
+  onV8Route = null,
+) {
+  const profile = ctx.get?.('profileContext')
   const profileDir = typeof profile?.dir === 'string' && profile.dir.length > 0 ? profile.dir : undefined
   const logger = ctx.logger && typeof ctx.logger.warn === 'function' ? ctx.logger : console
   const v8Mode = isV8Mode(config)
@@ -103,18 +121,47 @@ export function apply(ctx, config = {}) {
   let orchestrator = null
   let lineageOrchestrator = null
   let dshImport = null
+  let v8TasteLoop = null
 
   if (v8Mode) {
     // The v8 daemon is the single live vault on `settings.vaultPath`. Nothing below may open the
     // same file with the v7 store, so the v7 route (and everything that calls it) is not created.
+    orchestrator = createActiveOrchestrator({
+      hostCall: (method, params) => (v8Route
+        ? v8Route.hostCall(method, params)
+        : Promise.resolve({ ok: false, error: { code: 'vault_unavailable', message: 'v8 route not ready' } })),
+      llm: ctx.get?.('llm'),
+      agentDefaultModel: ctx.get?.('agentDefaultModel'),
+      config: config ?? {},
+      logger,
+      stallRecheckMs: STALL_RECHECK_MS,
+    })
+    const ensureV8TasteLoop = () => {
+      if (v8TasteLoop || !v8Route) return
+      v8TasteLoop = createTasteReanalysisLoop((method, params) => v8Route.hostCall(method, params))
+    }
     v8Route = createStetV8Route({
       webServer,
       config: config ?? {},
       env: process.env,
       profileDir,
       logger,
+      compositionBridge,
+      ontologyCompiler,
+      activeOrchestrator: orchestrator,
+      onVaultActivity: ensureV8TasteLoop,
     })
-    dshImport = registerDshImportHook(ctx, { hostCall: v8Route.hostCall, logger, config: config ?? {} })
+    if (typeof onV8Route === 'function') onV8Route(v8Route)
+    dshImport = registerDshImportHook(ctx, {
+      hostCall: v8Route.hostCall,
+      logger,
+      config: config ?? {},
+      compositionBridge,
+      onTurnImported: (turnInfo) => {
+        ensureV8TasteLoop()
+        if (ontologyCompiler) void ontologyCompiler.enqueueTurn(turnInfo)
+      },
+    })
   } else {
     route = createStetRoute({
       webServer,
@@ -125,15 +172,15 @@ export function apply(ctx, config = {}) {
     })
     orchestrator = createActiveOrchestrator({
       hostCall: route.hostCall,
-      llm: ctx.get('llm'),
-      agentDefaultModel: ctx.get('agentDefaultModel'),
+      llm: ctx.get?.('llm'),
+      agentDefaultModel: ctx.get?.('agentDefaultModel'),
       config: config ?? {},
       stallRecheckMs: STALL_RECHECK_MS,
     })
     lineageOrchestrator = createLineageOrchestrator({
       hostCall: route.hostCall,
-      llm: ctx.get('llm'),
-      agentDefaultModel: ctx.get('agentDefaultModel'),
+      llm: ctx.get?.('llm'),
+      agentDefaultModel: ctx.get?.('agentDefaultModel'),
       config: config ?? {},
     })
 
@@ -147,9 +194,15 @@ export function apply(ctx, config = {}) {
   const essayRoute = createEssayFileRoute({ webServer, logger })
 
   ctx.effect(() => () => {
+    if (typeof onV8Route === 'function') onV8Route(null)
+    if (v8TasteLoop) {
+      v8TasteLoop.stop()
+      v8TasteLoop = null
+    }
     const stopped = Promise.allSettled([
       orchestrator ? orchestrator.dispose() : Promise.resolve(),
       lineageOrchestrator ? lineageOrchestrator.dispose() : Promise.resolve(),
+      ontologyCompiler ? ontologyCompiler.dispose() : Promise.resolve(),
       dshImport ? dshImport.unregister() : Promise.resolve(),
     ])
     return stopped
@@ -159,7 +212,7 @@ export function apply(ctx, config = {}) {
       ).then(() => {}))
   }, 'stet: HTTP route')
 
-  const tools = ctx.get('tools')
+  const tools = ctx.get?.('tools')
   if (route && tools !== undefined && tools !== null && typeof tools.register === 'function') {
     const arrowTools = [
       ...createStetArrowTools(route.call),
@@ -176,4 +229,80 @@ export function apply(ctx, config = {}) {
       return () => loop.stop()
     }, 'stet: routine taste reanalysis')
   }
+}
+
+export function apply(ctx, config = {}) {
+  // In real Cordis (`dsh --profile web`), `@deepseek-ai/dsh-host-webserver` provides `webServer`
+  // asynchronously once the HTTP listener binds. Using `ctx.inject(['webServer'], ...)` ensures
+  // `/api/stet-v8` and `/api/stet-essay` mount whenever `webServer` becomes ready (while remaining
+  // a harmless no-op in headless/TUI profiles that never provide `webServer`).
+  if (typeof ctx.inject === 'function') {
+    const logger = ctx.logger && typeof ctx.logger.warn === 'function' ? ctx.logger : console
+    let liveV8Route = null
+    const v8 = isV8Mode(config)
+    const compositionBridge = v8
+      ? createCompositionBridge({
+          getHostCall: () => liveV8Route?.hostCall ?? null,
+          logger,
+        })
+      : null
+    const semanticEmbedder = v8
+      ? createV8SemanticEmbedder({
+          getHostCall: () => liveV8Route?.hostCall ?? null,
+          config,
+          logger,
+        })
+      : null
+    const ontologyCompiler = v8 && config?.ontologyEnabled !== false
+      ? createV8OntologyCompiler({
+          getHostCall: () => liveV8Route?.hostCall ?? null,
+          getLlm: () => ctx.get?.('llm') ?? null,
+          getAgentDefaultModel: () => ctx.get?.('agentDefaultModel') ?? null,
+          config,
+          logger,
+          semanticEmbedder,
+        })
+      : null
+    const memeBridge = v8
+      ? createStetMemeBridge({
+          getHostCall: () => liveV8Route?.hostCall ?? null,
+        })
+      : null
+
+    if (memeBridge && typeof ctx.effect === 'function') {
+      ctx.effect(() => {
+        globalThis.__STET_V8_MEME_BRIDGE__ = memeBridge
+        return () => {
+          if (globalThis.__STET_V8_MEME_BRIDGE__ === memeBridge) {
+            delete globalThis.__STET_V8_MEME_BRIDGE__
+          }
+        }
+      }, 'stet: v8 meme bridge')
+    }
+
+    if (compositionBridge) {
+      registerCompositionAgentIntegration(ctx, compositionBridge, ontologyCompiler)
+    }
+
+    ctx.inject(['webServer'], (webCtx) => {
+      const ws = webCtx.webServer ?? webCtx.get?.('webServer')
+      if (ws === undefined || ws === null) return
+      mountWebServerRoutes(
+        webCtx,
+        ws,
+        config,
+        compositionBridge,
+        ontologyCompiler,
+        (nextRoute) => {
+          liveV8Route = nextRoute
+          semanticEmbedder?.scheduleBackfill?.(500)
+        },
+      )
+    })
+    return
+  }
+
+  const webServer = ctx.get('webServer')
+  if (webServer === undefined || webServer === null) return
+  mountWebServerRoutes(ctx, webServer, config)
 }

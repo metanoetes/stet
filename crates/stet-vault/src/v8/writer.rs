@@ -7,12 +7,19 @@
 //! concurrent writers from this crate.
 
 use std::any::Any;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OpenFlags, Transaction};
 
-use crate::store::{DurableAck, StoreError};
+use super::schema::{ensure_sqlite_vec, set_busy_timeout, unlock};
+use crate::store::{DurableAck, Key, StoreError};
+
+/// Default number of read-only SQLCipher WAL connections in [`ReaderPool`] (`WP-U2`).
+pub(crate) const DEFAULT_READER_POOL_SIZE: usize = 3;
 
 type WriteRun = Box<dyn FnOnce(&Transaction<'_>) -> Result<(), StoreError> + Send + 'static>;
 type WriteValue = Box<dyn Any + Send>;
@@ -48,24 +55,33 @@ fn downcast<T: 'static>(boxed: Box<dyn Any + Send>) -> Result<T, StoreError> {
         .map_err(|_| StoreError::Internal("writer job returned an unexpected type".into()))
 }
 
-/// Owns the writer thread handle and its command sender.
+/// Owns the writer thread handle, its command sender, and the monotonic committed graph epoch.
 pub(crate) struct Writer {
     tx: Option<mpsc::Sender<Command>>,
     join: Option<JoinHandle<()>>,
+    epoch: Arc<AtomicU64>,
 }
 
 impl Writer {
     /// Move `conn` (already keyed, configured, and schema-checked) onto a dedicated thread.
     pub(crate) fn spawn(conn: Connection) -> Self {
         let (tx, rx) = mpsc::channel::<Command>();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let epoch_worker = Arc::clone(&epoch);
         let join = thread::Builder::new()
             .name("stet-v8-writer".into())
-            .spawn(move || writer_loop(conn, rx))
+            .spawn(move || writer_loop(conn, rx, epoch_worker))
             .expect("spawn stet-v8 writer thread");
         Writer {
             tx: Some(tx),
             join: Some(join),
+            epoch,
         }
+    }
+
+    /// Monotonic counter incremented after every committed write transaction (`WP-U2`).
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     /// Submit one transaction job and block until it commits (ack) or rolls back (error).
@@ -144,16 +160,22 @@ impl Drop for Writer {
     }
 }
 
-fn writer_loop(mut conn: Connection, rx: Receiver<Command>) {
+fn writer_loop(mut conn: Connection, rx: Receiver<Command>, epoch: Arc<AtomicU64>) {
     while let Ok(command) = rx.recv() {
         match command {
             Command::Write { run, reply } => {
                 let outcome = execute_write(&mut conn, run);
+                if outcome.is_ok() {
+                    epoch.fetch_add(1, Ordering::AcqRel);
+                }
                 // The caller may have gone away; the write is durable regardless.
                 let _ = reply.send(outcome);
             }
             Command::WriteValue { run, reply } => {
                 let outcome = execute_write_value(&mut conn, run);
+                if outcome.is_ok() {
+                    epoch.fetch_add(1, Ordering::AcqRel);
+                }
                 let _ = reply.send(outcome);
             }
             Command::Read { run, reply } => {
@@ -182,4 +204,145 @@ fn execute_write_value(
     let value = run(&tx)?;
     tx.commit()?; // under synchronous=FULL, fsync happens before commit returns
     Ok(value)
+}
+
+// ---- Read-Only SQLCipher WAL Pool (`WP-U2`) ------------------------------------------------
+
+enum ReaderBackend {
+    Pooled {
+        conns: Mutex<Vec<Connection>>,
+        ready: Condvar,
+        closed: AtomicBool,
+    },
+    InMemoryFallback,
+}
+
+/// Concurrent read-only SQLCipher WAL connection pool (`PRAGMA query_only = ON`) eliminating
+/// writer-queue contention for `search_field`, `walk_arrows`, `get_topic_brief`, and MCP reads.
+///
+/// Declared before [`Writer`] on [`super::Vault`] so pooled reader handles close before
+/// `Writer::drop` executes `PRAGMA wal_checkpoint(TRUNCATE)`.
+pub(crate) struct ReaderPool {
+    backend: Arc<ReaderBackend>,
+}
+
+impl ReaderPool {
+    pub(crate) fn open_file_backed(
+        path: &Path,
+        key: &Key,
+        pool_size: usize,
+    ) -> Result<Self, StoreError> {
+        let cap = pool_size.clamp(1, 8);
+        let mut conns = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            let conn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            set_busy_timeout(&conn)?;
+            unlock(&conn, key)?;
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            conn.pragma_update(None, "query_only", "ON")?;
+            ensure_sqlite_vec(&conn)?;
+            conns.push(conn);
+        }
+        Ok(Self {
+            backend: Arc::new(ReaderBackend::Pooled {
+                conns: Mutex::new(conns),
+                ready: Condvar::new(),
+                closed: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    pub(crate) fn in_memory() -> Self {
+        Self {
+            backend: Arc::new(ReaderBackend::InMemoryFallback),
+        }
+    }
+
+    /// Execute a read-only closure on a pooled WAL reader connection, or delegate to `writer`
+    /// when the vault is `:memory:`.
+    pub(crate) fn read<T, F>(&self, writer: &Writer, run: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, StoreError> + Send + 'static,
+    {
+        match &*self.backend {
+            ReaderBackend::InMemoryFallback => writer.read(run),
+            ReaderBackend::Pooled {
+                conns,
+                ready,
+                closed,
+            } => {
+                let conn = {
+                    let mut guard = conns
+                        .lock()
+                        .map_err(|_| StoreError::Internal("reader pool mutex poisoned".into()))?;
+                    loop {
+                        if closed.load(Ordering::Acquire) {
+                            return Err(StoreError::QueueClosed);
+                        }
+                        if let Some(c) = guard.pop() {
+                            break c;
+                        }
+                        guard = ready.wait(guard).map_err(|_| {
+                            StoreError::Internal("reader pool condvar poisoned".into())
+                        })?;
+                    }
+                };
+                struct ReturnGuard<'a> {
+                    backend: &'a ReaderBackend,
+                    conn: Option<Connection>,
+                }
+                impl Drop for ReturnGuard<'_> {
+                    fn drop(&mut self) {
+                        if let (
+                            Some(c),
+                            ReaderBackend::Pooled {
+                                conns,
+                                ready,
+                                closed,
+                            },
+                        ) = (self.conn.take(), self.backend)
+                        {
+                            if !closed.load(Ordering::Acquire) {
+                                if let Ok(mut guard) = conns.lock() {
+                                    guard.push(c);
+                                    ready.notify_one();
+                                }
+                            }
+                        }
+                    }
+                }
+                let guard = ReturnGuard {
+                    backend: &self.backend,
+                    conn: Some(conn),
+                };
+                run(guard.conn.as_ref().expect("checked-out reader connection"))
+            }
+        }
+    }
+
+    /// Drain and drop all pooled reader connections so WAL checkpointing can truncate cleanly.
+    pub(crate) fn close(&self) {
+        if let ReaderBackend::Pooled {
+            conns,
+            ready,
+            closed,
+        } = &*self.backend
+        {
+            closed.store(true, Ordering::Release);
+            if let Ok(mut guard) = conns.lock() {
+                guard.clear();
+                ready.notify_all();
+            }
+        }
+    }
+}
+
+impl Drop for ReaderPool {
+    fn drop(&mut self) {
+        self.close();
+    }
 }

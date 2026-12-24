@@ -29,9 +29,13 @@ export const CORE_ARROW_TYPES_BY_ROLE = Object.freeze({
 export const NAMESPACED_PREDICATE_RE = /^[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*$/
 
 export const VISIBILITY_OPTIONS = Object.freeze([
-  Object.freeze({ value: 'vault_only', icon: '\uD83D\uDD12', label: 'Private', pill: '\uD83D\uDD12 Private' }),
-  Object.freeze({ value: 'staged', icon: '\uD83D\uDCDD', label: 'Staged', pill: '\uD83D\uDCDD Staged' }),
   Object.freeze({ value: 'public', icon: '\uD83C\uDF10', label: 'Public', pill: '\uD83C\uDF10 Public' }),
+])
+
+export const ACTIVE_MODE_PROFILES = Object.freeze([
+  Object.freeze({ value: 'summoned', label: 'Summoned' }),
+  Object.freeze({ value: 'drafting', label: 'Drafting' }),
+  Object.freeze({ value: 'revising', label: 'Revising' }),
 ])
 
 export function isValidArrowType(role, type) {
@@ -92,20 +96,32 @@ export function isDshTurnNode(node) {
   return false
 }
 
-export function splitDshFieldState(state, showDshTurns = false) {
+export function isBurstSnapshotNode(node) {
+  if (!node || typeof node !== 'object' || node.kind !== 'snapshot') return false
+  const meta = parseNodeMeta(node)
+  if (meta.snapshot_role === 'l2_burst' || meta.burst) return true
+  const local = parseLocalMeta(node)
+  return local.board === 'burst'
+}
+
+export function splitDshFieldState(state, showDshTurns = false, showBursts = false) {
   const normalized = state && Array.isArray(state.nodes) ? state : normalizeFieldState(state)
   let dshCount = 0
+  let burstCount = 0
   const keptNodes = []
   for (const node of normalized.nodes) {
     if (isDshTurnNode(node)) {
       dshCount += 1
       if (showDshTurns) keptNodes.push(node)
+    } else if (isBurstSnapshotNode(node)) {
+      burstCount += 1
+      if (showBursts) keptNodes.push(node)
     } else {
       keptNodes.push(node)
     }
   }
-  if (showDshTurns || dshCount === 0) {
-    return { state: normalized, dshTurnCount: dshCount }
+  if ((showDshTurns || dshCount === 0) && (showBursts || burstCount === 0)) {
+    return { state: normalized, dshTurnCount: dshCount, burstCount }
   }
   const keptIds = new Set(keptNodes.map((node) => node.id))
   const keptArrows = normalized.arrows.filter(
@@ -118,6 +134,7 @@ export function splitDshFieldState(state, showDshTurns = false) {
       arrows: keptArrows,
     },
     dshTurnCount: dshCount,
+    burstCount,
   }
 }
 
@@ -168,15 +185,28 @@ export function normalizeFieldState(value) {
   const attestations = Array.isArray(value.attestations)
     ? value.attestations.filter((row) => row && typeof row === 'object')
     : []
+  const dpoPairs = Array.isArray(value.dpo_pairs)
+    ? value.dpo_pairs.filter((row) => row && typeof row === 'object' && typeof row.id === 'string')
+    : []
+  const activeProfile = typeof value.active_profile === 'string'
+    && ['summoned', 'drafting', 'revising'].includes(value.active_profile)
+    ? value.active_profile
+    : 'summoned'
+  const modelPosture = value.model_posture && typeof value.model_posture === 'object' && !Array.isArray(value.model_posture)
+    ? value.model_posture
+    : null
   return {
     author_pubkey: typeof value.author_pubkey === 'string' ? value.author_pubkey : null,
     schema_version: Number.isFinite(Number(value.schema_version)) ? Number(value.schema_version) : 8,
+    active_profile: activeProfile,
     nodes,
     arrows,
     live_projections: live,
     margin_cards: marginCards,
     delegations,
     attestations,
+    dpo_pairs: dpoPairs,
+    model_posture: modelPosture,
   }
 }
 

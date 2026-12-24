@@ -78,6 +78,23 @@ impl McpHost {
             McpHost::Dsh => home.join(".dsh").join("stet-mcp.json"),
         }
     }
+    fn hook_target_path(self, target_dir: Option<&Path>) -> Option<PathBuf> {
+        if let Some(dir) = target_dir {
+            return match self {
+                McpHost::ClaudeCode => Some(dir.join(".claude").join("settings.json")),
+                McpHost::Cursor => Some(dir.join(".cursor").join("hooks.json")),
+                McpHost::Codex => Some(dir.join(".codex").join("hooks.json")),
+                McpHost::Antigravity | McpHost::Dsh => None,
+            };
+        }
+        let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
+        match self {
+            McpHost::ClaudeCode => Some(home.join(".claude").join("settings.json")),
+            McpHost::Cursor => Some(home.join(".cursor").join("hooks.json")),
+            McpHost::Codex => Some(home.join(".codex").join("hooks.json")),
+            McpHost::Antigravity | McpHost::Dsh => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -86,11 +103,15 @@ pub struct HostSetupEntry {
     pub config_path: String,
     pub written: bool,
     pub config: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_config_path: Option<String>,
+    pub hook_written: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SetupReport {
     pub dry_run: bool,
+    pub with_hooks: bool,
     pub command: String,
     pub vault_db: String,
     pub key_file: String,
@@ -127,11 +148,45 @@ fn merge_mcp_config(existing: Option<&str>, server_entry: &Value) -> Value {
     root
 }
 
+fn build_hook_ingest_cmd(stet_exe: &Path, runtime: &VaultRuntimeConfig, host_name: &str) -> String {
+    format!(
+        "STET_VAULT_KEY_FILE=\"{}\" \"{}\" --vault \"{}\" ingest --format turns --source-ref \"{host_name}\" -",
+        runtime.key_file.display(),
+        stet_exe.display(),
+        runtime.db_path.display()
+    )
+}
+
+fn merge_hook_config(existing: Option<&str>, hook_cmd: &str) -> Value {
+    let mut root = existing
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let root_obj = root.as_object_mut().expect("object");
+    if !root_obj.get("hooks").is_some_and(Value::is_object) {
+        root_obj.insert("hooks".to_owned(), json!({}));
+    }
+    let hooks = root_obj
+        .get_mut("hooks")
+        .and_then(Value::as_object_mut)
+        .expect("hooks object");
+    let stop_entry = json!([{
+        "matcher": "*",
+        "hooks": [{
+            "type": "command",
+            "command": hook_cmd,
+        }]
+    }]);
+    hooks.insert("Stop".to_owned(), stop_entry);
+    root
+}
+
 pub fn execute_setup(
     runtime: &VaultRuntimeConfig,
     hosts: &[McpHost],
     target_dir: Option<&Path>,
     dry_run: bool,
+    with_hooks: bool,
 ) -> Result<SetupReport, String> {
     let stet_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("stet"));
     let server_entry = build_stet_server_entry(&stet_exe, runtime);
@@ -164,16 +219,46 @@ pub fn execute_setup(
             true
         };
 
+        let mut hook_config_path = None;
+        let mut hook_written = false;
+        if with_hooks {
+            if let Some(hpath) = host.hook_target_path(target_dir) {
+                let hook_cmd = build_hook_ingest_cmd(&stet_exe, runtime, host.as_str());
+                let prev = fs::read_to_string(&hpath).ok();
+                let merged_hook = merge_hook_config(prev.as_deref(), &hook_cmd);
+                if !dry_run {
+                    if let Some(parent) = hpath.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent).map_err(|e| {
+                                format!("failed to create hook directory {}: {e}", parent.display())
+                            })?;
+                        }
+                    }
+                    let rendered = format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&merged_hook).map_err(|e| e.to_string())?
+                    );
+                    fs::write(&hpath, rendered)
+                        .map_err(|e| format!("failed to write {}: {e}", hpath.display()))?;
+                    hook_written = true;
+                }
+                hook_config_path = Some(hpath.display().to_string());
+            }
+        }
+
         entries.push(HostSetupEntry {
             host: host.as_str().to_owned(),
             config_path: path.display().to_string(),
             written,
             config: merged,
+            hook_config_path,
+            hook_written,
         });
     }
 
     Ok(SetupReport {
         dry_run,
+        with_hooks,
         command: stet_exe.display().to_string(),
         vault_db: runtime.db_path.display().to_string(),
         key_file: runtime.key_file.display().to_string(),

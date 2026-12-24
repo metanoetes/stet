@@ -1,0 +1,903 @@
+//! Headless verification gates for Stet `v8.1` Specification Upgrades (`WP-U1` – `WP-U5`).
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use serde_json::json;
+
+use stet_vault::store::{Key, StoreError};
+use stet_vault::v8::embedding::{is_loopback_host, project_to_unit_384, EMBEDDING_DIM};
+use stet_vault::v8::{
+    AddTasteRuleRequest, ArrowRole, ArrowStatus, ArrowType, AuthorRole, CompileOntologyRequest,
+    CreateArrowRequest, CreateDocumentRequest, EmbedderConfig, EnsureMemeRequest,
+    EssayDraftBlockInput, HttpQueryEmbedder, McpToolError, NewArrow, NewArrowWitness, NewNode,
+    NodeKind, PreviewSettleRequest, ProposeNodeRequest, ProposedNodeArrowInput, QueryEmbedder,
+    ReanalyzeTasteRequest, RootEntropy, SaveEssayDraftRequest, SearchFieldRequest,
+    TopicBriefRequest, TopologyLens, Vault, Visibility, WalkArrowsRequest,
+};
+
+const KEY: [u8; 32] = [0x67; 32];
+const ENTROPY: [u8; 32] = [0x23; 32];
+
+fn mem_vault() -> Vault {
+    Vault::open_in_memory_with_entropy(Key::from_bytes(KEY), RootEntropy::from_bytes(ENTROPY))
+        .expect("open in-memory v8 vault")
+}
+
+/// Deterministic scripted local semantic embedder (zero OS sockets, works in strict sandboxes)
+/// where concept cluster 0 ("cofounder" / "startup" / "equity") aligns along axis 0.
+struct ScriptedLoopbackEmbedder {
+    model_name: String,
+    calls: Arc<AtomicUsize>,
+}
+
+impl QueryEmbedder for ScriptedLoopbackEmbedder {
+    fn model(&self) -> &str {
+        &self.model_name
+    }
+    fn is_remote(&self) -> bool {
+        false
+    }
+    fn embed_texts(&self, texts: &[String]) -> Result<Vec<[f32; EMBEDDING_DIM]>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut out = Vec::with_capacity(texts.len());
+        for raw in texts {
+            let lower = raw.to_ascii_lowercase();
+            let mut vec = vec![0.0_f32; 512]; // 512-d Matryoshka -> projected to unit 384-d
+            if lower.contains("startup") || lower.contains("cofounder") || lower.contains("equity")
+            {
+                vec[0] = 0.96;
+                vec[1] = 0.28;
+            } else {
+                vec[2] = 1.0;
+            }
+            out.push(project_to_unit_384(&vec).expect("unit 384"));
+        }
+        Ok(out)
+    }
+}
+
+#[test]
+fn wp_u1_homogeneous_daemon_embedder_excludes_bursts_blocks_remote_leaks_and_switches_spaces() {
+    let vault = mem_vault();
+    let root_pk = vault.root_actor().unwrap().pubkey;
+
+    // 1. Insert one public block, one `vault_only` block, one `l2_burst` snapshot, and one `tool_run`.
+    vault
+        .insert_node(NewNode {
+            id: "pub_startup".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk.clone(),
+            parent_id: None,
+            span: None,
+            content: "Splitting founder equity cleanly prevented years of resentment.".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: vec![],
+            meta_json: None,
+            created_at: 1_000,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "priv_secret".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk.clone(),
+            parent_id: None,
+            span: None,
+            content: "Private medical journal entry.".into(),
+            visibility: Visibility::VaultOnly,
+            publish_after: None,
+            heads: vec![],
+            meta_json: None,
+            created_at: 1_001,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "raw_burst_1".into(),
+            kind: NodeKind::Snapshot,
+            author_pubkey: root_pk.clone(),
+            parent_id: Some("pub_startup".into()),
+            span: None,
+            content: "Splitting founder equi".into(),
+            visibility: Visibility::Staged,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(json!({"snapshot_role": "l2_burst"}).to_string()),
+            created_at: 1_002,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "tool_log_1".into(),
+            kind: NodeKind::ToolRun,
+            author_pubkey: root_pk,
+            parent_id: None,
+            span: None,
+            content: "cargo test founder equity".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: vec![],
+            meta_json: None,
+            created_at: 1_003,
+        })
+        .unwrap();
+
+    // `l2_burst`, `tool_run`, and `vault_only` cannot be semantically embedded.
+    let dummy_vec = vec![1.0_f32; EMBEDDING_DIM];
+    assert!(vault
+        .upsert_semantic_embedding("raw_burst_1", &dummy_vec, "m1")
+        .is_err());
+    assert!(vault
+        .upsert_semantic_embedding("tool_log_1", &dummy_vec, "m1")
+        .is_err());
+    assert!(matches!(
+        vault.upsert_semantic_embedding("priv_secret", &dummy_vec, "m1"),
+        Err(StoreError::VaultOnly(_))
+    ));
+
+    // 2. Verify HTTP loopback vs remote classification + configure scripted daemon embedder
+    //    (1 backfill batch call + 1 query call = 2 calls; repeat query hits LRU cache!).
+    assert!(is_loopback_host("127.0.0.1"));
+    assert!(is_loopback_host("localhost"));
+    assert!(is_loopback_host("[::1]"));
+    assert!(!is_loopback_host("api.openai.com"));
+    let loopback_http = HttpQueryEmbedder::from_config(&EmbedderConfig {
+        endpoint: "http://127.0.0.1:11434/api/embed".into(),
+        api_key: None,
+        model: Some("nomic-embed-text".into()),
+        query_timeout_ms: Some(1_500),
+        allow_remote_query_embed: false,
+        enabled: Some(true),
+    })
+    .unwrap();
+    assert!(!loopback_http.is_remote());
+    let remote_http = HttpQueryEmbedder::from_config(&EmbedderConfig {
+        endpoint: "https://api.openai.com/v1/embeddings".into(),
+        api_key: Some("sk-test".into()),
+        model: Some("text-embedding-3-small".into()),
+        query_timeout_ms: Some(1_500),
+        allow_remote_query_embed: false,
+        enabled: Some(true),
+    })
+    .unwrap();
+    assert!(remote_http.is_remote());
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    vault.set_query_embedder(
+        Some(Arc::new(ScriptedLoopbackEmbedder {
+            model_name: "loopback-mini-384".into(),
+            calls: Arc::clone(&calls),
+        })),
+        false,
+    );
+
+    let backfilled = vault.backfill_semantic_embeddings(Some(16)).unwrap();
+    assert_eq!(backfilled, 1, "only pub_startup is eligible for backfill");
+    assert_eq!(vault.active_embedding_space().unwrap(), "loopback-mini-384");
+
+    // 3. Query with `query_embedding: None` (exact `stet-mcp` code path) and ZERO shared lexical words!
+    let hit = vault
+        .search_field(SearchFieldRequest {
+            query: "walking away from a cofounder".into(),
+            kinds: None,
+            as_of: Some(5_000),
+            min_score: Some(0.01),
+            limit: Some(10),
+            query_embedding: None,
+        })
+        .unwrap();
+    assert_eq!(hit.items.len(), 1);
+    assert_eq!(hit.items[0].node.id, "pub_startup");
+    assert!(hit.items[0].routes.iter().any(|r| r.route == "vector"));
+
+    // Cached repeat query makes zero extra HTTP calls!
+    let cached_hit = vault
+        .search_field(SearchFieldRequest {
+            query: "walking away from a cofounder".into(),
+            kinds: None,
+            as_of: Some(5_000),
+            min_score: Some(0.01),
+            limit: Some(10),
+            query_embedding: None,
+        })
+        .unwrap();
+    assert_eq!(cached_hit.items[0].node.id, "pub_startup");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "repeat query must hit EmbedderGate LRU cache"
+    );
+
+    // Switching to a new embedding model atomically clears stale vectors from the previous model
+    // while keeping `nodes_vec` (`fnv1a-384-v1`) intact!
+    let mut alt_vec = [0.0_f32; EMBEDDING_DIM];
+    alt_vec[7] = 1.0;
+    vault
+        .upsert_semantic_embedding("pub_startup", &alt_vec, "second-model-384")
+        .unwrap();
+    assert_eq!(vault.active_embedding_space().unwrap(), "second-model-384");
+
+    // 4. Remote embedder without `allow_remote_query_embed = true` fails closed (never sends query!).
+    struct PanicIfCalledRemoteEmbedder;
+    impl QueryEmbedder for PanicIfCalledRemoteEmbedder {
+        fn model(&self) -> &str {
+            "loopback-mini-384"
+        }
+        fn is_remote(&self) -> bool {
+            true
+        }
+        fn embed_texts(&self, _texts: &[String]) -> Result<Vec<[f32; EMBEDDING_DIM]>, String> {
+            panic!(
+                "remote query embedder must never be called when allow_remote_query_embed=false"
+            );
+        }
+    }
+    vault.set_query_embedder(Some(Arc::new(PanicIfCalledRemoteEmbedder)), false);
+    let fallback = vault
+        .search_field(SearchFieldRequest {
+            query: "founder equity resentment".into(),
+            kinds: None,
+            as_of: Some(5_000),
+            min_score: Some(0.01),
+            limit: Some(10),
+            query_embedding: None,
+        })
+        .unwrap();
+    assert_eq!(fallback.items.len(), 1);
+    assert_eq!(fallback.items[0].node.id, "pub_startup");
+    // Offline homogeneous `nodes_vec` (`fnv1a-384-v1`) still answers immediately!
+    assert!(fallback.items[0].routes.iter().any(|r| r.route == "vector"));
+}
+
+#[test]
+fn wp_u2_macro_floor_and_concurrent_file_wal_reader_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("wal_pool.db");
+    let vault = Arc::new(
+        Vault::open_with_entropy(
+            &db_path,
+            Key::from_bytes(KEY),
+            RootEntropy::from_bytes(ENTROPY),
+        )
+        .unwrap(),
+    );
+    let root_pk = vault.root_actor().unwrap().pubkey;
+
+    vault
+        .insert_node(NewNode {
+            id: "canon_block".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk.clone(),
+            parent_id: None,
+            span: None,
+            content: "negative space preserves epistemic hesitation".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: vec![],
+            meta_json: None,
+            created_at: 1_000,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "burst_snap".into(),
+            kind: NodeKind::Snapshot,
+            author_pubkey: root_pk.clone(),
+            parent_id: Some("canon_block".into()),
+            span: None,
+            content: "negative space preserves epistemic".into(),
+            visibility: Visibility::Staged,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(json!({"snapshot_role": "l2_burst"}).to_string()),
+            created_at: 1_001,
+        })
+        .unwrap();
+
+    // Default `kinds: None` excludes `Snapshot` (`DEFAULT_RETRIEVAL_KINDS`).
+    let default_hits = vault
+        .search_field(SearchFieldRequest {
+            query: "epistemic".into(),
+            kinds: None,
+            as_of: Some(5_000),
+            min_score: Some(0.01),
+            limit: Some(10),
+            query_embedding: None,
+        })
+        .unwrap();
+    assert_eq!(default_hits.items.len(), 1);
+    assert_eq!(default_hits.items[0].node.id, "canon_block");
+
+    // Explicit `kinds: Some(vec![NodeKind::Snapshot])` recalls the snapshot via FTS5.
+    let snap_hits = vault
+        .search_field(SearchFieldRequest {
+            query: "epistemic".into(),
+            kinds: Some(vec![NodeKind::Snapshot]),
+            as_of: Some(5_000),
+            min_score: Some(0.01),
+            limit: Some(10),
+            query_embedding: None,
+        })
+        .unwrap();
+    assert_eq!(snap_hits.items.len(), 1);
+    assert_eq!(snap_hits.items[0].node.id, "burst_snap");
+
+    // Hammer concurrent WAL `ReaderPool` threads alongside concurrent writes!
+    let mut handles = Vec::new();
+    for t in 0..4 {
+        let v = Arc::clone(&vault);
+        handles.push(thread::spawn(move || {
+            for i in 0..20 {
+                let res = v
+                    .search_field(SearchFieldRequest {
+                        query: "negative space".into(),
+                        kinds: None,
+                        as_of: None,
+                        min_score: Some(0.01),
+                        limit: Some(10),
+                        query_embedding: None,
+                    })
+                    .unwrap();
+                assert!(!res.items.is_empty(), "reader {t} iter {i}");
+            }
+        }));
+    }
+    for w in 0..10 {
+        vault
+            .insert_node(NewNode {
+                id: format!("concurrent_write_{w}"),
+                kind: NodeKind::Block,
+                author_pubkey: root_pk.clone(),
+                parent_id: None,
+                span: None,
+                content: format!("negative space concurrent note {w}"),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: None,
+                created_at: 2_000 + w,
+            })
+            .unwrap();
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(vault.graph_epoch() >= 12);
+}
+
+#[test]
+fn wp_u3_autowire_ignores_code_elevates_vault_only_refs_and_propose_node_enforces_quarantine() {
+    let vault = mem_vault();
+    let root_pk = vault.root_actor().unwrap().pubkey;
+
+    let secret_doc = vault
+        .create_document(CreateDocumentRequest {
+            text: "Private research notes.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::VaultOnly),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+
+    // Note with `[[Memetic Crossover]]`, `#epistemic-friction`, and code fence `#ignored_in_code`
+    let public_note = vault
+        .create_document(CreateDocumentRequest {
+            text: "Exploring [[Memetic Crossover]] under #epistemic-friction.\n```rust\n// #ignored_code_tag [[IgnoredWiki]]\n```\n`#inline_ignored`".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    let rep = vault.autowire_node(&public_note.id).unwrap();
+    assert_eq!(rep.minted_memes, 2);
+    assert_eq!(rep.created_arrows, 2);
+    assert!(!rep.elevated_to_vault_only);
+
+    // `compile_ontology` does not mint `#ignored_code_tag` or `#inline_ignored`.
+    let compiled = vault
+        .compile_ontology(CompileOntologyRequest {
+            align: true,
+            dry_run: false,
+        })
+        .unwrap();
+    assert!(compiled.scanned_nodes >= 1);
+    let all_memes: Vec<String> = vault
+        .list_nodes()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.kind == NodeKind::Meme)
+        .map(|n| n.content)
+        .collect();
+    assert!(all_memes.contains(&"memetic crossover".to_owned()));
+    assert!(all_memes.contains(&"epistemic-friction".to_owned()));
+    assert!(!all_memes.iter().any(|m| m.contains("ignored")));
+
+    // Citing a `vault_only` URI (`stet://<secret_id>`) elevates a `staged` note to `vault_only`!
+    let citing_note = vault
+        .create_document(CreateDocumentRequest {
+            text: format!("Follow-up referencing stet://{} directly.", secret_doc.id),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Staged),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    let cite_rep = vault.autowire_node(&citing_note.id).unwrap();
+    assert!(cite_rep.elevated_to_vault_only);
+    assert_eq!(
+        vault.effective_visibility(&citing_note.id).unwrap(),
+        Some(Visibility::VaultOnly)
+    );
+
+    // `propose_node` fails closed (`not_found` / `PostNotFound`) on `vault_only` target!
+    let blocked = vault.propose_node(ProposeNodeRequest {
+        kind: NodeKind::Block,
+        content: "Attempting to link to private doc.".into(),
+        parent_id: None,
+        model: Some("claude-sonnet".into()),
+        proposed_arrows: vec![ProposedNodeArrowInput {
+            target_id: secret_doc.id.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Supports,
+            rationale: "probe".into(),
+        }],
+    });
+    assert!(matches!(
+        blocked,
+        Err(McpToolError::Store(StoreError::PostNotFound(_)))
+    ));
+
+    // `propose_node` succeeds on `public_note`, signs as `AuthorRole::Bot`, forces `status = Proposed`,
+    // and never pollutes positive human voice diction in `reanalyze_taste`!
+    let proposed = vault
+        .propose_node(ProposeNodeRequest {
+            kind: NodeKind::Block,
+            content: "zyxwvut_unique_bot_vocabulary synthesis on #bot-hypothesis.".into(),
+            parent_id: None,
+            model: Some("claude-sonnet".into()),
+            proposed_arrows: vec![ProposedNodeArrowInput {
+                target_id: public_note.id.clone(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::Supports,
+                rationale: "cross-harnesses synthesis".into(),
+            }],
+        })
+        .unwrap();
+    assert_eq!(proposed.node.author_role, AuthorRole::Bot);
+    assert_ne!(proposed.node.author_pubkey, root_pk);
+    assert_eq!(proposed.proposed_arrows.len(), 1);
+    assert_eq!(proposed.proposed_arrows[0].status, ArrowStatus::Proposed);
+
+    // Taste reanalysis excludes `AuthorRole::Bot` nodes from positive human diction!
+    let taste_out = vault
+        .reanalyze_taste(ReanalyzeTasteRequest {
+            scope: Some("global".into()),
+            scope_ref: None,
+            manual: true,
+        })
+        .unwrap();
+    let profile_str = serde_json::to_string(&taste_out).unwrap();
+    assert!(
+        !profile_str.contains("zyxwvut_unique_bot_vocabulary"),
+        "bot-proposed node must never enter positive human voice profile"
+    );
+}
+
+#[test]
+fn wp_u4_and_u5_topic_brief_folds_supersedes_invalidates_distills_and_settle_gate_holds_leaks() {
+    let vault = mem_vault();
+    let root_pk = vault.root_actor().unwrap().pubkey;
+
+    // 1. Build a 3-step `supersedes` chain (`v1 <- v2 <- v3`) + `contradicts` rival (`rival`) + ghost meme.
+    let meme = vault
+        .ensure_meme(EnsureMemeRequest {
+            label: "local-provenance".into(),
+            by_human: true,
+        })
+        .unwrap()
+        .node;
+
+    for (id, text, ts) in [
+        ("claim_v1", "Provenance v1: naive plaintext timestamps suffice.", 1_000),
+        ("claim_v2", "Provenance v2: git commits prove authorship.", 2_000),
+        (
+            "claim_v3",
+            "Provenance v3: only JCS content hashes plus biometric trace Merkle roots separate human prose from pasted output.",
+            3_000,
+        ),
+        (
+            "claim_rival",
+            "Counterclaim: hardware enclaves make editing traces redundant.",
+            3_100,
+        ),
+    ] {
+        vault
+            .insert_node(NewNode {
+                id: id.into(),
+                kind: NodeKind::Block,
+                author_pubkey: root_pk.clone(),
+                parent_id: None,
+                span: None,
+                content: text.into(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: None,
+                created_at: ts,
+            })
+            .unwrap();
+    }
+
+    // Tag `claim_v1` and `claim_v3` with `#local-provenance`, plus a ghost-heavy meme `#abandoned-zk`.
+    let ghost_meme = vault
+        .ensure_meme(EnsureMemeRequest {
+            label: "abandoned-zk".into(),
+            by_human: true,
+        })
+        .unwrap()
+        .node;
+    vault
+        .create_arrow(CreateArrowRequest {
+            source_id: "claim_v3".into(),
+            target_id: meme.id.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::TaggedWith,
+            rationale: None,
+            valid_from: Some(3_000),
+        })
+        .unwrap();
+    let ghost_tag = vault
+        .create_arrow(CreateArrowRequest {
+            source_id: "claim_v3".into(),
+            target_id: ghost_meme.id.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::TaggedWith,
+            rationale: None,
+            valid_from: Some(3_000),
+        })
+        .unwrap();
+    vault
+        .upsert_arrow_witness(NewArrowWitness {
+            content_node_id: "claim_v3".into(),
+            arrow_id: ghost_tag.id.clone(),
+            survived: false,
+            session_day: "2026-12-23".into(),
+            created_at: 3_005,
+        })
+        .unwrap();
+
+    // `claim_v2` supersedes `claim_v1`; `claim_v3` supersedes `claim_v2`; `claim_v3` contradicts `claim_rival`.
+    vault
+        .create_arrow(CreateArrowRequest {
+            source_id: "claim_v2".into(),
+            target_id: "claim_v1".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Supersedes,
+            rationale: Some("git beats raw mtime".into()),
+            valid_from: Some(2_000),
+        })
+        .unwrap();
+    vault
+        .create_arrow(CreateArrowRequest {
+            source_id: "claim_v3".into(),
+            target_id: "claim_v2".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Supersedes,
+            rationale: Some("git commits still cannot distinguish 1-second LLM paste".into()),
+            valid_from: Some(3_000),
+        })
+        .unwrap();
+    vault
+        .create_arrow(CreateArrowRequest {
+            source_id: "claim_v3".into(),
+            target_id: "claim_rival".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Contradicts,
+            rationale: Some("TEE attests binary, not cognitive composition".into()),
+            valid_from: Some(3_200),
+        })
+        .unwrap();
+
+    // Add a pinned `taste_rule` banning em-dashes and the phrase "delve into".
+    vault
+        .add_taste_rule(AddTasteRuleRequest {
+            rule_id: None,
+            scope: Some("global".into()),
+            scope_ref: None,
+            polarity: "avoid".into(),
+            instruction: "Avoid em-dashes and never use \"delve into\".".into(),
+        })
+        .unwrap();
+
+    // 2. `get_topic_brief` folds `v1 -> v2 -> v3` into `claim_v3` in `live_canon`, lists both pivots,
+    //    surfaces `claim_rival` in `open_tensions`, and includes the pinned rule!
+    let brief1 = vault
+        .get_topic_brief(TopicBriefRequest {
+            query: "provenance timestamps".into(),
+            slice_id: Some("solo".into()),
+            peer_slice_id: None,
+            lens: Some(TopologyLens::Spar),
+            as_of: None,
+            max_canon: Some(5),
+            model: None,
+        })
+        .unwrap();
+    assert!(!brief1.abstained);
+    assert_eq!(brief1.lens, "spar");
+    assert!(
+        brief1.live_canon.iter().any(|c| c.node_id == "claim_v3"),
+        "terminal surviving claim_v3 must appear in live_canon"
+    );
+    assert!(
+        !brief1
+            .live_canon
+            .iter()
+            .any(|c| c.node_id == "claim_v1" || c.node_id == "claim_v2"),
+        "superseded v1/v2 drafts must be collapsed out of live_canon"
+    );
+    assert_eq!(brief1.pivot_trail.len(), 2);
+    assert_eq!(brief1.open_tensions.len(), 1);
+    assert!(!brief1.voice_and_posture.pinned_rules.is_empty());
+    assert!(brief1.cached_distillation.is_none());
+
+    // 3. Attach a `bot`-signed `compilation.distills` node stamped with `brief1.subgraph_watermark`:
+    //    served on match, and invalidated automatically the instant `claim_v4` supersedes `claim_v3`!
+    let bot = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet:distiller")
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "distill_1".into(),
+            kind: NodeKind::Block,
+            author_pubkey: bot.pubkey.clone(),
+            parent_id: None,
+            span: None,
+            content: "Cached synthesis matching exact watermark.".into(),
+            visibility: Visibility::Staged,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(json!({"subgraph_watermark": brief1.subgraph_watermark}).to_string()),
+            created_at: 4_000,
+        })
+        .unwrap();
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr_distill_1".into(),
+            source_id: "distill_1".into(),
+            target_id: meme.id.clone(),
+            role: ArrowRole::Compilation,
+            arrow_type: ArrowType::Distills,
+            author_pubkey: bot.pubkey,
+            status: ArrowStatus::Proposed,
+            rationale: Some("watermarked summary".into()),
+            meta_json: None,
+            valid_from: 4_000,
+            valid_until: None,
+            created_at: 4_000,
+        })
+        .unwrap();
+
+    let brief_cached = vault
+        .get_topic_brief(TopicBriefRequest {
+            query: "provenance timestamps".into(),
+            slice_id: None,
+            peer_slice_id: None,
+            lens: Some(TopologyLens::Spar),
+            as_of: None,
+            max_canon: Some(5),
+            model: None,
+        })
+        .unwrap();
+    assert_eq!(
+        brief_cached
+            .cached_distillation
+            .as_ref()
+            .map(|d| d.node_id.as_str()),
+        Some("distill_1")
+    );
+
+    // Supersede `claim_v3` with `claim_v4` -> `subgraph_watermark` shifts and invalidates `distill_1`!
+    vault
+        .insert_node(NewNode {
+            id: "claim_v4".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk.clone(),
+            parent_id: None,
+            span: None,
+            content: "Provenance v4: selective-disclosure Merkle proofs over NIP-06 keys.".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: vec![],
+            meta_json: None,
+            created_at: 5_000,
+        })
+        .unwrap();
+    vault
+        .create_arrow(CreateArrowRequest {
+            source_id: "claim_v4".into(),
+            target_id: "claim_v3".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Supersedes,
+            rationale: Some("added selective disclosure".into()),
+            valid_from: Some(5_000),
+        })
+        .unwrap();
+    vault
+        .create_arrow(CreateArrowRequest {
+            source_id: "claim_v4".into(),
+            target_id: meme.id.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::TaggedWith,
+            rationale: None,
+            valid_from: Some(5_001),
+        })
+        .unwrap();
+    vault
+        .create_arrow(CreateArrowRequest {
+            source_id: "claim_rival".into(),
+            target_id: "claim_v4".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Contradicts,
+            rationale: Some("enclave debate persists on v4".into()),
+            valid_from: Some(5_002),
+        })
+        .unwrap();
+
+    let brief_invalidated = vault
+        .get_topic_brief(TopicBriefRequest {
+            query: "provenance timestamps".into(),
+            slice_id: None,
+            peer_slice_id: None,
+            lens: Some(TopologyLens::Spar),
+            as_of: None,
+            max_canon: Some(5),
+            model: None,
+        })
+        .unwrap();
+    assert_ne!(
+        brief_invalidated.subgraph_watermark,
+        brief1.subgraph_watermark
+    );
+    assert!(
+        brief_invalidated.cached_distillation.is_none(),
+        "stale bot distillation must be invalidated immediately on supersedes"
+    );
+
+    // 4. `TopologyLens::Lineage` traverses retired (`valid_until IS NOT NULL`) edges!
+    let lineage_walk = vault
+        .walk_arrows(WalkArrowsRequest {
+            seed_ids: vec!["claim_v4".into()],
+            roles: None,
+            types: None,
+            lens: Some(TopologyLens::Lineage),
+            as_of: None,
+            min_score: Some(0.001),
+            limit: Some(20),
+        })
+        .unwrap();
+    assert_eq!(lineage_walk.lens, "lineage");
+    assert!(lineage_walk.nodes.iter().any(|n| n.node.id == "claim_v1"));
+
+    // 5. `preview_settle_edition` + `publish_after` Private Anchor Hold (`WP-U5`):
+    //    Create a `vault_only` note owning a private-only `#inner-vow` meme, then draft a `staged`
+    //    essay containing an unreclaimed `agent_blocks` paragraph, an em-dash + "delve into" violation,
+    //    `#local-provenance` (colliding with `claim_rival`), and `#inner-vow`!
+    let priv_vow = vault
+        .create_document(CreateDocumentRequest {
+            text: "Secret personal vow under #inner-vow.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::VaultOnly),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    vault.autowire_node(&priv_vow.id).unwrap();
+
+    let essay_doc = vault
+        .create_document(CreateDocumentRequest {
+            text: "Draft Essay".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Staged),
+            meta: None,
+            local_meta: Some(json!({
+                "essay": true,
+                "agent_blocks": ["b_ai"],
+                "agent_block_provenance": {
+                    "b_ai": { "model": "deepseek-v3.2" }
+                }
+            })),
+        })
+        .unwrap();
+    vault
+        .save_essay_draft(SaveEssayDraftRequest {
+            doc_id: essay_doc.id.clone(),
+            head_hash: Some("h1".into()),
+            local_meta: None,
+            automerge_doc_base64: None,
+            blocks: vec![
+                EssayDraftBlockInput {
+                    block_id: "b_human".into(),
+                    ordinal: Some(0),
+                    kind: None,
+                    content: "We trace #local-provenance and #inner-vow — let us delve into why."
+                        .into(),
+                },
+                EssayDraftBlockInput {
+                    block_id: "b_ai".into(),
+                    ordinal: Some(1),
+                    kind: None,
+                    content: "Unmodified foreground AI block.".into(),
+                },
+            ],
+        })
+        .unwrap();
+
+    let preview = vault
+        .preview_settle_edition(PreviewSettleRequest {
+            doc_id: essay_doc.id.clone(),
+        })
+        .unwrap();
+    assert_eq!(preview.total_live_blocks, 2);
+    assert_eq!(preview.human_traced_blocks, 1);
+    assert_eq!(preview.agent_blocks_pending.len(), 1);
+    assert_eq!(
+        preview.agent_blocks_pending[0].actor_label,
+        "stet:composition:deepseek-v3.2"
+    );
+    assert!(
+        preview.rule_violations.len() >= 2,
+        "must catch both em-dash and banned phrase `delve into`: {:?}",
+        preview.rule_violations
+    );
+    assert!(
+        !preview.canon_collisions.is_empty(),
+        "must surface active contradiction on #local-provenance"
+    );
+    assert_eq!(preview.vault_only_collisions.len(), 1);
+    assert_eq!(preview.vault_only_collisions[0].anchor_label, "inner-vow");
+    assert!(preview.blocking_public_hold);
+
+    // Stage a node with `publish_after = 6_000` referencing `#inner-vow`: automatic promotion at
+    // `t = 7_000` MUST hold it in `staged` until `approve_public_promotion_override`!
+    vault
+        .insert_node(NewNode {
+            id: "due_staged_leak".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk,
+            parent_id: None,
+            span: None,
+            content: "Publicly mentioning #inner-vow by accident.".into(),
+            visibility: Visibility::Staged,
+            publish_after: Some(6_000),
+            heads: vec![],
+            meta_json: None,
+            created_at: 5_500,
+        })
+        .unwrap();
+
+    let promoted_first = vault.promote_due_staged_nodes(Some(7_000)).unwrap();
+    assert_eq!(
+        promoted_first, 0,
+        "node touching vault_only-exclusive meme must be held in staged"
+    );
+    let held_node = vault.node("due_staged_leak").unwrap().unwrap();
+    assert_eq!(held_node.visibility, Visibility::Staged);
+    assert!(held_node
+        .local_meta_json
+        .contains("\"vault_only_collision_hold\":true"));
+
+    vault
+        .approve_public_promotion_override("due_staged_leak")
+        .unwrap();
+    let promoted_after_override = vault.promote_due_staged_nodes(Some(7_000)).unwrap();
+    assert_eq!(promoted_after_override, 1);
+    assert_eq!(
+        vault.node("due_staged_leak").unwrap().unwrap().visibility,
+        Visibility::Public
+    );
+}

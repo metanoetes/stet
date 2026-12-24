@@ -124,6 +124,7 @@ test('STET_V8_METHODS exposes the unified v8 browser surface while keeping impor
     'delete_live_projection',
     'save_essay_draft',
     'settle_edition',
+    'ingest_trace',
     'ingest_v8_pulse',
     'set_visibility',
     'update_local_meta',

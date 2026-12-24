@@ -158,11 +158,13 @@ fn seed_vault(path: &Path) {
     vault.close().unwrap();
 }
 
-const TOOL_NAMES: [&str; 10] = [
+const TOOL_NAMES: [&str; 12] = [
     "search_field",
     "walk_arrows",
     "get_node_subgraph",
+    "get_topic_brief",
     "propose_arrow",
+    "propose_node",
     "replay_node_lineage",
     "get_recent_friction_events",
     "get_taste_profile",
@@ -274,11 +276,11 @@ fn mcp_lists_the_full_tool_surface_and_filters_private_nodes() {
             );
         }
     }
-    // Only the two proposal tools write.
+    // Only the three proposal tools write.
     for tool in tools {
         let expected = !matches!(
             tool["name"].as_str(),
-            Some("propose_arrow" | "propose_margin_card")
+            Some("propose_arrow" | "propose_margin_card" | "propose_node")
         );
         assert_eq!(tool["annotations"]["readOnlyHint"], expected, "{tool}");
     }
@@ -489,6 +491,61 @@ fn mcp_exposes_the_section_10_2_tools_fail_closed_through_the_daemon() {
         }),
     );
     assert_eq!(error_code(&hidden), "not_found");
+
+    // `get_topic_brief`, `walk_arrows` (`lens: "spar"`), and `propose_node` over real stdio IPC:
+    let brief = payload_of(&h.call(
+        60,
+        "get_topic_brief",
+        json!({"query": "alpha", "lens": "spar", "as_of": 2000}),
+    ));
+    assert_eq!(brief["abstained"], false);
+    assert_eq!(brief["lens"], "spar");
+    assert!(brief["subgraph_watermark"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("sha256:"));
+
+    let spar_walk = payload_of(&h.call(
+        61,
+        "walk_arrows",
+        json!({"seed_ids": ["visible"], "lens": "spar", "as_of": 2000}),
+    ));
+    assert_eq!(spar_walk["lens"], "spar");
+
+    let hidden_bot_node = h.call(
+        62,
+        "propose_node",
+        json!({
+            "kind": "block",
+            "content": "Attempted link to private doc",
+            "proposed_arrows": [{
+                "target_id": "private",
+                "role": "associative",
+                "type": "supports",
+                "rationale": "probe"
+            }]
+        }),
+    );
+    assert_eq!(error_code(&hidden_bot_node), "not_found");
+    seen.push(text_of(&hidden_bot_node));
+
+    let ok_bot_node = payload_of(&h.call(
+        63,
+        "propose_node",
+        json!({
+            "kind": "block",
+            "content": "Bot observation on #alpha-synthesis",
+            "model": "agy-carbon",
+            "proposed_arrows": [{
+                "target_id": "visible",
+                "role": "associative",
+                "type": "supports",
+                "rationale": "cross-harness evidence"
+            }]
+        }),
+    ));
+    assert_eq!(ok_bot_node["node"]["author_role"], "bot");
+    assert_eq!(ok_bot_node["proposed_arrows"][0]["status"], "proposed");
 
     // The proposal never changed node or projection text.
     {

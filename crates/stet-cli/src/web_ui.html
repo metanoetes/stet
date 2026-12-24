@@ -3,55 +3,180 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Stet Protocol Studio — Field &amp; Genesis Census v1</title>
+<meta name="color-scheme" content="dark">
+<title>Stet Protocol Studio — DSH Workbench &amp; Genesis Census v1</title>
 <style>
   :root {
-    --bg: #fafaf8;
-    --card: #ffffff;
-    --ink: #1b1f23;
-    --muted: #57606a;
-    --line: #d8dee4;
-    --accent: #1b1f23;
-    --green: #1a7f37;
-    --danger: #b42318;
+    color-scheme: dark;
+    --dsw-alias-bg-base: rgb(21, 21, 23);
+    --dsw-specific-sidebar-fill: rgb(27, 27, 28);
+    --dsw-alias-bg-layer-1: rgb(35, 35, 36);
+    --dsw-alias-bg-layer-2: rgb(44, 44, 46);
+    --dsw-specific-input-major: rgb(44, 44, 46);
+    --dsw-alias-markdown-code-block: rgb(27, 27, 28);
+    --dsw-alias-border-l1: rgba(255, 255, 255, 0.06);
+    --dsw-alias-border-l2: rgba(255, 255, 255, 0.12);
+    --dsw-alias-interactive-bg-hover: rgba(255, 255, 255, 0.08);
+    --dsw-alias-interactive-bg-active: rgba(255, 255, 255, 0.14);
+    --dsw-alias-label-primary: rgb(249, 250, 251);
+    --dsw-alias-label-secondary: rgb(207, 211, 214);
+    --dsw-alias-label-tertiary: rgb(173, 178, 184);
+    --dsw-alias-label-caption: rgb(129, 133, 140);
+    --dsw-alias-label-primary-foreground: rgb(15, 17, 21);
+    --dsw-alias-button-primary-fill: rgb(249, 250, 251);
+    --dsw-alias-button-primary-hover: rgb(235, 238, 242);
+    --dsw-alias-state-business-primary: rgb(122, 170, 255);
+    --dsw-alias-state-success-secondary: rgb(78, 209, 126);
+    --dsw-alias-state-error-primary: rgb(242, 90, 90);
+    --mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   }
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); font-size: 14px; line-height: 1.5; }
-  .wrap { max-width: 960px; margin: 0 auto; padding: 28px 20px 72px; }
-  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; border-bottom: 1px solid var(--line); padding-bottom: 14px; margin-bottom: 18px; }
-  h1 { font-size: 21px; margin: 0; letter-spacing: -0.01em; }
-  .pubkey { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
-  .tabs { display: flex; gap: 8px; margin-left: auto; }
-  button { font: inherit; font-size: 12.5px; border: 1px solid var(--line); background: var(--card); color: var(--ink); padding: 5px 12px; border-radius: 999px; cursor: pointer; }
-  button.active, button.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 550; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
-  .pill { display: inline-block; border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; font-size: 11px; margin-right: 6px; color: var(--muted); }
-  .pill.traced { border-color: var(--green); color: var(--green); font-weight: 600; }
-  textarea, input, select { font: inherit; box-sizing: border-box; border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; background: #fff; }
-  textarea { width: 100%; min-height: 68px; margin: 6px 0; }
-  .opt { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 7px 10px; background: var(--bg); border-radius: 6px; margin: 5px 0; }
-  .err { border-left: 3px solid var(--danger); padding: 8px 12px; background: #fff5f5; margin-bottom: 12px; display: none; }
-  pre { white-space: pre-wrap; word-break: break-word; background: var(--bg); padding: 12px; border-radius: 8px; border: 1px solid var(--line); font-size: 12.5px; }
+  * { box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; font-family: var(--sans); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-size: 13.5px; -webkit-font-smoothing: antialiased; }
+  .shell { display: flex; width: 100vw; height: 100vh; overflow: hidden; }
+  .sidebar { width: 244px; flex: 0 0 244px; display: flex; flex-direction: column; background: var(--dsw-specific-sidebar-fill); border-right: 0.5px solid var(--dsw-alias-border-l2); }
+  .sb-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px 8px; font-weight: 600; font-size: 15px; }
+  .pubkey { font-family: var(--mono); font-size: 10.5px; color: var(--dsw-alias-label-tertiary); padding: 2px 7px; border-radius: 999px; background: rgba(255,255,255,0.05); }
+  .sb-new { margin: 4px 10px 10px; padding: 7px 12px; border: 0; border-radius: 10px; background: var(--dsw-alias-bg-layer-2); box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l2); color: var(--dsw-alias-label-primary); font: inherit; font-weight: 600; cursor: pointer; }
+  .sb-new:hover { background: rgba(255,255,255,0.14); }
+  .sb-label { padding: 4px 14px; font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--dsw-alias-label-caption); }
+  .sb-threads { flex: 1 1 0; overflow-y: auto; padding: 4px 8px; display: flex; flex-direction: column; gap: 2px; }
+  .th-btn, .nav-btn { width: 100%; border: 0; border-radius: 8px; padding: 7px 10px; background: transparent; color: var(--dsw-alias-label-secondary); text-align: left; font: inherit; cursor: pointer; }
+  .th-btn:hover, .nav-btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+  .th-btn.active, .nav-btn.active { background: var(--dsw-alias-interactive-bg-active); color: var(--dsw-alias-label-primary); font-weight: 600; }
+  .sb-nav { border-top: 0.5px solid var(--dsw-alias-border-l1); padding: 8px; display: flex; flex-direction: column; gap: 2px; }
+
+  /* Two-Column Thread View: Left (Prompter above Composer) | Right (Prompt/Turn Readout) */
+  .main { flex: 1 1 0; min-width: 0; height: 100%; display: flex; overflow: hidden; }
+  .columns { flex: 1 1 0; min-width: 0; height: 100%; display: flex; flex-direction: row; overflow: hidden; }
+  .left-col { width: var(--left-w, 420px); flex: 0 0 var(--left-w, 420px); min-width: 260px; max-width: 740px; height: 100%; display: flex; flex-direction: column; padding: 10px 8px 10px 12px; gap: 6px; overflow: hidden; }
+  .col-resizer { width: 6px; flex: 0 0 6px; cursor: ew-resize; background: transparent; border-left: 1px solid var(--dsw-alias-border-l1); }
+  .col-resizer:hover { border-left-color: var(--dsw-alias-state-business-primary); }
+  .right-col { flex: 1 1 0; min-width: 280px; height: 100%; display: flex; flex-direction: column; overflow: hidden; }
+
+  .box { display: flex; flex-direction: column; border-radius: 14px; background: var(--dsw-specific-input-major); box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l2); overflow: hidden; }
+  .prompter-box { flex: 0 0 var(--prompter-h, 190px); height: var(--prompter-h, 190px); min-height: 110px; }
+  .row-resizer { flex: 0 0 10px; height: 10px; cursor: ns-resize; display: flex; align-items: center; justify-content: center; }
+  .row-resizer::after { content: ''; width: 36px; height: 2px; border-radius: 999px; background: var(--dsw-alias-border-l2); }
+  .row-resizer:hover::after { width: 56px; background: var(--dsw-alias-state-business-primary); }
+  .composer-box { flex: 1 1 0; min-height: 160px; }
+  .box-head, .box-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 10px; background: var(--dsw-alias-bg-layer-1); font-size: 11.5px; color: var(--dsw-alias-label-secondary); }
+  .box-head { border-bottom: 0.5px solid var(--dsw-alias-border-l1); }
+  .box-foot { border-top: 0.5px solid var(--dsw-alias-border-l1); }
+  .box textarea { flex: 1 1 0; width: 100%; border: 0; outline: none; resize: none; padding: 10px 12px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; line-height: 1.6; }
+
+  .readout-head { padding: 10px 20px; border-bottom: 0.5px solid var(--dsw-alias-border-l1); display: flex; align-items: center; justify-content: space-between; }
+  .readout-scroll { flex: 1 1 0; overflow-y: auto; padding: 18px 24px 60px; }
+  .stream { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+
+  button.btn { font: inherit; font-size: 11.5px; font-weight: 500; border: 0; box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l2); background: transparent; color: var(--dsw-alias-label-secondary); padding: 4px 10px; border-radius: 7px; cursor: pointer; }
+  button.btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+  button.primary { background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); box-shadow: none; font-weight: 600; border-radius: 999px; }
+  select { font: inherit; font-size: 11px; border: 0; box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l2); border-radius: 6px; padding: 3px 7px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); }
+  .card { background: var(--dsw-alias-bg-layer-1); border: 0.5px solid var(--dsw-alias-border-l2); border-radius: 14px; padding: 13px 16px; }
+  .card.user-turn { background: var(--dsw-alias-bg-layer-2); }
+  .pill { display: inline-flex; align-items: center; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: 999px; padding: 1px 8px; font-size: 10.5px; background: rgba(255,255,255,0.04); color: var(--dsw-alias-label-secondary); }
+  .pill.traced { border-color: rgba(78, 209, 126, 0.3); background: rgba(34, 197, 94, 0.12); color: var(--dsw-alias-state-success-secondary); font-weight: 600; }
+  .opt { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 11px; background: var(--dsw-alias-bg-layer-2); border-radius: 10px; margin: 6px 0; }
+  .err { margin: 8px 20px 0; padding: 8px 12px; border-radius: 8px; border-left: 3px solid var(--dsw-alias-state-error-primary); background: rgba(242,90,90,0.12); color: var(--dsw-alias-state-error-primary); display: none; }
+  pre { white-space: pre-wrap; word-break: break-word; background: var(--dsw-alias-markdown-code-block); padding: 12px; border-radius: 10px; border: 0.5px solid var(--dsw-alias-border-l2); font-family: var(--mono); font-size: 12px; }
 </style>
 </head>
-<body>
-<div class="wrap">
-  <header>
-    <h1>Stet Protocol Studio</h1>
-    <span id="pubkey" class="pubkey">connecting…</span>
-    <nav class="tabs">
-      <button id="tab-census" class="active" onclick="showTab('census')">Genesis Census v1</button>
-      <button id="tab-field" onclick="showTab('field')">Field</button>
-      <button id="tab-credo" onclick="showTab('credo')">Living Credo &amp; Diff</button>
+<body data-ds-dark-theme="">
+<!-- Stet Protocol Studio — DSH Two-Column Thread Workbench -->
+<div class="shell">
+  <aside class="sidebar">
+    <div class="sb-head">
+      <span>Stet</span>
+      <span id="pubkey" class="pubkey">connecting…</span>
+    </div>
+    <button class="sb-new" onclick="startNewThread()">+ New thread</button>
+    <div class="sb-label">Threads</div>
+    <div id="thread-list" class="sb-threads"></div>
+    <nav class="sb-nav">
+      <button id="nav-thread" class="nav-btn active" onclick="showView('thread')">Threads</button>
+      <button id="nav-field" class="nav-btn" onclick="showView('field')">Field &amp; Arrows</button>
+      <button id="nav-census" class="nav-btn" onclick="showView('census')">Genesis Census v1</button>
+      <button id="nav-credo" class="nav-btn" onclick="showView('credo')">Living Credo &amp; Diff</button>
     </nav>
-  </header>
-  <div id="err" class="err"></div>
-  <main id="view"></main>
+  </aside>
+
+  <div class="main">
+    <!-- TWO-COLUMN DSH THREAD VIEW -->
+    <div id="view-thread" class="columns">
+      <!-- LEFT COLUMN: PROMPTER ABOVE COMPOSER -->
+      <section class="left-col" data-composer-seat="">
+        <div class="box prompter-box" data-dsh-prompter="">
+          <div class="box-head">
+            <strong>Prompter</strong>
+            <span id="reply-chip" class="pill" style="display:none"></span>
+          </div>
+          <textarea id="prompter-input" data-composer-input="" placeholder="Shoot a prompt into this thread… (⌘Enter to send)"></textarea>
+          <div class="box-foot">
+            <span style="opacity:.7">public · signed</span>
+            <button class="btn primary" onclick="shootPrompt()">↑ Shoot</button>
+          </div>
+        </div>
+
+        <div class="row-resizer" id="row-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize prompter and composer"></div>
+
+        <div class="box composer-box" data-stet-workbench-host="">
+          <div class="box-head">
+            <select id="essay-select" onchange="selectEssay(this.value)" style="max-width:180px"></select>
+            <div style="display:flex;gap:4px">
+              <button class="btn" onclick="newEssay()">+ Essay</button>
+              <button class="btn primary" onclick="settleEssay()">Settle</button>
+            </div>
+          </div>
+          <textarea id="composer-input" placeholder="Craft long-form essays in your local vault…"></textarea>
+          <div class="box-foot">
+            <div style="display:flex;gap:4px">
+              <button class="btn" onclick="quoteToPrompter()">↑ Quote to prompt</button>
+              <button class="btn" onclick="attachEssayToPrompter()">📎 Attach essay</button>
+            </div>
+            <button class="btn" onclick="saveEssayDraft()">Save</button>
+          </div>
+        </div>
+      </section>
+
+      <div class="col-resizer" id="col-resizer"></div>
+
+      <!-- RIGHT COLUMN: PROMPT & TURN READOUT -->
+      <main class="right-col" data-dsh-turn-readout="">
+        <header class="readout-head">
+          <strong id="thread-title">New thread</strong>
+          <span id="thread-count" class="pill">0 turns</span>
+        </header>
+        <div id="err" class="err"></div>
+        <div class="readout-scroll">
+          <div id="readout-stream" class="stream"></div>
+        </div>
+      </main>
+    </div>
+
+    <!-- SECONDARY STUDIO VIEWS -->
+    <div id="view-other" class="right-col" style="display:none">
+      <div id="err-other" class="err"></div>
+      <div class="readout-scroll">
+        <div id="other-stream" class="stream"></div>
+      </div>
+    </div>
+  </div>
 </div>
+
 <script>
 const urlToken = new URLSearchParams(location.search).get('token');
-let activeTab = 'census';
+if (urlToken) {
+  const u = new URL(location.href);
+  u.searchParams.delete('token');
+  history.replaceState(null, document.title, u.pathname + u.search + u.hash);
+}
+let activeView = 'thread';
 let fieldState = null;
 let censusState = null;
+let activeThreadId = 'th_' + Date.now().toString(36);
+let replyParentId = null;
+let activeEssayId = null;
 
 async function rpc(method, params = {}) {
   const headers = { 'Content-Type': 'application/json' };
@@ -68,147 +193,236 @@ async function rpc(method, params = {}) {
 }
 
 function setErr(msg) {
-  const el = document.getElementById('err');
-  el.style.display = msg ? 'block' : 'none';
-  el.textContent = msg || '';
-}
-
-async function refreshAll() {
-  try {
-    setErr('');
-    [fieldState, censusState] = await Promise.all([rpc('field_state'), rpc('census_state')]);
-    document.getElementById('pubkey').textContent = 'root ' + (fieldState.author_pubkey || '').slice(0, 16) + '…';
-    render();
-  } catch (e) {
-    setErr(e.message);
+  for (const id of ['err', 'err-other']) {
+    const el = document.getElementById(id);
+    if (el) { el.style.display = msg ? 'block' : 'none'; el.textContent = msg || ''; }
   }
-}
-
-function showTab(tab) {
-  activeTab = tab;
-  for (const id of ['census', 'field', 'credo']) {
-    document.getElementById('tab-' + id).classList.toggle('active', id === tab);
-  }
-  render();
-}
-
-async function vote(prompt_id, target_option_id, preference) {
-  try {
-    await rpc('answer_census', { prompt_id, mode: 'vote', target_option_id, preference });
-    await refreshAll();
-  } catch (e) { setErr(e.message); }
-}
-
-async function submitText(prompt_id, mode) {
-  const content = document.getElementById('txt-' + prompt_id).value.trim();
-  const visibility = document.getElementById('vis-' + prompt_id).value;
-  if (!content) return;
-  try {
-    await rpc('answer_census', { prompt_id, mode, content, visibility });
-    await refreshAll();
-  } catch (e) { setErr(e.message); }
-}
-
-async function composeNode() {
-  const content = document.getElementById('compose-text').value.trim();
-  const visibility = document.getElementById('compose-vis').value;
-  if (!content) return;
-  try {
-    await rpc('create_node', { content, visibility });
-    await refreshAll();
-  } catch (e) { setErr(e.message); }
-}
-
-async function setVis(node_id, visibility) {
-  try {
-    await rpc('set_node_visibility', { node_id, visibility });
-    await refreshAll();
-  } catch (e) { setErr(e.message); }
-}
-
-async function loadCredo(format) {
-  try {
-    const res = await rpc('render_credo', { format, include_staged: true });
-    document.getElementById('credo-out').textContent = res.content;
-  } catch (e) { setErr(e.message); }
-}
-
-async function runDiff() {
-  const peer_jsonl = document.getElementById('peer-jsonl').value.trim();
-  if (!peer_jsonl) return;
-  try {
-    const diff = await rpc('diff_census', { peer_jsonl, include_staged: true });
-    document.getElementById('diff-out').textContent = JSON.stringify(diff, null, 2);
-  } catch (e) { setErr(e.message); }
 }
 
 function esc(s) {
   return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
+function parseMeta(n, field) {
+  try { return JSON.parse(n?.[field] || '{}') || {}; } catch { return {}; }
+}
+
+function showView(v) {
+  activeView = v;
+  for (const id of ['thread', 'field', 'census', 'credo']) {
+    document.getElementById('nav-' + id)?.classList.toggle('active', id === v);
+  }
+  document.getElementById('view-thread').style.display = v === 'thread' ? 'flex' : 'none';
+  document.getElementById('view-other').style.display = v === 'thread' ? 'none' : 'flex';
+  render();
+}
+
+function startNewThread() {
+  activeThreadId = 'th_' + Date.now().toString(36);
+  replyParentId = null;
+  showView('thread');
+  document.getElementById('prompter-input').focus();
+}
+
+async function shootPrompt() {
+  const box = document.getElementById('prompter-input');
+  const content = box.value.trim();
+  if (!content) return;
+  try {
+    setErr('');
+    const turns = currentThreads().get(activeThreadId) || [];
+    const parent = replyParentId || (turns.length ? turns[turns.length - 1].id : null);
+    await rpc('create_node', {
+      content,
+      kind: 'turn_user',
+      visibility: 'public',
+      local_meta: { board: 'thread', thread_id: activeThreadId },
+      ...(parent ? { parent_id: parent, relation_type: 'replies_to' } : {})
+    });
+    box.value = '';
+    replyParentId = null;
+    await refreshAll();
+  } catch (e) { setErr(e.message); }
+}
+
+document.getElementById('row-resizer')?.addEventListener('mousedown', (ev) => {
+  ev.preventDefault();
+  const col = document.querySelector('.left-col');
+  const box = document.querySelector('.prompter-box');
+  const startY = ev.clientY;
+  const startH = box.getBoundingClientRect().height;
+  const onMove = (m) => {
+    const next = Math.min(540, Math.max(110, Math.round(startH + (m.clientY - startY))));
+    col.style.setProperty('--prompter-h', next + 'px');
+  };
+  const onUp = () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+});
+
+document.getElementById('prompter-input').addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey || !ev.shiftKey)) {
+    ev.preventDefault();
+    shootPrompt();
+  }
+});
+
+async function newEssay() {
+  try {
+    const doc = await rpc('create_document', {
+      text: '# Untitled essay\n\n',
+      kind: 'motif',
+      visibility: 'public',
+      local_meta: { essay: true, pinned: true, title: 'Untitled essay' }
+    });
+    activeEssayId = doc.id;
+    await refreshAll();
+  } catch (e) { setErr(e.message); }
+}
+
+async function saveEssayDraft() {
+  if (!activeEssayId) await newEssay();
+  const text = document.getElementById('composer-input').value;
+  const blocks = text.split(/\n{2,}/).filter(Boolean).map((c, i) => ({
+    block_id: 'b_' + i, ordinal: i, kind: c.startsWith('#') ? 'heading' : 'paragraph', content: c
+  }));
+  try {
+    await rpc('save_essay_draft', { doc_id: activeEssayId, blocks: blocks.length ? blocks : [{ block_id: 'b_0', ordinal: 0, kind: 'paragraph', content: '' }] });
+    await refreshAll();
+  } catch (e) { setErr(e.message); }
+}
+
+async function settleEssay() {
+  await saveEssayDraft();
+  if (!activeEssayId) return;
+  try {
+    await rpc('settle_edition', { doc_id: activeEssayId });
+    await refreshAll();
+  } catch (e) { setErr(e.message); }
+}
+
+function selectEssay(id) {
+  activeEssayId = id;
+  syncEssayEditor();
+}
+
+function syncEssayEditor() {
+  if (!fieldState) return;
+  const essays = (fieldState.nodes || []).filter(n => parseMeta(n, 'local_meta_json').essay);
+  const sel = document.getElementById('essay-select');
+  if (!activeEssayId && essays[0]) activeEssayId = essays[0].id;
+  sel.innerHTML = essays.length
+    ? essays.map(e => `<option value="${esc(e.id)}" ${e.id===activeEssayId?'selected':''}>✎ ${esc((e.content||'Essay').split('\n')[0].replace(/^#+\s*/,'').slice(0,28)||'Essay')}</option>`).join('')
+    : '<option value="">No essays yet</option>';
+  const projs = (fieldState.live_projections || []).filter(p => p.doc_id === activeEssayId).sort((a,b)=>(a.ordinal||0)-(b.ordinal||0));
+  const doc = essays.find(e => e.id === activeEssayId);
+  document.getElementById('composer-input').value = projs.length ? projs.map(p => p.content).join('\n\n') : (doc?.content || '');
+}
+
+function quoteToPrompter() {
+  const ed = document.getElementById('composer-input');
+  const snippet = ed.value.slice(ed.selectionStart, ed.selectionEnd) || ed.value;
+  if (!snippet.trim()) return;
+  const p = document.getElementById('prompter-input');
+  p.value = (p.value ? p.value + '\n\n' : '') + snippet.split('\n').map(l => '> ' + l).join('\n') + '\n\n';
+  p.focus();
+}
+
+function attachEssayToPrompter() {
+  const ed = document.getElementById('composer-input');
+  if (!ed.value.trim()) return;
+  const p = document.getElementById('prompter-input');
+  p.value = (p.value ? p.value + '\n\n' : '') + `[stet_ref kind=essay_snapshot doc_id=${activeEssayId||'draft'} block_id=b_0]\n\`\`\`markdown\n${ed.value.trim()}\n\`\`\`\n`;
+  p.focus();
+}
+
+function currentThreads() {
+  const map = new Map();
+  for (const n of (fieldState?.nodes || [])) {
+    const lm = parseMeta(n, 'local_meta_json');
+    const m = parseMeta(n, 'meta_json');
+    if (lm.essay || m.census_role === 'manifest' || m.census_role === 'prompt' || m.census_role === 'option') continue;
+    const tid = lm.thread_id || (m.dsh?.session_id ? 'dsh:' + m.dsh.session_id : n.parent_id || n.id);
+    if (!map.has(tid)) map.set(tid, []);
+    map.get(tid).push(n);
+  }
+  return map;
+}
+
+async function refreshAll() {
+  try {
+    setErr('');
+    [fieldState, censusState] = await Promise.all([rpc('field_state'), rpc('census_state')]);
+    document.getElementById('pubkey').textContent = (fieldState.author_pubkey || '').slice(0, 12) + '…';
+    const map = currentThreads();
+    if (!map.has(activeThreadId) && map.size > 0) activeThreadId = [...map.keys()][map.size - 1];
+    syncEssayEditor();
+    render();
+  } catch (e) { setErr(e.message); }
+}
+
+async function vote(prompt_id, target_option_id, preference) {
+  try { await rpc('answer_census', { prompt_id, mode: 'vote', target_option_id, preference, visibility: 'public' }); await refreshAll(); }
+  catch (e) { setErr(e.message); }
+}
+
+async function loadCredo(format) {
+  try { const res = await rpc('render_credo', { format, include_staged: false }); document.getElementById('credo-out').textContent = res.content; }
+  catch (e) { setErr(e.message); }
+}
+
 function render() {
-  const view = document.getElementById('view');
-  if (!censusState || !fieldState) return;
-  if (activeTab === 'census') {
-    let html = `<div class="card"><strong>Genesis Census v1</strong> — ${censusState.answered_count} / ${censusState.total_prompts} prompts answered</div>`;
-    for (const p of censusState.prompts) {
-      html += `<div class="card">
-        <div><span class="pill">#${p.index} · Tier ${p.tier}: ${esc(p.tier_name)}</span><span class="pill">default: ${esc(p.default_visibility)}</span></div>
-        <p style="font-weight:600;margin:8px 0">${esc(p.question)}</p>`;
-      for (const o of p.options) {
-        const voted = (p.user_votes || []).find(v => v.target_id === o.option_id);
-        html += `<div class="opt"><span><strong>${esc(o.label)}.</strong> ${esc(o.text)}</span>
-          <span style="white-space:nowrap">
-            <button class="${voted?.preference==='prefers'?'primary':''}" onclick="vote('${p.prompt_id}','${o.option_id}','prefers')">Prefer</button>
-            <button class="${voted?.preference==='rejects'?'primary':''}" onclick="vote('${p.prompt_id}','${o.option_id}','rejects')">Reject</button>
-          </span></div>`;
-      }
-      for (const s of (p.user_statements || [])) {
-        html += `<div style="margin:6px 0;padding:6px 10px;border-left:2px solid var(--ink)"><span class="pill">statement · ${esc(s.visibility)}</span> ${esc(s.content)}</div>`;
-      }
-      for (const f of (p.user_forks || [])) {
-        html += `<div style="margin:6px 0;padding:6px 10px;border-left:2px solid var(--green)"><span class="pill">fork · ${esc(f.visibility)}</span> ${esc(f.content)}</div>`;
-      }
-      html += `<textarea id="txt-${p.prompt_id}" placeholder="Write a statement or reframe this prompt…"></textarea>
-        <div style="display:flex;gap:8px;align-items:center">
-          <select id="vis-${p.prompt_id}">
-            ${['staged','public','vault_only'].map(v => `<option value="${v}" ${v===p.default_visibility?'selected':''}>${v}</option>`).join('')}
-          </select>
-          <button onclick="submitText('${p.prompt_id}','state')">State</button>
-          <button onclick="submitText('${p.prompt_id}','fork')">Fork</button>
-        </div></div>`;
-    }
-    view.innerHTML = html;
-  } else if (activeTab === 'field') {
-    let html = `<div class="card"><strong>Quick Block Composer</strong>
-      <textarea id="compose-text" placeholder="Author a signed block into your local Field…"></textarea>
-      <select id="compose-vis"><option value="staged">staged</option><option value="public">public</option><option value="vault_only">vault_only</option></select>
-      <button class="primary" onclick="composeNode()">Sign &amp; Insert</button></div>`;
-    for (const n of (fieldState.nodes || []).slice().reverse()) {
-      const traced = n.meta_json && n.meta_json.includes('"stet.trace.v1"');
-      html += `<div class="card">
-        <div><span class="pill">${esc(n.kind)}</span><span class="pill ${traced?'traced':''}">${traced?'traced':'signed'}</span>
-        <select onchange="setVis('${esc(n.id)}', this.value)">
-          ${['public','staged','obfuscated','vault_only'].map(v => `<option value="${v}" ${v===n.visibility?'selected':''}>${v}</option>`).join('')}
-        </select></div>
-        <div style="margin-top:6px;white-space:pre-wrap">${esc(n.content)}</div></div>`;
-    }
-    view.innerHTML = html;
-  } else {
-    view.innerHTML = `<div class="card">
-      <strong>Portable Living Credo</strong> (never exports <code>vault_only</code>)
+  if (!fieldState) return;
+  const map = currentThreads();
+  const listEl = document.getElementById('thread-list');
+  const entries = [...map.entries()];
+  listEl.innerHTML = entries.map(([tid, nodes]) => {
+    const title = (nodes[0]?.content || 'Thread').split('\n')[0].slice(0, 34);
+    return `<button class="th-btn ${tid===activeThreadId && activeView==='thread'?'active':''}" onclick="activeThreadId='${esc(tid)}';showView('thread')">${esc(title)} <span style="opacity:.6;font-size:11px">(${nodes.length})</span></button>`;
+  }).join('') || '<div style="padding:8px 10px;opacity:.6;font-size:12px">Shoot a prompt to start</div>';
+
+  if (activeView === 'thread') {
+    const turns = map.get(activeThreadId) || [];
+    document.getElementById('thread-title').textContent = turns[0] ? turns[0].content.split('\n')[0].slice(0, 48) : 'New thread';
+    document.getElementById('thread-count').textContent = turns.length + (turns.length === 1 ? ' turn' : ' turns');
+    const stream = document.getElementById('readout-stream');
+    stream.innerHTML = turns.length === 0
+      ? `<div class="card"><strong>Ready for your next prompt</strong><p style="opacity:.75;margin:6px 0 0">Left column: Prompter above Essay Composer. Right column: your signed &amp; traced Prompt Readout.</p></div>`
+      : turns.map((n, idx) => {
+          const traced = n.meta_json && n.meta_json.includes('stet.trace.v1');
+          const role = n.kind === 'turn_assistant' ? 'Assistant' : `Turn ${idx + 1} · Prompt`;
+          return `<div class="card ${n.kind === 'turn_assistant' ? '' : 'user-turn'}">
+            <div style="display:flex;justify-content:space-between;margin-bottom:6px">
+              <span><strong>${role}</strong> <span class="pill ${traced?'traced':''}">${traced?'✦ traced':'✓ signed'}</span></span>
+            </div>
+            <div style="white-space:pre-wrap;line-height:1.6">${esc(n.content)}</div>
+          </div>`;
+        }).join('');
+    return;
+  }
+
+  const other = document.getElementById('other-stream');
+  if (activeView === 'census' && censusState) {
+    other.innerHTML = `<div class="card"><strong>Genesis Census v1</strong> — ${censusState.answered_count} / ${censusState.total_prompts} answered</div>` +
+      (censusState.prompts || []).map(p => `<div class="card">
+        <div><span class="pill">#${p.index} · Tier ${p.tier}</span></div>
+        <p style="font-weight:600;margin:8px 0">${esc(p.question)}</p>
+        ${(p.options||[]).map(o => `<div class="opt"><span><strong>${esc(o.label)}.</strong> ${esc(o.text)}</span>
+          <span><button class="btn" onclick="vote('${p.prompt_id}','${o.option_id}','prefers')">Prefer</button>
+          <button class="btn" onclick="vote('${p.prompt_id}','${o.option_id}','rejects')">Reject</button></span></div>`).join('')}
+      </div>`).join('');
+  } else if (activeView === 'field') {
+    other.innerHTML = (fieldState.nodes || []).slice().reverse().map(n => `<div class="card">
+      <div><span class="pill">${esc(n.kind)}</span></div>
+      <div style="margin-top:6px;white-space:pre-wrap">${esc(n.content)}</div>
+    </div>`).join('') || '<div class="card">Field is empty.</div>';
+  } else if (activeView === 'credo') {
+    other.innerHTML = `<div class="card"><strong>Portable Living Credo</strong>
       <div style="margin:8px 0;display:flex;gap:8px">
-        <button class="primary" onclick="loadCredo('markdown')">Render Markdown</button>
-        <button onclick="loadCredo('jsonl')">Render .stet.jsonl</button>
+        <button class="btn primary" onclick="loadCredo('markdown')">Render Markdown</button>
+        <button class="btn" onclick="loadCredo('jsonl')">Render .stet.jsonl</button>
       </div>
-      <pre id="credo-out">Click Render to preview your Living Credo…</pre>
-    </div>
-    <div class="card">
-      <strong>Diff Against Peer .stet.jsonl</strong>
-      <textarea id="peer-jsonl" placeholder="Paste peer .stet.jsonl lines here…"></textarea>
-      <button class="primary" onclick="runDiff()">Diff Minds</button>
-      <pre id="diff-out"></pre>
-    </div>`;
+      <pre id="credo-out">Click Render to preview your Living Credo…</pre></div>`;
   }
 }
 

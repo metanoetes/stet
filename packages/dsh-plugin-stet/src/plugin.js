@@ -1,4 +1,4 @@
-import { createComposer, mountV8EssayEditor } from './composer.js'
+import { attachPromptTrace, createComposer, mountV8EssayEditor } from './composer.js'
 import { createEssayController, selectEssayComposer } from './essay-model.js'
 import { createEssayUi } from './essay-ui.js'
 import { createHeadModeStore, HEAD_MODE_V8, HEAD_MODE_V7 } from './head-mode.js'
@@ -16,6 +16,7 @@ export function createPlugin(React, runtimeOptions = {}) {
   const headMode = createHeadModeStore()
   const v8Palette = createV8Palette(React, {
     mountEditor: mountV8EssayEditor,
+    attachPromptTrace,
     resolveReactDom: runtimeOptions.resolveReactDom,
     createPortal: runtimeOptions.createPortal,
   })
@@ -2114,7 +2115,9 @@ export function createPlugin(React, runtimeOptions = {}) {
       }
 
       // Without `uiSession`, v7 Essay takeover cannot elect; in explicit v8 mode we still mount the
-      // `conversation.input.left` Palette pill fallback even if `uiSession` is absent.
+      // `conversation.input.left` Palette pill fallback even if `uiSession` is absent, and in real
+      // Cordis (`ctx.inject`) we wait for `uiSession` to settle when config is silent so the v8
+      // Workbench portal mounts reliably on both blank New Chat sessions and active threads.
       if (!uiSession || typeof uiSession.registerPendingInteraction !== 'function') {
         if (explicitV8) {
           const V8OnlyLeft = v8Palette.createInputLeftSlot({ headMode, LegacyEssayButton: null })
@@ -2123,6 +2126,10 @@ export function createPlugin(React, runtimeOptions = {}) {
             id: 'stet-essay',
             order: 90,
           }, V8OnlyLeft))
+        } else if (typeof ctx.inject === 'function') {
+          ctx.inject(['uiSession'], (sessionCtx) => {
+            registerEssayMode(sessionCtx, config)
+          })
         }
         return null
       }

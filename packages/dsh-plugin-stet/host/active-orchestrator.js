@@ -116,9 +116,33 @@ function sanitizeBurstIds(ids) {
   return out
 }
 
+function sanitizeDpoHints(hints) {
+  if (!Array.isArray(hints)) return []
+  const out = []
+  for (const item of hints) {
+    if (!item || typeof item !== 'object') continue
+    const rejected = boundString(item.rejected_text, 400).trim()
+    const preferred = boundString(item.preferred_text, 400).trim()
+    if (!rejected || !preferred) continue
+    out.push({
+      signal_source: boundIdString(item.signal_source) || 'ai_rejection',
+      prompt_context: boundString(item.prompt_context, 400).trim(),
+      rejected_text: rejected,
+      preferred_text: preferred,
+    })
+    if (out.length >= 4) break
+  }
+  return out
+}
+
 // Explicit allowlist of ActiveClaim fields so no extra/vault_only data can ever enter a prompt.
 function sanitizeClaim(claim) {
   const src = claim && typeof claim === 'object' ? claim : {}
+  const commentOnly = src.comment_only === true || (
+    Array.isArray(src.allowed_card_kinds) &&
+    src.allowed_card_kinds.length === 1 &&
+    src.allowed_card_kinds[0] === 'comment'
+  )
   return {
     node_id: boundIdString(src.node_id),
     burst_id: typeof src.burst_id === 'number' && Number.isSafeInteger(src.burst_id) ? src.burst_id : null,
@@ -128,6 +152,8 @@ function sanitizeClaim(claim) {
     target_text: boundString(src.target_text, MAX_TARGET_TEXT_CHARS),
     allowed_lineage_ids: sanitizeLineageIds(src.allowed_lineage_ids),
     allowed_burst_ids: sanitizeBurstIds(src.allowed_burst_ids),
+    comment_only: commentOnly,
+    dpo_hints: sanitizeDpoHints(src.dpo_hints),
   }
 }
 
@@ -173,6 +199,17 @@ function buildClaimContextLines(safeClaim) {
   }
   if (safeClaim.tx_id !== null) {
     lines.push(`Transaction id: ${safeClaim.tx_id}`)
+  }
+  if (safeClaim.comment_only) {
+    lines.push(
+      'Model policy restriction: ONLY card.kind "comment" is permitted for this model (omit "diff"; never return "inline_edit").',
+    )
+  }
+  if (safeClaim.dpo_hints.length > 0) {
+    lines.push(
+      'Prior human rejections/rewrites of this model (do not repeat rejected patterns):',
+      ...safeClaim.dpo_hints.map((hint, index) => `DPO_${index + 1}: ${JSON.stringify(hint)}`),
+    )
   }
   lines.push(
     `Allowed evidence.lineage_ids: ${JSON.stringify(safeClaim.allowed_lineage_ids)}`,
@@ -255,6 +292,7 @@ export function createActiveOrchestrator({
   llm,
   agentDefaultModel,
   config = {},
+  includeModel,
   logger = console,
   callModel = callActiveModel,
   resolveRoute = resolveActiveRoute,
@@ -268,6 +306,9 @@ export function createActiveOrchestrator({
     throw new TypeError('createActiveOrchestrator requires a hostCall function')
   }
 
+  const effectiveIncludeModel = includeModel === undefined
+    ? config?.v8Field === true
+    : Boolean(includeModel)
   const effectiveGateTimeoutMs = positiveFinite(gateTimeoutMs, DEFAULT_GATE_TIMEOUT_MS)
   const effectiveDraftTimeoutMs = positiveFinite(draftTimeoutMs, DEFAULT_DRAFT_TIMEOUT_MS)
   const effectiveGateMaxTokens = positiveSafeInt(gateMaxTokens, DEFAULT_GATE_MAX_TOKENS)
@@ -360,9 +401,17 @@ export function createActiveOrchestrator({
       })
       if (disposed || signal.aborted) return
 
+      const draftModel = effectiveIncludeModel &&
+        typeof draftRoute?.model === 'string' &&
+        draftRoute.model.trim().length > 0
+        ? draftRoute.model.trim()
+        : undefined
       const draftParams = draftResult.ok
         ? { claim_token: claimToken, post_id: postId, raw_reply: draftResult.text }
         : { claim_token: claimToken, post_id: postId, transport_error: draftResult.error }
+      if (draftModel) {
+        draftParams.model = draftModel
+      }
 
       await safeHostCall('activeCommitDraft', draftParams)
     } finally {
@@ -371,13 +420,22 @@ export function createActiveOrchestrator({
   }
 
   async function runBursts(postId, burstIds, gateRoute, draftRoute, signal) {
+    const draftModel = effectiveIncludeModel &&
+      typeof draftRoute?.model === 'string' &&
+      draftRoute.model.trim().length > 0
+      ? draftRoute.model.trim()
+      : undefined
     for (const burstId of burstIds) {
       if (disposed || signal.aborted) return
 
-      const prepared = await safeHostCall('activePrepare', {
+      const prepareParams = {
         post_id: postId,
         burst_id: burstId,
-      })
+      }
+      if (draftModel) {
+        prepareParams.model = draftModel
+      }
+      const prepared = await safeHostCall('activePrepare', prepareParams)
       if (disposed || signal.aborted) {
         if (
           prepared.ok &&

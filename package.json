@@ -5,16 +5,10 @@
   "packageManager": "pnpm@10.30.3",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
-    "preview": "vite preview",
+    "build": "tsc --noEmit && node packages/dsh-plugin-stet/build-client.mjs",
     "test": "vitest run",
     "test:workspace": "pnpm -r --if-present test",
-    "cargo:workspace": "cargo test --workspace",
-    "journal-test": "cargo test --manifest-path src-tauri/Cargo.toml",
-    "rust-check-desktop": "cargo check --manifest-path src-tauri/Cargo.toml --features desktop",
-    "rust-tree": "cargo tree --manifest-path src-tauri/Cargo.toml --edges normal,build,dev --prefix none",
-    "tauri": "tauri"
+    "cargo:workspace": "cargo test --workspace"
   },
   "dependencies": {
     "@automerge/automerge": "3.5.0",

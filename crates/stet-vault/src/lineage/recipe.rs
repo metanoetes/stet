@@ -89,6 +89,11 @@ impl Recipe {
         }
     }
 
+    /// True when this recipe's §3 contract only permits an `inline_edit` card (`undo_fork`).
+    pub const fn requires_inline_edit(self) -> bool {
+        matches!(self, Recipe::UndoFork)
+    }
+
     /// Whether an automatic dispatch may use this recipe under `profile` for this burst.
     ///
     /// Drafting is protected-flow: only `loop_breaker` and `stall_bridge`, and only when L2 marked
@@ -302,18 +307,38 @@ impl RecipeContext {
 /// Profiles are checked before predicates; then the exact §3 precedence picks the first firing
 /// recipe. At most one recipe is returned. `None` is the cheap local `NO_OP` path.
 pub fn select_recipe(context: &RecipeContext, profile: ActiveProfile) -> Option<Recipe> {
+    select_recipe_filtered(context, profile, false)
+}
+
+/// Automatic recipe arbitration with optional `comment_only` filtering (skipping inline-edit-only
+/// recipes when the model policy forbids `INLINE_EDIT` proposals).
+pub fn select_recipe_filtered(
+    context: &RecipeContext,
+    profile: ActiveProfile,
+    comment_only: bool,
+) -> Option<Recipe> {
     Recipe::PRECEDENCE.iter().copied().find(|recipe| {
-        recipe.allowed_automatic(profile, context.burst.high_friction) && context.fires(*recipe)
+        (!comment_only || !recipe.requires_inline_edit())
+            && recipe.allowed_automatic(profile, context.burst.high_friction)
+            && context.fires(*recipe)
     })
 }
 
 /// The explicit manual sweep path: all five recipe predicates are eligible regardless of the
 /// active profile, because the human explicitly requested the sweep. Precedence is unchanged.
 pub fn select_recipe_manual(context: &RecipeContext) -> Option<Recipe> {
+    select_recipe_manual_filtered(context, false)
+}
+
+/// Manual recipe arbitration with optional `comment_only` filtering.
+pub fn select_recipe_manual_filtered(
+    context: &RecipeContext,
+    comment_only: bool,
+) -> Option<Recipe> {
     Recipe::PRECEDENCE
         .iter()
         .copied()
-        .find(|recipe| context.fires(*recipe))
+        .find(|recipe| (!comment_only || !recipe.requires_inline_edit()) && context.fires(*recipe))
 }
 
 #[cfg(test)]

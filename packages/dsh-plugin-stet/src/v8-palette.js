@@ -8,28 +8,24 @@
 //   takeover).
 // - When `dsh-chat-columns` is narrow/inactive (no `[data-stet-workbench-host]` in DOM), renders a
 //   compact `[✎ Palette (N)]` pill in `conversation.input.left` that toggles an inline dock.
-// - Mounts ONE live CodeMirror 6 + Automerge 3.5.0 + `@stet/pulse` editor on the active essay tab,
-//   with 1.2s debounced autosave (`save_essay_draft`), pulse outbox (`ingest_v8_pulse`), optional
+// - Mounts ONE live CodeMirror 6 + Automerge 3.5.0 + `@stet/trace` editor on the active essay tab,
+//   with debounced autosave (`save_essay_draft`), trace outbox (`ingest_trace`), optional
 //   `.md` file mirror (`/api/stet-essay`), Visibility pill (`🔒` / `📝` / `🌐`), non-destructive
-//   `Settle` Edition Checkpoints (`settle_edition`), inline `v8` Margin Cards (`resolve_margin_card`),
+//   `Commit` Edition Checkpoints (`settle_edition`), inline `v8` Margin Cards (`resolve_margin_card`),
 //   and explicit `↑ Quote` / `📎 Attach Essay` seam bridge into `[data-composer-input]`.
 
-import {
-  ESSAY_API_PATH,
-  applyEssayEol,
-  createJsonCaller,
-  essayEol,
-  normalizeEssayText,
-} from './essay-model.js'
 import { HEAD_MODE_V8 } from './head-mode.js'
+import { createV8BurstMap } from './v8-burst-map.js'
 import {
-  VISIBILITY_OPTIONS,
+  ACTIVE_MODE_PROFILES,
   composeEssayMarkdown,
   deriveEssayTitle,
+  isBurstSnapshotNode,
   isEssayNode,
   nodeProvenance,
   normalizeFieldState,
   orderedDocProjections,
+  parseArrowMeta,
   parseLocalMeta,
   parseNodeMeta,
   proposedMarginCardsForDoc,
@@ -39,10 +35,11 @@ import { callFieldHost } from './v8-panel.js'
 export const PALETTE_ACTIVE_DOC_KEY = 'dsh.stetV8.activeDocId'
 export const PALETTE_OPEN_TABS_KEY = 'dsh.stetV8.openTabIds'
 export const PALETTE_UNPINNED_TABS_KEY = 'dsh.stetV8.unpinnedIds'
-export const DEFAULT_AUTOSAVE_MS = 1200
+export const DEFAULT_AUTOSAVE_MS = 600
+export const DEFAULT_SYNC_POLL_MS = 900
 
 export const HEAD_PROMPTER_GUARDRAIL =
-  'Read-only Stet essay context (do not overwrite files; reply in chat or call propose_margin_card on doc_id/target_block_id/anchor_tx_id):'
+  'Stet essay context (reply in chat, write/export files when asked, or call propose_margin_card on doc_id/target_block_id/anchor_tx_id for inline feedback):'
 
 /* ------------------------------------------- Seam Bridge Formatting & DOM */
 
@@ -56,11 +53,13 @@ export function formatHeadPrompterRef({
   docId,
   title = 'Untitled essay',
   blockId = 'b_0',
+  spanId = null,
   anchorTxId = 0,
   text = '',
 }) {
   const safeDocId = String(docId || '')
   const safeBlockId = String(blockId || 'b_0')
+  const safeSpanAttr = typeof spanId === 'string' && spanId.trim() ? ` span_id=${spanId.trim()}` : ''
   const safeAnchorTx = anchorTxId === undefined || anchorTxId === null ? 0 : anchorTxId
   const safeTitle = String(title || 'Untitled essay').replace(/[\r\n]+/g, ' ').trim()
   const kindLabel = mode === 'essay' ? 'essay_snapshot' : 'quoted_passage'
@@ -68,7 +67,7 @@ export function formatHeadPrompterRef({
 
   return [
     HEAD_PROMPTER_GUARDRAIL,
-    `[stet_ref kind=${kindLabel} doc_id=${safeDocId} block_id=${safeBlockId} target_block_id=${safeBlockId} anchor_tx_id=${safeAnchorTx} title=${JSON.stringify(safeTitle)}]`,
+    `[stet_ref kind=${kindLabel} doc_id=${safeDocId} block_id=${safeBlockId} target_block_id=${safeBlockId}${safeSpanAttr} anchor_tx_id=${safeAnchorTx} title=${JSON.stringify(safeTitle)}]`,
     '```markdown',
     body,
     '```',
@@ -243,11 +242,11 @@ export function createPaletteStore({ storage } = {}) {
         tabsChanged = true
       }
     }
-    if (activeDocId && !openTabIds.includes(activeDocId)) {
-      activeDocId = openTabIds[0] || null
+    if (activeDocId && !knownIds.has(activeDocId)) {
+      activeDocId = openTabIds[0] || list[list.length - 1]?.id || null
       tabsChanged = true
-    } else if (!activeDocId && openTabIds.length > 0) {
-      activeDocId = openTabIds[0]
+    } else if (!activeDocId && (openTabIds.length > 0 || list.length > 0)) {
+      activeDocId = openTabIds[0] || list[list.length - 1]?.id || null
       tabsChanged = true
     }
     if (tabsChanged) persist()
@@ -284,7 +283,9 @@ export function createPaletteStore({ storage } = {}) {
       }
       activeDocId = docId
       inlineDockOpen = true
-      if (fieldState) recomputeEssays(fieldState)
+      if (fieldState && Array.isArray(fieldState.nodes) && fieldState.nodes.some((n) => n.id === docId)) {
+        recomputeEssays(fieldState)
+      }
       persist()
       notify()
     },
@@ -331,52 +332,262 @@ export function createPaletteStore({ storage } = {}) {
 /* ---------------------------------------------------------- Workbench CSS */
 
 const PALETTE_CSS = `
-.stet-wb { box-sizing: border-box; display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 260px; min-width: 0; border-radius: var(--dsw-radius-lg, 12px); background: var(--dsw-specific-input-major, var(--dsw-alias-bg-base, #fff)); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, #d0d7de); color: var(--dsw-alias-label-primary, #1f2328); overflow: hidden; font-size: 12.5px; }
+.stet-wb {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 260px;
+  min-width: 0;
+  color-scheme: dark;
+  border-radius: var(--dsw-radius-lg, 16px);
+  background: var(--dsw-specific-input-major, var(--dsw-alias-bg-layer-2, rgb(44, 44, 46)));
+  box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+  color: var(--dsw-alias-label-primary, rgb(249, 250, 251));
+  overflow: hidden;
+  font-size: 12.5px;
+}
 .stet-wb--inlineDock { margin: 8px 0; max-height: 62vh; }
-.stet-wb-tabBar { position: relative; display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; padding: 6px 8px; background: var(--dsw-alias-bg-layer-1, #f6f8fa); border-bottom: .5px solid var(--dsw-alias-border-l1, #d8dee4); overflow-x: auto; }
-.stet-wb-tabs { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1 1 auto; overflow-x: auto; }
-.stet-wb-tab { display: inline-flex; align-items: center; max-width: 170px; min-width: 0; border-radius: 6px; background: transparent; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, #d0d7de); overflow: hidden; flex: none; }
-.stet-wb-tab--active { background: var(--dsw-alias-bg-base, #fff); box-shadow: inset 0 0 0 1px var(--dsw-alias-state-business-primary, #1f6feb); }
-.stet-wb-tabBtn { border: 0; background: transparent; color: inherit; font: inherit; font-size: 11.5px; padding: 3px 6px 3px 8px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px; }
-.stet-wb-tab--active .stet-wb-tabBtn { font-weight: 600; }
-.stet-wb-tabClose { border: 0; background: transparent; color: var(--dsw-alias-label-tertiary, #656d76); font: inherit; font-size: 13px; line-height: 1; width: 20px; height: 22px; cursor: pointer; padding: 0; flex: none; }
-.stet-wb-tabClose:hover { color: var(--dsw-alias-label-primary, #1f2328); background: var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.05)); }
-.stet-wb-btn { display: inline-flex; align-items: center; gap: 4px; border: .5px solid var(--dsw-alias-border-l2, #c8cdd1); background: var(--dsw-alias-bg-base, transparent); color: inherit; border-radius: 6px; padding: 3px 8px; font: inherit; font-size: 11.5px; line-height: 16px; cursor: pointer; white-space: nowrap; flex: none; }
-.stet-wb-btn:disabled { opacity: .5; cursor: not-allowed; }
-.stet-wb-btnPrimary { background: var(--dsw-alias-state-business-primary, #1f6feb); border-color: transparent; color: #fff; font-weight: 600; }
-.stet-wb-btnQuiet { border-color: transparent; background: transparent; }
-.stet-wb-btnQuiet:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.05)); }
-.stet-wb-drawer { padding: 8px 10px; background: var(--dsw-alias-bg-layer-1, #f6f8fa); border-bottom: .5px solid var(--dsw-alias-border-l1, #d8dee4); max-height: 160px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
-.stet-wb-drawerItem { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 6px; border-radius: 6px; border: 0; background: transparent; color: inherit; font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
-.stet-wb-drawerItem:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.05)); }
-.stet-wb-header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 10px; border-bottom: .5px solid var(--dsw-alias-border-l1, #d8dee4); }
-.stet-wb-title { font-size: 13px; font-weight: 650; margin: 0; min-width: 0; flex: 1 1 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.stet-wb-status { font-size: 11px; color: var(--dsw-alias-label-tertiary, #656d76); white-space: nowrap; }
-.stet-wb-visGroup { display: inline-flex; align-items: center; border-radius: 999px; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, #c8cdd1); overflow: hidden; }
-.stet-wb-visBtn { border: 0; background: transparent; color: var(--dsw-alias-label-secondary, #57606a); font: inherit; font-size: 11px; padding: 2px 6px; cursor: pointer; }
-.stet-wb-visBtn[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-hover, rgba(31,111,235,.12)); color: var(--dsw-alias-label-primary, #1f2328); font-weight: 600; }
-.stet-wb-mdBar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 10px; background: var(--dsw-alias-bg-layer-1, #f6f8fa); border-bottom: .5px solid var(--dsw-alias-border-l1, #d8dee4); }
-.stet-wb-mdInput { flex: 1 1 160px; min-width: 0; padding: 3px 7px; border: .5px solid var(--dsw-alias-border-l2, #c8cdd1); border-radius: 5px; background: var(--dsw-alias-bg-base, #fff); color: inherit; font-family: var(--dsw-font-mono, ui-monospace, monospace); font-size: 11px; }
-.stet-wb-notice { padding: 5px 10px; font-size: 11.5px; border-bottom: .5px solid var(--dsw-alias-border-l1, #d8dee4); background: rgba(26, 127, 55, 0.08); color: var(--dsw-alias-label-primary, #1f2328); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.stet-wb-error { padding: 5px 10px; font-size: 11.5px; border-bottom: .5px solid var(--dsw-alias-border-l1, #d8dee4); background: rgba(180, 35, 24, 0.08); color: #b42318; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.stet-wb-btn { display: inline-flex; align-items: center; gap: 4px; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); background: transparent; color: inherit; border-radius: 6px; padding: 3px 8px; font: inherit; font-size: 11.5px; line-height: 16px; cursor: pointer; white-space: nowrap; flex: none; transition: background 120ms ease; }
+.stet-wb-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); }
+.stet-wb-btn:disabled { opacity: .45; cursor: not-allowed; }
+.stet-wb-btnPrimary { background: var(--dsw-alias-button-primary-fill, rgb(249, 250, 251)); color: var(--dsw-alias-label-primary-foreground, rgb(15, 17, 21)); box-shadow: none; font-weight: 600; }
+.stet-wb-btnPrimary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover, rgb(235, 238, 242)); }
+.stet-wb-btnQuiet { box-shadow: none; background: transparent; }
+.stet-wb-btnQuiet:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); }
+.stet-wb-header { display: flex; align-items: center; flex-wrap: nowrap; gap: 6px; padding: 6px 10px; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); }
+.stet-wb-titleGroup { display: flex; align-items: center; gap: 3px; min-width: 0; flex: 1 1 0%; }
+.stet-wb-title { font-size: 13px; font-weight: 600; margin: 0; min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stet-wb-switchBtn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 12px; line-height: 1; cursor: pointer; flex: none; transition: background 120ms ease, color 120ms ease; }
+.stet-wb-switchBtn:hover, .stet-wb-switchBtn[aria-expanded="true"] { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
+.stet-wb-select { border: 0; border-radius: 6px; padding: 2px 6px; height: 22px; background: transparent; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 11px; cursor: pointer; flex: none; }
+.stet-wb-select:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
+.stet-wb-iconBtn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 14px; line-height: 1; cursor: pointer; flex: none; transition: background 120ms ease, color 120ms ease; }
+.stet-wb-iconBtn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
+.stet-wb-iconBtn:disabled { opacity: .45; cursor: not-allowed; }
+.stet-wb-drawer { padding: 6px 8px; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.stet-wb-drawerItem { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; border-radius: 6px; border: 0; background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.stet-wb-drawerItem:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
+.stet-wb-drawerItem[data-active="true"] { background: var(--dsw-alias-bg-layer-2, rgb(44, 44, 46)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); font-weight: 600; }
+.stet-wb-drawerNew { color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); border-top: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); margin-top: 2px; padding-top: 6px; border-radius: 0 0 6px 6px; }
+.stet-wb-formatBar { display: flex; align-items: center; flex-wrap: nowrap; gap: 2px; padding: 3px 8px; border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); overflow-x: auto; flex: none; }
+.stet-wb-formatBtn { display: inline-flex; align-items: center; justify-content: center; min-width: 26px; height: 24px; padding: 0 5px; border: 0; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 13px; line-height: 1; cursor: pointer; flex: none; transition: background 120ms ease, color 120ms ease; }
+.stet-wb-formatBtn:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
+.stet-wb-formatBtn:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, rgb(122, 170, 255)); outline-offset: -2px; }
+.stet-wb-formatBold { font-weight: 700; }
+.stet-wb-formatItalic { font-style: italic; }
+.stet-wb-formatStrike { text-decoration: line-through; }
+.stet-wb-statusDot { width: 6px; height: 6px; border-radius: 999px; flex: none; background: rgba(148, 163, 184, 0.45); transition: background-color 180ms ease; }
+.stet-wb-statusDot[data-stet-state="unsaved"] { background: rgba(251, 191, 36, 0.75); }
+.stet-wb-statusDot[data-stet-state="saved"][data-stet-provenance="traced"] { background: rgba(52, 211, 153, 0.65); }
+.stet-wb-visGroup { display: inline-flex; align-items: center; border-radius: 999px; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); overflow: hidden; }
+.stet-wb-visBtn { border: 0; background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 11px; padding: 2px 7px; cursor: pointer; }
+.stet-wb-visBtn[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-active, rgba(255, 255, 255, 0.14)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); font-weight: 600; }
+.stet-wb-notice { padding: 5px 10px; font-size: 11.5px; border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); background: rgba(34, 197, 94, 0.12); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.stet-wb-error { padding: 5px 10px; font-size: 11.5px; border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); background: rgba(242, 90, 90, 0.12); color: var(--dsw-alias-state-error-primary, rgb(242, 90, 90)); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .stet-wb-editorArea { flex: 1 1 auto; min-height: 150px; display: flex; flex-direction: column; overflow: auto; }
 .stet-wb-cmHost { flex: 1 1 auto; min-height: 140px; display: flex; flex-direction: column; }
-.stet-wb-cmHost .cm-editor { flex: 1 1 auto; min-height: 140px; background: transparent; color: inherit; font-size: 13.5px; line-height: 1.6; }
+.stet-wb-cmHost .cm-editor { flex: 1 1 auto; min-height: 140px; background: transparent; color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); font-size: 13.5px; line-height: 1.65; }
 .stet-wb-cmHost .cm-editor.cm-focused { outline: none; }
 .stet-wb-cmHost .cm-scroller { padding: 10px 12px; font-family: inherit; overflow: auto; }
-.stet-wb-cmHost .cm-content { caret-color: currentColor; min-height: 120px; }
-.stet-wb-empty { flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 20px 14px; text-align: center; color: var(--dsw-alias-label-secondary, #57606a); }
-.stet-wb-cards { border-top: .5px solid var(--dsw-alias-border-l1, #d8dee4); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; max-height: 190px; overflow-y: auto; background: var(--dsw-alias-bg-layer-1, #f6f8fa); }
-.stet-wb-card { padding: 7px 9px; border-radius: 7px; background: var(--dsw-alias-bg-base, #fff); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, #d0d7de); display: flex; flex-direction: column; gap: 4px; }
-.stet-wb-cardMeta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11px; color: var(--dsw-alias-label-tertiary, #656d76); }
-.stet-wb-badge { padding: 1px 6px; border-radius: 999px; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, #c8cdd1); font-size: 10.5px; font-weight: 600; }
-.stet-wb-diff { font-size: 11.5px; padding: 4px 6px; border-radius: 5px; background: var(--dsw-alias-bg-layer-1, #f6f8fa); overflow-wrap: anywhere; }
-.stet-wb-textarea { width: 100%; box-sizing: border-box; min-height: 56px; padding: 5px 7px; border-radius: 6px; border: .5px solid var(--dsw-alias-border-l2, #c8cdd1); background: var(--dsw-alias-bg-base, #fff); color: inherit; font: inherit; font-size: 12px; resize: vertical; }
-.stet-wb-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; padding: 6px 10px; border-top: .5px solid var(--dsw-alias-border-l1, #d8dee4); background: var(--dsw-alias-bg-layer-1, #f6f8fa); }
+.stet-wb-cmHost .cm-content { caret-color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); min-height: 120px; }
+.stet-wb-cmHost .cm-placeholder { color: var(--dsw-alias-label-caption, rgb(129, 133, 140)); }
+.stet-wb-cmHost .cm-cursor, .stet-wb-cmHost .cm-dropCursor { border-left-color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
+.stet-wb-cmHost .cm-selectionBackground, .stet-wb-cmHost .cm-content ::selection { background: color-mix(in srgb, var(--dsw-alias-state-business-primary, rgb(122, 170, 255)) 24%, transparent); }
+.stet-wb-empty { flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 20px 14px; text-align: center; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); }
+.stet-wb-cards { border-top: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; max-height: 190px; overflow-y: auto; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); }
+.stet-wb-card { padding: 7px 9px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2, rgb(44, 44, 46)); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); display: flex; flex-direction: column; gap: 4px; }
+.stet-wb-cardMeta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11px; color: var(--dsw-alias-label-tertiary, rgb(173, 178, 184)); }
+.stet-wb-badge { padding: 1px 6px; border-radius: 999px; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); font-size: 10.5px; font-weight: 600; }
+.stet-wb-diff { font-size: 11.5px; padding: 4px 6px; border-radius: 6px; background: var(--dsw-alias-bg-base, rgb(21, 21, 23)); overflow-wrap: anywhere; }
+.stet-wb-textarea { width: 100%; box-sizing: border-box; min-height: 56px; padding: 5px 7px; border-radius: 6px; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); background: var(--dsw-alias-bg-base, rgb(21, 21, 23)); color: inherit; font: inherit; font-size: 12px; resize: vertical; }
+.stet-wb-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; padding: 6px 10px; border-top: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); }
 .stet-wb-seamBtns { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
-.stet-wb-pill { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 0; border-radius: var(--dsw-radius-md, 8px); background: transparent; color: var(--dsw-alias-label-secondary, #57606a); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
-.stet-wb-pill[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.06)); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, #c8cdd1); color: var(--dsw-alias-label-primary, #1f2328); }
+.stet-wb-memes { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.stet-wb-memeChip { display: inline-flex; align-items: center; gap: 2px; border-radius: 6px; padding: 1px 5px; font-size: 11px; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.14)); }
+.stet-wb-memeChip[data-status="proposed"] { box-shadow: none; border: .5px dashed var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.22)); opacity: .88; }
+.stet-wb-memeAct { border: 0; background: transparent; color: inherit; cursor: pointer; padding: 0 2px; font-size: 11px; line-height: 1; opacity: .75; }
+.stet-wb-memeAct:hover { opacity: 1; }
+.stet-wb-memeInput { width: 108px; height: 21px; padding: 0 6px; border-radius: 5px; border: .5px solid var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.18)); background: transparent; color: inherit; font: inherit; font-size: 11px; outline: none; }
+.stet-wb-pill { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 0; border-radius: var(--dsw-radius-md, 8px); background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.stet-wb-pill[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
+.stet-wb-ghost { border-top: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); padding: 8px 10px; display: flex; flex-direction: column; gap: 7px; max-height: 230px; overflow-y: auto; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); }
+.stet-wb-ghostBar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.stet-wb-ghostSlider { flex: 1 1 120px; accent-color: rgb(192, 132, 252); cursor: pointer; height: 4px; }
+.stet-wb-ghostPreview { font-size: 11.5px; line-height: 1.5; padding: 6px 8px; border-radius: 6px; background: var(--dsw-alias-bg-base, rgb(21, 21, 23)); max-height: 96px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.stet-wb-ghostDel { background: rgba(244, 63, 94, 0.18); color: rgb(253, 164, 175); text-decoration: line-through; padding: 0 2px; border-radius: 3px; }
+.stet-wb-ghostIns { background: rgba(16, 185, 129, 0.16); color: rgb(110, 231, 183); padding: 0 2px; border-radius: 3px; }
+.stet-wb-ghostCuts { display: flex; flex-direction: column; gap: 5px; }
+.stet-wb-ghostCutRow { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 5px 7px; border-radius: 6px; background: var(--dsw-alias-bg-layer-2, rgb(44, 44, 46)); box-shadow: inset 0 0 0 .5px rgba(192, 132, 252, 0.25); font-size: 11.5px; }
+.stet-wb-citeDrawer { border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); }
+.stet-wb-citeRow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.stet-wb-citeInput { flex: 1 1 130px; height: 23px; padding: 0 7px; border-radius: 6px; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.14)); background: var(--dsw-alias-bg-base, rgb(21, 21, 23)); color: inherit; font: inherit; font-size: 11.5px; outline: none; }
 `
+
+/**
+ * Pure Ghost Replay & Negative-Space Cuts view-model builder for an essay.
+ * Combines Automerge CRDT DAG frames & deleted anchor passages with v8 Edition snapshots,
+ * L2 burst snapshots, and harvested `dpo_pairs` negative-space cuts.
+ */
+export function buildEssayGhostModel({
+  activeDoc,
+  liveText = '',
+  state = null,
+  burstGraphData = null,
+  crdtGhost = null,
+} = {}) {
+  const currentText = String(liveText ?? '')
+  const docId = activeDoc?.id || ''
+  const checkpoints = []
+  const seenFrameTexts = new Set()
+
+  const crdtFrames = Array.isArray(crdtGhost?.frames) ? crdtGhost.frames : []
+  for (let i = 0; i < crdtFrames.length; i += 1) {
+    const frame = crdtFrames[i]
+    if (!frame || typeof frame.body !== 'string') continue
+    if (seenFrameTexts.has(frame.body)) continue
+    seenFrameTexts.add(frame.body)
+    checkpoints.push({
+      id: `crdt:${frame.hash || i}`,
+      kind: 'crdt',
+      label: `CRDT #${frame.seq ?? i + 1}`,
+      text: frame.body,
+      sortTs: Number(frame.timeSec) > 0 ? Number(frame.timeSec) * 1000 : i + 1,
+    })
+  }
+
+  const allNodes = [
+    ...(Array.isArray(state?.nodes) ? state.nodes : []),
+    ...(Array.isArray(burstGraphData?.burst_nodes) ? burstGraphData.burst_nodes : []),
+  ]
+  const seenNodeIds = new Set()
+  const docSnapshots = []
+  for (const n of allNodes) {
+    if (!n || typeof n.id !== 'string' || seenNodeIds.has(n.id)) continue
+    seenNodeIds.add(n.id)
+    if (docId && n.parent_id !== docId) continue
+    if (n.kind === 'snapshot') docSnapshots.push(n)
+  }
+  docSnapshots.sort((a, b) => (Number(a.created_at) || 0) - (Number(b.created_at) || 0))
+
+  for (const snap of docSnapshots) {
+    const meta = parseNodeMeta(snap)
+    if (typeof meta.edition === 'number' && typeof snap.content === 'string' && snap.content.trim() !== '') {
+      if (!seenFrameTexts.has(snap.content)) {
+        seenFrameTexts.add(snap.content)
+        checkpoints.push({
+          id: `edition:${snap.id}`,
+          kind: 'edition',
+          label: `Edition ${meta.edition}`,
+          text: snap.content,
+          sortTs: Number(snap.created_at) || 0,
+        })
+      }
+    } else if (isBurstSnapshotNode(snap)) {
+      const b = meta.burst || {}
+      const snapBody = typeof b.block_text === 'string' && b.block_text.trim() !== ''
+        ? b.block_text
+        : (typeof snap.content === 'string' && !snap.content.startsWith('[cut]') ? snap.content : '')
+      if (snapBody && !seenFrameTexts.has(snapBody) && crdtFrames.length === 0) {
+        seenFrameTexts.add(snapBody)
+        checkpoints.push({
+          id: `burst:${snap.id}`,
+          kind: 'burst',
+          label: `Burst #${(Number(b.burst_ord) || 0) + 1}`,
+          text: snapBody,
+          sortTs: Number(snap.created_at) || 0,
+        })
+      }
+    }
+  }
+
+  checkpoints.sort((a, b) => a.sortTs - b.sortTs)
+  const lastCheckpoint = checkpoints[checkpoints.length - 1]
+  if (!lastCheckpoint || lastCheckpoint.text !== currentText) {
+    checkpoints.push({
+      id: 'live:head',
+      kind: 'live',
+      label: 'Live draft',
+      text: currentText,
+      sortTs: Number.MAX_SAFE_INTEGER,
+    })
+  } else {
+    lastCheckpoint.label = `${lastCheckpoint.label} (Live)`
+    lastCheckpoint.isLive = true
+  }
+
+  // Collect deduplicated negative-space cuts not currently present in `currentText`.
+  const cuts = []
+  const seenCuts = new Set()
+  const pushCut = (rawText, source, detail = '') => {
+    const clean = String(rawText ?? '')
+      .replace(/^\[cut\]\s*−\s*/i, '')
+      .trim()
+    if (clean.length < 4) return
+    if (currentText.includes(clean)) return
+    const key = clean.toLowerCase()
+    if (seenCuts.has(key)) return
+    seenCuts.add(key)
+    cuts.push({ text: clean, source, detail })
+  }
+
+  const crdtDeleted = Array.isArray(crdtGhost?.deletedPassages) ? crdtGhost.deletedPassages : []
+  for (const item of crdtDeleted) {
+    if (item && typeof item.text === 'string') {
+      pushCut(item.text, 'crdt_cut', `Automerge block ${item.nodeId || ''}`.trim())
+    }
+  }
+
+  const dpoPairs = [
+    ...(Array.isArray(burstGraphData?.dpo_pairs) ? burstGraphData.dpo_pairs : []),
+    ...(Array.isArray(state?.dpo_pairs) ? state.dpo_pairs : []),
+  ]
+  for (const pair of dpoPairs) {
+    if (!pair || typeof pair.rejected_text !== 'string') continue
+    pushCut(pair.rejected_text, pair.signal_source || 'dpo_pair', pair.signal_source || 'rewrite cut')
+  }
+
+  for (const snap of docSnapshots) {
+    if (!isBurstSnapshotNode(snap)) continue
+    const meta = parseNodeMeta(snap)
+    const b = meta.burst || {}
+    if (typeof b.deleted_text === 'string' && b.deleted_text.trim().length >= 4) {
+      pushCut(b.deleted_text, 'burst_cut', `Burst #${(Number(b.burst_ord) || 0) + 1}`)
+    } else if (typeof b.deleted_preview === 'string' && b.deleted_preview.trim().length >= 4) {
+      pushCut(b.deleted_preview, 'burst_cut', `Burst #${(Number(b.burst_ord) || 0) + 1}`)
+    } else if (typeof snap.content === 'string' && /^\[cut\]\s*−/i.test(snap.content)) {
+      pushCut(snap.content, 'burst_cut', `Burst #${(Number(b.burst_ord) || 0) + 1}`)
+    }
+  }
+
+  return { checkpoints, cuts }
+}
+
+/** Compute simple line-level diff segments between `historicalText` and `currentText`. */
+export function diffGhostLines(historicalText, currentText) {
+  const histLines = String(historicalText ?? '').split('\n')
+  const currSet = new Set(String(currentText ?? '').split('\n').map((l) => l.trim()).filter(Boolean))
+  const histSet = new Set(histLines.map((l) => l.trim()).filter(Boolean))
+  const segments = []
+  for (const line of histLines) {
+    const trimmed = line.trim()
+    if (!trimmed) {
+      segments.push({ kind: 'same', text: '\n' })
+    } else if (!currSet.has(trimmed)) {
+      segments.push({ kind: 'removed_in_live', text: line })
+    } else {
+      segments.push({ kind: 'same', text: line })
+    }
+  }
+  for (const line of String(currentText ?? '').split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed && !histSet.has(trimmed)) {
+      segments.push({ kind: 'added_in_live', text: line })
+    }
+  }
+  return segments
+}
 
 function findWorkbenchHostElement(doc = globalThis.document, win = globalThis.window) {
   if (win && win.__DSH_WORKBENCH_HOST__ && win.__DSH_WORKBENCH_HOST__.isConnected !== false) {
@@ -394,12 +605,18 @@ function findWorkbenchHostElement(doc = globalThis.document, win = globalThis.wi
 export function createV8Palette(React, options = {}) {
   const h = React.createElement
   const { useCallback, useEffect, useMemo, useRef, useState } = React
+  const BurstSemanticMap = createV8BurstMap(React)
   const paletteStore = options.paletteStore || createPaletteStore({ storage: options.storage })
   const mountEditor = options.mountEditor
   const fetchImpl = options.fetchImpl
   const autosaveMs = Number.isFinite(options.autosaveMs) && options.autosaveMs >= 0
     ? options.autosaveMs
     : DEFAULT_AUTOSAVE_MS
+  const syncPollMs = Number.isFinite(options.syncPollMs) && options.syncPollMs >= 0
+    ? options.syncPollMs
+    : (typeof globalThis.window !== 'undefined' && Number.isFinite(globalThis.window.__DSH_STET_SYNC_MS__)
+      ? globalThis.window.__DSH_STET_SYNC_MS__
+      : DEFAULT_SYNC_POLL_MS)
   const resolvePortal = () => {
     if (typeof options.createPortal === 'function') return options.createPortal
     if (typeof options.resolveReactDom === 'function') {
@@ -411,11 +628,6 @@ export function createV8Palette(React, options = {}) {
 
   const callV8 = (method, params = {}) =>
     callFieldHost(method, params, fetchImpl === undefined ? globalThis.fetch : fetchImpl)
-  const callEssayFile = createJsonCaller(
-    ESSAY_API_PATH,
-    fetchImpl,
-    'The Stet essay file route',
-  )
 
   function usePaletteSnapshot() {
     const [, bump] = useState(0)
@@ -535,8 +747,19 @@ export function createV8Palette(React, options = {}) {
     const [notice, setNotice] = useState(null)
     const [error, setError] = useState(null)
     const [allDrawerOpen, setAllDrawerOpen] = useState(false)
-    const [mdBarOpen, setMdBarOpen] = useState(false)
-    const [mdPathInput, setMdPathInput] = useState('')
+    const [burstMapOpen, setBurstMapOpen] = useState(false)
+    const [ghostOpen, setGhostOpen] = useState(false)
+    const [ghostIdx, setGhostIdx] = useState(-1)
+    const [ghostBurstGraph, setGhostBurstGraph] = useState(null)
+    const [crdtGhost, setCrdtGhost] = useState({ frames: [], deletedPassages: [] })
+    const [citeOpen, setCiteOpen] = useState(false)
+    const [citeQuote, setCiteQuote] = useState('')
+    const [citeTitle, setCiteTitle] = useState('')
+    const [citeUrl, setCiteUrl] = useState('')
+    const [citeStance, setCiteStance] = useState('stet:quotes')
+    const [addingMeme, setAddingMeme] = useState(false)
+    const [memeDraft, setMemeDraft] = useState('')
+    const [chatPinned, setChatPinned] = useState(false)
     const [pulseStats, setPulseStats] = useState({ batches: 0, events: 0, sent: 0, pending: 0, error: null })
 
     const cmHostRef = useRef(null)
@@ -545,6 +768,8 @@ export function createV8Palette(React, options = {}) {
     const saveNowRef = useRef(null)
     const dirtyRef = useRef(false)
     const projectionsMapRef = useRef(new Map())
+    const lastAgentRevRef = useRef(null)
+    const syncInFlightRef = useRef(false)
 
     const refreshField = useCallback(async () => {
       try {
@@ -584,10 +809,39 @@ export function createV8Palette(React, options = {}) {
       () => (state && activeDoc ? proposedMarginCardsForDoc(state, activeDoc.id) : []),
       [state, activeDoc],
     )
+    const activeBurstCount = useMemo(() => {
+      if (!state || !activeDoc) return 0
+      return (state.nodes || []).filter((n) => n && n.parent_id === activeDoc.id && isBurstSnapshotNode(n)).length
+    }, [state, activeDoc])
 
-    useEffect(() => {
-      setMdPathInput(typeof activeLocalMeta.linked_path === 'string' ? activeLocalMeta.linked_path : '')
-    }, [activeDoc?.id, activeLocalMeta.linked_path])
+    const activeMemes = useMemo(() => {
+      if (!state || !activeDoc) return []
+      const nodesById = new Map((state.nodes || []).map((n) => [n.id, n]))
+      const familyIds = new Set([activeDoc.id])
+      for (const n of state.nodes || []) {
+        if (
+          n
+          && n.parent_id === activeDoc.id
+          && (n.kind === 'block' || n.kind === 'trace_gloss' || isBurstSnapshotNode(n))
+        ) {
+          familyIds.add(n.id)
+        }
+      }
+      const out = []
+      const seen = new Set()
+      for (const a of state.arrows || []) {
+        if (!a || a.status === 'pruned' || a.valid_until) continue
+        if (a.role !== 'associative' || a.type !== 'tagged_with') continue
+        if (!familyIds.has(a.source_id)) continue
+        const aMeta = parseArrowMeta(a)
+        if (aMeta.origin === 'negative_space_cut' || aMeta.survived === false) continue
+        const meme = nodesById.get(a.target_id)
+        if (!meme || meme.kind !== 'meme' || seen.has(meme.content)) continue
+        seen.add(meme.content)
+        out.push({ label: meme.content, status: a.status, arrowId: a.id, memeId: meme.id })
+      }
+      return out
+    }, [state, activeDoc])
 
     const clearAutosaveTimer = () => {
       if (autosaveTimerRef.current !== null) {
@@ -602,12 +856,19 @@ export function createV8Palette(React, options = {}) {
       if (!handle || !activeDoc) return null
       const blocks = handle.getBlocks()
       const fullText = handle.getText()
+      const amSnap = typeof handle.getAutomergeSnapshot === 'function'
+        ? handle.getAutomergeSnapshot()
+        : null
+      const blockMoves = typeof handle.getBlockMoves === 'function'
+        ? handle.getBlockMoves()
+        : null
       const title = deriveEssayTitle(fullText, activeLocalMeta.title || 'Untitled essay')
       const localMetaPatch = {
         ...activeLocalMeta,
         essay: true,
         pinned: true,
         title,
+        ...(blockMoves && Object.keys(blockMoves).length > 0 ? { block_moves: blockMoves } : {}),
       }
 
       setSaving(true)
@@ -615,6 +876,8 @@ export function createV8Palette(React, options = {}) {
         const res = await callV8('save_essay_draft', {
           doc_id: activeDoc.id,
           blocks,
+          ...(amSnap?.headHash ? { head_hash: amSnap.headHash } : {}),
+          ...(amSnap?.automergeDocBase64 ? { automerge_doc_base64: amSnap.automergeDocBase64 } : {}),
           local_meta: localMetaPatch,
         })
         if (res && Array.isArray(res.blocks)) {
@@ -626,29 +889,6 @@ export function createV8Palette(React, options = {}) {
         }
         dirtyRef.current = false
         setDirty(false)
-
-        // Optional `.md` file mirror
-        if (typeof localMetaPatch.linked_path === 'string' && localMetaPatch.linked_path.trim() !== '') {
-          try {
-            const written = await callEssayFile('write', {
-              path: localMetaPatch.linked_path,
-              text: applyEssayEol(fullText, localMetaPatch.linked_eol || '\n'),
-              expectedHash: localMetaPatch.linked_sha256 ?? null,
-            })
-            if (written && typeof written.sha256 === 'string' && written.sha256 !== localMetaPatch.linked_sha256) {
-              await callV8('update_local_meta', {
-                node_id: activeDoc.id,
-                patch: { linked_sha256: written.sha256 },
-              })
-            }
-          } catch (fileErr) {
-            if (fileErr && fileErr.code === 'file_changed') {
-              setError('Saved in v8 vault, but the linked .md file changed on disk (not overwritten). Use ".md ⇄" to reload or unlink.')
-            } else {
-              setError(`Saved in v8 vault, but .md mirror failed: ${fileErr?.message || String(fileErr)}`)
-            }
-          }
-        }
 
         await refreshField()
         return res
@@ -662,7 +902,257 @@ export function createV8Palette(React, options = {}) {
 
     saveNowRef.current = saveDraftForActive
 
-    // Mount ONE live CM6 + Automerge + @stet/pulse instance for `activeDoc.id`.
+    // Keep the host bridge informed of whichever composition tab is currently active in the GUI.
+    useEffect(() => {
+      if (!activeDoc?.id) return
+      void callV8('set_active_composition', { doc_id: activeDoc.id }).catch(() => {})
+    }, [activeDoc?.id])
+
+    // Flush any in-flight typing immediately before the user focuses or submits the DSH prompt box
+    // so `<stet_composition>` injection and `stet_composition` tool calls never see stale prose,
+    // AND attach lightweight Prompt-Grade `@stet/trace` (`dsh-slot`) to `[data-composer-input]` (`WP-B`).
+    useEffect(() => {
+      if (typeof document === 'undefined') return undefined
+      const resolvePrompterEl = (target) =>
+        (target && typeof target.closest === 'function' ? target.closest('[data-composer-input]') : null)
+      const isInsidePrompter = (target) => Boolean(resolvePrompterEl(target))
+
+      let attachedEl = null
+      let traceSession = null
+      let fallbackCleanup = null
+      let promptBatches = []
+      let fallbackSeq = 0
+
+      const detachPromptSensor = () => {
+        if (traceSession && typeof traceSession.detach === 'function') {
+          try { traceSession.detach() } catch { /* ignore */ }
+        }
+        if (typeof fallbackCleanup === 'function') {
+          try { fallbackCleanup() } catch { /* ignore */ }
+        }
+        traceSession = null
+        fallbackCleanup = null
+        attachedEl = null
+        promptBatches = []
+      }
+
+      const readPrompterText = (el) => {
+        if (!el) return ''
+        const tag = String(el.tagName || '').toUpperCase()
+        if (tag === 'TEXTAREA' || tag === 'INPUT') return String(el.value || '')
+        return String(el.textContent || '')
+      }
+
+      const bindPromptSensor = (el) => {
+        if (!el || el === attachedEl) return
+        detachPromptSensor()
+        attachedEl = el
+        promptBatches = []
+        if (typeof options.attachPromptTrace === 'function') {
+          try {
+            traceSession = options.attachPromptTrace(el, {
+              docId: 'dsh_prompt_draft',
+              adapter: 'dsh-slot',
+              sink: (batch) => {
+                promptBatches.push(batch)
+                return true
+              },
+            })
+            return
+          } catch {
+            traceSession = null
+          }
+        }
+        // Lightweight pure-JS DOM fallback when running unbundled in Node/JSDOM tests:
+        const fallbackEvents = []
+        const nowUs = () => Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) * 1000)
+        const onKd = (ev) => {
+          if (!ev || ev.key === 'Enter' && !ev.shiftKey) return
+          fallbackSeq += 1
+          fallbackEvents.push({
+            seq: fallbackSeq,
+            hw_ts_us: nowUs(),
+            kind: 'keydown',
+            payload: {
+              clock_source: 'performance_fallback',
+              key: String(ev.key || ''),
+              code: String(ev.code || ''),
+              repeat: Boolean(ev.repeat),
+              is_composing: Boolean(ev.isComposing),
+              modifiers: {
+                alt: Boolean(ev.altKey),
+                ctrl: Boolean(ev.ctrlKey),
+                meta: Boolean(ev.metaKey),
+                shift: Boolean(ev.shiftKey),
+              },
+              typing_key: String(ev.key || '').length === 1 && !ev.metaKey && !ev.ctrlKey && !ev.altKey,
+              flight_us: null,
+              rollover: false,
+            },
+          })
+        }
+        el.addEventListener('keydown', onKd)
+        fallbackCleanup = () => {
+          el.removeEventListener('keydown', onKd)
+          if (fallbackEvents.length > 0) {
+            promptBatches.push({ events: fallbackEvents.splice(0, fallbackEvents.length) })
+          }
+        }
+      }
+
+      const flushPromptSensor = (el) => {
+        if (!el) return
+        const promptText = readPrompterText(el).trim()
+        if (traceSession && typeof traceSession.flush === 'function') {
+          try { traceSession.flush('blur') } catch { /* ignore */ }
+        } else if (typeof fallbackCleanup === 'function') {
+          try { fallbackCleanup() } catch { /* ignore */ }
+          attachedEl = null
+        }
+        const batchesToSend = promptBatches.splice(0, promptBatches.length)
+        if (promptText && batchesToSend.length > 0) {
+          void callV8('stage_prompt_trace', {
+            prompt_text: promptText,
+            batches: batchesToSend,
+          }).catch(() => {})
+        }
+      }
+
+      const onFocusIn = (event) => {
+        const prompterEl = resolvePrompterEl(event.target)
+        if (prompterEl) {
+          bindPromptSensor(prompterEl)
+          if (dirtyRef.current) {
+            void saveNowRef.current?.()
+          }
+        }
+      }
+      const onKeyDown = (event) => {
+        const prompterEl = resolvePrompterEl(event.target)
+        if (
+          prompterEl
+          && event.key === 'Enter'
+          && !event.shiftKey
+          && !event.isComposing
+        ) {
+          if (dirtyRef.current) {
+            void saveNowRef.current?.()
+          }
+          flushPromptSensor(prompterEl)
+        }
+      }
+      document.addEventListener('focusin', onFocusIn, true)
+      document.addEventListener('keydown', onKeyDown, true)
+      return () => {
+        detachPromptSensor()
+        document.removeEventListener('focusin', onFocusIn, true)
+        document.removeEventListener('keydown', onKeyDown, true)
+      }
+    }, [])
+
+    // Poll lightweight `composition_sync` revision state so edits made by the DSH agent via
+    // `stet_composition` (`replace`, `write`, `replace_block`, `create`) appear live in CM6.
+    useEffect(() => {
+      if (syncPollMs <= 0) return undefined
+      let cancelled = false
+
+      const checkSync = async () => {
+        if (cancelled || syncInFlightRef.current) return
+        syncInFlightRef.current = true
+        try {
+          const res = await callV8('composition_sync', {})
+          if (cancelled || !res || typeof res.agent_revision !== 'number') return
+          if (typeof res.pinned_chat_doc_id === 'string' || res.pinned_chat_doc_id === null) {
+            const snapNow = paletteStore.getSnapshot()
+            setChatPinned(Boolean(res.pinned_chat_doc_id && res.pinned_chat_doc_id === snapNow.activeDocId))
+          }
+          if (lastAgentRevRef.current === null) {
+            lastAgentRevRef.current = res.agent_revision
+            return
+          }
+          if (res.agent_revision <= lastAgentRevRef.current) return
+          lastAgentRevRef.current = res.agent_revision
+
+          const nextState = await refreshField()
+          if (cancelled || !nextState) return
+
+          const currentSnap = paletteStore.getSnapshot()
+          const targetDocId = (typeof res.active_doc_id === 'string' && res.active_doc_id)
+            ? res.active_doc_id
+            : currentSnap.activeDocId
+          if (!targetDocId) return
+
+          if (currentSnap.activeDocId !== targetDocId) {
+            paletteStore.openEssay(targetDocId)
+            return
+          }
+
+          if (!dirtyRef.current) {
+            const docNode = nextState.nodes.find((node) => node.id === targetDocId)
+            if (!docNode) return
+            const nextProjs = orderedDocProjections(nextState, targetDocId)
+            const nextMap = new Map()
+            for (const proj of nextProjs) nextMap.set(proj.block_id, proj)
+            projectionsMapRef.current = nextMap
+            const nextText = composeEssayMarkdown(docNode, nextProjs)
+            mountedEditorRef.current?.applyExternalText?.(nextText, nextProjs)
+            setLiveText(nextText)
+          }
+        } catch {
+          // Ignore quietly on mock vaults or transient disconnects.
+        } finally {
+          syncInFlightRef.current = false
+        }
+      }
+
+      void checkSync()
+      const timer = setInterval(() => { void checkSync() }, syncPollMs)
+      const onWinFocus = () => { void checkSync() }
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('focus', onWinFocus)
+      }
+      return () => {
+        cancelled = true
+        clearInterval(timer)
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('focus', onWinFocus)
+        }
+      }
+    }, [refreshField])
+
+    // Refresh field_state shortly after pulse batches land so compiled burst nodes & #meme chips update live.
+    useEffect(() => {
+      if (!pulseStats.sent) return undefined
+      const t = setTimeout(() => { void refreshField() }, 220)
+      return () => clearTimeout(t)
+    }, [pulseStats.sent, refreshField])
+
+    // Refresh Ghost Scrubber CRDT history & burst_graph cuts whenever Ghost Replay is open.
+    useEffect(() => {
+      if (!ghostOpen || !activeDoc?.id) return undefined
+      let cancelled = false
+      const handle = mountedEditorRef.current
+      if (handle && typeof handle.getGhostHistory === 'function') {
+        setCrdtGhost(handle.getGhostHistory())
+      }
+      void callV8('burst_graph', { doc_id: activeDoc.id })
+        .then((res) => { if (!cancelled && res) setGhostBurstGraph(res) })
+        .catch(() => {})
+      return () => { cancelled = true }
+    }, [ghostOpen, activeDoc?.id, liveText, pulseStats.sent])
+
+    const ghostModel = useMemo(
+      () => buildEssayGhostModel({
+        activeDoc,
+        liveText,
+        state,
+        burstGraphData: ghostBurstGraph,
+        crdtGhost,
+      }),
+      [activeDoc, liveText, state, ghostBurstGraph, crdtGhost],
+    )
+
+    // Mount ONE live CM6 + Automerge + @stet/trace instance for `activeDoc.id`.
     useEffect(() => {
       if (!activeDoc || !cmHostRef.current) return undefined
       let cancelled = false
@@ -670,6 +1160,9 @@ export function createV8Palette(React, options = {}) {
       dirtyRef.current = false
       setDirty(false)
       setEditionBadge(null)
+      setGhostIdx(-1)
+      setGhostBurstGraph(null)
+      setCrdtGhost({ frames: [], deletedPassages: [] })
       setPulseStats({ batches: 0, events: 0, sent: 0, pending: 0, error: null })
 
       const initialText = composeEssayMarkdown(activeDoc, activeProjections)
@@ -678,32 +1171,49 @@ export function createV8Palette(React, options = {}) {
 
       if (typeof mountEditor !== 'function') return undefined
 
-      void mountEditor({
-        parent: cmHostRef.current,
-        docId: activeDoc.id,
-        initialText,
-        anchorIds,
-        callFieldHost: callV8,
-        onPulseStats: (stats) => { if (!cancelled) setPulseStats(stats) },
-        onSaveShortcut: () => { void saveNowRef.current?.() },
-        onDocChange: (nextText) => {
-          if (cancelled) return
-          setLiveText(nextText)
-          dirtyRef.current = true
-          setDirty(true)
-          clearAutosaveTimer()
-          autosaveTimerRef.current = setTimeout(() => {
-            autosaveTimerRef.current = null
-            void saveNowRef.current?.()
-          }, autosaveMs)
-        },
-      }).then((instance) => {
+      void (async () => {
+        let initialAutomergeBase64 = null
+        try {
+          const loaded = await callV8('load_essay_automerge', { doc_id: activeDoc.id })
+          if (loaded && typeof loaded.automerge_doc_base64 === 'string' && loaded.automerge_doc_base64) {
+            initialAutomergeBase64 = loaded.automerge_doc_base64
+          }
+        } catch {
+          // Optional on mock hosts; gracefully falls back to `initDoc(docId)`.
+        }
+        if (cancelled) return
+
+        const instance = await mountEditor({
+          parent: cmHostRef.current,
+          docId: activeDoc.id,
+          initialText,
+          anchorIds,
+          initialBlocks: activeProjections,
+          initialAutomergeBase64,
+          callFieldHost: callV8,
+          onPulseStats: (stats) => { if (!cancelled) setPulseStats(stats) },
+          onSaveShortcut: () => { void saveNowRef.current?.() },
+          onDocChange: (nextText) => {
+            if (cancelled) return
+            setLiveText(nextText)
+            dirtyRef.current = true
+            setDirty(true)
+            clearAutosaveTimer()
+            autosaveTimerRef.current = setTimeout(() => {
+              autosaveTimerRef.current = null
+              void saveNowRef.current?.()
+            }, autosaveMs)
+          },
+        })
         if (cancelled) {
           instance.dispose()
           return
         }
         mountedEditorRef.current = instance
-      }).catch((err) => {
+        if (typeof instance.getGhostHistory === 'function') {
+          setCrdtGhost(instance.getGhostHistory())
+        }
+      })().catch((err) => {
         if (!cancelled) setError(`Live editor failed to start: ${err?.message || String(err)}`)
       })
 
@@ -728,7 +1238,7 @@ export function createV8Palette(React, options = {}) {
         const created = await callV8('create_document', {
           text: '# Untitled essay',
           kind: 'motif',
-          visibility: 'staged',
+          visibility: 'public',
           local_meta: initialMeta,
         })
         if (!created || typeof created.id !== 'string') {
@@ -742,23 +1252,9 @@ export function createV8Palette(React, options = {}) {
           ],
           local_meta: initialMeta,
         })
+        await refreshField()
         paletteStore.openEssay(created.id)
         setAllDrawerOpen(false)
-        await refreshField()
-      } catch (err) {
-        setError(err && err.message ? err.message : String(err))
-      } finally {
-        setBusyAction(null)
-      }
-    }
-
-    const changeVisibility = async (visibility) => {
-      if (!activeDoc || busyAction) return
-      setBusyAction('visibility')
-      setError(null)
-      try {
-        await callV8('set_visibility', { node_id: activeDoc.id, visibility })
-        await refreshField()
       } catch (err) {
         setError(err && err.message ? err.message : String(err))
       } finally {
@@ -782,10 +1278,15 @@ export function createV8Palette(React, options = {}) {
         const mintedCount = Array.isArray(outcome?.minted_blocks) ? outcome.minted_blocks.length : 0
         const reusedCount = Array.isArray(outcome?.reused_block_ids) ? outcome.reused_block_ids.length : 0
         const totalBlocks = mintedCount + reusedCount || (handle ? handle.getBlocks().length : 1)
-        const traced = Boolean(outcome?.trace || pulseStats.sent > 0 || nodeProvenance(activeDoc) === 'traced')
+        const hasExplicitTrace = Boolean(outcome && typeof outcome === 'object' && 'trace' in outcome)
+        const traced = hasExplicitTrace
+          ? Boolean(outcome.trace)
+          : Boolean(pulseStats.sent > 0 || nodeProvenance(activeDoc) === 'traced')
         setEditionBadge(edition)
-        setNotice(`Settled Edition ${edition} · ${totalBlocks} block${totalBlocks === 1 ? '' : 's'}${traced ? ' · traced' : ''}`)
+        setNotice(`Committed Edition ${edition} · ${totalBlocks} block${totalBlocks === 1 ? '' : 's'}${traced ? ' · traced' : ' · signed'}`)
         await refreshField()
+        // Refresh once after background ontological compilation attaches `#meme` hubs to committed blocks.
+        setTimeout(() => { void refreshField() }, 3200)
       } catch (err) {
         setError(err && err.message ? err.message : String(err))
       } finally {
@@ -822,11 +1323,28 @@ export function createV8Palette(React, options = {}) {
         : (latestUpdatedAt || targetProj?.updated_at || activeDoc.created_at || 0)
 
       const title = deriveEssayTitle(selCtx.fullText, activeLocalMeta.title || 'Untitled essay')
+      let mintedSpanId = null
+      if (mode === 'quote') {
+        try {
+          const spanRes = await callV8('mint_quote_span', {
+            doc_id: activeDoc.id,
+            block_id: selCtx.blockId,
+            quote_text: selCtx.selectedText,
+            anchor_tx_id: anchorTxId,
+          })
+          if (spanRes?.span_node?.id) {
+            mintedSpanId = spanRes.span_node.id
+          }
+        } catch {
+          mintedSpanId = null
+        }
+      }
       const formatted = formatHeadPrompterRef({
         mode,
         docId: activeDoc.id,
         title,
         blockId: selCtx.blockId,
+        spanId: mintedSpanId,
         anchorTxId,
         text: mode === 'essay' ? selCtx.fullText : selCtx.selectedText,
       })
@@ -870,99 +1388,16 @@ export function createV8Palette(React, options = {}) {
       }
     }
 
-    const linkAndSyncMd = async (mode) => {
-      if (!activeDoc || busyAction) return
-      const targetPath = mdPathInput.trim()
-      if (!targetPath) {
-        setError('Enter an absolute .md file path to link.')
-        return
-      }
-      setBusyAction('md')
-      setError(null)
-      try {
-        if (mode === 'load') {
-          const file = await callEssayFile('read', { path: targetPath })
-          const rawText = typeof file.text === 'string' ? file.text : ''
-          const normalized = normalizeEssayText(rawText)
-          const eol = essayEol(rawText)
-          await callV8('update_local_meta', {
-            node_id: activeDoc.id,
-            patch: { linked_path: targetPath, linked_sha256: file.sha256, linked_eol: eol },
-          })
-          if (mountedEditorRef.current) mountedEditorRef.current.replaceAll(normalized)
-          await saveNowRef.current?.()
-          setNotice(`Loaded and linked ${targetPath}.`)
-        } else {
-          const handle = mountedEditorRef.current
-          const text = handle ? handle.getText() : composeEssayMarkdown(activeDoc, activeProjections)
-          let expectedHash = activeLocalMeta.linked_path === targetPath ? (activeLocalMeta.linked_sha256 ?? null) : null
-          let eol = activeLocalMeta.linked_eol || '\n'
-          if (expectedHash === null) {
-            try {
-              const existing = await callEssayFile('read', { path: targetPath })
-              expectedHash = existing.sha256
-              eol = essayEol(existing.text || '')
-            } catch {
-              expectedHash = null
-            }
-          }
-          const written = await callEssayFile('write', {
-            path: targetPath,
-            text: applyEssayEol(text, eol),
-            expectedHash,
-          })
-          await callV8('update_local_meta', {
-            node_id: activeDoc.id,
-            patch: { linked_path: targetPath, linked_sha256: written?.sha256 ?? expectedHash, linked_eol: eol },
-          })
-          await refreshField()
-          setNotice(`Synced essay to ${targetPath}.`)
-        }
-        setMdBarOpen(false)
-      } catch (err) {
-        if (err && err.code === 'file_changed') {
-          setError('Disk file changed outside Stet; click "Load Disk" to import disk changes or unlink.')
-        } else {
-          setError(err && err.message ? err.message : String(err))
-        }
-      } finally {
-        setBusyAction(null)
-      }
-    }
-
-    const unlinkMd = async () => {
-      if (!activeDoc || busyAction) return
-      setBusyAction('md')
-      try {
-        await callV8('update_local_meta', {
-          node_id: activeDoc.id,
-          patch: { linked_path: null, linked_sha256: null },
-        })
-        setMdPathInput('')
-        setMdBarOpen(false)
-        await refreshField()
-        setNotice('Unlinked local .md file mirror.')
-      } catch (err) {
-        setError(err && err.message ? err.message : String(err))
-      } finally {
-        setBusyAction(null)
-      }
-    }
-
-    const essaysById = useMemo(() => new Map(snap.essays.map((doc) => [doc.id, doc])), [snap.essays])
-    const openTabs = snap.openTabIds.map((id) => essaysById.get(id)).filter(Boolean)
-
     const derivedTitle = activeDoc
       ? deriveEssayTitle(liveText || activeDoc.content, activeLocalMeta.title || 'Untitled essay')
       : null
+    const headerTitle = derivedTitle || (loading ? 'Loading…' : 'No essay selected')
     const activeMeta = activeDoc ? parseNodeMeta(activeDoc) : {}
+    const isOffTheRecord = Boolean(activeLocalMeta.off_the_record)
     const editionNum = editionBadge ?? activeMeta.edition ?? null
     const isTraced = pulseStats.events > 0 || pulseStats.sent > 0 || (activeDoc && nodeProvenance(activeDoc) === 'traced')
-    const statusLabel = saving
-      ? 'Saving…'
-      : dirty
-        ? '● unsaved'
-        : `${editionNum ? `Edition ${editionNum} · ` : ''}● ${isTraced ? 'traced' : 'signed'} · autosaved`
+    const statusState = dirty ? 'unsaved' : saving ? 'saving' : 'saved'
+    const statusTooltip = `${editionNum ? `Edition ${editionNum} · ` : ''}${isTraced ? 'traced' : 'signed'} · ${dirty ? 'unsaved changes' : 'autosaved'}`
 
     return h('section', {
       className: 'stet-wb' + (inlineDock ? ' stet-wb--inlineDock' : ''),
@@ -971,60 +1406,139 @@ export function createV8Palette(React, options = {}) {
       'data-stet-active-doc': activeDoc ? activeDoc.id : '',
     },
     h('style', null, PALETTE_CSS),
-    // Palette Tab Bar
-    h('div', { className: 'stet-wb-tabBar', role: 'tablist', 'aria-label': 'Open essays' },
-      h('div', { className: 'stet-wb-tabs' },
-        openTabs.map((doc) => {
-          const isActive = activeDoc && doc.id === activeDoc.id
-          const local = parseLocalMeta(doc)
-          const tabTitle = isActive && derivedTitle
-            ? derivedTitle
-            : deriveEssayTitle(doc.content, local.title || 'Untitled essay')
-          return h('div', {
-            key: doc.id,
-            className: 'stet-wb-tab' + (isActive ? ' stet-wb-tab--active' : ''),
-            'data-stet-palette-tab': doc.id,
-          },
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            'aria-selected': isActive ? 'true' : 'false',
-            className: 'stet-wb-tabBtn',
-            title: tabTitle,
-            onClick: async () => {
-              if (activeDoc && activeDoc.id !== doc.id && dirtyRef.current) {
-                await saveNowRef.current?.()
-              }
-              paletteStore.openEssay(doc.id)
-            },
-          }, `✎ ${tabTitle}${isActive && dirty ? ' ●' : ''}`),
-          h('button', {
-            type: 'button',
-            className: 'stet-wb-tabClose',
-            'aria-label': `Unpin ${tabTitle}`,
-            'data-stet-palette-unpin': doc.id,
-            title: 'Unpin from tab bar (keeps essay in vault)',
-            onClick: async () => {
-              if (isActive && dirtyRef.current) await saveNowRef.current?.()
-              paletteStore.unpinTab(doc.id)
-              void callV8('update_local_meta', { node_id: doc.id, patch: { pinned: false } }).catch(() => {})
-            },
-          }, '×'))
-        })),
+
+    // Single Streamlined Title + Essay Switcher Header (no tab bar)
+    h('div', { className: 'stet-wb-header' },
+      h('div', { className: 'stet-wb-titleGroup' },
+        h('h3', { className: 'stet-wb-title', title: headerTitle }, headerTitle),
+        h('button', {
+          type: 'button',
+          className: 'stet-wb-switchBtn',
+          'aria-label': 'Change essay',
+          'aria-expanded': allDrawerOpen ? 'true' : 'false',
+          'aria-haspopup': 'menu',
+          'data-stet-palette-all-toggle': '',
+          title: snap.essayCount > 0 ? `Change essay (${snap.essayCount})` : 'Change essay',
+          onClick: () => setAllDrawerOpen((open) => !open),
+        }, allDrawerOpen ? '▴' : '▾'),
+      ),
+      activeDoc ? h('span', {
+        className: 'stet-wb-statusDot',
+        'data-stet-palette-status': '',
+        'data-stet-state': statusState,
+        'data-stet-provenance': isTraced ? 'traced' : 'signed',
+        title: statusTooltip,
+        'aria-label': statusTooltip,
+      }) : null,
       h('button', {
         type: 'button',
-        className: 'stet-wb-btn',
-        'aria-expanded': allDrawerOpen ? 'true' : 'false',
-        'data-stet-palette-all-toggle': '',
-        onClick: () => setAllDrawerOpen((open) => !open),
-      }, `▾ All (${snap.essayCount})`),
-      h('button', {
-        type: 'button',
-        className: 'stet-wb-btn stet-wb-btnPrimary',
+        className: 'stet-wb-iconBtn',
+        'aria-label': 'New essay',
+        title: 'New essay',
         'data-stet-palette-new': '',
         disabled: Boolean(busyAction),
         onClick: () => { void createNewEssay() },
-      }, busyAction === 'new' ? 'Creating…' : '+ New'),
+      }, '+'),
+      activeDoc ? h('select', {
+        className: 'stet-wb-select',
+        'aria-label': 'Active Mode profile',
+        'data-stet-v8-active-profile': '',
+        title: 'Active Mode profile (Summoned: manual only · Drafting: stall/loop help · Revising: undo/cut/voice checks)',
+        value: state?.active_profile || 'summoned',
+        disabled: Boolean(busyAction),
+        onChange: async (ev) => {
+          const nextProfile = ev.target.value
+          try {
+            await callV8('set_active_profile', { profile: nextProfile })
+            await refreshField()
+          } catch (err) {
+            setError(err && err.message ? err.message : String(err))
+          }
+        },
+      }, ACTIVE_MODE_PROFILES.map((opt) => h('option', { key: opt.value, value: opt.value }, opt.label))) : null,
+      activeDoc ? h('button', {
+        type: 'button',
+        className: 'stet-wb-btn',
+        'aria-pressed': isOffTheRecord ? 'true' : 'false',
+        'data-stet-palette-scratch-toggle': '',
+        disabled: Boolean(busyAction),
+        title: isOffTheRecord
+          ? 'Off-the-Record Scratch Mode ON — no keystroke traces, bursts, or editions are recorded. Click to resume normal tracing.'
+          : 'Enable Off-the-Record Scratch Mode (suppresses permanent L0–L2 trace/burst logging; allows instant shredding)',
+        onClick: async () => {
+          if (!activeDoc || busyAction) return
+          setBusyAction('scratch')
+          setError(null)
+          try {
+            const nextEnabled = !isOffTheRecord
+            await callV8('set_off_the_record', { doc_id: activeDoc.id, enabled: nextEnabled })
+            setNotice(nextEnabled
+              ? 'Off-the-Record Scratch Mode enabled — traces & bursts paused; draft can be shredded cleanly.'
+              : 'Off-the-Record Scratch Mode disabled — essay returned to traced Field mode.')
+            await refreshField()
+          } catch (err) {
+            setError(err?.message || String(err))
+          } finally {
+            setBusyAction(null)
+          }
+        },
+      }, isOffTheRecord ? '🕶 Scratch ON' : '🕶 Scratch') : null,
+      activeDoc && isOffTheRecord ? h('button', {
+        type: 'button',
+        className: 'stet-wb-btn',
+        style: { color: 'rgb(251, 113, 133)' },
+        'data-stet-palette-scratch-shred': '',
+        disabled: Boolean(busyAction),
+        title: 'Permanently wipe and shred this Off-the-Record scratchpad and its Automerge buffer',
+        onClick: async () => {
+          if (!activeDoc || busyAction) return
+          setBusyAction('shred')
+          setError(null)
+          try {
+            const shreddedId = activeDoc.id
+            await callV8('shred_scratchpad', { doc_id: shreddedId })
+            paletteStore.unpinTab(shreddedId)
+            setNotice('Shredded Off-the-Record scratchpad and wiped local buffers.')
+            await refreshField()
+          } catch (err) {
+            setError(err?.message || String(err))
+          } finally {
+            setBusyAction(null)
+          }
+        },
+      }, '🔥 Shred') : null,
+      activeDoc ? h('button', {
+        type: 'button',
+        className: 'stet-wb-btn',
+        'aria-pressed': ghostOpen ? 'true' : 'false',
+        'data-stet-palette-ghost-toggle': '',
+        title: 'Toggle inline Ghost Replay Scrubber & One-Click Negative-Space Resurrect',
+        onClick: () => {
+          setGhostOpen((open) => {
+            const next = !open
+            if (next) setGhostIdx(-1)
+            return next
+          })
+        },
+      }, `👻 Ghost${ghostModel.cuts.length > 0 ? ` (${ghostModel.cuts.length})` : ''}`) : null,
+      activeDoc ? h('button', {
+        type: 'button',
+        className: 'stet-wb-btn',
+        'aria-pressed': burstMapOpen ? 'true' : 'false',
+        'data-stet-palette-burst-map-toggle': '',
+        title: 'Toggle live 2D Burst Trajectory & Semantic Meme Graph for this essay',
+        onClick: () => setBurstMapOpen((open) => !open),
+      }, `◈ Map${activeBurstCount > 0 ? ` (${activeBurstCount})` : ''}`) : null,
+      activeDoc ? h('button', {
+        type: 'button',
+        className: 'stet-wb-btn stet-wb-btnPrimary',
+        'data-stet-palette-settle': '',
+        disabled: Boolean(busyAction) || isOffTheRecord,
+        title: isOffTheRecord
+          ? 'Turn off 🕶 Scratch Mode first to commit an immutable Edition to your Field'
+          : 'Commit a signed, immutable Edition snapshot to your Stet Field without closing the editor',
+        onClick: () => { void settleEditionNow() },
+      }, busyAction === 'settle' ? 'Committing…' : 'Commit') : null,
       inlineDock ? h('button', {
         type: 'button',
         className: 'stet-wb-btn stet-wb-btnQuiet',
@@ -1032,28 +1546,48 @@ export function createV8Palette(React, options = {}) {
       }, 'Hide') : null,
     ),
 
-    // All Essays Dropdown Drawer
-    allDrawerOpen ? h('div', { className: 'stet-wb-drawer', 'data-stet-palette-drawer': '' },
-      snap.essays.length === 0
-        ? h('div', { style: { opacity: 0.75, padding: '4px' } }, 'No vault essays yet. Click "+ New" to start writing.')
-        : snap.essays.map((doc) => {
-          const local = parseLocalMeta(doc)
-          const label = deriveEssayTitle(doc.content, local.title || 'Untitled essay')
-          const vis = VISIBILITY_OPTIONS.find((opt) => opt.value === doc.visibility) || VISIBILITY_OPTIONS[1]
-          return h('button', {
-            key: doc.id,
-            type: 'button',
-            className: 'stet-wb-drawerItem',
-            'data-stet-palette-drawer-item': doc.id,
-            onClick: () => {
-              paletteStore.openEssay(doc.id)
-              setAllDrawerOpen(false)
-              void callV8('update_local_meta', { node_id: doc.id, patch: { pinned: true } }).catch(() => {})
-            },
-          },
-          h('span', null, `${vis.icon} ${label}`),
-          h('span', { style: { opacity: 0.65, fontSize: '11px' } }, nodeProvenance(doc)))
-        })) : null,
+    // Essay Switcher Dropdown (opened by clicking the button next to the title)
+    allDrawerOpen ? h('div', {
+      className: 'stet-wb-drawer',
+      role: 'menu',
+      'aria-label': 'Essays',
+      'data-stet-palette-drawer': '',
+      onKeyDown: (ev) => {
+        if (ev.key === 'Escape') setAllDrawerOpen(false)
+      },
+    },
+    snap.essays.map((doc) => {
+      const isCurrent = Boolean(activeDoc && doc.id === activeDoc.id)
+      const local = parseLocalMeta(doc)
+      const label = isCurrent && derivedTitle
+        ? derivedTitle
+        : deriveEssayTitle(doc.content, local.title || 'Untitled essay')
+      return h('button', {
+        key: doc.id,
+        type: 'button',
+        role: 'menuitem',
+        className: 'stet-wb-drawerItem',
+        'data-active': isCurrent ? 'true' : 'false',
+        'data-stet-palette-drawer-item': doc.id,
+        onClick: async () => {
+          if (activeDoc && activeDoc.id !== doc.id && dirtyRef.current) {
+            await saveNowRef.current?.()
+          }
+          paletteStore.openEssay(doc.id)
+          setAllDrawerOpen(false)
+        },
+      },
+      h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `${isCurrent ? '✓ ' : ''}${label}`),
+      h('span', { style: { opacity: 0.6, fontSize: '11px', flex: 'none' } }, nodeProvenance(doc)))
+    }),
+    h('button', {
+      type: 'button',
+      role: 'menuitem',
+      className: 'stet-wb-drawerItem stet-wb-drawerNew',
+      'data-stet-palette-drawer-new': '',
+      disabled: Boolean(busyAction),
+      onClick: () => { void createNewEssay() },
+    }, busyAction === 'new' ? 'Creating…' : '+ New essay')) : null,
 
     error ? h('div', { className: 'stet-wb-error', role: 'alert' },
       h('span', null, error),
@@ -1073,87 +1607,283 @@ export function createV8Palette(React, options = {}) {
           onClick: () => { void createNewEssay() },
         }, '+ New Essay') : null)
       : h(React.Fragment, null,
-        // Active Essay Header Controls
-        h('div', { className: 'stet-wb-header' },
-          h('h3', { className: 'stet-wb-title', title: derivedTitle }, derivedTitle),
-          h('span', { className: 'stet-wb-status', 'data-stet-palette-status': '' }, statusLabel),
-          h('div', { className: 'stet-wb-visGroup', role: 'group', 'aria-label': 'Essay visibility' },
-            VISIBILITY_OPTIONS.map((opt) => h('button', {
-              key: opt.value,
-              type: 'button',
-              className: 'stet-wb-visBtn',
-              'aria-pressed': (activeDoc.visibility || 'staged') === opt.value ? 'true' : 'false',
-              'data-stet-palette-vis': opt.value,
-              disabled: Boolean(busyAction),
-              title: `${opt.label} (${opt.value})`,
-              onClick: () => { void changeVisibility(opt.value) },
-            }, `${opt.icon} ${opt.label}`))),
-          h('button', {
-            type: 'button',
-            className: 'stet-wb-btn',
-            'data-stet-palette-md-toggle': '',
-            'aria-expanded': mdBarOpen ? 'true' : 'false',
-            title: activeLocalMeta.linked_path ? `Mirrored to ${activeLocalMeta.linked_path}` : 'Link optional local .md file mirror',
-            onClick: () => setMdBarOpen((open) => !open),
-          }, activeLocalMeta.linked_path ? '.md ⇄ ●' : '.md ⇄'),
-          h('button', {
-            type: 'button',
-            className: 'stet-wb-btn',
-            'data-stet-palette-save': '',
-            disabled: saving || Boolean(busyAction),
-            title: 'Save draft now (⌘S)',
-            onClick: () => { void saveDraftForActive() },
-          }, 'Save'),
-          h('button', {
-            type: 'button',
-            className: 'stet-wb-btn stet-wb-btnPrimary',
-            'data-stet-palette-settle': '',
-            disabled: Boolean(busyAction),
-            title: 'Mint an immutable Edition checkpoint without closing the editor',
-            onClick: () => { void settleEditionNow() },
-          }, busyAction === 'settle' ? 'Settling…' : 'Settle'),
-        ),
+        // Markdown Formatting Toolbar (attached directly to the Composition editor)
+        h('div', {
+          className: 'stet-wb-formatBar',
+          role: 'toolbar',
+          'aria-label': 'Formatting',
+          'data-stet-palette-format-bar': '',
+        },
+        [
+          ['bold', 'Bold', 'B', 'stet-wb-formatBold'],
+          ['italic', 'Italic', 'I', 'stet-wb-formatItalic'],
+          ['strikethrough', 'Strikethrough', 'S', 'stet-wb-formatStrike'],
+          ['inlineCode', 'Inline code', '</>', ''],
+          ['blockquote', 'Blockquote', '❝', ''],
+          ['bulletList', 'Bulleted list', '•', ''],
+          ['numberedList', 'Numbered list', '1.', ''],
+          ['indent', 'Indent', '→', ''],
+          ['outdent', 'Outdent', '←', ''],
+        ].map(([kind, label, glyph, extraClass]) => h('button', {
+          key: kind,
+          type: 'button',
+          className: `stet-wb-formatBtn${extraClass ? ` ${extraClass}` : ''}`,
+          'aria-label': label,
+          title: label,
+          'data-stet-format': kind,
+          onMouseDown: (ev) => ev.preventDefault(),
+          onClick: (ev) => {
+            ev.preventDefault()
+            mountedEditorRef.current?.applyFormat?.(kind)
+          },
+        }, glyph)),
+        h('button', {
+          type: 'button',
+          className: 'stet-wb-btn',
+          style: { marginLeft: 'auto' },
+          'aria-pressed': citeOpen ? 'true' : 'false',
+          'data-stet-palette-cite-toggle': '',
+          title: 'Cite an external quote/source without inflating paste_ratio or Author Taste metrics',
+          onClick: () => setCiteOpen((open) => !open),
+        }, '+ Cite'),
+        activeLocalMeta.mirror_path ? h('button', {
+          type: 'button',
+          className: 'stet-wb-btn',
+          'data-stet-palette-md-sync': '',
+          title: `Sync external edits from ${activeLocalMeta.mirror_path}`,
+          onClick: async () => {
+            try {
+              const f = fetchImpl === undefined ? globalThis.fetch : fetchImpl
+              if (typeof f !== 'function') return
+              const resp = await f('/api/stet-essay', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                credentials: 'same-origin',
+                body: JSON.stringify({ method: 'read', params: { path: activeLocalMeta.mirror_path } }),
+              })
+              const body = await resp.json()
+              if (body?.ok && typeof body.value?.text === 'string') {
+                const changed = mountedEditorRef.current?.applyExternalFileDiff?.(body.value.text)
+                setNotice(changed
+                  ? `Synced external .md diff from ${activeLocalMeta.mirror_path}.`
+                  : `${activeLocalMeta.mirror_path} is already in sync.`)
+              }
+            } catch (err) {
+              setError(err?.message || String(err))
+            }
+          },
+        }, '⇄ .md') : null),
 
-        mdBarOpen ? h('div', { className: 'stet-wb-mdBar', 'data-stet-palette-md-bar': '' },
+        citeOpen ? h('form', {
+          className: 'stet-wb-citeDrawer',
+          'data-stet-v8-cite-drawer': '',
+          onSubmit: async (ev) => {
+            ev.preventDefault()
+            const q = citeQuote.trim()
+            if (!q || !activeDoc || busyAction) return
+            setBusyAction('cite')
+            setError(null)
+            try {
+              const quotedLines = q.split('\n').map((line) => (line.trimStart().startsWith('>') ? line : `> ${line}`))
+              const attrParts = [citeTitle.trim(), citeUrl.trim()].filter(Boolean)
+              if (attrParts.length > 0) quotedLines.push(`> — ${attrParts.join(' · ')}`)
+              const formattedBlockquote = quotedLines.join('\n')
+
+              const handle = mountedEditorRef.current
+              handle?.resurrectPassage?.(formattedBlockquote, 'append')
+              const blocks = handle ? handle.getBlocks() : []
+              const targetBlock = blocks[blocks.length - 1]
+              await saveNowRef.current?.()
+              await callV8('cite_external_source', {
+                doc_id: activeDoc.id,
+                ...(targetBlock?.block_id ? { block_id: targetBlock.block_id } : {}),
+                quote_text: q,
+                ...(citeTitle.trim() ? { source_title: citeTitle.trim() } : {}),
+                ...(citeUrl.trim() ? { source_url: citeUrl.trim() } : {}),
+                stance: citeStance,
+              })
+              setCiteQuote('')
+              setCiteTitle('')
+              setCiteUrl('')
+              setCiteOpen(false)
+              setNotice(`Cited external source (${citeStance}) without affecting paste_ratio.`)
+              await refreshField()
+            } catch (err) {
+              setError(err?.message || String(err))
+            } finally {
+              setBusyAction(null)
+            }
+          },
+        },
+        h('textarea', {
+          className: 'stet-wb-textarea',
+          'aria-label': 'External quote passage',
+          'data-stet-cite-quote': '',
+          placeholder: 'Paste external quote, paper excerpt, or highlight…',
+          value: citeQuote,
+          onChange: (ev) => setCiteQuote(ev.target.value),
+        }),
+        h('div', { className: 'stet-wb-citeRow' },
           h('input', {
+            className: 'stet-wb-citeInput',
             type: 'text',
-            className: 'stet-wb-mdInput',
-            'aria-label': 'Absolute Markdown file path',
-            'data-stet-palette-md-input': '',
-            placeholder: '/absolute/path/to/essay.md',
-            value: mdPathInput,
-            onChange: (event) => setMdPathInput(event.target.value),
+            'aria-label': 'Source title or author',
+            'data-stet-cite-title': '',
+            placeholder: 'Source / Author (optional)',
+            value: citeTitle,
+            onChange: (ev) => setCiteTitle(ev.target.value),
           }),
+          h('input', {
+            className: 'stet-wb-citeInput',
+            type: 'text',
+            'aria-label': 'Source URL',
+            'data-stet-cite-url': '',
+            placeholder: 'URL (optional)',
+            value: citeUrl,
+            onChange: (ev) => setCiteUrl(ev.target.value),
+          }),
+          h('select', {
+            className: 'stet-wb-select',
+            'aria-label': 'Epistemic stance toward cited source',
+            'data-stet-cite-stance': '',
+            value: citeStance,
+            onChange: (ev) => setCiteStance(ev.target.value),
+          },
+          h('option', { value: 'stet:quotes' }, 'Quotes'),
+          h('option', { value: 'supports' }, 'Supports'),
+          h('option', { value: 'contradicts' }, 'Contradicts'),
+          h('option', { value: 'synthesizes' }, 'Synthesizes')),
           h('button', {
-            type: 'button',
+            type: 'submit',
             className: 'stet-wb-btn stet-wb-btnPrimary',
-            'data-stet-palette-md-sync': '',
-            disabled: Boolean(busyAction) || !mdPathInput.trim(),
-            onClick: () => { void linkAndSyncMd('write') },
-          }, 'Link & Write'),
+            'data-stet-cite-submit': '',
+            disabled: !citeQuote.trim() || Boolean(busyAction),
+          }, 'Insert & Cite'),
           h('button', {
             type: 'button',
             className: 'stet-wb-btn',
-            'data-stet-palette-md-load': '',
-            disabled: Boolean(busyAction) || !mdPathInput.trim(),
-            onClick: () => { void linkAndSyncMd('load') },
-          }, 'Load Disk'),
-          activeLocalMeta.linked_path ? h('button', {
-            type: 'button',
-            className: 'stet-wb-btn',
-            'data-stet-palette-md-unlink': '',
-            disabled: Boolean(busyAction),
-            onClick: () => { void unlinkMd() },
-          }, 'Unlink') : null,
-        ) : null,
+            onClick: () => setCiteOpen(false),
+          }, 'Cancel'))) : null,
 
-        // Live CM6 + Automerge + @stet/pulse Host
+        // Live CM6 + Automerge + @stet/trace Host
         h('div', { className: 'stet-wb-editorArea' },
           h('div', {
             className: 'stet-wb-cmHost',
             ref: cmHostRef,
             'data-stet-v8-editor-host': activeDoc.id,
+            onBlur: () => {
+              if (dirtyRef.current) void saveNowRef.current?.()
+            },
           })),
+
+        // Inline Ghost Replay Scrubber & One-Click Negative-Space Resurrect Panel
+        ghostOpen ? (() => {
+          const totalFrames = ghostModel.checkpoints.length
+          const maxIdx = Math.max(0, totalFrames - 1)
+          const resolvedIdx = ghostIdx >= 0 && ghostIdx <= maxIdx ? ghostIdx : maxIdx
+          const selectedFrame = ghostModel.checkpoints[resolvedIdx] || { label: 'Live draft', text: liveText }
+          const isAtLive = resolvedIdx === maxIdx && selectedFrame.text === liveText
+          const diffSegs = isAtLive ? null : diffGhostLines(selectedFrame.text, liveText)
+
+          return h('div', {
+            className: 'stet-wb-ghost',
+            role: 'region',
+            'aria-label': 'Ghost Replay and Negative Space',
+            'data-stet-v8-ghost-panel': '',
+          },
+          h('div', { className: 'stet-wb-ghostBar' },
+            h('strong', { style: { fontSize: '11.5px' } }, '👻 Ghost Replay'),
+            h('button', {
+              type: 'button',
+              className: 'stet-wb-btn',
+              'aria-label': 'Previous ghost checkpoint',
+              'data-stet-ghost-prev': '',
+              disabled: resolvedIdx <= 0,
+              onClick: () => setGhostIdx(Math.max(0, resolvedIdx - 1)),
+            }, '◀'),
+            h('input', {
+              type: 'range',
+              className: 'stet-wb-ghostSlider',
+              'aria-label': 'Ghost timeline scrubber',
+              'data-stet-ghost-slider': '',
+              min: 0,
+              max: maxIdx,
+              value: resolvedIdx,
+              disabled: maxIdx === 0,
+              onChange: (ev) => setGhostIdx(Number(ev.target.value)),
+            }),
+            h('button', {
+              type: 'button',
+              className: 'stet-wb-btn',
+              'aria-label': 'Next ghost checkpoint',
+              'data-stet-ghost-next': '',
+              disabled: resolvedIdx >= maxIdx,
+              onClick: () => setGhostIdx(Math.min(maxIdx, resolvedIdx + 1)),
+            }, '▶'),
+            h('span', {
+              style: { fontSize: '11px', opacity: 0.8 },
+              'data-stet-ghost-frame-label': '',
+            }, `${selectedFrame.label} (${resolvedIdx + 1}/${totalFrames})`),
+            !isAtLive ? h('button', {
+              type: 'button',
+              className: 'stet-wb-btn stet-wb-btnPrimary',
+              'data-stet-ghost-restore': '',
+              title: 'Restore this historical checkpoint into the live editor (undoable)',
+              onClick: () => {
+                const ok = mountedEditorRef.current?.resurrectPassage?.(selectedFrame.text, 'replace_all')
+                if (ok) {
+                  setGhostIdx(-1)
+                  setNotice(`Restored ${selectedFrame.label} into live editor (Cmd+Z to undo).`)
+                }
+              },
+            }, '↺ Restore checkpoint') : null,
+          ),
+          !isAtLive && diffSegs ? h('div', {
+            className: 'stet-wb-ghostPreview',
+            'data-stet-ghost-preview': '',
+          },
+          diffSegs.map((seg, i) => seg.kind === 'removed_in_live'
+            ? h('div', { key: i }, h('span', { className: 'stet-wb-ghostDel' }, `− ${seg.text}`))
+            : seg.kind === 'added_in_live'
+              ? h('div', { key: i }, h('span', { className: 'stet-wb-ghostIns' }, `+ ${seg.text}`))
+              : (seg.text === '\n' ? null : h('div', { key: i, style: { opacity: 0.78 } }, seg.text)))) : null,
+          ghostModel.cuts.length > 0
+            ? h('div', { className: 'stet-wb-ghostCuts', 'data-stet-ghost-cuts': ghostModel.cuts.length },
+              h('div', { style: { fontSize: '11px', opacity: 0.75, fontWeight: 600 } },
+                `Negative-Space Cuts (${ghostModel.cuts.length}) — deleted or superseded passages`),
+              ghostModel.cuts.map((cut, idx) => h('div', {
+                key: `${idx}:${cut.text.slice(0, 24)}`,
+                className: 'stet-wb-ghostCutRow',
+                'data-stet-ghost-cut-item': idx,
+              },
+              h('div', { style: { minWidth: 0, flex: '1 1 auto' } },
+                h('div', { className: 'stet-wb-ghostDel', style: { textDecoration: 'none', display: 'inline-block' } }, `“${cut.text}”`),
+                cut.detail ? h('span', { style: { marginLeft: '6px', fontSize: '10.5px', opacity: 0.65 } }, `(${cut.detail})`) : null),
+              h('button', {
+                type: 'button',
+                className: 'stet-wb-btn',
+                'data-stet-ghost-resurrect': idx,
+                title: 'Resurrect this deleted passage at your cursor (or append as a paragraph)',
+                onClick: () => {
+                  const ok = mountedEditorRef.current?.resurrectPassage?.(cut.text, 'cursor')
+                  if (ok) {
+                    setNotice(`Resurrected cut passage into live editor.`)
+                  }
+                },
+              }, '↩ Resurrect'))))
+            : h('div', { style: { fontSize: '11px', opacity: 0.65 } },
+              'No unrecovered negative-space cuts yet — deleted sentences and rewritten drafts appear here automatically.'),
+          )
+        })() : null,
+
+        // Live 2D Burst Trajectory & Semantic Meme Graph Drawer
+        burstMapOpen && state ? h(BurstSemanticMap, {
+          state,
+          callV8,
+          activeDocId: activeDoc.id,
+          compact: true,
+          onGraphMutated: refreshField,
+        }) : null,
 
         // Inline v8 Margin Cards
         activeCards.length > 0 ? h('div', {
@@ -1172,7 +1902,7 @@ export function createV8Palette(React, options = {}) {
           })
         })) : null,
 
-        // Explicit Seam Bridge Footer into Head Prompter
+        // Explicit Seam Bridge + Stet Ontological Meme Hubs Footer
         h('footer', { className: 'stet-wb-footer' },
           h('div', { className: 'stet-wb-seamBtns' },
             h('button', {
@@ -1188,11 +1918,96 @@ export function createV8Palette(React, options = {}) {
               'data-stet-palette-attach': '',
               title: 'Insert read-only essay snapshot with anchor_tx_id into Head Prompter',
               onClick: () => { void sendToHeadPrompter('essay') },
-            }, '📎 Attach essay to prompt')),
-          h('span', { className: 'stet-wb-status' },
-            pulseStats.events > 0
-              ? `Pulse · ${pulseStats.events} ev · ${pulseStats.sent} sent`
-              : 'CM6 + Automerge + Pulse')),
+            }, '📎 Attach essay to prompt'),
+            h('button', {
+              type: 'button',
+              className: 'stet-wb-btn' + (chatPinned ? ' stet-wb-btnPrimary' : ''),
+              'aria-pressed': chatPinned ? 'true' : 'false',
+              'data-stet-palette-pin-chat': '',
+              title: 'Explicitly link all DSH chat turns in this session to this essay',
+              onClick: async () => {
+                if (!activeDoc) return
+                const nextPinned = !chatPinned
+                setChatPinned(nextPinned)
+                try {
+                  await callV8('set_active_composition', { doc_id: activeDoc.id, pin_chat: nextPinned })
+                  setNotice(nextPinned
+                    ? 'Pinned chat session to this essay (turns will link via stet:prompts_on).'
+                    : 'Unpinned automatic chat-turn linking for this essay.')
+                } catch { /* ignore */ }
+              },
+            }, chatPinned ? '🔗 Chat pinned' : '🔗 Pin chat')),
+          h('div', { className: 'stet-wb-memes', 'data-stet-palette-memes': '' },
+            activeMemes.map((m) => h('span', {
+              key: m.arrowId,
+              className: 'stet-wb-memeChip',
+              'data-status': m.status,
+              title: m.status === 'proposed' ? 'Proposed Stet meme hub (weight 0.25)' : 'Canon Stet meme hub (weight 1.0)',
+            },
+            h('span', null, `#${m.label}`),
+            m.status === 'proposed' ? h('button', {
+              type: 'button',
+              className: 'stet-wb-memeAct',
+              title: `Confirm #${m.label} as canon`,
+              onClick: async () => {
+                try {
+                  await callV8('attest_arrow', { arrow_id: m.arrowId, standing: 'canon' })
+                  await refreshField()
+                } catch { /* ignore */ }
+              },
+            }, '✓') : null,
+            h('button', {
+              type: 'button',
+              className: 'stet-wb-memeAct',
+              title: `Prune #${m.label}`,
+              onClick: async () => {
+                try {
+                  await callV8('attest_arrow', { arrow_id: m.arrowId, standing: 'pruned' })
+                  await refreshField()
+                } catch { /* ignore */ }
+              },
+            }, '×'))),
+            addingMeme
+              ? h('form', {
+                style: { display: 'inline-flex', alignItems: 'center', gap: '3px' },
+                onSubmit: async (ev) => {
+                  ev.preventDefault()
+                  const lbl = memeDraft.trim().replace(/^#+/, '').trim()
+                  if (!lbl || !activeDoc) { setAddingMeme(false); setMemeDraft(''); return }
+                  try {
+                    const ensured = await callV8('ensure_meme', { label: lbl, by_human: true })
+                    if (ensured?.node?.id) {
+                      await callV8('create_arrow', {
+                        source_id: activeDoc.id,
+                        target_id: ensured.node.id,
+                        role: 'associative',
+                        type: 'tagged_with',
+                        rationale: `Tagged composition with #${ensured.node.content}`,
+                      })
+                    }
+                    setMemeDraft('')
+                    setAddingMeme(false)
+                    await refreshField()
+                  } catch (err) {
+                    setError(err?.message || String(err))
+                  }
+                },
+              },
+              h('input', {
+                className: 'stet-wb-memeInput',
+                type: 'text',
+                value: memeDraft,
+                autoFocus: true,
+                placeholder: 'concept…',
+                onChange: (ev) => setMemeDraft(ev.target.value),
+                onKeyDown: (ev) => { if (ev.key === 'Escape') { setAddingMeme(false); setMemeDraft('') } },
+              }))
+              : h('button', {
+                type: 'button',
+                className: 'stet-wb-btn stet-wb-btnQuiet',
+                title: 'Link a Stet #meme ontology hub so related chats and essays collide with this composition',
+                onClick: () => setAddingMeme(true),
+              }, '+ #meme'))),
       ),
     )
   }

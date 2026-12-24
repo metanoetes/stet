@@ -390,6 +390,7 @@ fn walk_ppr_is_bi_temporal_filtered_and_uses_witness_provenance() {
             seed_ids: vec!["a".into()],
             roles: None,
             types: None,
+            lens: None,
             as_of: Some(1_500),
             min_score: Some(0.001),
             limit: Some(20),
@@ -418,6 +419,7 @@ fn walk_ppr_is_bi_temporal_filtered_and_uses_witness_provenance() {
             seed_ids: vec!["a".into()],
             roles: None,
             types: None,
+            lens: None,
             as_of: Some(2_500),
             min_score: Some(0.001),
             limit: Some(20),
@@ -430,6 +432,7 @@ fn walk_ppr_is_bi_temporal_filtered_and_uses_witness_provenance() {
             seed_ids: vec!["missing".into()],
             roles: None,
             types: None,
+            lens: None,
             as_of: Some(1_500),
             min_score: Some(0.001),
             limit: Some(20),
@@ -443,6 +446,7 @@ fn walk_ppr_is_bi_temporal_filtered_and_uses_witness_provenance() {
             seed_ids: vec!["a".into()],
             roles: Some(vec![ArrowRole::Causal]),
             types: None,
+            lens: None,
             as_of: Some(1_500),
             min_score: Some(0.001),
             limit: Some(20),
@@ -727,6 +731,7 @@ fn vault_only_witnesses_are_not_leaked_by_walk_or_subgraph() {
             seed_ids: vec!["seed".into()],
             roles: None,
             types: None,
+            lens: None,
             as_of: Some(2_000),
             min_score: Some(0.0),
             limit: Some(10),
@@ -790,6 +795,7 @@ fn canonized_supersedes_retires_the_targets_outgoing_arrows_at_its_valid_from() 
             seed_ids: vec!["old-claim".into()],
             roles: None,
             types: Some(vec![ArrowType::Contains]),
+            lens: None,
             as_of: Some(250),
             min_score: Some(0.0),
             limit: Some(10),
@@ -1016,4 +1022,312 @@ fn vault_only_nodes_are_indexed_but_never_recalled_through_the_vector_route() {
         .collect();
     assert_eq!(ids, vec!["public"]);
     assert!(route_similarity(&result.items[0], "vector").is_some());
+}
+
+#[test]
+fn semantic_embedding_backfill_blocks_vault_only_recalls_zero_shared_words_and_keeps_offline_fallback(
+) {
+    use stet_vault::v8::ListUnembeddedNodesRequest;
+
+    let vault = vault();
+    add_node(
+        &vault,
+        "note_startup",
+        "Leaving the startup was the hardest decision of the decade.",
+        NodeKind::Block,
+        Visibility::Public,
+        None,
+        1_000,
+    );
+    add_node(
+        &vault,
+        "note_secret",
+        "Private diary entry never sent to any external embedder.",
+        NodeKind::Block,
+        Visibility::VaultOnly,
+        None,
+        1_001,
+    );
+
+    let pending = vault
+        .list_unembedded_nodes(ListUnembeddedNodesRequest {
+            model: "test-mrl-384".into(),
+            limit: Some(16),
+        })
+        .unwrap();
+    assert_eq!(pending.items.len(), 1);
+    assert_eq!(pending.items[0].node_id, "note_startup");
+
+    let mut sem_doc = [0.0_f32; EMBEDDING_DIM];
+    sem_doc[0] = 1.0;
+    vault
+        .upsert_semantic_embedding("note_startup", &sem_doc, "test-mrl-384")
+        .unwrap();
+
+    let pending_after = vault
+        .list_unembedded_nodes(ListUnembeddedNodesRequest {
+            model: "test-mrl-384".into(),
+            limit: Some(16),
+        })
+        .unwrap();
+    assert!(pending_after.items.is_empty());
+
+    let mut sem_query = [0.0_f32; EMBEDDING_DIM];
+    sem_query[0] = 0.96;
+    sem_query[1] = 0.28;
+    let neural_hit = vault
+        .search_field(SearchFieldRequest {
+            query: "walking away from my cofounder".into(),
+            kinds: None,
+            as_of: Some(2_000),
+            min_score: Some(0.01),
+            limit: Some(10),
+            query_embedding: Some(sem_query.to_vec()),
+        })
+        .unwrap();
+    assert_eq!(neural_hit.items.len(), 1);
+    assert_eq!(neural_hit.items[0].node.id, "note_startup");
+
+    let offline_hit = vault
+        .search_field(SearchFieldRequest {
+            query: "leaving the startup hardest decision".into(),
+            kinds: None,
+            as_of: Some(2_000),
+            min_score: Some(0.01),
+            limit: Some(10),
+            query_embedding: None,
+        })
+        .unwrap();
+    assert_eq!(offline_hit.items.len(), 1);
+    assert_eq!(offline_hit.items[0].node.id, "note_startup");
+    assert!(route_similarity(&offline_hit.items[0], "vector").is_some());
+}
+
+#[test]
+fn stance_polarity_ppr_separates_endorsed_contested_and_superseded_and_align_memes_consolidates() {
+    use stet_vault::field::context::self_context_partitioned;
+    use stet_vault::v8::{
+        AlignMemesRequest, ArrowRole, ArrowStatus, ArrowType, EnsureMemeRequest, NewArrow,
+        NewArrowWitness, ProposeArrowRequest,
+    };
+
+    let vault = vault();
+    let root_pk = root(&vault);
+    add_node(
+        &vault,
+        "seed_claim",
+        "Local-first encryption preserves epistemic agency.",
+        NodeKind::Block,
+        Visibility::Public,
+        None,
+        1_000,
+    );
+    add_node(
+        &vault,
+        "ally_claim",
+        "Client-side keys eliminate server trust bottlenecks.",
+        NodeKind::Block,
+        Visibility::Public,
+        None,
+        1_001,
+    );
+    add_node(
+        &vault,
+        "rival_claim",
+        "Centralized key escrow simplifies enterprise compliance.",
+        NodeKind::Block,
+        Visibility::Public,
+        None,
+        1_002,
+    );
+    add_node(
+        &vault,
+        "old_draft",
+        "Early unrefined framing of local storage.",
+        NodeKind::Block,
+        Visibility::Public,
+        None,
+        900,
+    );
+
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr_sup".into(),
+            source_id: "ally_claim".into(),
+            target_id: "seed_claim".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Supports,
+            author_pubkey: root_pk.clone(),
+            status: ArrowStatus::Canon,
+            rationale: None,
+            meta_json: None,
+            valid_from: 1_010,
+            valid_until: None,
+            created_at: 1_010,
+        })
+        .unwrap();
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr_contra".into(),
+            source_id: "seed_claim".into(),
+            target_id: "rival_claim".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Contradicts,
+            author_pubkey: root_pk.clone(),
+            status: ArrowStatus::Canon,
+            rationale: None,
+            meta_json: None,
+            valid_from: 1_011,
+            valid_until: None,
+            created_at: 1_011,
+        })
+        .unwrap();
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr_supersede".into(),
+            source_id: "seed_claim".into(),
+            target_id: "old_draft".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Supersedes,
+            author_pubkey: root_pk.clone(),
+            status: ArrowStatus::Canon,
+            rationale: None,
+            meta_json: None,
+            valid_from: 1_012,
+            valid_until: None,
+            created_at: 1_012,
+        })
+        .unwrap();
+
+    let walked = vault
+        .walk_arrows(WalkArrowsRequest {
+            seed_ids: vec!["seed_claim".into()],
+            roles: None,
+            types: None,
+            lens: None,
+            as_of: Some(2_000),
+            min_score: Some(0.01),
+            limit: Some(10),
+        })
+        .unwrap();
+    let stance_of = |id: &str| -> String {
+        walked
+            .nodes
+            .iter()
+            .find(|n| n.node.id == id)
+            .expect(id)
+            .stance
+            .clone()
+    };
+    assert_eq!(stance_of("ally_claim"), "endorsed");
+    assert_eq!(stance_of("rival_claim"), "contested");
+    assert_eq!(stance_of("old_draft"), "superseded");
+
+    let fenced = self_context_partitioned(
+        "public",
+        &["Client-side keys eliminate server trust bottlenecks."],
+        &["Centralized key escrow simplifies enterprise compliance."],
+        &["Early unrefined framing of local storage."],
+    )
+    .unwrap();
+    assert!(fenced.contains("<active_commitments>"));
+    assert!(fenced.contains("<contested_counterarguments>"));
+    assert!(fenced.contains("<superseded_drafts>"));
+
+    // 2. Test `align_memes` sleep cycle:
+    //    - `#ai-safety` (canon tag) and `#ai safeties` (proposed tag) fold onto `#ai-safety`,
+    //      pooling `arrow_witnesses` onto `#ai-safety` and creating an `associative.aliases` arrow!
+    //    - `#one-off-noise` (single aged proposed tag) decays weight by 0.5!
+    let m_canon = vault
+        .ensure_meme(EnsureMemeRequest {
+            label: "ai-safety".into(),
+            by_human: true,
+        })
+        .unwrap()
+        .node;
+    let m_dup = vault
+        .ensure_meme(EnsureMemeRequest {
+            label: "ai safeties".into(),
+            by_human: false,
+        })
+        .unwrap()
+        .node;
+    let m_noise = vault
+        .ensure_meme(EnsureMemeRequest {
+            label: "one-off-ephemeral-noise".into(),
+            by_human: false,
+        })
+        .unwrap()
+        .node;
+
+    vault
+        .insert_arrow(NewArrow {
+            id: "tag_canon".into(),
+            source_id: "seed_claim".into(),
+            target_id: m_canon.id.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::TaggedWith,
+            author_pubkey: root_pk.clone(),
+            status: ArrowStatus::Canon,
+            rationale: None,
+            meta_json: None,
+            valid_from: 1_100,
+            valid_until: None,
+            created_at: 1_100,
+        })
+        .unwrap();
+    let dup_tag = vault
+        .propose_arrow(ProposeArrowRequest {
+            source_id: "ally_claim".into(),
+            target_id: m_dup.id.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::TaggedWith,
+            rationale: "duplicate plural tag".into(),
+        })
+        .unwrap();
+    vault
+        .upsert_arrow_witness(NewArrowWitness {
+            content_node_id: "ally_claim".into(),
+            arrow_id: dup_tag.id.clone(),
+            survived: true,
+            session_day: "2026-12-20".into(),
+            created_at: 1_200,
+        })
+        .unwrap();
+
+    let noise_tag = vault
+        .propose_arrow(ProposeArrowRequest {
+            source_id: "rival_claim".into(),
+            target_id: m_noise.id.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::TaggedWith,
+            rationale: "unreinforced 1-off noise".into(),
+        })
+        .unwrap();
+
+    let sleep_out = vault
+        .align_memes(AlignMemesRequest {
+            similarity_threshold: Some(0.68),
+            noise_min_age_ms: Some(0),
+            auto_fold: Some(true),
+            dry_run: false,
+        })
+        .unwrap();
+    assert_eq!(sleep_out.aligned_pairs.len(), 1);
+    assert_eq!(sleep_out.aligned_pairs[0].canonical_meme_id, m_canon.id);
+    assert_eq!(sleep_out.aligned_pairs[0].duplicate_meme_id, m_dup.id);
+    assert_eq!(sleep_out.aligned_pairs[0].rehomed_tag_count, 1);
+    assert!(
+        sleep_out.decayed_arrow_ids.contains(&noise_tag.id)
+            || sleep_out.retired_noise_arrow_ids.contains(&noise_tag.id),
+        "1-off proposed noise arrow decayed during sleep cycle"
+    );
+
+    // Confirm `ally_claim` now actively points to `m_canon` with pooled witness!
+    let sub = vault.get_node_subgraph("ally_claim").unwrap().unwrap();
+    assert!(sub.arrows.iter().any(|sa| {
+        sa.arrow.target_id == m_canon.id
+            && sa.arrow.arrow_type == ArrowType::TaggedWith
+            && sa.arrow.valid_until.is_none()
+    }));
 }

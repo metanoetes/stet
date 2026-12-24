@@ -26,16 +26,27 @@ export const STET_V8_API_PATH = '/api/stet-v8'
 export const STET_V8_METHODS = Object.freeze([
   'health',
   'field_state',
+  'burst_graph',
   'search_field',
   'walk_arrows',
   'get_node_subgraph',
+  'get_topic_brief',
   'propose_arrow',
+  'preview_settle_edition',
+  'approve_public_promotion',
+  'compile_ontology',
+  'active_embedding_space',
   'create_document',
   'upsert_live_projection',
   'settle_live_projections',
   'delete_live_projection',
   'save_essay_draft',
+  'load_essay_automerge',
+  'cite_external_source',
   'settle_edition',
+  'mint_quote_span',
+  'stage_prompt_trace',
+  'ingest_trace',
   'ingest_v8_pulse',
   'set_visibility',
   'update_local_meta',
@@ -45,6 +56,26 @@ export const STET_V8_METHODS = Object.freeze([
   'resolve_margin_card',
   'export_jsonl',
   'import_jsonl',
+  'ensure_meme',
+  'set_active_composition',
+  'composition_sync',
+  'active_profile',
+  'set_active_profile',
+  'get_model_posture_policies',
+  'set_model_posture_policy',
+  'delete_model_posture_policy',
+  'reanalyze_taste',
+  'add_taste_rule',
+  'set_taste_rule_active',
+  'get_taste_profile',
+  'get_cognitive_profile',
+  'compute_superposition',
+  'replay_node_lineage',
+  'get_recent_friction_events',
+  'promote_motifs',
+  'align_memes',
+  'set_off_the_record',
+  'shred_scratchpad',
 ])
 
 const HOST_METHOD_ALIASES = Object.freeze({
@@ -269,6 +300,10 @@ export function createStetV8Route({
   profileDir,
   logger = console,
   request,
+  compositionBridge = null,
+  ontologyCompiler = null,
+  activeOrchestrator = null,
+  onVaultActivity = null,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
 } = {}) {
   if (webServer === undefined || webServer === null || typeof webServer.register !== 'function') {
@@ -314,13 +349,108 @@ export function createStetV8Route({
   }
 
   let client = null
-  let performRequest = request
-  if (typeof performRequest !== 'function') {
+  let baseRequest = request
+  if (typeof baseRequest !== 'function') {
     client = new V8SocketClient({ socketPath, spawnDaemon, logger })
-    performRequest = (method, params) => client.request(method, params)
+    baseRequest = (method, params) => client.request(method, params)
+  }
+  const performRequest = async (method, params) => {
+    if (method === 'composition_sync') {
+      return compositionBridge
+        ? compositionBridge.syncSnapshot()
+        : { active_doc_id: null, pinned_chat_doc_id: null, agent_revision: 0 }
+    }
+    if (method === 'set_active_composition') {
+      const docId = typeof params?.doc_id === 'string' ? params.doc_id.trim() : ''
+      if (docId) {
+        compositionBridge?.setActiveFromBrowser(docId)
+        if (typeof params?.pin_chat === 'boolean') {
+          compositionBridge?.setPinnedChatFromBrowser?.(docId, params.pin_chat)
+        }
+        try {
+          await baseRequest('update_local_meta', {
+            node_id: docId,
+            patch: { last_active_at: Date.now() },
+          })
+        } catch {
+          // Best-effort metadata stamp; active_doc_id is already tracked in memory.
+        }
+      } else if (typeof params?.pin_chat === 'boolean' && params.pin_chat === false) {
+        compositionBridge?.setPinnedChatFromBrowser?.(null, false)
+      }
+      return compositionBridge
+        ? compositionBridge.syncSnapshot()
+        : { active_doc_id: docId || null, pinned_chat_doc_id: null, agent_revision: 0 }
+    }
+
+    const isTraceIngest = method === 'ingest_trace' || method === 'ingest_v8_pulse'
+    const result = await baseRequest(method, params)
+    if (
+      typeof onVaultActivity === 'function' &&
+      (method === 'create_document' ||
+        method === 'save_essay_draft' ||
+        method === 'settle_edition' ||
+        isTraceIngest ||
+        method === 'resolve_margin_card')
+    ) {
+      try { onVaultActivity() } catch { /* ignore */ }
+    }
+    if (activeOrchestrator) {
+      if (isTraceIngest) {
+        const pulseDocId = result?.doc_id || params?.batch?.doc_id || params?.doc_id
+        const sessId = params?.batch?.session_id || params?.session_id || ''
+        const burstIds = Array.isArray(result?.minted_burst_ids) && result.minted_burst_ids.length > 0
+          ? result.minted_burst_ids
+          : (Array.isArray(result?.burst_ids) ? result.burst_ids : [])
+        if (pulseDocId && burstIds.length > 0 && !String(sessId).startsWith('stet_agent')) {
+          activeOrchestrator.enqueueBursts(pulseDocId, burstIds)
+        }
+      } else if (
+        (method === 'save_essay_draft' || method === 'upsert_live_projection') &&
+        typeof params?.doc_id === 'string' &&
+        params.doc_id
+      ) {
+        activeOrchestrator.cancelPost(params.doc_id, 'user_edited')
+      }
+    }
+    if (compositionBridge) {
+      if (method === 'save_essay_draft' || method === 'settle_edition') {
+        compositionBridge.notifyBrowserWrite(params?.doc_id)
+      } else if (method === 'create_document' && result && typeof result.id === 'string') {
+        compositionBridge.notifyBrowserWrite(result.id)
+      } else if (method === 'resolve_margin_card' || method === 'update_local_meta') {
+        compositionBridge.notifyBrowserWrite(params?.node_id)
+      }
+    }
+    if (ontologyCompiler) {
+      if (method === 'settle_edition' && params?.doc_id) {
+        void ontologyCompiler.enqueueCommittedEdition({
+          docId: params.doc_id,
+          edition: result?.edition ?? 1,
+          mintedBlocks: Array.isArray(result?.minted_blocks) ? result.minted_blocks : [],
+        })
+      } else if (isTraceIngest) {
+        const pulseDocId = result?.doc_id || params?.batch?.doc_id || params?.doc_id
+        const sessId = params?.batch?.session_id || params?.session_id || ''
+        if (pulseDocId && !String(sessId).startsWith('stet_agent')) {
+          const mintedBurstIds = Array.isArray(result?.minted_burst_node_ids)
+            ? result.minted_burst_node_ids
+            : []
+          if (mintedBurstIds.length > 0 && typeof ontologyCompiler.enqueueMintedBursts === 'function') {
+            void ontologyCompiler.enqueueMintedBursts({
+              docId: pulseDocId,
+              burstNodeIds: mintedBurstIds,
+            })
+          } else {
+            void ontologyCompiler.enqueuePulseFriction({ docId: pulseDocId })
+          }
+        }
+      }
+    }
+    return result
   }
   const call = createV8ApiHandler({ request: performRequest, logger })
-  const hostCall = createV8HostCaller({ request: performRequest, logger })
+  const hostCall = createV8HostCaller({ request: baseRequest, logger })
   const handler = createStetHandler({ call, maxBodyBytes, logger })
   const unregister = webServer.register({
     kind: 'exact',
