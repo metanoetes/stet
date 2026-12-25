@@ -2798,3 +2798,174 @@ flowchart TB
 
     vault_a.close().unwrap();
 }
+
+#[test]
+fn milestone_1b_portable_sensor_trace_staging_binds_prompt_hooks_and_blocks_paste_or_replay() {
+    use stet_vault::v8::{
+        now_ms, NewNode, NodeKind, PreparedTurnNode, SensorKeyEvent, SensorKeyKind,
+        StageSensorBurstRequest,
+    };
+
+    let vault =
+        Vault::open_in_memory_with_entropy(Key::from_bytes(KEY), RootEntropy::from_bytes(ENTROPY))
+            .unwrap();
+    let root_pubkey = vault.root_actor().unwrap().pubkey;
+    let now = now_ms();
+
+    // 1. Pure paste burst (>50% paste ratio) MUST NOT qualify for `human_traced`.
+    let paste_out = vault
+        .stage_sensor_burst(StageSensorBurstRequest {
+            host_app: "Antigravity".into(),
+            submitted_at_ms: Some(now),
+            events: vec![
+                SensorKeyEvent {
+                    t_us: 1_000_000,
+                    kind: SensorKeyKind::Paste,
+                    chars: 120,
+                    app: "Antigravity".into(),
+                },
+                SensorKeyEvent {
+                    t_us: 1_100_000,
+                    kind: SensorKeyKind::Insert,
+                    chars: 2,
+                    app: "Antigravity".into(),
+                },
+            ],
+        })
+        .unwrap();
+    assert!(!paste_out.qualifies_for_trace);
+    assert!(!paste_out.staged);
+    assert_eq!(vault.staged_sensor_trace_count().unwrap(), 0);
+
+    // 2. Genuine human typing burst with pause + backspace revision qualifies and stages cleanly.
+    let mut events = Vec::new();
+    for i in 0..24u64 {
+        events.push(SensorKeyEvent {
+            t_us: 10_000_000 + i * 95_000,
+            kind: SensorKeyKind::Insert,
+            chars: 1,
+            app: "Antigravity".into(),
+        });
+    }
+    for i in 0..5u64 {
+        events.push(SensorKeyEvent {
+            t_us: 12_500_000 + i * 70_000,
+            kind: SensorKeyKind::Delete,
+            chars: 1,
+            app: "Antigravity".into(),
+        });
+    }
+    // >4.1s pause starts a second burst
+    for i in 0..20u64 {
+        events.push(SensorKeyEvent {
+            t_us: 17_500_000 + i * 85_000,
+            kind: SensorKeyKind::Insert,
+            chars: 1,
+            app: "Antigravity".into(),
+        });
+    }
+    let staged = vault
+        .stage_sensor_burst(StageSensorBurstRequest {
+            host_app: "Antigravity".into(),
+            submitted_at_ms: Some(now),
+            events,
+        })
+        .unwrap();
+    assert!(staged.qualifies_for_trace);
+    assert!(staged.staged);
+    assert_eq!(staged.burst_count, 2);
+    assert_eq!(staged.typed_chars, 44);
+    assert_eq!(staged.deleted_chars, 5);
+    let expected_root_hash = staged
+        .trace_commitment
+        .as_ref()
+        .expect("trace commitment")
+        .trace_root_hash
+        .clone();
+    assert_eq!(vault.staged_sensor_trace_count().unwrap(), 1);
+
+    // 3. Incoming Antigravity `PreInvocation` prompt hook consumes the staged trace once and stamps
+    //    `meta_json.trace_root_hash` + `meta_json.trace` BEFORE signing `TurnUser`!
+    let (roots1, n1, _, _, _, _) = vault
+        .ingest_turns_batch_atomic(vec![PreparedTurnNode {
+            node: NewNode {
+                id: String::new(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root_pubkey.clone(),
+                parent_id: None,
+                span: None,
+                content: "I want portable keystroke timing traces bound to every human prompt."
+                    .into(),
+                visibility: Visibility::Staged,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({
+                        "source_ref": "antigravity",
+                        "session_id": "s-trace-1",
+                        "host": "antigravity",
+                        "provenance_role": "human",
+                        "provenance_label": "Peter Wei",
+                        "provenance_source": "prompt_capture",
+                    })
+                    .to_string(),
+                ),
+                created_at: now + 300,
+            },
+            local_meta_json: r#"{"ui_state":"canon"}"#.into(),
+            replies_to_prev_in_session: false,
+            session_key: "s-trace-1".into(),
+        }])
+        .unwrap();
+    assert_eq!(n1, 1);
+    let traced_node = vault.node(&roots1[0]).unwrap().unwrap();
+    let traced_meta: serde_json::Value = serde_json::from_str(&traced_node.meta_json).unwrap();
+    assert_eq!(
+        traced_meta["trace_root_hash"].as_str(),
+        Some(expected_root_hash.as_str())
+    );
+    assert_eq!(traced_meta["trace"]["schema"], "stet.trace.v1");
+    assert_eq!(traced_meta["trace_modality"], "os_timing_sensor");
+    assert_eq!(
+        vault.staged_sensor_trace_count().unwrap(),
+        0,
+        "staged trace must be consumed one-time only"
+    );
+
+    // 4. A second prompt right afterward MUST NOT replay the consumed trace!
+    let (roots2, _, _, _, _, _) = vault
+        .ingest_turns_batch_atomic(vec![PreparedTurnNode {
+            node: NewNode {
+                id: String::new(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root_pubkey,
+                parent_id: None,
+                span: None,
+                content: "A follow-up prompt without a new staged burst must stay untraced.".into(),
+                visibility: Visibility::Staged,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({
+                        "source_ref": "antigravity",
+                        "session_id": "s-trace-1",
+                        "host": "antigravity",
+                        "provenance_role": "human",
+                        "provenance_label": "Peter Wei",
+                        "provenance_source": "prompt_capture",
+                    })
+                    .to_string(),
+                ),
+                created_at: now + 600,
+            },
+            local_meta_json: r#"{"ui_state":"canon"}"#.into(),
+            replies_to_prev_in_session: false,
+            session_key: "s-trace-1".into(),
+        }])
+        .unwrap();
+    let untraced_node = vault.node(&roots2[0]).unwrap().unwrap();
+    let untraced_meta: serde_json::Value = serde_json::from_str(&untraced_node.meta_json).unwrap();
+    assert!(untraced_meta.get("trace_root_hash").is_none());
+
+    vault.close().unwrap();
+}

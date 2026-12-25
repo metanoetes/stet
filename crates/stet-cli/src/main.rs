@@ -11,6 +11,7 @@
 //! - `stet serve`    : Standalone localhost web studio & `/api/stet-v8` HTTP host
 
 mod ingest;
+mod sensor;
 mod serve;
 mod setup;
 
@@ -51,8 +52,9 @@ fn print_top_help() {
          SUBCOMMANDS:\n  \
            daemon    Start the encrypted SQLCipher vault daemon over vault.sock\n  \
            mcp       Start the zero-key stdio MCP gatekeeper\n  \
-           models    Inspect or configure role-based model routing (gate, compile, draft, embed)\n  \
-           ingest    Ingest agent turns, Markdown files/folders, or plain text\n  \
+           models    Inspect or configure role-based model routing (gate, compile, audit, draft, embed)\n  \
+           ingest    Ingest agent turns, Markdown/Mermaid Credo, or Hermes/Antigravity prompts\n  \
+           sensor    Run portable privacy-first prompt keystroke-timing sensor (macOS or --backend stdin)\n  \
            compile   Run headless L2.5 self-wiring, optional --llm / --synthesize-memes, and --align sleep\n  \
            analyze   Decompose a single essay into a Thesis -> Premises -> Evidence -> Objections argument graph\n  \
            census    Seed, answer, render Living Credo, and diff Genesis Census v1\n  \
@@ -1830,6 +1832,7 @@ fn run() -> i32 {
             return stet_mcp::run_mcp_stdio_with_socket(sock);
         }
         "ingest" => run_ingest_cmd(vault_override.as_deref(), json_out, rest),
+        "sensor" => sensor::run_sensor_cmd(vault_override.as_deref(), json_out, rest),
         "compile" => run_compile_cmd(vault_override.as_deref(), json_out, rest),
         "analyze" => run_analyze_cmd(vault_override.as_deref(), json_out, rest),
         "models" => run_models_cmd(vault_override.as_deref(), json_out, rest),

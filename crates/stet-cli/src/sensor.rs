@@ -1,0 +1,794 @@
+//! `stet sensor` — portable, privacy-first keystroke-timing capture for prompt provenance
+//! (`stet.trace.v1`).
+//!
+//! Architecture:
+//! - **Portable core (all OSes):** [`SensorAccumulator`] segments character-free
+//!   [`SensorKeyEvent`]s into bursts and stages `stet.trace.v1` commitments via `stet-vaultd` IPC
+//!   (`stage_sensor_burst`) or direct SQLCipher access, where Antigravity/Hermes prompt hooks
+//!   consume them once on submit.
+//! - **Portable `--backend stdin` (macOS / Linux / Windows / Wayland / browsers / Obsidian):**
+//!   reads newline-delimited JSON [`SensorKeyEvent`]s with zero OS permissions.
+//! - **Native `--backend macos`:** listen-only `CGEventTap` linked directly against Apple system
+//!   frameworks (zero external crates), hard-disabled whenever `IsSecureEventInputEnabled()` is
+//!   active, strictly allowlisted by frontmost application, and never reading typed characters.
+
+use std::collections::BTreeSet;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use stet_vault::v8::daemon::{
+    open_configured_vault, resolve_vault_runtime_config, VaultRuntimeConfig,
+};
+use stet_vault::v8::{
+    normalize_sensor_host_app, now_ms, SensorKeyEvent, SensorKeyKind, StageSensorBurstOutcome,
+    StageSensorBurstRequest,
+};
+
+const DEFAULT_ALLOWLIST: &[&str] = &[
+    "antigravity",
+    "hermes",
+    "terminal",
+    "cursor",
+    "claude-code",
+    "dsh",
+    "obsidian",
+];
+
+const MAX_BUFFER_EVENTS: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SensorBackend {
+    Auto,
+    MacOs,
+    Stdin,
+}
+
+impl SensorBackend {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "macos" | "os" | "native" => Some(Self::MacOs),
+            "stdin" | "jsonl" | "pipe" => Some(Self::Stdin),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SensorStatusReport {
+    pub platform: &'static str,
+    pub native_backend_available: bool,
+    pub stdin_backend_available: bool,
+    pub input_monitoring_granted: Option<bool>,
+    pub secure_input_active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frontmost_app: Option<String>,
+    pub allowlisted_apps: Vec<String>,
+    pub vault_db: String,
+    pub ipc_socket: String,
+    pub staged_traces_pending: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StdinSensorSummary {
+    pub backend: &'static str,
+    pub events_processed: usize,
+    pub bursts_evaluated: usize,
+    pub bursts_staged: usize,
+    pub outcomes: Vec<StageSensorBurstOutcome>,
+}
+
+/// Stateful per-session accumulator for character-free [`SensorKeyEvent`]s.
+pub struct SensorAccumulator {
+    allowlist: BTreeSet<String>,
+    current_app: String,
+    buffer: Vec<SensorKeyEvent>,
+}
+
+impl SensorAccumulator {
+    pub fn new(allowlist: BTreeSet<String>) -> Self {
+        Self {
+            allowlist,
+            current_app: String::new(),
+            buffer: Vec::new(),
+        }
+    }
+
+    pub fn is_allowed(&self, app: &str) -> bool {
+        if self.allowlist.is_empty() || self.allowlist.contains("any") {
+            return true;
+        }
+        let norm = normalize_sensor_host_app(app);
+        norm == "any" || self.allowlist.contains(&norm)
+    }
+
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+        self.current_app.clear();
+    }
+
+    /// Push one timing event. Returns `Some((host_app, events))` when a `Submit` completes a burst.
+    pub fn push(&mut self, ev: SensorKeyEvent) -> Option<(String, Vec<SensorKeyEvent>)> {
+        let norm_app = normalize_sensor_host_app(&ev.app);
+        if !self.is_allowed(&norm_app) {
+            return None;
+        }
+        if ev.kind == SensorKeyKind::Submit {
+            if self.buffer.is_empty() {
+                return None;
+            }
+            let host = if !norm_app.is_empty() && norm_app != "any" {
+                norm_app
+            } else if !self.current_app.is_empty() {
+                self.current_app.clone()
+            } else {
+                "any".to_owned()
+            };
+            let drained = std::mem::take(&mut self.buffer);
+            self.current_app.clear();
+            return Some((host, drained));
+        }
+
+        // Switching to a different allowlisted app starts a fresh prompt buffer so bursts from
+        // two different apps never bleed together.
+        if !self.current_app.is_empty()
+            && self.current_app != "any"
+            && norm_app != "any"
+            && self.current_app != norm_app
+        {
+            self.buffer.clear();
+        }
+        if norm_app != "any" || self.current_app.is_empty() {
+            self.current_app = norm_app;
+        }
+        if self.buffer.len() >= MAX_BUFFER_EVENTS {
+            let drain_n = MAX_BUFFER_EVENTS / 4;
+            self.buffer.drain(0..drain_n);
+        }
+        self.buffer.push(ev);
+        None
+    }
+
+    pub fn flush_remaining(&mut self) -> Option<(String, Vec<SensorKeyEvent>)> {
+        if self.buffer.is_empty() {
+            return None;
+        }
+        let host = if self.current_app.is_empty() {
+            "any".to_owned()
+        } else {
+            self.current_app.clone()
+        };
+        let drained = std::mem::take(&mut self.buffer);
+        self.current_app.clear();
+        Some((host, drained))
+    }
+}
+
+fn try_stage_via_daemon(
+    socket_path: &Path,
+    req: &StageSensorBurstRequest,
+) -> Option<Result<StageSensorBurstOutcome, String>> {
+    let stream = UnixStream::connect(socket_path).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut writer = stream.try_clone().ok()?;
+    let mut reader = BufReader::new(stream);
+    let payload = json!({
+        "id": 1,
+        "method": "stage_sensor_burst",
+        "params": req,
+    });
+    let mut line = serde_json::to_string(&payload).ok()?;
+    line.push('\n');
+    if writer
+        .write_all(line.as_bytes())
+        .and_then(|_| writer.flush())
+        .is_err()
+    {
+        return None;
+    }
+    let mut resp_line = String::new();
+    if reader.read_line(&mut resp_line).ok()? == 0 {
+        return None;
+    }
+    let resp: Value = serde_json::from_str(&resp_line).ok()?;
+    if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+        let val = resp.get("value")?.clone();
+        match serde_json::from_value::<StageSensorBurstOutcome>(val) {
+            Ok(outcome) => Some(Ok(outcome)),
+            Err(err) => Some(Err(format!("invalid daemon sensor response: {err}"))),
+        }
+    } else {
+        let msg = resp
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("daemon refused stage_sensor_burst");
+        Some(Err(msg.to_owned()))
+    }
+}
+
+fn stage_burst_to_vault(
+    cfg: &VaultRuntimeConfig,
+    req: StageSensorBurstRequest,
+) -> Result<StageSensorBurstOutcome, String> {
+    if let Some(res) = try_stage_via_daemon(&cfg.socket_path, &req) {
+        return res;
+    }
+    let vault = open_configured_vault(cfg)?;
+    let res = vault
+        .stage_sensor_burst(req)
+        .map_err(|e| format!("failed to stage sensor burst: {e}"));
+    let _ = vault.close();
+    res
+}
+
+fn parse_allowlist(raw: Option<&str>) -> BTreeSet<String> {
+    match raw {
+        Some(list) => list
+            .split(',')
+            .map(normalize_sensor_host_app)
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => DEFAULT_ALLOWLIST.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
+
+fn run_stdin_sensor(
+    cfg: &VaultRuntimeConfig,
+    allowlist: BTreeSet<String>,
+    flush_on_eof: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let mut acc = SensorAccumulator::new(allowlist);
+    let mut events_processed = 0usize;
+    let mut bursts_evaluated = 0usize;
+    let mut bursts_staged = 0usize;
+    let mut outcomes = Vec::new();
+
+    let stdin = io::stdin();
+    for (line_idx, line_res) in stdin.lock().lines().enumerate() {
+        let line = line_res.map_err(|e| format!("stdin read failed: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ev: SensorKeyEvent = serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid sensor event JSON at line {}: {e}", line_idx + 1))?;
+        events_processed += 1;
+        if let Some((host_app, events)) = acc.push(ev) {
+            let outcome = stage_burst_to_vault(
+                cfg,
+                StageSensorBurstRequest {
+                    host_app,
+                    submitted_at_ms: Some(now_ms()),
+                    events,
+                },
+            )?;
+            bursts_evaluated += 1;
+            if outcome.staged {
+                bursts_staged += 1;
+            }
+            outcomes.push(outcome);
+        }
+    }
+
+    if flush_on_eof {
+        if let Some((host_app, events)) = acc.flush_remaining() {
+            let outcome = stage_burst_to_vault(
+                cfg,
+                StageSensorBurstRequest {
+                    host_app,
+                    submitted_at_ms: Some(now_ms()),
+                    events,
+                },
+            )?;
+            bursts_evaluated += 1;
+            if outcome.staged {
+                bursts_staged += 1;
+            }
+            outcomes.push(outcome);
+        }
+    }
+
+    let summary = StdinSensorSummary {
+        backend: "stdin",
+        events_processed,
+        bursts_evaluated,
+        bursts_staged,
+        outcomes,
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Processed {} sensor events -> {} bursts evaluated, {} staged (human_traced ready)",
+            summary.events_processed, summary.bursts_evaluated, summary.bursts_staged
+        );
+    }
+    Ok(())
+}
+
+// ---- Native macOS Listen-Only CGEventTap Backend (Zero External Crates) ---------------------
+
+#[cfg(target_os = "macos")]
+mod macos_backend {
+    use std::collections::BTreeSet;
+    use std::ffi::{c_char, c_void, CStr};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Instant;
+
+    use stet_vault::v8::daemon::VaultRuntimeConfig;
+    use stet_vault::v8::{
+        normalize_sensor_host_app, now_ms, SensorKeyEvent, SensorKeyKind, StageSensorBurstRequest,
+    };
+
+    use super::{stage_burst_to_vault, SensorAccumulator};
+
+    type CGEventTapProxy = *mut c_void;
+    type CGEventRef = *mut c_void;
+    type CFMachPortRef = *mut c_void;
+    type CFRunLoopSourceRef = *mut c_void;
+    type CFRunLoopRef = *mut c_void;
+    type CFStringRef = *const c_void;
+
+    type CGEventTapCallBack = extern "C" fn(
+        proxy: CGEventTapProxy,
+        event_type: u32,
+        event: CGEventRef,
+        user_info: *mut c_void,
+    ) -> CGEventRef;
+
+    const K_CG_SESSION_EVENT_TAP: u32 = 1;
+    const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
+    const K_CG_EVENT_KEY_DOWN: u32 = 10;
+    const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+    const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+    const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+
+    const FLAG_SHIFT: u64 = 0x0002_0000;
+    const FLAG_CONTROL: u64 = 0x0004_0000;
+    const FLAG_COMMAND: u64 = 0x0010_0000;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightListenEventAccess() -> bool;
+        fn CGRequestListenEventAccess() -> bool;
+        fn CGEventTapCreate(
+            tap: u32,
+            place: u32,
+            options: u32,
+            events_of_interest: u64,
+            callback: CGEventTapCallBack,
+            user_info: *mut c_void,
+        ) -> CFMachPortRef;
+        fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+        fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+        fn CGEventGetFlags(event: CGEventRef) -> u64;
+        fn CGEventGetTimestamp(event: CGEventRef) -> u64;
+    }
+
+    #[link(name = "Carbon", kind = "framework")]
+    extern "C" {
+        fn IsSecureEventInputEnabled() -> u8;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFRunLoopCommonModes: CFStringRef;
+        fn CFMachPortCreateRunLoopSource(
+            allocator: *const c_void,
+            port: CFMachPortRef,
+            order: isize,
+        ) -> CFRunLoopSourceRef;
+        fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+        fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+        fn CFRunLoopRun();
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+        fn objc_msgSend();
+    }
+
+    pub fn input_monitoring_granted() -> bool {
+        unsafe { CGPreflightListenEventAccess() }
+    }
+
+    pub fn request_input_monitoring() -> bool {
+        unsafe { CGRequestListenEventAccess() }
+    }
+
+    pub fn secure_input_enabled() -> bool {
+        unsafe { IsSecureEventInputEnabled() != 0 }
+    }
+
+    /// Read the focused macOS application's localized name via `NSWorkspace` without spawning any
+    /// subprocess.
+    pub fn frontmost_app_name() -> Option<String> {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let send_obj: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let send_cstr: extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
+                std::mem::transmute(objc_msgSend as *const ());
+
+            let cls = objc_getClass(c"NSWorkspace".as_ptr());
+            let mut result = None;
+            if !cls.is_null() {
+                let ws = send_obj(cls, sel_registerName(c"sharedWorkspace".as_ptr()));
+                if !ws.is_null() {
+                    let app = send_obj(ws, sel_registerName(c"frontmostApplication".as_ptr()));
+                    if !app.is_null() {
+                        let name = send_obj(app, sel_registerName(c"localizedName".as_ptr()));
+                        if !name.is_null() {
+                            let cstr = send_cstr(name, sel_registerName(c"UTF8String".as_ptr()));
+                            if !cstr.is_null() {
+                                let s = CStr::from_ptr(cstr).to_string_lossy().into_owned();
+                                if !s.trim().is_empty() {
+                                    result = Some(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+            result
+        }
+    }
+
+    /// Map a macOS virtual keycode + modifier flags strictly to an anonymous timing category.
+    /// NEVER decodes or records typed letters/characters.
+    fn classify_macos_key(keycode: i64, flags: u64) -> Option<(SensorKeyKind, u32)> {
+        let cmd = (flags & FLAG_COMMAND) != 0;
+        let ctrl = (flags & FLAG_CONTROL) != 0;
+        let shift = (flags & FLAG_SHIFT) != 0;
+
+        // Backspace (51) or Forward Delete (117)
+        if keycode == 51 || keycode == 117 {
+            return Some((SensorKeyKind::Delete, 1));
+        }
+        // Cmd+V (keycode 9) -> Paste
+        if cmd && keycode == 9 {
+            return Some((SensorKeyKind::Paste, 32));
+        }
+        // Cmd+Z (keycode 6) -> Undo
+        if cmd && keycode == 6 {
+            return Some((SensorKeyKind::Undo, 1));
+        }
+        // Return (36) or Keypad Enter (76) without Shift -> Submit
+        if (keycode == 36 || keycode == 76) && !shift && !cmd && !ctrl {
+            return Some((SensorKeyKind::Submit, 1));
+        }
+        // Ignore Command/Control shortcuts and navigation/function/escape/modifier keys.
+        if cmd || ctrl {
+            return None;
+        }
+        if matches!(
+            keycode,
+            48 | 53 | 54..=63 | 71 | 96..=116 | 118..=126
+        ) {
+            return None;
+        }
+        Some((SensorKeyKind::Insert, 1))
+    }
+
+    enum TapMessage {
+        Event(SensorKeyEvent),
+        SecureInputReset,
+    }
+
+    struct TapContext {
+        tap: CFMachPortRef,
+        tx: mpsc::SyncSender<TapMessage>,
+        last_app_check: Instant,
+        cached_app: String,
+    }
+
+    extern "C" fn tap_callback(
+        _proxy: CGEventTapProxy,
+        event_type: u32,
+        event: CGEventRef,
+        user_info: *mut c_void,
+    ) -> CGEventRef {
+        if user_info.is_null() {
+            return event;
+        }
+        let ctx = unsafe { &mut *(user_info as *mut TapContext) };
+
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            if !ctx.tap.is_null() {
+                unsafe { CGEventTapEnable(ctx.tap, true) };
+            }
+            return event;
+        }
+        if event_type != K_CG_EVENT_KEY_DOWN {
+            return event;
+        }
+
+        // Hard privacy gate: NEVER time events while macOS Secure Input (password/sudo/Keychain)
+        // is active, and reset any partial prompt buffer immediately.
+        if secure_input_enabled() {
+            let _ = ctx.tx.try_send(TapMessage::SecureInputReset);
+            return event;
+        }
+
+        let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
+        let flags = unsafe { CGEventGetFlags(event) };
+        let Some((kind, chars)) = classify_macos_key(keycode, flags) else {
+            return event;
+        };
+
+        if ctx.last_app_check.elapsed().as_millis() >= 200 || ctx.cached_app.is_empty() {
+            ctx.cached_app = frontmost_app_name()
+                .map(|n| normalize_sensor_host_app(&n))
+                .unwrap_or_default();
+            ctx.last_app_check = Instant::now();
+        }
+        if ctx.cached_app.is_empty() {
+            return event;
+        }
+
+        let t_us = unsafe { CGEventGetTimestamp(event) } / 1_000;
+        let _ = ctx.tx.try_send(TapMessage::Event(SensorKeyEvent {
+            t_us,
+            kind,
+            chars,
+            app: ctx.cached_app.clone(),
+        }));
+        event
+    }
+
+    pub fn run_macos_sensor(
+        cfg: VaultRuntimeConfig,
+        allowlist: BTreeSet<String>,
+        request_permission: bool,
+    ) -> Result<(), String> {
+        if !input_monitoring_granted() {
+            if request_permission {
+                let _ = request_input_monitoring();
+            }
+            return Err(
+                "macOS Input Monitoring permission is not yet granted for this terminal / `stet` binary.\n\
+                 Grant access in: System Settings -> Privacy & Security -> Input Monitoring,\n\
+                 then re-run `stet sensor` (or use `stet sensor --backend stdin` with zero OS permissions)."
+                    .into(),
+            );
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<TapMessage>(2048);
+        let allow_display: Vec<String> = allowlist.iter().cloned().collect();
+        let worker_cfg = cfg.clone();
+
+        thread::spawn(move || {
+            let mut acc = SensorAccumulator::new(allowlist);
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    TapMessage::SecureInputReset => acc.clear(),
+                    TapMessage::Event(ev) => {
+                        if let Some((host_app, events)) = acc.push(ev) {
+                            match stage_burst_to_vault(
+                                &worker_cfg,
+                                StageSensorBurstRequest {
+                                    host_app: host_app.clone(),
+                                    submitted_at_ms: Some(now_ms()),
+                                    events,
+                                },
+                            ) {
+                                Ok(out) if out.staged => {
+                                    let hash_short = out
+                                        .trace_commitment
+                                        .as_ref()
+                                        .map(|c| &c.trace_root_hash[..12])
+                                        .unwrap_or("-");
+                                    eprintln!(
+                                        "[stet-sensor] staged human_traced burst ({host_app}): typed={} del={} bursts={} friction={} hash={hash_short}…",
+                                        out.typed_chars,
+                                        out.deleted_chars,
+                                        out.burst_count,
+                                        out.high_friction_bursts
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    eprintln!("[stet-sensor] stage warning: {err}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let ctx_box = Box::new(TapContext {
+            tap: std::ptr::null_mut(),
+            tx,
+            last_app_check: Instant::now(),
+            cached_app: frontmost_app_name()
+                .map(|n| normalize_sensor_host_app(&n))
+                .unwrap_or_default(),
+        });
+        let ctx_ptr = Box::into_raw(ctx_box);
+
+        let mask = 1u64 << K_CG_EVENT_KEY_DOWN;
+        let tap = unsafe {
+            CGEventTapCreate(
+                K_CG_SESSION_EVENT_TAP,
+                K_CG_HEAD_INSERT_EVENT_TAP,
+                K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                mask,
+                tap_callback,
+                ctx_ptr as *mut c_void,
+            )
+        };
+        if tap.is_null() {
+            unsafe {
+                drop(Box::from_raw(ctx_ptr));
+            }
+            return Err(
+                "CGEventTapCreate returned null — verify Input Monitoring permission in System Settings -> Privacy & Security -> Input Monitoring."
+                    .into(),
+            );
+        }
+        unsafe {
+            (*ctx_ptr).tap = tap;
+            let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
+            let rl = CFRunLoopGetCurrent();
+            CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+            CGEventTapEnable(tap, true);
+            eprintln!(
+                "stet sensor listening (macOS CGEventTap, listen-only, secure-input guarded, apps=[{}]) — Ctrl+C to stop",
+                allow_display.join(", ")
+            );
+            CFRunLoopRun();
+        }
+        Ok(())
+    }
+}
+
+pub fn run_sensor_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let mut backend = SensorBackend::Auto;
+    let mut status_only = false;
+    let mut request_permission = false;
+    let mut flush_on_eof = false;
+    let mut apps_raw: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: stet sensor [--status] [--backend <auto|macos|stdin>] \
+                     [--apps <comma,separated,apps>] [--request-permission] [--flush-on-eof]\n\n\
+                     Privacy-first prompt keystroke-timing sensor (`stet.trace.v1`). Never records typed\n\
+                     characters; hard-disabled on password fields; stages short-TTL Merkle commitments\n\
+                     in SQLCipher consumed automatically by Antigravity & Hermes prompt hooks."
+                );
+                return Ok(());
+            }
+            "--status" => {
+                status_only = true;
+                i += 1;
+            }
+            "--request-permission" => {
+                request_permission = true;
+                i += 1;
+            }
+            "--flush-on-eof" => {
+                flush_on_eof = true;
+                i += 1;
+            }
+            "--backend" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--backend requires auto|macos|stdin")?;
+                backend = SensorBackend::parse(v).ok_or_else(|| {
+                    format!("unknown --backend `{v}` (expected auto|macos|stdin)")
+                })?;
+                i += 2;
+            }
+            "--apps" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--apps requires a comma-separated list")?;
+                apps_raw = Some(v.clone());
+                i += 2;
+            }
+            other => return Err(format!("unknown `stet sensor` flag `{other}`")),
+        }
+    }
+
+    let allowlist = parse_allowlist(apps_raw.as_deref());
+    let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+
+    if status_only {
+        let vault = open_configured_vault(&cfg)?;
+        let pending = vault
+            .staged_sensor_trace_count()
+            .map_err(|e| e.to_string())?;
+        let _ = vault.close();
+
+        #[cfg(target_os = "macos")]
+        let (native_avail, granted, secure, frontmost) = (
+            true,
+            Some(macos_backend::input_monitoring_granted()),
+            Some(macos_backend::secure_input_enabled()),
+            macos_backend::frontmost_app_name(),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let (native_avail, granted, secure, frontmost) = (false, None, None, None);
+
+        let report = SensorStatusReport {
+            platform: std::env::consts::OS,
+            native_backend_available: native_avail,
+            stdin_backend_available: true,
+            input_monitoring_granted: granted,
+            secure_input_active: secure,
+            frontmost_app: frontmost,
+            allowlisted_apps: allowlist.into_iter().collect(),
+            vault_db: cfg.db_path.display().to_string(),
+            ipc_socket: cfg.socket_path.display().to_string(),
+            staged_traces_pending: pending,
+        };
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "platform={} native_backend={} stdin_backend=true input_monitoring={:?} secure_input={:?} frontmost={:?} staged_pending={}",
+                report.platform,
+                report.native_backend_available,
+                report.input_monitoring_granted,
+                report.secure_input_active,
+                report.frontmost_app,
+                report.staged_traces_pending
+            );
+            println!("allowlisted_apps={}", report.allowlisted_apps.join(", "));
+        }
+        return Ok(());
+    }
+
+    match backend {
+        SensorBackend::Stdin => run_stdin_sensor(&cfg, allowlist, flush_on_eof, json_out),
+        SensorBackend::Auto | SensorBackend::MacOs => {
+            #[cfg(target_os = "macos")]
+            {
+                macos_backend::run_macos_sensor(cfg, allowlist, request_permission)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = request_permission;
+                Err(format!(
+                    "native OS keystroke backend is not yet implemented on `{}`; use `stet sensor --backend stdin` to feed portable JSONL timing events from any editor, terminal wrapper, or browser plugin.",
+                    std::env::consts::OS
+                ))
+            }
+        }
+    }
+}

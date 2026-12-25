@@ -1089,6 +1089,43 @@ impl Vault {
                     item.node.parent_id = prev_tail.clone();
                 }
                 let ts = item.node.created_at;
+                // Automatically bind any pending `stet sensor` keystroke-timing trace (`stet.trace.v1`)
+                // onto live human prompt captures before signing the immutable `TurnUser` node.
+                if item.node.kind == NodeKind::TurnUser {
+                    let meta_val = item
+                        .node
+                        .meta_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+                    let is_prompt_capture = meta_val
+                        .as_ref()
+                        .and_then(|v| v.get("provenance_source").and_then(Value::as_str))
+                        == Some("prompt_capture");
+                    let already_traced = meta_val
+                        .as_ref()
+                        .and_then(|v| v.get("trace_root_hash").and_then(Value::as_str))
+                        .is_some_and(|s| !s.is_empty());
+                    if is_prompt_capture && !already_traced {
+                        let prompt_host = meta_val
+                            .as_ref()
+                            .and_then(|v| v.get("host").and_then(Value::as_str));
+                        let prompt_chars = item.node.content.chars().count();
+                        if let Some(consumed) =
+                            super::sensor_trace::consume_matching_sensor_trace_in_tx(
+                                tx,
+                                prompt_host,
+                                ts,
+                                prompt_chars,
+                            )?
+                        {
+                            item.node.meta_json =
+                                Some(super::sensor_trace::attach_sensor_trace_to_meta_json(
+                                    item.node.meta_json.as_deref(),
+                                    &consumed,
+                                )?);
+                        }
+                    }
+                }
                 let (nid, inserted) = insert_node_idem_in_tx(tx, item.node, &item.local_meta_json)?;
                 if root_ids.is_empty() {
                     root_ids.push(nid.clone());

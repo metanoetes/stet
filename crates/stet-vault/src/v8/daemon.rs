@@ -56,6 +56,7 @@ use super::retrieval::{
     UpsertEmbeddingRequest, WalkArrowsRequest, WalkArrowsResult,
 };
 use super::routing::SetModelRoutingRequest;
+use super::sensor_trace::StageSensorBurstRequest;
 use super::settle_gate::PreviewSettleRequest;
 use super::sleep::AlignMemesRequest;
 use super::trace::TraceCommitment;
@@ -1375,6 +1376,11 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             let req: ChronologyFindingsRequest = parse_params(params)?;
             let report = vault.list_chronology_findings(req)?;
             to_rpc_json(report, "chronology findings")
+        }
+        "stage_sensor_burst" => {
+            let req: StageSensorBurstRequest = parse_params(params)?;
+            let outcome = vault.stage_sensor_burst(req)?;
+            to_rpc_json(outcome, "sensor burst")
         }
         _ => Err(RpcError::new(
             "unknown_method",

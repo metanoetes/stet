@@ -45,6 +45,7 @@ pub mod protocol;
 pub mod retrieval;
 pub mod routing;
 pub mod schema;
+pub mod sensor_trace;
 pub mod settle_gate;
 pub mod signing;
 pub mod sleep;
@@ -137,6 +138,10 @@ pub use routing::{
     SetModelRoutingRequest, WebEssaySummary, WebMemeEdge, WebMemeNode, MODEL_ROUTING_META_KEY,
 };
 pub use schema::{MigrationReport, SCHEMA_VERSION_V7, SCHEMA_VERSION_V8};
+pub use sensor_trace::{
+    evaluate_sensor_burst, normalize_sensor_host_app, sensor_host_matches, ConsumedSensorTrace,
+    SensorKeyEvent, SensorKeyKind, StageSensorBurstOutcome, StageSensorBurstRequest,
+};
 pub use settle_gate::{
     evaluate_pinned_rule_on_block, CanonCollisionWarning, PendingAgentBlock, PreviewSettleOutcome,
     PreviewSettleRequest, TasteRuleViolation, VaultOnlyCollision,
