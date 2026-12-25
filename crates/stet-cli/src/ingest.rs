@@ -583,6 +583,58 @@ pub fn execute_ingest(
     Ok(report)
 }
 
+fn extract_markdown_display_title(markdown: &str, source_ref: &str, first_block: &str) -> String {
+    // 1. YAML frontmatter `title:` or `name:`
+    let trimmed = markdown.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix("---") {
+        if let Some(end_idx) = after_open.find("\n---") {
+            let yaml = &after_open[..end_idx];
+            for line in yaml.lines() {
+                let lt = line.trim();
+                for key in ["title:", "name:"] {
+                    if lt.len() > key.len() && lt[..key.len()].eq_ignore_ascii_case(key) {
+                        let val = lt[key.len()..]
+                            .trim()
+                            .trim_matches(|c: char| c == '"' || c == '\'')
+                            .trim();
+                        if !val.is_empty() {
+                            return val.to_owned();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. First Markdown ATX heading `# ...`
+    for line in markdown.lines() {
+        let lt = line.trim();
+        if lt.starts_with('#') {
+            let heading = lt.trim_start_matches('#').trim();
+            if !heading.is_empty() {
+                return heading.to_owned();
+            }
+        }
+    }
+    // 3. Filename stem from `source_ref`
+    let path_part = source_ref
+        .rsplit_once(':')
+        .map(|(_, p)| p)
+        .unwrap_or(source_ref);
+    if let Some(stem) = Path::new(path_part).file_stem().and_then(|s| s.to_str()) {
+        let clean = stem.trim();
+        if !clean.is_empty() && clean != "stdin" {
+            return clean.to_owned();
+        }
+    }
+    first_block
+        .lines()
+        .next()
+        .unwrap_or(first_block)
+        .trim_start_matches('#')
+        .trim()
+        .to_owned()
+}
+
 fn ingest_markdown_doc(
     vault: &Vault,
     source_ref: &str,
@@ -597,7 +649,8 @@ fn ingest_markdown_doc(
         ));
     }
     let root = vault.root_actor().map_err(|e| e.to_string())?;
-    let title = blocks[0].1.clone();
+    let first_block = blocks[0].1.clone();
+    let display_title = extract_markdown_display_title(markdown, source_ref, &first_block);
     let doc_meta = json!({
         "source_ref": source_ref,
         "ingest_format": "markdown",
@@ -610,14 +663,15 @@ fn ingest_markdown_doc(
         author_pubkey: root.pubkey.clone(),
         parent_id: None,
         span: None,
-        content: title.clone(),
+        content: first_block,
         visibility,
         publish_after: None,
         heads: vec![],
         meta_json: Some(doc_meta),
         created_at: INGEST_BASE_EPOCH_MS,
     };
-    let doc_local_meta = json!({"ui_state": "canon", "essay": true, "title": title}).to_string();
+    let doc_local_meta =
+        json!({"ui_state": "canon", "essay": true, "title": display_title}).to_string();
 
     let mut prepared_blocks = Vec::with_capacity(blocks.len());
     for (ordinal, (block_kind, text)) in blocks.into_iter().enumerate() {

@@ -427,6 +427,20 @@ impl Vault {
                 for j in (i + 1)..memes.len() {
                     let ma = &memes[i];
                     let mb = &memes[j];
+                    // Guard path-scoped wikilink memes (`folder/subtopic_a` vs `folder/subtopic_b`):
+                    // sibling subtopics sharing only a folder prefix must not collapse onto each other
+                    // unless their leaf subtopic stems also overlap.
+                    if let (Some((pa, la)), Some((pb, lb))) =
+                        (ma.content.rsplit_once('/'), mb.content.rsplit_once('/'))
+                    {
+                        if pa.trim().eq_ignore_ascii_case(pb.trim()) {
+                            let leaf_a = normalized_meme_stems(la);
+                            let leaf_b = normalized_meme_stems(lb);
+                            if jaccard_set(&leaf_a, &leaf_b) < 0.5 {
+                                continue;
+                            }
+                        }
+                    }
                     let stems_a = &stems_by_id[&ma.id];
                     let stems_b = &stems_by_id[&mb.id];
                     let stem_sim = jaccard_set(stems_a, stems_b);

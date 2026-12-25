@@ -6,11 +6,11 @@
 //! `import_dsh_turn`, `settle_edition`, and `propose_node` populate `#meme` hubs, `[stet_ref]` /
 //! `stet://` citations, and known-meme stem witnesses even when no GUI host is running.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::lineage::ActiveProfile;
 use crate::store::StoreError;
@@ -78,15 +78,43 @@ const BLOCKED_META_MEMES: &[&str] = &[
 pub fn normalize_meme_label(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_start_matches('#').trim();
     let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-    let stripped = collapsed
+    let mut s = collapsed
         .trim_matches(|c: char| {
             matches!(
                 c,
-                ',' | '.' | ';' | ':' | '!' | '?' | '\'' | '"' | '`' | '(' | ')' | '[' | ']'
+                ',' | '.' | ';' | ':' | '!' | '?' | '\'' | '"' | '`' | '\\'
             )
         })
         .trim()
         .to_lowercase();
+    // Strip outer wrapping parens/brackets `(foo)` or `[foo]`, or dangling unmatched edge parens,
+    // while keeping balanced suffix parens like `consciousness — narrative (essay)` intact.
+    loop {
+        let wrapped_parens = s.starts_with('(')
+            && s.ends_with(')')
+            && s.chars().filter(|&c| c == '(').count() == 1
+            && s.chars().filter(|&c| c == ')').count() == 1;
+        let wrapped_brackets = s.starts_with('[')
+            && s.ends_with(']')
+            && s.chars().filter(|&c| c == '[').count() == 1
+            && s.chars().filter(|&c| c == ']').count() == 1;
+        if wrapped_parens || wrapped_brackets {
+            s = s[1..s.len() - 1].trim().to_owned();
+            continue;
+        }
+        let open_p = s.chars().filter(|&c| c == '(').count();
+        let close_p = s.chars().filter(|&c| c == ')').count();
+        if s.starts_with('(') && open_p > close_p {
+            s = s.trim_start_matches('(').trim().to_owned();
+            continue;
+        }
+        if s.ends_with(')') && close_p > open_p {
+            s = s.trim_end_matches(')').trim().to_owned();
+            continue;
+        }
+        break;
+    }
+    let stripped = s;
     let char_len = stripped.chars().count();
     if !(2..=56).contains(&char_len) {
         return None;
@@ -337,6 +365,23 @@ fn ensure_associative_arrow_in_tx(
     rationale: &str,
     now: i64,
 ) -> Result<(String, bool), StoreError> {
+    // Follow active `associative.aliases` folds so re-running `stet compile` after `align_memes`
+    // routes directly to the canonical `#meme` hub instead of re-minting retired duplicate tags.
+    let resolved_target: String = if arrow_type == ArrowType::TaggedWith {
+        tx.query_row(
+            "SELECT target_id FROM arrows \
+             WHERE source_id = ?1 AND role = 'associative' AND type = 'aliases' \
+               AND status = 'canon' AND valid_until IS NULL \
+             ORDER BY created_at, id LIMIT 1",
+            params![target_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| target_id.to_owned())
+    } else {
+        target_id.to_owned()
+    };
+
     let existing: Option<String> = tx
         .query_row(
             "SELECT id FROM arrows \
@@ -344,7 +389,7 @@ fn ensure_associative_arrow_in_tx(
                AND role = 'associative' AND type = ?3 \
                AND status <> 'pruned' AND valid_until IS NULL \
              ORDER BY CASE status WHEN 'canon' THEN 0 ELSE 1 END, created_at, id LIMIT 1",
-            params![source_id, target_id, arrow_type.as_str()],
+            params![source_id, resolved_target, arrow_type.as_str()],
             |r| r.get(0),
         )
         .optional()?;
@@ -361,23 +406,26 @@ fn ensure_associative_arrow_in_tx(
             ArrowStatus::Proposed,
         )
     };
-    let aid = insert_arrow_returning_id_in_tx(
-        tx,
-        &NewArrow {
-            id: String::new(),
-            source_id: source_id.to_owned(),
-            target_id: target_id.to_owned(),
-            role: ArrowRole::Associative,
-            arrow_type,
-            author_pubkey,
-            status,
-            rationale: Some(rationale.to_owned()),
-            meta_json: None,
-            valid_from: now,
-            valid_until: None,
-            created_at: now,
-        },
-    )?;
+    let candidate = NewArrow {
+        id: String::new(),
+        source_id: source_id.to_owned(),
+        target_id: resolved_target,
+        role: ArrowRole::Associative,
+        arrow_type,
+        author_pubkey,
+        status,
+        rationale: Some(rationale.to_owned()),
+        meta_json: None,
+        valid_from: now,
+        valid_until: None,
+        created_at: now,
+    };
+    let merged_meta = super::merge_meta(json!({ "rationale": rationale }), None)?;
+    let expected_aid = super::signing::compute_arrow_id(&candidate, &merged_meta);
+    if arrow_in_tx(tx, &expected_aid)?.is_some() {
+        return Ok((expected_aid, false));
+    }
+    let aid = insert_arrow_returning_id_in_tx(tx, &candidate)?;
     if by_human_canon {
         insert_root_attestation_in_tx(tx, &aid, AttestationStanding::Canon, None, now)?;
     }
@@ -695,6 +743,550 @@ pub struct CompileOntologyOutcome {
     pub llm_skipped_reason: Option<String>,
 }
 
+fn doc_lookup_slug(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let no_ext = trimmed
+        .strip_suffix(".md")
+        .or_else(|| trimmed.strip_suffix(".MD"))
+        .unwrap_or(trimmed);
+    let expanded = no_ext.replace('&', " and ");
+    expanded
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_raw_wikilink_targets(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cursor = text;
+    while let Some(open) = cursor.find("[[") {
+        let after_open = &cursor[open + 2..];
+        let Some(close) = after_open.find("]]") else {
+            break;
+        };
+        let inner = &after_open[..close];
+        if !inner.contains('\n') {
+            let before_pipe = inner.split('|').next().unwrap_or(inner);
+            let before_hash = before_pipe.split('#').next().unwrap_or(before_pipe).trim();
+            if !before_hash.is_empty() {
+                out.push(before_hash.to_owned());
+            }
+        }
+        cursor = &after_open[close + 2..];
+    }
+    out
+}
+
+fn parse_versioned_essay_stem(raw: &str) -> Option<(String, u32)> {
+    let clean = raw
+        .trim()
+        .strip_suffix(".md")
+        .or_else(|| raw.trim().strip_suffix(".MD"))
+        .unwrap_or(raw.trim());
+    let tokens: Vec<&str> = clean.split_whitespace().collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        let stripped =
+            tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '-' | '—' | ':'));
+        let Some(num_part) = stripped
+            .strip_prefix('v')
+            .or_else(|| stripped.strip_prefix('V'))
+        else {
+            continue;
+        };
+        let digits: String = num_part
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let after_digits = &num_part[digits.len()..];
+        if !after_digits.is_empty() && !after_digits.starts_with('.') {
+            continue;
+        }
+        if let Ok(ver) = digits.parse::<u32>() {
+            if (1..=999).contains(&ver) {
+                let base = doc_lookup_slug(&tokens[..idx].join(" "));
+                if base.len() >= 4 {
+                    return Some((base, ver));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn register_doc_slug(map: &mut BTreeMap<String, Option<String>>, slug: String, doc_id: &str) {
+    if slug.len() < 2 {
+        return;
+    }
+    match map.get(&slug) {
+        None => {
+            map.insert(slug, Some(doc_id.to_owned()));
+        }
+        Some(Some(existing)) if existing != doc_id => {
+            map.insert(slug, None);
+        }
+        _ => {}
+    }
+}
+
+fn resolve_doc_target(
+    raw_link: &str,
+    slug_map: &BTreeMap<String, Option<String>>,
+) -> Option<String> {
+    let trimmed = raw_link.trim().trim_matches('\\');
+    if trimmed.contains('/') {
+        let parts: Vec<String> = trimmed
+            .split('/')
+            .map(doc_lookup_slug)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() >= 2 {
+            let tail2 = format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+            if let Some(Some(id)) = slug_map.get(&tail2) {
+                return Some(id.clone());
+            }
+        }
+    }
+    let flat = doc_lookup_slug(trimmed);
+    slug_map.get(&flat).and_then(|v| v.clone())
+}
+
+fn has_any_epistemic_arrow_in_tx(
+    tx: &Transaction<'_>,
+    a_id: &str,
+    b_id: &str,
+) -> Result<bool, StoreError> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM arrows \
+             WHERE ((source_id = ?1 AND target_id = ?2) OR (source_id = ?2 AND target_id = ?1)) \
+               AND role = 'associative' \
+               AND type IN ('supersedes','synthesizes','supports','contradicts','abstracts','stet:cites') \
+               AND status <> 'pruned' AND valid_until IS NULL \
+             LIMIT 1",
+            params![a_id, b_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Deterministically wire cross-document Essay-to-Essay ontological arrows (`supersedes`,
+/// `synthesizes`, `supports`, `stet:cites`) from YAML frontmatter declarations (`synthesis_of:`,
+/// `supersedes:`, `lineage:`), version series (`v1 -> v7 -> v8 -> v10`), deprecation banners
+/// (`Current statement: [[Newer]]`), progression chains (`[[A]] → [[B]]`), and `[[Essay]]` links.
+fn wire_cross_document_ontology_in_tx(tx: &Transaction<'_>, now: i64) -> Result<usize, StoreError> {
+    #[derive(Clone)]
+    struct RootDocInfo {
+        id: String,
+        by_human: bool,
+        bare_slug: String,
+        version_key: Option<(String, u32)>,
+        lines: Vec<String>,
+    }
+
+    let rows: Vec<(String, Option<String>, String, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT n.id, n.parent_id, n.author_role, n.content, n.meta_json, n.local_meta_json \
+             FROM nodes n \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.kind = 'block' \
+               AND ev.effective_visibility <> 'vault_only' \
+               AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+               AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+             ORDER BY n.created_at ASC, n.id ASC",
+        )?;
+        let mapped = stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut raw_roots = Vec::new();
+    for (id, parent_id, role, content, meta_json, local_meta_json) in rows {
+        if let Some(pid) = parent_id {
+            children_by_parent.entry(pid).or_default().push(content);
+        } else {
+            raw_roots.push((id, role == "human", content, meta_json, local_meta_json));
+        }
+    }
+    if raw_roots.len() < 2 {
+        return Ok(0);
+    }
+
+    let mut slug_map: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut phrase_candidates: Vec<(String, String)> = Vec::new();
+    let mut roots: Vec<RootDocInfo> = Vec::with_capacity(raw_roots.len());
+
+    for (id, by_human, content, meta_json, local_meta_json) in raw_roots {
+        let meta_val: Value = serde_json::from_str(&meta_json).unwrap_or(Value::Null);
+        let local_val: Value = serde_json::from_str(&local_meta_json).unwrap_or(Value::Null);
+        let source_ref = meta_val
+            .get("source_ref")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let path_part = source_ref
+            .rsplit_once(':')
+            .map(|(_, p)| p)
+            .unwrap_or(source_ref);
+
+        let file_stem = std::path::Path::new(path_part)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim();
+        let parent_folder = std::path::Path::new(path_part)
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim();
+
+        let local_title = local_val
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+
+        let primary_label = if !file_stem.is_empty() && file_stem != "stdin" {
+            file_stem.to_owned()
+        } else if !local_title.is_empty() {
+            local_title.to_owned()
+        } else {
+            content
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('#')
+                .trim()
+                .to_owned()
+        };
+
+        let bare_slug = doc_lookup_slug(&primary_label);
+        register_doc_slug(&mut slug_map, bare_slug.clone(), &id);
+        if !parent_folder.is_empty() && !bare_slug.is_empty() {
+            let folder_slug = format!("{}/{}", doc_lookup_slug(parent_folder), bare_slug);
+            register_doc_slug(&mut slug_map, folder_slug, &id);
+        }
+        if !local_title.is_empty() {
+            let title_slug = doc_lookup_slug(local_title);
+            register_doc_slug(&mut slug_map, title_slug.clone(), &id);
+            if let Some(without_the) = title_slug.strip_prefix("the ") {
+                if without_the.len() >= 10 {
+                    register_doc_slug(&mut slug_map, without_the.to_owned(), &id);
+                }
+            }
+        }
+        if let Some(without_the) = bare_slug.strip_prefix("the ") {
+            if without_the.len() >= 10 {
+                register_doc_slug(&mut slug_map, without_the.to_owned(), &id);
+            }
+        }
+
+        let version_key = parse_versioned_essay_stem(&primary_label)
+            .or_else(|| parse_versioned_essay_stem(local_title));
+
+        let mut all_text = content.clone();
+        if let Some(kids) = children_by_parent.remove(&id) {
+            for k in kids {
+                all_text.push('\n');
+                all_text.push_str(&k);
+            }
+        }
+        let prose = strip_code_regions(&all_text);
+        let lines: Vec<String> = prose
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect();
+
+        roots.push(RootDocInfo {
+            id,
+            by_human,
+            bare_slug,
+            version_key,
+            lines,
+        });
+    }
+
+    for (slug, maybe_id) in &slug_map {
+        if !slug.contains('/') && slug.contains(' ') && slug.len() >= 10 && slug != "open questions"
+        {
+            if let Some(id) = maybe_id {
+                phrase_candidates.push((format!(" {slug} "), id.clone()));
+            }
+        }
+    }
+
+    let mut created_arrows = 0usize;
+    let cites_type = ArrowType::parse("stet:cites")
+        .ok_or_else(|| StoreError::Internal("stet:cites must parse".into()))?;
+
+    // 1. Versioned essay series (`v1 -> v7 -> v8 -> v10` => `v10 supersedes v8 supersedes v7 supersedes v1`).
+    let mut by_series: BTreeMap<String, Vec<(u32, String)>> = BTreeMap::new();
+    for doc in &roots {
+        if let Some((ref base, ver)) = doc.version_key {
+            by_series
+                .entry(base.clone())
+                .or_default()
+                .push((ver, doc.id.clone()));
+        }
+    }
+    for (base, mut versions) in by_series {
+        versions.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        versions.dedup_by(|a, b| a.0 == b.0);
+        for pair in versions.windows(2) {
+            let (old_v, ref old_id) = pair[0];
+            let (new_v, ref new_id) = pair[1];
+            if new_id != old_id {
+                let rationale = format!("version series `{base}` v{new_v} supersedes v{old_v}");
+                let (_, created) = ensure_associative_arrow_in_tx(
+                    tx,
+                    new_id,
+                    old_id,
+                    ArrowType::Supersedes,
+                    false,
+                    "stet:autowire",
+                    &rationale,
+                    now,
+                )?;
+                if created {
+                    created_arrows += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Frontmatter & prose cross-document lineage declarations.
+    for doc in &roots {
+        let mut seen_cites = BTreeSet::new();
+        for line in &doc.lines {
+            let lower = line.to_ascii_lowercase();
+            let raw_links = extract_raw_wikilink_targets(line);
+            let resolved_links: Vec<String> = raw_links
+                .iter()
+                .filter_map(|r| resolve_doc_target(r, &slug_map))
+                .filter(|tid| tid != &doc.id)
+                .collect();
+
+            // Rule A: YAML `synthesis_of:` / `synthesizes:`
+            if lower.starts_with("synthesis_of:") || lower.starts_with("synthesizes:") {
+                for tid in &resolved_links {
+                    let (_, created) = ensure_associative_arrow_in_tx(
+                        tx,
+                        &doc.id,
+                        tid,
+                        ArrowType::Synthesizes,
+                        doc.by_human,
+                        "stet:autowire",
+                        "frontmatter synthesis_of declaration",
+                        now,
+                    )?;
+                    if created {
+                        created_arrows += 1;
+                    }
+                }
+                continue;
+            }
+
+            // Rule B: Header / status `reconciles ...` or `integrating ...`
+            if doc.bare_slug != "index"
+                && line.len() <= 360
+                && (lower.contains("reconciles ")
+                    || lower.contains("—integrating ")
+                    || lower.contains(" integrating "))
+            {
+                let mut synth_targets: BTreeSet<String> = resolved_links.iter().cloned().collect();
+                let padded_line = format!(" {} ", doc_lookup_slug(line));
+                for (needle, tid) in &phrase_candidates {
+                    if tid != &doc.id && padded_line.contains(needle) {
+                        synth_targets.insert(tid.clone());
+                    }
+                }
+                for tid in synth_targets {
+                    let (_, created) = ensure_associative_arrow_in_tx(
+                        tx,
+                        &doc.id,
+                        &tid,
+                        ArrowType::Synthesizes,
+                        false,
+                        "stet:autowire",
+                        "explicit reconciliation / synthesis statement",
+                        now,
+                    )?;
+                    if created {
+                        created_arrows += 1;
+                    }
+                }
+            }
+
+            // Rule C: Explicit `supersedes` / `revision of` / `absorbed into` / `Current statement`
+            if lower.starts_with("supersedes:")
+                || (lower.starts_with("lineage:")
+                    && (lower.contains("revision of") || lower.contains("supersedes")))
+            {
+                let head_part = line
+                    .split_once("see ")
+                    .or_else(|| line.split_once("See "))
+                    .map(|(h, _)| h)
+                    .unwrap_or(line);
+                for raw in extract_raw_wikilink_targets(head_part) {
+                    if let Some(tid) = resolve_doc_target(&raw, &slug_map) {
+                        if tid != doc.id {
+                            let (_, created) = ensure_associative_arrow_in_tx(
+                                tx,
+                                &doc.id,
+                                &tid,
+                                ArrowType::Supersedes,
+                                false,
+                                "stet:autowire",
+                                "frontmatter lineage supersession",
+                                now,
+                            )?;
+                            if created {
+                                created_arrows += 1;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if lower.contains("current statement") || lower.contains("superseded by") {
+                for tid in &resolved_links {
+                    let (_, created) = ensure_associative_arrow_in_tx(
+                        tx,
+                        tid,
+                        &doc.id,
+                        ArrowType::Supersedes,
+                        false,
+                        "stet:autowire",
+                        "older note points to current superseding statement",
+                        now,
+                    )?;
+                    if created {
+                        created_arrows += 1;
+                    }
+                }
+                continue;
+            }
+
+            if lower.contains("absorbed into this version") || lower.contains("supersedes [[") {
+                for tid in &resolved_links {
+                    let (_, created) = ensure_associative_arrow_in_tx(
+                        tx,
+                        &doc.id,
+                        tid,
+                        ArrowType::Supersedes,
+                        false,
+                        "stet:autowire",
+                        "explicit supersession / absorption in prose",
+                        now,
+                    )?;
+                    if created {
+                        created_arrows += 1;
+                    }
+                }
+                continue;
+            }
+
+            if lower.contains(" vs [[")
+                && lower.contains("was superseded")
+                && resolved_links.len() >= 2
+                && resolved_links[0] != resolved_links[1]
+            {
+                let (_, created) = ensure_associative_arrow_in_tx(
+                    tx,
+                    &resolved_links[1],
+                    &resolved_links[0],
+                    ArrowType::Supersedes,
+                    false,
+                    "stet:autowire",
+                    "audit note records earlier draft superseded",
+                    now,
+                )?;
+                if created {
+                    created_arrows += 1;
+                }
+                continue;
+            }
+
+            // Rule D: Explicit progression chain `[[A]] → [[B]]`
+            if resolved_links.len() >= 2 && (line.contains("]] → [[") || line.contains("]] -> [["))
+            {
+                for pair in resolved_links.windows(2) {
+                    if pair[0] != pair[1] {
+                        let (_, created) = ensure_associative_arrow_in_tx(
+                            tx,
+                            &pair[0],
+                            &pair[1],
+                            ArrowType::Supports,
+                            false,
+                            "stet:autowire",
+                            "explicit developmental progression chain (A → B)",
+                            now,
+                        )?;
+                        if created {
+                            created_arrows += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Rule E: General cross-essay `stet:cites` wikilink
+            if doc.bare_slug != "index" {
+                for tid in resolved_links {
+                    seen_cites.insert(tid);
+                }
+            }
+        }
+
+        for tid in seen_cites {
+            if !has_any_epistemic_arrow_in_tx(tx, &doc.id, &tid)? {
+                let (_, created) = ensure_associative_arrow_in_tx(
+                    tx,
+                    &doc.id,
+                    &tid,
+                    cites_type.clone(),
+                    false,
+                    "stet:autowire",
+                    "cross-essay wikilink citation",
+                    now,
+                )?;
+                if created {
+                    created_arrows += 1;
+                }
+            }
+        }
+    }
+
+    Ok(created_arrows)
+}
+
 fn is_readable_target_in_tx(tx: &Transaction<'_>, id: &str) -> Result<bool, StoreError> {
     let node_vis: Option<(String, String, String, i64)> = tx
         .query_row(
@@ -775,6 +1367,9 @@ impl Vault {
                 for rep in autowire_nodes_batch_in_tx(tx, &ids, now)? {
                     minted += rep.minted_memes;
                     arrows += rep.created_arrows;
+                }
+                if !request.dry_run {
+                    arrows += wire_cross_document_ontology_in_tx(tx, now)?;
                 }
                 let motifs = if request.dry_run {
                     Vec::new()

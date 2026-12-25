@@ -45,8 +45,8 @@ use super::{
 /// `vault_meta` key storing the serialized [`ModelRoutingConfig`].
 pub const MODEL_ROUTING_META_KEY: &str = "model_routing";
 
-const DEFAULT_COMPILER_TIMEOUT_MS: u64 = 25_000;
-const DEFAULT_COMPILER_MAX_TOKENS: u32 = 700;
+const DEFAULT_COMPILER_TIMEOUT_MS: u64 = 45_000;
+const DEFAULT_COMPILER_MAX_TOKENS: u32 = 1_800;
 const COMPILER_BATCH_SIZE: usize = 6;
 const MAX_MEMES_PER_BLOCK: usize = 3;
 const MAX_RELATIONS_PER_BLOCK: usize = 3;
@@ -333,10 +333,36 @@ fn endpoint_is_remote(endpoint: &str) -> bool {
 }
 
 fn env_non_empty(var_name: &str) -> Option<String> {
-    std::env::var(var_name)
+    if let Some(val) = std::env::var(var_name)
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
+    {
+        return Some(val);
+    }
+    let home = std::env::var("HOME").ok()?;
+    let dotenv_path = std::path::Path::new(&home).join(".env");
+    let contents = std::fs::read_to_string(dotenv_path).ok()?;
+    let mut found = None;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim();
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == var_name {
+                let unquoted = v
+                    .trim()
+                    .trim_matches(|c: char| c == '"' || c == '\'')
+                    .trim();
+                if !unquoted.is_empty() {
+                    found = Some(unquoted.to_owned());
+                }
+            }
+        }
+    }
+    found
 }
 
 fn resolve_slot_with_env(
@@ -914,6 +940,7 @@ fn parse_relations_array(
             "contradicts" => ArrowType::Contradicts,
             "synthesizes" => ArrowType::Synthesizes,
             "abstracts" => ArrowType::Abstracts,
+            "supersedes" => ArrowType::Supersedes,
             "aliases" => ArrowType::Aliases,
             _ => continue,
         };
@@ -1025,6 +1052,82 @@ fn compact_snippet(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn compiler_stems(text: &str) -> BTreeSet<String> {
+    text.chars()
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .filter(|w| w.len() >= 4)
+        .map(super::autowire::stem_word)
+        .collect()
+}
+
+fn select_relevant_priors<'a>(
+    chunk: &[(Node, String)],
+    prior_pool: &'a [Node],
+    batch_ids: &BTreeSet<String>,
+    max_priors: usize,
+) -> Vec<&'a Node> {
+    let mut chunk_stems = BTreeSet::new();
+    let mut chunk_parents = BTreeSet::new();
+    for (n, _) in chunk {
+        chunk_stems.extend(compiler_stems(&n.content));
+        if let Some(pid) = &n.parent_id {
+            chunk_parents.insert(pid.clone());
+        } else {
+            chunk_parents.insert(n.id.clone());
+        }
+    }
+
+    let mut scored: Vec<(i64, usize, &'a Node)> = Vec::new();
+    for (idx, cand) in prior_pool.iter().enumerate() {
+        if batch_ids.contains(&cand.id) {
+            continue;
+        }
+        let cand_root = cand.parent_id.as_deref().unwrap_or(&cand.id);
+        let is_cross_doc = !chunk_parents.contains(cand_root);
+        let is_root = cand.parent_id.is_none();
+        let overlap = if chunk_stems.is_empty() {
+            0usize
+        } else {
+            compiler_stems(&cand.content)
+                .intersection(&chunk_stems)
+                .count()
+        };
+        let mut score = (overlap as i64) * 10;
+        if is_cross_doc && overlap > 0 {
+            score += 25;
+        }
+        if is_root && overlap > 0 {
+            score += 15;
+        }
+        scored.push((score, idx, cand));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut selected = Vec::with_capacity(max_priors);
+    let mut per_doc_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, _, cand) in &scored {
+        let root_key = cand.parent_id.as_deref().unwrap_or(&cand.id).to_owned();
+        let count = per_doc_counts.entry(root_key).or_insert(0);
+        if *count >= 3 {
+            continue;
+        }
+        *count += 1;
+        selected.push(*cand);
+        if selected.len() >= max_priors {
+            break;
+        }
+    }
+    selected
+}
+
 #[derive(Default)]
 pub(crate) struct LlmCompileSummary {
     pub compiled_nodes: usize,
@@ -1123,62 +1226,89 @@ impl Vault {
         let max_items = limit.clamp(1, 200);
         let model_for_scan = clean_model.clone();
 
-        let (pending_nodes, existing_memes, prior_pool) = self.read_only(move |conn| {
-            // Fail-closed `vault_only` boundary: never transmit `vault_only` nodes over any HTTP
-            // compiler socket (even loopback proxies), matching `list_unembedded_nodes`.
-            let vis_clause = "ev.effective_visibility <> 'vault_only'";
-            let sql = format!(
-                "SELECT {NODE_COLUMNS} FROM nodes n \
-                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
-                 LEFT JOIN v8_compile_meta cm ON cm.node_id = n.id \
-                 WHERE {vis_clause} \
-                   AND n.kind IN ('block','turn_user','turn_assistant') \
-                   AND length(trim(n.content)) >= 24 \
-                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                 ORDER BY n.created_at ASC, n.id ASC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([], row_to_node)?;
-            let mut pending = Vec::new();
-            let mut priors = Vec::new();
-            for row in rows {
-                let node = row?;
-                let chash = sha256_hex(node.content.as_bytes());
-                let already: Option<(String, String)> = conn
-                    .query_row(
-                        "SELECT model, content_hash FROM v8_compile_meta WHERE node_id = ?1",
-                        params![node.id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                let up_to_date = already
-                    .as_ref()
-                    .is_some_and(|(m, h)| m == &model_for_scan && h == &chash);
-                priors.push(node.clone());
-                if !up_to_date && pending.len() < max_items {
-                    pending.push((node, chash));
+        let (pending_nodes, existing_memes, prior_pool, root_titles) =
+            self.read_only(move |conn| {
+                // Fail-closed `vault_only` boundary: never transmit `vault_only` nodes over any HTTP
+                // compiler socket (even loopback proxies), matching `list_unembedded_nodes`.
+                let vis_clause = "ev.effective_visibility <> 'vault_only'";
+                let sql = format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     LEFT JOIN v8_compile_meta cm ON cm.node_id = n.id \
+                     WHERE {vis_clause} \
+                       AND n.kind IN ('block','turn_user','turn_assistant') \
+                       AND length(trim(n.content)) >= 32 \
+                       AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                     ORDER BY n.created_at ASC, n.id ASC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map([], row_to_node)?;
+                let mut pending = Vec::new();
+                let mut priors = Vec::new();
+                let mut titles: BTreeMap<String, String> = BTreeMap::new();
+                for row in rows {
+                    let node = row?;
+                    if node.parent_id.is_none() {
+                        if let Ok(Value::Object(lm)) =
+                            serde_json::from_str::<Value>(&node.local_meta_json)
+                        {
+                            if let Some(t) = lm
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                titles.insert(node.id.clone(), t.to_owned());
+                            }
+                        }
+                    }
+                    let trimmed = node.content.trim();
+                    if trimmed.starts_with("---") && trimmed.ends_with("---") {
+                        continue;
+                    }
+                    let root_id = node.parent_id.as_deref().unwrap_or(&node.id);
+                    if titles.get(root_id).is_some_and(|t| {
+                        let low = t.to_ascii_lowercase();
+                        low == "index" || low.ends_with("— index") || low.ends_with("- index")
+                    }) {
+                        continue;
+                    }
+                    let chash = sha256_hex(node.content.as_bytes());
+                    let already: Option<(String, String)> = conn
+                        .query_row(
+                            "SELECT model, content_hash FROM v8_compile_meta WHERE node_id = ?1",
+                            params![node.id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let up_to_date = already
+                        .as_ref()
+                        .is_some_and(|(m, h)| m == &model_for_scan && h == &chash);
+                    priors.push(node.clone());
+                    if !up_to_date && pending.len() < max_items {
+                        pending.push((node, chash));
+                    }
                 }
-            }
 
-            let meme_sql = format!(
-                "SELECT {NODE_COLUMNS} FROM nodes n \
-                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
-                 WHERE n.kind = 'meme' AND {vis_clause} \
-                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                 ORDER BY n.created_at ASC, n.id ASC LIMIT 48"
-            );
-            let mut m_stmt = conn.prepare(&meme_sql)?;
-            let m_rows = m_stmt.query_map([], row_to_node)?;
-            let mut memes = Vec::new();
-            for mr in m_rows {
-                let m = mr?;
-                memes.push((m.content.clone(), extract_meme_formula(&m)));
-            }
+                let meme_sql = format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.kind = 'meme' AND {vis_clause} \
+                       AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                     ORDER BY n.created_at ASC, n.id ASC LIMIT 48"
+                );
+                let mut m_stmt = conn.prepare(&meme_sql)?;
+                let m_rows = m_stmt.query_map([], row_to_node)?;
+                let mut memes = Vec::new();
+                for mr in m_rows {
+                    let m = mr?;
+                    memes.push((m.content.clone(), extract_meme_formula(&m)));
+                }
 
-            Ok((pending, memes, priors))
-        })?;
+                Ok((pending, memes, priors, titles))
+            })?;
 
         if pending_nodes.is_empty() || dry_run {
             return Ok(LlmCompileSummary {
@@ -1203,12 +1333,8 @@ impl Vault {
 
         for chunk in pending_nodes.chunks(COMPILER_BATCH_SIZE) {
             let batch_ids: BTreeSet<String> = chunk.iter().map(|(n, _)| n.id.clone()).collect();
-            let candidate_priors: Vec<&Node> = prior_pool
-                .iter()
-                .filter(|n| !batch_ids.contains(&n.id))
-                .rev()
-                .take(8)
-                .collect();
+            let candidate_priors: Vec<&Node> =
+                select_relevant_priors(chunk, &prior_pool, &batch_ids, 16);
             let mut allowed_targets: BTreeSet<String> =
                 candidate_priors.iter().map(|n| n.id.clone()).collect();
             allowed_targets.extend(batch_ids.iter().cloned());
@@ -1226,6 +1352,13 @@ impl Vault {
                     .collect::<Vec<_>>()
                     .join("; ")
             };
+            let doc_label = |n: &Node| -> String {
+                let rid = n.parent_id.as_deref().unwrap_or(&n.id);
+                root_titles
+                    .get(rid)
+                    .map(|t| format!(" essay=\"{}\"", compact_snippet(t, 56)))
+                    .unwrap_or_default()
+            };
             let priors_prompt = if candidate_priors.is_empty() {
                 "Candidate prior nodes: (none)".to_owned()
             } else {
@@ -1234,10 +1367,11 @@ impl Vault {
                     candidate_priors
                         .iter()
                         .map(|n| format!(
-                            "- {} ({}): {}",
+                            "- {} ({}{}): {}",
                             n.id,
                             n.kind.as_str(),
-                            compact_snippet(&n.content, 180)
+                            doc_label(n),
+                            compact_snippet(&n.content, 200)
                         ))
                         .collect::<Vec<_>>()
                         .join("\n")
@@ -1247,9 +1381,10 @@ impl Vault {
                 .iter()
                 .map(|(n, _)| {
                     format!(
-                        "[node_id={} kind={}]\n{}",
+                        "[node_id={} kind={}{}]\n{}",
                         n.id,
                         n.kind.as_str(),
+                        doc_label(n),
                         compact_snippet(&n.content, 650)
                     )
                 })
@@ -1258,11 +1393,17 @@ impl Vault {
 
             let system = [
                 "You are the Stet v8 Ontological Graph & Formula Compiler.",
-                "For each substantive block/turn, extract 1 to 3 concise lowercase domain meme concepts (reusing existing meme labels verbatim whenever applicable), an optional 1-line structural `formula` capturing the repeatable relational invariant across domains (omit if merely a plain topic noun), and optional associative relations to candidate prior nodes.",
+                "For each substantive block/turn, extract 1 to 3 concise lowercase domain meme concepts (reusing existing meme labels verbatim whenever applicable), an optional 1-line structural `formula` capturing the repeatable relational invariant across domains (omit if merely a plain topic noun), and directed epistemic/ontological relations (`source -> target_id`) to candidate prior nodes or sibling target nodes:",
+                "- `supersedes`: this node replaces, updates, or retires an earlier draft/formulation in `target_id`",
+                "- `contradicts`: this node falsifies, challenges, or stands in tension with `target_id`",
+                "- `synthesizes`: this node reconciles or unifies `target_id` with another framework",
+                "- `abstracts`: this node extracts a higher-level invariant or law generalizing `target_id`",
+                "- `supports`: this node supplies formalization, evidence, or grounding for `target_id`",
+                "- `aliases`: exact same thesis stated in a different register",
                 "Skip purely operational/mechanical text.",
                 "Return raw JSON only (no markdown fences) in one of these exact shapes:",
                 "{\"action\":\"NO_OP\",\"reason\":\"...\"}",
-                "{\"action\":\"COMPILE\",\"blocks\":[{\"node_id\":\"<exact node_id>\",\"memes\":[{\"label\":\"<concept>\",\"formula\":\"<optional 1-line invariant template>\"}],\"relations\":[{\"target_id\":\"<exact prior node id>\",\"type\":\"supports\"|\"contradicts\"|\"synthesizes\"|\"abstracts\"|\"aliases\",\"rationale\":\"<one concise sentence>\"}]}]}",
+                "{\"action\":\"COMPILE\",\"blocks\":[{\"node_id\":\"<exact node_id>\",\"memes\":[{\"label\":\"<concept>\",\"formula\":\"<optional 1-line invariant template>\"}],\"relations\":[{\"target_id\":\"<exact candidate or target node_id>\",\"type\":\"supersedes\"|\"contradicts\"|\"synthesizes\"|\"abstracts\"|\"supports\"|\"aliases\",\"rationale\":\"<one concise sentence>\"}]}]}",
             ]
             .join("\n");
 

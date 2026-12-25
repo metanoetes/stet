@@ -23,6 +23,7 @@ const ALLOWED_RELATION_TYPES = new Set([
   'contradicts',
   'synthesizes',
   'abstracts',
+  'supersedes',
   'aliases',
 ])
 
@@ -85,14 +86,20 @@ function parseJsonObject(raw) {
 
 export function normalizeMemeLabel(raw) {
   if (typeof raw !== 'string') return ''
-  const collapsed = raw
+  let collapsed = raw
     .normalize('NFKC')
     .trim()
     .replace(/^#+\s*/, '')
     .replace(/\s+/g, ' ')
-    .replace(/^[,.;:!?'"`()[\]]+|[,.;:!?'"`()[\]]+$/g, '')
+    .replace(/^[,.;:!?'"`\\]+|[,.;:!?'"`\\]+$/g, '')
     .trim()
     .toLowerCase()
+  if (
+    (collapsed.startsWith('(') && collapsed.endsWith(')') && (collapsed.match(/\(/g) || []).length === 1 && (collapsed.match(/\)/g) || []).length === 1) ||
+    (collapsed.startsWith('[') && collapsed.endsWith(']') && (collapsed.match(/\[/g) || []).length === 1 && (collapsed.match(/\]/g) || []).length === 1)
+  ) {
+    collapsed = collapsed.slice(1, -1).trim()
+  }
   if (collapsed.length < 2 || collapsed.length > 56) return ''
   if (/^\d+$/.test(collapsed)) return ''
   if (BLOCKED_META_MEMES.has(collapsed)) return ''
@@ -720,7 +727,7 @@ export function createV8OntologyCompiler({
       'You are the Stet v8 Ontological Graph Compiler. Your job is to connect substantive ideas across disparate chats and essays so they collide in Personalized PageRank.',
       'STRICT ANTI-NOISE RULE: If this turn is purely operational, mechanical, conversational filler, or a routine edit/command (e.g. renaming words, UI tweaks, greetings, status checks) with no substantive domain concept or thesis, you MUST return {"action":"NO_OP","reason":"operational turn"}.',
       'Otherwise return raw JSON (no markdown fences) matching:',
-      '{"action":"COMPILE","memes":[{"label":"<1 to 3 concise lowercase domain concepts>","formula":"<optional 1-line structural pattern invariant across domains>"}],"relations":[{"target_id":"<exact prior node id>","type":"supports"|"contradicts"|"synthesizes"|"abstracts"|"aliases","rationale":"<one concise sentence>"}]}',
+      '{"action":"COMPILE","memes":[{"label":"<1 to 3 concise lowercase domain concepts>","formula":"<optional 1-line structural pattern invariant across domains>"}],"relations":[{"target_id":"<exact prior node id>","type":"supports"|"contradicts"|"synthesizes"|"abstracts"|"supersedes"|"aliases","rationale":"<one concise sentence>"}]}',
       'Rules:',
       '- REUSE an existing meme label verbatim whenever one fits instead of inventing a near-synonym.',
       '- Never emit meta-words like "essay", "composition", "chat", "rewrite", "user request", or "markdown".',
@@ -802,7 +809,7 @@ export function createV8OntologyCompiler({
       'For each committed paragraph block with a substantive idea/claim, attach 1 to 3 concise lowercase meme concepts (reusing existing meme hubs whenever applicable) and optional cross-text relations to candidate prior nodes.',
       'Return raw JSON only (no markdown fences) in one of these shapes:',
       '{"action":"NO_OP","reason":"..."}',
-      '{"action":"COMPILE","blocks":[{"node_id":"<exact block node_id>","memes":[{"label":"concept","formula":"<optional 1-line structural invariant>"}],"relations":[{"target_id":"<prior node id>","type":"supports"|"contradicts"|"synthesizes"|"abstracts"|"aliases","rationale":"<one sentence>"}]}]}',
+      '{"action":"COMPILE","blocks":[{"node_id":"<exact block node_id>","memes":[{"label":"concept","formula":"<optional 1-line structural invariant>"}],"relations":[{"target_id":"<prior node id>","type":"supports"|"contradicts"|"synthesizes"|"abstracts"|"supersedes"|"aliases","rationale":"<one sentence>"}]}]}',
     ].join('\n')
 
     const user = [
