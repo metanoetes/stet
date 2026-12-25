@@ -195,6 +195,9 @@ fn run_ingest_cmd(
     let mut format: Option<IngestFormat> = None;
     let mut source_ref: Option<String> = None;
     let mut visibility = Visibility::Staged;
+    let mut author_role_arg: Option<stet_vault::v8::AuthorRole> = None;
+    let mut author_label_arg: Option<String> = None;
+    let mut model_flag_used = false;
     let mut positional: Option<String> = None;
 
     let mut i = 0;
@@ -203,7 +206,9 @@ fn run_ingest_cmd(
             "-h" | "--help" => {
                 println!(
                     "Usage: stet ingest [--format <turns|markdown|text>] [--source-ref <ref>] \
-                     [--visibility <staged|public|vault_only>] [<path_or_dash>]"
+                     [--visibility <staged|public|vault_only>] \
+                     [--author-role <human|human_accepted_ai|bot>] \
+                     [--author <name> | --model <model_name>] [<path_or_dash>]"
                 );
                 return Ok(());
             }
@@ -224,6 +229,42 @@ fn run_ingest_cmd(
                 visibility = parse_visibility(val)?;
                 i += 2;
             }
+            "--author-role" => {
+                let val = args.get(i + 1).ok_or("--author-role requires a value")?;
+                let parsed = match val.trim().to_ascii_lowercase().as_str() {
+                    "human" => stet_vault::v8::AuthorRole::Human,
+                    "human_accepted_ai" | "coauthored" => {
+                        stet_vault::v8::AuthorRole::HumanAcceptedAi
+                    }
+                    "bot" | "ai" | "model" => stet_vault::v8::AuthorRole::Bot,
+                    other => {
+                        return Err(format!(
+                            "unknown --author-role `{other}` (expected human|human_accepted_ai|bot)"
+                        ));
+                    }
+                };
+                author_role_arg = Some(parsed);
+                i += 2;
+            }
+            "--model" => {
+                let val = args.get(i + 1).ok_or("--model requires a model name")?;
+                let clean = val.trim();
+                if clean.is_empty() {
+                    return Err("--model requires a non-empty model name".into());
+                }
+                author_label_arg = Some(clean.to_owned());
+                model_flag_used = true;
+                i += 2;
+            }
+            "--author" => {
+                let val = args.get(i + 1).ok_or("--author requires a name")?;
+                let clean = val.trim();
+                if clean.is_empty() {
+                    return Err("--author requires a non-empty name".into());
+                }
+                author_label_arg = Some(clean.to_owned());
+                i += 2;
+            }
             arg if arg.starts_with("--") => {
                 return Err(format!("unknown ingest flag `{arg}`"));
             }
@@ -237,6 +278,20 @@ fn run_ingest_cmd(
         }
     }
 
+    let provenance_override = match (author_role_arg, author_label_arg) {
+        (Some(role), Some(lbl)) => Some((role, lbl)),
+        (Some(role), None) => Some((role, role.as_str().to_owned())),
+        (None, Some(lbl)) => Some((
+            if model_flag_used {
+                stet_vault::v8::AuthorRole::HumanAcceptedAi
+            } else {
+                stet_vault::v8::AuthorRole::Human
+            },
+            lbl,
+        )),
+        (None, None) => None,
+    };
+
     let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
     let vault = open_configured_vault(&cfg)?;
     let report = execute_ingest(
@@ -245,6 +300,7 @@ fn run_ingest_cmd(
         source_ref.as_deref(),
         visibility,
         positional.as_deref(),
+        provenance_override,
     )?;
     vault.close().map_err(|e| e.to_string())?;
 
@@ -990,16 +1046,22 @@ fn run_analyze_cmd(
             );
             for e in &web.essays {
                 println!(
-                    "  [{}] \"{}\" ({} #memes)",
-                    e.date_iso, e.title, e.meme_count
+                    "  [{} · {} ({})] \"{}\" ({} #memes)",
+                    e.date_iso, e.author_label, e.author_role, e.title, e.meme_count
                 );
             }
             if !web.chronology_findings.is_empty() {
                 println!("\nChronological contradictions, supersessions & refinements:");
                 for f in &web.chronology_findings {
+                    let pair = f
+                        .provenance_pair
+                        .as_deref()
+                        .map(|p| format!(" · {p}"))
+                        .unwrap_or_default();
                     println!(
-                        "  [{}] #{} ({}) --[{}]--> #{} ({}) — {}",
+                        "  [{}{}] #{} ({}) --[{}]--> #{} ({}) — {}",
                         f.kind.to_uppercase(),
+                        pair,
                         f.newer_meme_label,
                         stet_vault::v8::format_epoch_ms_iso_date(f.newer_authored_at),
                         f.relation,

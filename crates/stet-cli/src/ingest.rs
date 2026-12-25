@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use stet_vault::v8::{
-    extract_markdown_authored_at_ms, ArrowRole, ArrowStatus, ArrowType, AuthorRole, NewArrow,
-    NewNode, NodeKind, Vault, Visibility,
+    extract_inline_quote_attribution, extract_markdown_authored_at_ms, extract_markdown_provenance,
+    ArrowRole, ArrowStatus, ArrowType, AuthorRole, NewArrow, NewNode, NodeKind, QuoteProvenance,
+    Vault, Visibility,
 };
 
 /// Fixed deterministic epoch for idempotent content-addressed ingestion when input carries no
@@ -372,6 +373,7 @@ pub fn execute_ingest(
     explicit_source_ref: Option<&str>,
     visibility: Visibility,
     target: Option<&str>,
+    provenance_override: Option<(AuthorRole, String)>,
 ) -> Result<IngestReport, String> {
     if let Some(t) = target {
         if t != "-" && Path::new(t).is_dir() {
@@ -417,6 +419,7 @@ pub fn execute_ingest(
                     &text,
                     file_mtime_ms,
                     visibility,
+                    provenance_override.as_ref(),
                     &mut report,
                 )?;
             }
@@ -572,6 +575,7 @@ pub fn execute_ingest(
                 &content,
                 file_mtime_ms,
                 visibility,
+                provenance_override.as_ref(),
                 &mut report,
             )?;
         }
@@ -667,12 +671,47 @@ fn extract_markdown_display_title(markdown: &str, source_ref: &str, first_block:
         .to_owned()
 }
 
+fn signing_pubkey_for_provenance(
+    vault: &Vault,
+    root_pubkey: &str,
+    role: &str,
+    label: &str,
+) -> Result<String, String> {
+    let clean_lbl = label.trim();
+    match role {
+        "bot" => {
+            let actor_lbl = if clean_lbl.is_empty() {
+                "import:model".to_owned()
+            } else {
+                clean_lbl.to_owned()
+            };
+            vault
+                .ensure_derived_actor(AuthorRole::Bot, &actor_lbl)
+                .map(|a| a.pubkey)
+                .map_err(|e| e.to_string())
+        }
+        "human_accepted_ai" => {
+            let actor_lbl = if clean_lbl.is_empty() {
+                "import:coauthored".to_owned()
+            } else {
+                clean_lbl.to_owned()
+            };
+            vault
+                .ensure_derived_actor(AuthorRole::HumanAcceptedAi, &actor_lbl)
+                .map(|a| a.pubkey)
+                .map_err(|e| e.to_string())
+        }
+        _ => Ok(root_pubkey.to_owned()),
+    }
+}
+
 fn ingest_markdown_doc(
     vault: &Vault,
     source_ref: &str,
     markdown: &str,
     file_mtime_ms: Option<i64>,
     visibility: Visibility,
+    provenance_override: Option<&(AuthorRole, String)>,
     report: &mut IngestReport,
 ) -> Result<(), String> {
     let blocks = split_markdown_blocks(markdown);
@@ -687,17 +726,35 @@ fn ingest_markdown_doc(
     let (authored_at, date_source) =
         extract_markdown_authored_at_ms(markdown, source_ref, file_mtime_ms)
             .unwrap_or((INGEST_BASE_EPOCH_MS, "default"));
+    let essay_prov = match provenance_override {
+        Some((role, lbl)) => QuoteProvenance {
+            author_role: role.as_str().to_owned(),
+            author_label: lbl.clone(),
+            traced: false,
+            provenance_source: "cli_override".to_owned(),
+        },
+        None => extract_markdown_provenance(markdown, source_ref),
+    };
+    let doc_author_pubkey = signing_pubkey_for_provenance(
+        vault,
+        &root.pubkey,
+        &essay_prov.author_role,
+        &essay_prov.author_label,
+    )?;
     let doc_meta = json!({
         "source_ref": source_ref,
         "ingest_format": "markdown",
         "block_count": blocks.len(),
         "date_source": date_source,
+        "provenance_role": essay_prov.author_role,
+        "provenance_label": essay_prov.author_label,
+        "provenance_source": essay_prov.provenance_source,
     })
     .to_string();
     let doc_node = NewNode {
         id: String::new(),
         kind: NodeKind::Block,
-        author_pubkey: root.pubkey.clone(),
+        author_pubkey: doc_author_pubkey.clone(),
         parent_id: None,
         span: None,
         content: first_block,
@@ -713,22 +770,40 @@ fn ingest_markdown_doc(
         "title": display_title,
         "authored_at": authored_at,
         "date_source": date_source,
+        "provenance_role": essay_prov.author_role,
+        "provenance_label": essay_prov.author_label,
+        "provenance_source": essay_prov.provenance_source,
     })
     .to_string();
 
     let mut prepared_blocks = Vec::with_capacity(blocks.len());
     for (ordinal, (block_kind, text)) in blocks.into_iter().enumerate() {
+        let (blk_role, blk_label, blk_src, blk_pubkey) =
+            if let Some((ir, il)) = extract_inline_quote_attribution(&text) {
+                let pk = signing_pubkey_for_provenance(vault, &root.pubkey, &ir, &il)?;
+                (ir, il, "inline_attribution".to_owned(), pk)
+            } else {
+                (
+                    essay_prov.author_role.clone(),
+                    essay_prov.author_label.clone(),
+                    essay_prov.provenance_source.clone(),
+                    doc_author_pubkey.clone(),
+                )
+            };
         let blk_meta = json!({
             "source_ref": source_ref,
             "ordinal": ordinal,
             "markdown_kind": block_kind,
+            "provenance_role": blk_role,
+            "provenance_label": blk_label,
+            "provenance_source": blk_src,
         })
         .to_string();
         let ts = authored_at + (ordinal as i64) + 1;
         let blk_node = NewNode {
             id: String::new(),
             kind: NodeKind::Block,
-            author_pubkey: root.pubkey.clone(),
+            author_pubkey: blk_pubkey,
             parent_id: None,
             span: None,
             content: text,

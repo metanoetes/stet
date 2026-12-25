@@ -2488,10 +2488,18 @@ impl Vault {
                                     qt.excerpt.as_deref(),
                                     360,
                                 );
+                                let prov = super::node_in_tx(tx, &qt.block_id)?
+                                    .map(|bn| resolve_block_provenance_in_conn(tx, &bn, None));
                                 verified_glosses.push(MemeQuoteGloss {
                                     block_id: qt.block_id.clone(),
                                     essay: Some(essay_title.clone()),
                                     authored_at: None,
+                                    author_role: prov.as_ref().map(|p| p.author_role.clone()),
+                                    author_label: prov.as_ref().map(|p| p.author_label.clone()),
+                                    traced: prov.as_ref().map(|p| p.traced),
+                                    provenance_source: prov
+                                        .as_ref()
+                                        .map(|p| p.provenance_source.clone()),
                                     quote: exact_quote,
                                     translation: qt.translation.clone(),
                                 });
@@ -2629,6 +2637,7 @@ impl Vault {
             root_title,
             essay_authored_at,
             essay_date_source,
+            essay_provenance,
             cached_map,
             ordered_blocks,
             glossary_labels,
@@ -2714,6 +2723,7 @@ impl Vault {
 
                 let (essay_authored_at, essay_date_source) =
                     resolve_essay_authored_at_in_conn(conn, &root);
+                let essay_provenance = resolve_essay_provenance_in_conn(conn, &root);
                 let cached: Option<EssayArgumentMap> =
                     serde_json::from_str::<Value>(&root.local_meta_json)
                         .ok()
@@ -2723,6 +2733,12 @@ impl Vault {
                             if map.authored_at <= 0 || map.date_iso.trim().is_empty() {
                                 map.authored_at = essay_authored_at;
                                 map.date_iso = format_epoch_ms_iso_date(essay_authored_at);
+                            }
+                            if map.author_role.trim().is_empty() {
+                                map.author_role = essay_provenance.author_role.clone();
+                                map.author_label = essay_provenance.author_label.clone();
+                                map.traced = essay_provenance.traced;
+                                map.provenance_source = essay_provenance.provenance_source.clone();
                             }
                             if map.chronology_audit.is_none() {
                                 map.chronology_audit =
@@ -2882,6 +2898,7 @@ impl Vault {
                     title,
                     essay_authored_at,
                     essay_date_source,
+                    essay_provenance,
                     cached,
                     body_blocks,
                     glossary,
@@ -3054,12 +3071,14 @@ impl Vault {
 
         let analyzed_at = now_ms();
         let doc_id = root_node.id.clone();
+        let root_node_for_tx = root_node.clone();
         let title_clone = root_title.clone();
         let model_clone = clean_model.clone();
         let bot_lbl = bot_label.clone();
         let authored_at = essay_authored_at;
         let date_source = essay_date_source;
         let date_iso = format_epoch_ms_iso_date(authored_at);
+        let essay_prov = essay_provenance;
 
         let full_map = self.writer.write_value(move |tx| {
             let now = analyzed_at;
@@ -3095,10 +3114,18 @@ impl Vault {
                     (outcome.node.id, outcome.reused)
                 };
 
+                let blk_prov = super::node_in_tx(tx, &occ.block_id)?
+                    .map(|bn| resolve_block_provenance_in_conn(tx, &bn, Some(&root_node_for_tx)))
+                    .unwrap_or_else(|| essay_prov.clone());
+
                 let gloss = MemeQuoteGloss {
                     block_id: occ.block_id.clone(),
                     essay: Some(title_clone.clone()),
                     authored_at: Some(authored_at),
+                    author_role: Some(blk_prov.author_role.clone()),
+                    author_label: Some(blk_prov.author_label.clone()),
+                    traced: Some(blk_prov.traced),
+                    provenance_source: Some(blk_prov.provenance_source.clone()),
                     quote: occ.quote.clone(),
                     translation: occ.translation.clone(),
                 };
@@ -3163,6 +3190,9 @@ impl Vault {
                     quote: occ.quote.clone(),
                     translation: occ.translation.clone(),
                     formula: occ.formula.clone(),
+                    author_role: Some(blk_prov.author_role),
+                    author_label: Some(blk_prov.author_label),
+                    traced: Some(blk_prov.traced),
                 });
             }
 
@@ -3337,6 +3367,10 @@ impl Vault {
                 title: title_clone,
                 authored_at,
                 date_iso,
+                author_role: essay_prov.author_role.clone(),
+                author_label: essay_prov.author_label.clone(),
+                traced: essay_prov.traced,
+                provenance_source: essay_prov.provenance_source.clone(),
                 model: model_clone,
                 analyzed_at: now,
                 thesis_meme_ids,
@@ -3397,6 +3431,8 @@ impl Vault {
             statement: String,
             essay_title: String,
             authored_at: i64,
+            author_role: String,
+            author_label: String,
             witness_block_id: Option<String>,
             is_thesis: bool,
         }
@@ -3539,6 +3575,7 @@ impl Vault {
                                        authored_at: i64,
                                        conn: &Connection|
              -> Result<Vec<CandidateMemeBrief>, StoreError> {
+                let essay_prov = resolve_essay_provenance_in_conn(conn, r);
                 let mut out: Vec<CandidateMemeBrief> = Vec::new();
                 let mut seen: BTreeSet<String> = BTreeSet::new();
                 if let Some(am) = serde_json::from_str::<Value>(&r.local_meta_json)
@@ -3563,12 +3600,17 @@ impl Vault {
                         } else {
                             m.quote.trim().to_owned()
                         };
+                        let blk_prov = super::node_in_tx(conn, &m.block_id)?
+                            .map(|bn| resolve_block_provenance_in_conn(conn, &bn, Some(r)))
+                            .unwrap_or_else(|| essay_prov.clone());
                         out.push(CandidateMemeBrief {
                             meme_id: m.meme_id.clone(),
                             label: m.label.clone(),
                             statement: stmt,
                             essay_title: essay_title.to_owned(),
                             authored_at,
+                            author_role: blk_prov.author_role,
+                            author_label: blk_prov.author_label,
                             witness_block_id: Some(m.block_id.clone()),
                             is_thesis: thesis_set.contains(&m.meme_id),
                         });
@@ -3618,12 +3660,17 @@ impl Vault {
                                 })
                             })
                             .unwrap_or_else(|| format!("#{}", mn.content));
+                        let blk_prov = super::node_in_tx(conn, &bid)?
+                            .map(|bn| resolve_block_provenance_in_conn(conn, &bn, Some(r)))
+                            .unwrap_or_else(|| essay_prov.clone());
                         out.push(CandidateMemeBrief {
                             meme_id: mid,
                             label: mn.content.clone(),
                             statement: stmt,
                             essay_title: essay_title.to_owned(),
                             authored_at,
+                            author_role: blk_prov.author_role,
+                            author_label: blk_prov.author_label,
                             witness_block_id: Some(bid),
                             is_thesis: false,
                         });
@@ -3634,11 +3681,11 @@ impl Vault {
 
             let target_memes =
                 collect_essay_memes(&target_root, &target_title, target_authored_at, conn)?;
-            let target_ids: BTreeSet<String> =
-                target_memes.iter().map(|m| m.meme_id.clone()).collect();
 
             // Collect earlier & same-day peer essays' `#meme`s (`other_authored_at <= target_authored_at`).
-            // Never inspect future essays or `vault_only` essays!
+            // Never inspect future essays or `vault_only` essays! Self-loops (`newer_id == older_id`)
+            // are still blocked in `parse_chronology_audit_json` and arrow persistence, while keeping
+            // earlier shared memes eligible as targets for *other* newer memes in the target essay.
             let mut prior_by_meme: BTreeMap<String, CandidateMemeBrief> = BTreeMap::new();
             for r in &roots {
                 if r.id == target_root.id {
@@ -3652,9 +3699,6 @@ impl Vault {
                 }
                 let memes = collect_essay_memes(r, other_title, *other_authored_at, conn)?;
                 for m in memes {
-                    if target_ids.contains(&m.meme_id) {
-                        continue;
-                    }
                     // Keep earliest authored instance of each prior meme so chronology dates reflect
                     // when the claim originally entered the vault.
                     let replace = match prior_by_meme.get(&m.meme_id) {
@@ -3790,8 +3834,10 @@ impl Vault {
             newer_by_id.insert(m.meme_id.clone(), m.clone());
             let th_mark = if m.is_thesis { " [THESIS]" } else { "" };
             newer_prompt.push_str(&format!(
-                "- [{tag}{th_mark}] #{} — {}\n",
+                "- [{tag}{th_mark}] #{} (by {}: {}) — {}\n",
                 m.label,
+                m.author_role,
+                m.author_label,
                 compact_snippet(&m.statement, 360)
             ));
         }
@@ -3809,9 +3855,11 @@ impl Vault {
             let odate = format_epoch_ms_iso_date(m.authored_at);
             let th_mark = if m.is_thesis { " [THESIS]" } else { "" };
             older_prompt.push_str(&format!(
-                "- [{tag}{th_mark}] #{} (\"{}\" · {odate}) — {}\n",
+                "- [{tag}{th_mark}] #{} (\"{}\" · {odate} · {}: {}) — {}\n",
                 m.label,
                 m.essay_title,
+                m.author_role,
+                m.author_label,
                 compact_snippet(&m.statement, 340)
             ));
         }
@@ -3938,6 +3986,7 @@ impl Vault {
                     upsert_witness_if_source_node_in_tx(tx, wbid, &aid, true, now)?;
                 }
 
+                let prov_pair = format_provenance_pair(&newer.author_role, &older.author_role);
                 let finding = ChronologyFinding {
                     kind: pf.kind.clone(),
                     relation: relation_str.to_owned(),
@@ -3945,10 +3994,15 @@ impl Vault {
                     newer_meme_label: newer.label.clone(),
                     newer_essay: target_title_clone.clone(),
                     newer_authored_at: target_authored_at,
+                    newer_author_role: Some(newer.author_role.clone()),
+                    newer_author_label: Some(newer.author_label.clone()),
                     older_meme_id: older.meme_id.clone(),
                     older_meme_label: older.label.clone(),
                     older_essay: older.essay_title.clone(),
                     older_authored_at: older.authored_at,
+                    older_author_role: Some(older.author_role.clone()),
+                    older_author_label: Some(older.author_label.clone()),
+                    provenance_pair: Some(prov_pair),
                     rationale: pf.rationale.clone(),
                     arrow_id: Some(aid),
                 };
@@ -4056,13 +4110,20 @@ impl Vault {
 
             let mut root_titles: BTreeMap<String, String> = BTreeMap::new();
             let mut root_authored: BTreeMap<String, (i64, String)> = BTreeMap::new();
+            let mut root_nodes_by_id: BTreeMap<String, Node> = BTreeMap::new();
+            let mut root_provenance: BTreeMap<String, QuoteProvenance> = BTreeMap::new();
+            let mut root_prov_by_title: BTreeMap<String, QuoteProvenance> = BTreeMap::new();
             let mut selected_roots: Vec<(Node, String, i64, String, Option<EssayArgumentMap>)> =
                 Vec::new();
             for r in all_roots {
                 let title = title_of(&r);
                 let (authored_at, date_source) = resolve_essay_authored_at_in_conn(conn, &r);
+                let prov = resolve_essay_provenance_in_conn(conn, &r);
                 root_titles.insert(r.id.clone(), title.clone());
                 root_authored.insert(r.id.clone(), (authored_at, date_source.clone()));
+                root_provenance.insert(r.id.clone(), prov.clone());
+                root_prov_by_title.insert(title.clone(), prov);
+                root_nodes_by_id.insert(r.id.clone(), r.clone());
                 let cached = serde_json::from_str::<Value>(&r.local_meta_json)
                     .ok()
                     .and_then(|v| v.get("argument_map").cloned())
@@ -4097,11 +4158,13 @@ impl Vault {
                 .map(|(_, t, dt, _, _)| (t.clone(), *dt))
                 .collect();
 
-            // Map every readable block_id -> (owning essay title, authored_at) for witness attribution.
+            // Map every readable block_id -> (owning essay title, authored_at, root_id) for provenance.
             let mut block_to_essay: BTreeMap<String, String> = BTreeMap::new();
             let mut block_to_authored: BTreeMap<String, i64> = BTreeMap::new();
+            let mut block_to_root_id: BTreeMap<String, String> = BTreeMap::new();
             for (rid, title) in &root_titles {
                 block_to_essay.insert(rid.clone(), title.clone());
+                block_to_root_id.insert(rid.clone(), rid.clone());
                 if let Some((dt, _)) = root_authored.get(rid) {
                     block_to_authored.insert(rid.clone(), *dt);
                 }
@@ -4118,6 +4181,7 @@ impl Vault {
                 let (bid, pid) = row?;
                 if let Some(title) = root_titles.get(&pid) {
                     block_to_essay.insert(bid.clone(), title.clone());
+                    block_to_root_id.insert(bid.clone(), pid.clone());
                 }
                 if let Some((dt, _)) = root_authored.get(&pid) {
                     block_to_authored.insert(bid, *dt);
@@ -4248,6 +4312,17 @@ impl Vault {
                     if let Some(&bdt) = block_to_authored.get(&g.block_id) {
                         g.authored_at = Some(bdt);
                     }
+                    // Always resolve fresh quote-level speaker/model provenance from SQLCipher block + essay root!
+                    let owner_root = block_to_root_id
+                        .get(&g.block_id)
+                        .and_then(|rid| root_nodes_by_id.get(rid));
+                    if let Some(bnode) = super::node_in_tx(conn, &g.block_id)? {
+                        let qprov = resolve_block_provenance_in_conn(conn, &bnode, owner_root);
+                        g.author_role = Some(qprov.author_role);
+                        g.author_label = Some(qprov.author_label);
+                        g.traced = Some(qprov.traced);
+                        g.provenance_source = Some(qprov.provenance_source);
+                    }
                     if selected_titles.is_empty() || selected_titles.contains(owner_essay) {
                         essays_set.insert(owner_essay.clone());
                         quotes.push(g);
@@ -4259,6 +4334,8 @@ impl Vault {
                         .cmp(&b.authored_at.unwrap_or(i64::MAX))
                         .then_with(|| a.essay.cmp(&b.essay))
                 });
+                let (grounding, authors, human_quote_count, model_quote_count) =
+                    classify_meme_grounding(&quotes);
                 id_to_label.insert(mn.id.clone(), mn.content.clone());
                 let mut essays_vec: Vec<String> = essays_set.into_iter().collect();
                 essays_vec.sort_by(|a, b| {
@@ -4293,6 +4370,10 @@ impl Vault {
                     formula: synth.formula,
                     first_seen_at,
                     latest_seen_at,
+                    grounding,
+                    authors,
+                    human_quote_count,
+                    model_quote_count,
                     essays: essays_vec,
                     thesis_of_essays: thesis_vec,
                     quotes,
@@ -4401,7 +4482,7 @@ impl Vault {
                     .and_then(|v| v.get("chronology_audit").cloned())
                     .and_then(|ca| serde_json::from_value::<ChronologyAuditReport>(ca).ok());
                 if let Some(audit) = audit_opt {
-                    for f in audit
+                    for mut f in audit
                         .contradictions
                         .into_iter()
                         .chain(audit.supersessions.into_iter())
@@ -4411,6 +4492,23 @@ impl Vault {
                             || !readable_meme_ids.contains(&f.older_meme_id)
                         {
                             continue;
+                        }
+                        if f.newer_author_role.is_none() {
+                            if let Some(np) = root_prov_by_title.get(&f.newer_essay) {
+                                f.newer_author_role = Some(np.author_role.clone());
+                                f.newer_author_label = Some(np.author_label.clone());
+                            }
+                        }
+                        if f.older_author_role.is_none() {
+                            if let Some(op) = root_prov_by_title.get(&f.older_essay) {
+                                f.older_author_role = Some(op.author_role.clone());
+                                f.older_author_label = Some(op.author_label.clone());
+                            }
+                        }
+                        if f.provenance_pair.is_none() {
+                            let nr = f.newer_author_role.as_deref().unwrap_or("unverified");
+                            let or = f.older_author_role.as_deref().unwrap_or("unverified");
+                            f.provenance_pair = Some(format_provenance_pair(nr, or));
                         }
                         if seen_findings.insert((
                             f.newer_meme_id.clone(),
@@ -4438,12 +4536,22 @@ impl Vault {
                         .filter(|m| m.essays.contains(&title))
                         .count();
                     let thesis_ids = essay_theses.remove(&r.id).unwrap_or_default();
+                    let prov = root_provenance.remove(&r.id).unwrap_or_else(|| QuoteProvenance {
+                        author_role: "unverified".to_owned(),
+                        author_label: "unverified import".to_owned(),
+                        traced: false,
+                        provenance_source: "unverified_import".to_owned(),
+                    });
                     WebEssaySummary {
                         doc_id: r.id,
                         title,
                         authored_at,
                         date_iso: format_epoch_ms_iso_date(authored_at),
                         date_source,
+                        author_role: prov.author_role,
+                        author_label: prov.author_label,
+                        traced: prov.traced,
+                        provenance_source: prov.provenance_source,
                         thesis_meme_ids: thesis_ids,
                         meme_count: count,
                     }
@@ -4459,6 +4567,20 @@ impl Vault {
             })
         })
     }
+}
+
+/// Speaker/model provenance resolved for a single essay, block, or verbatim quote.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteProvenance {
+    /// `"human"` | `"human_accepted_ai"` | `"bot"` | `"external"` | `"unverified"`
+    pub author_role: String,
+    /// Specific person, model, or external source (e.g. `"Peter Wei"`, `"claude-opus"`, `"Gemini"`).
+    pub author_label: String,
+    /// `true` iff backed by a verified `stet.trace.v1` biometric keystroke proof.
+    pub traced: bool,
+    /// `"keystroke_trace"` | `"actor_signature"` | `"cli_override"` | `"yaml_frontmatter"` |
+    /// `"inline_attribution"` | `"unverified_import"`
+    pub provenance_source: String,
 }
 
 /// One raw `#meme` occurrence anchored to a standalone self-contained statement and a verified
@@ -4477,6 +4599,12 @@ pub struct EssayMemeItem {
     pub translation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formula: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traced: Option<bool>,
 }
 
 /// One directed argumentative or epistemic relation (`stet:thesis_of`, `stet:premise_of`,
@@ -4504,10 +4632,20 @@ pub struct ChronologyFinding {
     pub newer_meme_label: String,
     pub newer_essay: String,
     pub newer_authored_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newer_author_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newer_author_label: Option<String>,
     pub older_meme_id: String,
     pub older_meme_label: String,
     pub older_essay: String,
     pub older_authored_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_author_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_author_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_pair: Option<String>,
     pub rationale: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrow_id: Option<String>,
@@ -4537,6 +4675,14 @@ pub struct EssayArgumentMap {
     pub authored_at: i64,
     #[serde(default)]
     pub date_iso: String,
+    #[serde(default)]
+    pub author_role: String,
+    #[serde(default)]
+    pub author_label: String,
+    #[serde(default)]
+    pub traced: bool,
+    #[serde(default)]
+    pub provenance_source: String,
     pub model: String,
     pub analyzed_at: i64,
     pub thesis_meme_ids: Vec<String>,
@@ -4560,6 +4706,14 @@ pub struct WebEssaySummary {
     pub date_iso: String,
     #[serde(default)]
     pub date_source: String,
+    #[serde(default)]
+    pub author_role: String,
+    #[serde(default)]
+    pub author_label: String,
+    #[serde(default)]
+    pub traced: bool,
+    #[serde(default)]
+    pub provenance_source: String,
     pub thesis_meme_ids: Vec<String>,
     pub meme_count: usize,
 }
@@ -4578,6 +4732,14 @@ pub struct WebMemeNode {
     pub first_seen_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_seen_at: Option<i64>,
+    #[serde(default)]
+    pub grounding: String,
+    #[serde(default)]
+    pub authors: Vec<String>,
+    #[serde(default)]
+    pub human_quote_count: usize,
+    #[serde(default)]
+    pub model_quote_count: usize,
     pub essays: Vec<String>,
     pub thesis_of_essays: Vec<String>,
     pub quotes: Vec<MemeQuoteGloss>,
@@ -5073,6 +5235,598 @@ pub(crate) fn resolve_essay_authored_at_in_conn(conn: &Connection, root: &Node) 
     }
 
     (root.created_at, "created_at".to_owned())
+}
+
+fn contains_known_model_token(lower: &str) -> bool {
+    const MODEL_TOKENS: &[&str] = &[
+        "claude",
+        "gemini",
+        "gpt",
+        "openai",
+        "deepseek",
+        "anthropic",
+        "llama",
+        "mistral",
+        "grok",
+        "notebooklm",
+        "chatgpt",
+        "aji",
+    ];
+    MODEL_TOKENS.iter().any(|tok| {
+        lower.split(|c: char| !c.is_alphanumeric()).any(|w| {
+            w == *tok || w.starts_with("gpt-") || w.starts_with("o1") || w.starts_with("o3")
+        })
+    })
+}
+
+fn clean_yaml_scalar(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\''))
+        .trim()
+        .to_owned()
+}
+
+/// Extract honest essay-level speaker/model provenance from Markdown YAML frontmatter and explicit
+/// opening attribution headers. Never fabricates a specific model name when unstated.
+pub fn extract_markdown_provenance(markdown: &str, _source_ref: &str) -> QuoteProvenance {
+    let mut yaml_prov: Option<String> = None;
+    let mut yaml_author: Option<String> = None;
+    let mut yaml_model: Option<String> = None;
+    let mut yaml_source: Option<String> = None;
+    let mut yaml_original: Option<String> = None;
+
+    let trimmed = markdown.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix("---") {
+        let mut yaml_lines: Vec<&str> = Vec::new();
+        let mut closed = false;
+        for line in after_open.lines().skip(1).take(35) {
+            if line.trim() == "---" {
+                closed = true;
+                break;
+            }
+            yaml_lines.push(line);
+        }
+        if closed {
+            for line in &yaml_lines {
+                let lt = line.trim();
+                if let Some(rest) = strip_ascii_prefix_ignore_case(lt, "provenance:")
+                    .or_else(|| strip_ascii_prefix_ignore_case(lt, "author_role:"))
+                {
+                    let v = clean_yaml_scalar(rest);
+                    if !v.is_empty() {
+                        yaml_prov = Some(v);
+                    }
+                } else if let Some(rest) = strip_ascii_prefix_ignore_case(lt, "author:")
+                    .or_else(|| strip_ascii_prefix_ignore_case(lt, "written_by:"))
+                {
+                    let v = clean_yaml_scalar(rest);
+                    if !v.is_empty() {
+                        yaml_author = Some(v);
+                    }
+                } else if let Some(rest) = strip_ascii_prefix_ignore_case(lt, "model:")
+                    .or_else(|| strip_ascii_prefix_ignore_case(lt, "coauthor:"))
+                {
+                    let v = clean_yaml_scalar(rest);
+                    if !v.is_empty() {
+                        yaml_model = Some(v);
+                    }
+                } else if let Some(rest) = strip_ascii_prefix_ignore_case(lt, "source:") {
+                    let v = clean_yaml_scalar(rest);
+                    if !v.is_empty() {
+                        yaml_source = Some(v);
+                    }
+                } else if let Some(rest) = strip_ascii_prefix_ignore_case(lt, "original:") {
+                    let v = clean_yaml_scalar(rest);
+                    if !v.is_empty() {
+                        yaml_original = Some(v);
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Explicit `provenance:` / `author_role:` in YAML frontmatter takes top priority.
+    if let Some(ref p) = yaml_prov {
+        let low = p.to_ascii_lowercase();
+        let (role, fallback_lbl) = match low.as_str() {
+            "human" | "self" | "original_human" => ("human", "human"),
+            "human_accepted_ai" | "coauthored" | "co-authored" | "ai_assisted" | "assisted" => {
+                ("human_accepted_ai", "coauthored (model unspecified)")
+            }
+            "bot" | "ai" | "model" | "ai_generated" | "ai_draft" => {
+                ("bot", "AI model (unspecified)")
+            }
+            "external" | "citation" => ("external", "external source"),
+            _ => ("unverified", "unverified import"),
+        };
+        let label = match (&yaml_author, &yaml_model) {
+            (Some(a), Some(m)) if !a.to_lowercase().contains(&m.to_lowercase()) => {
+                format!("{a} + {m}")
+            }
+            (_, Some(m)) => m.clone(),
+            (Some(a), None) => a.clone(),
+            (None, None) => fallback_lbl.to_owned(),
+        };
+        return QuoteProvenance {
+            author_role: role.to_owned(),
+            author_label: label,
+            traced: false,
+            provenance_source: "yaml_frontmatter".to_owned(),
+        };
+    }
+
+    // 2. Explicit `model:` key in YAML frontmatter.
+    if let Some(ref m) = yaml_model {
+        let (role, label) = if let Some(ref a) = yaml_author {
+            ("human_accepted_ai", format!("{a} + {m}"))
+        } else {
+            ("bot", m.clone())
+        };
+        return QuoteProvenance {
+            author_role: role.to_owned(),
+            author_label: label,
+            traced: false,
+            provenance_source: "yaml_frontmatter".to_owned(),
+        };
+    }
+
+    // 3. Explicit `author:` key in YAML frontmatter (e.g. `geo`, `Peter Wei`, `Peter Wei + Aji`).
+    if let Some(ref a) = yaml_author {
+        let low = a.to_ascii_lowercase();
+        let has_model = contains_known_model_token(&low);
+        let role = if has_model && (a.contains('+') || a.contains('&') || low.contains("peter")) {
+            "human_accepted_ai"
+        } else if has_model {
+            "bot"
+        } else {
+            "human"
+        };
+        return QuoteProvenance {
+            author_role: role.to_owned(),
+            author_label: a.clone(),
+            traced: false,
+            provenance_source: "yaml_frontmatter".to_owned(),
+        };
+    }
+
+    // 4. Explicit opening AI-compilation/synthesis banners in the first 24 non-empty lines.
+    for line in markdown
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(24)
+    {
+        let low = line.to_ascii_lowercase();
+        if low.contains("past gemini conversation")
+            || low.contains("synthesized from your google drive")
+            || low.contains("compiled from gemini")
+            || low.contains("source: past gemini")
+        {
+            return QuoteProvenance {
+                author_role: "human_accepted_ai".to_owned(),
+                author_label: "Gemini (synthesis)".to_owned(),
+                traced: false,
+                provenance_source: "inline_attribution".to_owned(),
+            };
+        }
+        if low.contains("notebooklm") {
+            return QuoteProvenance {
+                author_role: "human_accepted_ai".to_owned(),
+                author_label: "NotebookLM (export)".to_owned(),
+                traced: false,
+                provenance_source: "inline_attribution".to_owned(),
+            };
+        }
+    }
+
+    // 5. Fail-closed honestly when authorship is not explicitly declared in the file!
+    let label = match (&yaml_source, &yaml_original) {
+        (Some(s), _) if s.eq_ignore_ascii_case("google-docs") => {
+            "unverified import (google-docs)".to_owned()
+        }
+        (_, Some(o)) if o.to_ascii_lowercase().starts_with("pasted") => {
+            "unverified import (pasted)".to_owned()
+        }
+        (Some(s), _) => format!("unverified import ({s})"),
+        _ => "unverified import".to_owned(),
+    };
+    QuoteProvenance {
+        author_role: "unverified".to_owned(),
+        author_label: label,
+        traced: false,
+        provenance_source: "unverified_import".to_owned(),
+    }
+}
+
+/// Detect per-quote/per-block inline speaker or source attribution inside mixed-speaker Markdown
+/// blocks (e.g., `— Peter Wei, 21:59, 2026-12-20 · P-029`, `— Laozi, Daode Jing 38.5–6`,
+/// `Source: past Gemini conversations`, `— Claude Opus`).
+pub fn extract_inline_quote_attribution(block_content: &str) -> Option<(String, String)> {
+    for raw_line in block_content.lines() {
+        let stripped = raw_line
+            .trim()
+            .trim_start_matches('>')
+            .trim()
+            .replace("**", "")
+            .replace("__", "");
+        let line = stripped.trim().trim_matches('*').trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        // Explicit `Speaker:` / `Author:` / `Source:` inline tag inside a block.
+        for key in ["speaker:", "attributed to:", "source:"] {
+            if let Some(rest) = strip_ascii_prefix_ignore_case(line, key) {
+                let val = rest.trim();
+                if val.len() >= 3 && val.chars().count() <= 110 {
+                    let low = val.to_ascii_lowercase();
+                    if low.contains("gemini") {
+                        return Some(("human_accepted_ai".to_owned(), "Gemini".to_owned()));
+                    }
+                    if contains_known_model_token(&low) {
+                        return Some(("bot".to_owned(), val.to_owned()));
+                    }
+                    if low.starts_with("peter") || low == "geo" {
+                        return Some(("human".to_owned(), "Peter Wei".to_owned()));
+                    }
+                }
+            }
+        }
+
+        // Attribution signature line starting with em-dash / en-dash / double-hyphen:
+        // e.g. `— Peter Wei, 21:59, 2026-12-20 · P-029` or `— Laozi, Daode Jing 38.5–6, tr. Legge`
+        let dash_rest = line
+            .strip_prefix('—')
+            .or_else(|| line.strip_prefix('–'))
+            .or_else(|| line.strip_prefix("--"))
+            .map(str::trim);
+        if let Some(attr) = dash_rest {
+            if attr.chars().count() >= 3
+                && attr.chars().count() <= 110
+                && !attr.starts_with('-')
+                && attr.chars().next().is_some_and(char::is_alphabetic)
+            {
+                let low = attr.to_ascii_lowercase();
+                if low.starts_with("peter wei")
+                    || low.starts_with("peter,")
+                    || low == "peter"
+                    || low == "geo"
+                {
+                    return Some(("human".to_owned(), "Peter Wei".to_owned()));
+                }
+                if contains_known_model_token(&low) {
+                    let clean_lbl = attr.split(',').next().unwrap_or(attr).trim().to_owned();
+                    return Some(("bot".to_owned(), clean_lbl));
+                }
+                // External classical/scholarly author attribution (must look like a citation, not a prose clause).
+                if !attr.ends_with('.') && attr.split_whitespace().count() <= 12 {
+                    return Some(("external".to_owned(), attr.to_owned()));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn actor_display_label_in_conn(conn: &Connection, pubkey: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT display_name FROM actors WHERE pubkey = ?1",
+        params![pubkey],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .flatten()
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty())
+}
+
+fn node_has_verified_trace(meta_val: Option<&Value>) -> bool {
+    let Some(v) = meta_val else {
+        return false;
+    };
+    if v.get("trace_root_hash")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    v.get("trace")
+        .and_then(|t| t.get("trace_root_hash"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Resolve honest essay-level provenance for a document root node.
+pub(crate) fn resolve_essay_provenance_in_conn(conn: &Connection, root: &Node) -> QuoteProvenance {
+    let meta_val = serde_json::from_str::<Value>(&root.meta_json).ok();
+    let local_val = serde_json::from_str::<Value>(&root.local_meta_json).ok();
+    let traced = node_has_verified_trace(meta_val.as_ref());
+
+    // 1. Explicit provenance stamped in `local_meta_json` (unless `unverified_import`, which we re-check).
+    if let Some(lm) = local_val.as_ref().and_then(Value::as_object) {
+        if let (Some(role), Some(label)) = (
+            lm.get("provenance_role")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            lm.get("provenance_label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            let src = lm
+                .get("provenance_source")
+                .and_then(Value::as_str)
+                .unwrap_or("yaml_frontmatter");
+            if src != "unverified_import" {
+                return QuoteProvenance {
+                    author_role: role.to_owned(),
+                    author_label: label.to_owned(),
+                    traced,
+                    provenance_source: src.to_owned(),
+                };
+            }
+        }
+    }
+
+    // 2. Cryptographic non-human actor signature (`bot`, `human_accepted_ai`, `proxy_sim`).
+    if root.author_role != AuthorRole::Human {
+        let lbl = actor_display_label_in_conn(conn, &root.author_pubkey)
+            .unwrap_or_else(|| root.author_role.as_str().to_owned());
+        return QuoteProvenance {
+            author_role: root.author_role.as_str().to_owned(),
+            author_label: lbl,
+            traced: false,
+            provenance_source: "actor_signature".to_owned(),
+        };
+    }
+
+    // 3. Verified biometric keystroke trace on human root block.
+    if traced {
+        let lbl = actor_display_label_in_conn(conn, &root.author_pubkey)
+            .unwrap_or_else(|| "human".to_owned());
+        return QuoteProvenance {
+            author_role: "human".to_owned(),
+            author_label: lbl,
+            traced: true,
+            provenance_source: "keystroke_trace".to_owned(),
+        };
+    }
+
+    // 4. Reconstruct opening blocks and parse YAML/inline provenance.
+    let source_ref = meta_val
+        .as_ref()
+        .and_then(|v| v.get("source_ref").and_then(Value::as_str))
+        .unwrap_or("");
+    let is_ingested_file = meta_val
+        .as_ref()
+        .and_then(|v| v.get("ingest_format").and_then(Value::as_str))
+        .is_some();
+
+    let mut sample = root.content.clone();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT content FROM nodes \
+         WHERE parent_id = ?1 AND kind = 'block' \
+         ORDER BY created_at ASC, id ASC LIMIT 6",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![root.id], |r| r.get::<_, String>(0)) {
+            for c in rows.flatten() {
+                sample.push_str("\n\n");
+                sample.push_str(&c);
+            }
+        }
+    }
+
+    let parsed = extract_markdown_provenance(&sample, source_ref);
+    if parsed.provenance_source != "unverified_import" {
+        return parsed;
+    }
+
+    // 5. Native vault documents (not bulk-imported from disk) signed by the human root actor.
+    if !is_ingested_file {
+        let lbl = actor_display_label_in_conn(conn, &root.author_pubkey)
+            .unwrap_or_else(|| "human".to_owned());
+        return QuoteProvenance {
+            author_role: "human".to_owned(),
+            author_label: lbl,
+            traced: false,
+            provenance_source: "actor_signature".to_owned(),
+        };
+    }
+
+    parsed
+}
+
+/// Resolve exact speaker/model provenance for a single quote-bearing block node.
+pub(crate) fn resolve_block_provenance_in_conn(
+    conn: &Connection,
+    block: &Node,
+    essay_root: Option<&Node>,
+) -> QuoteProvenance {
+    let meta_val = serde_json::from_str::<Value>(&block.meta_json).ok();
+    let local_val = serde_json::from_str::<Value>(&block.local_meta_json).ok();
+    let traced = node_has_verified_trace(meta_val.as_ref());
+
+    // 1. External citation block minted by `cite_external_source`.
+    if let Some(ext) = meta_val.as_ref().and_then(|v| {
+        v.get("cited_author")
+            .or_else(|| v.get("external_author"))
+            .or_else(|| v.get("external_source"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }) {
+        return QuoteProvenance {
+            author_role: "external".to_owned(),
+            author_label: ext.to_owned(),
+            traced: false,
+            provenance_source: "actor_signature".to_owned(),
+        };
+    }
+
+    // 2. Biometric keystroke-traced human block (`stet.trace.v1`).
+    if traced && block.author_role == AuthorRole::Human {
+        let lbl = actor_display_label_in_conn(conn, &block.author_pubkey)
+            .unwrap_or_else(|| "human".to_owned());
+        return QuoteProvenance {
+            author_role: "human".to_owned(),
+            author_label: lbl,
+            traced: true,
+            provenance_source: "keystroke_trace".to_owned(),
+        };
+    }
+
+    // 3. Explicit block-level provenance recorded in `meta_json` or `local_meta_json` (e.g. CLI override or per-block ingest).
+    for container in [meta_val.as_ref(), local_val.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(obj) = container.as_object() {
+            if let (Some(role), Some(label)) = (
+                obj.get("provenance_role")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                obj.get("provenance_label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                let src = obj
+                    .get("provenance_source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("actor_signature");
+                if src != "unverified_import" {
+                    return QuoteProvenance {
+                        author_role: role.to_owned(),
+                        author_label: label.to_owned(),
+                        traced,
+                        provenance_source: src.to_owned(),
+                    };
+                }
+            }
+        }
+    }
+
+    // 4. Cryptographic non-human actor signature directly on this block (`bot`, `human_accepted_ai`, `proxy_sim`).
+    if block.author_role != AuthorRole::Human {
+        let lbl = actor_display_label_in_conn(conn, &block.author_pubkey)
+            .unwrap_or_else(|| block.author_role.as_str().to_owned());
+        return QuoteProvenance {
+            author_role: block.author_role.as_str().to_owned(),
+            author_label: lbl,
+            traced: false,
+            provenance_source: "actor_signature".to_owned(),
+        };
+    }
+
+    // 5. Inline speaker/author attribution right inside this block (mixed-speaker Markdown).
+    if let Some((role, label)) = extract_inline_quote_attribution(&block.content) {
+        return QuoteProvenance {
+            author_role: role,
+            author_label: label,
+            traced: false,
+            provenance_source: "inline_attribution".to_owned(),
+        };
+    }
+
+    // 6. Inherit resolved provenance from owning essay root.
+    if let Some(root) = essay_root {
+        return resolve_essay_provenance_in_conn(conn, root);
+    }
+    if let Some(ref pid) = block.parent_id {
+        if let Ok(Some(parent)) = super::node_in_tx(conn, pid) {
+            return resolve_essay_provenance_in_conn(conn, &parent);
+        }
+    }
+
+    // 7. Standalone native vault block signed by human root actor.
+    let lbl = actor_display_label_in_conn(conn, &block.author_pubkey)
+        .unwrap_or_else(|| "human".to_owned());
+    QuoteProvenance {
+        author_role: "human".to_owned(),
+        author_label: lbl,
+        traced: false,
+        provenance_source: "actor_signature".to_owned(),
+    }
+}
+
+/// Classify a `#meme`'s quote-grounding status (`human_traced`, `human_voiced`, `coauthored`,
+/// `model_only`, `external_only`, `unverified`) along with deduplicated speaker/model labels and
+/// human vs. model quote counts.
+pub fn classify_meme_grounding(quotes: &[MemeQuoteGloss]) -> (String, Vec<String>, usize, usize) {
+    let mut has_traced_human = false;
+    let mut human_cnt = 0usize;
+    let mut coauth_cnt = 0usize;
+    let mut bot_cnt = 0usize;
+    let mut ext_cnt = 0usize;
+    let mut authors: Vec<String> = Vec::new();
+
+    for q in quotes {
+        let role = q.author_role.as_deref().unwrap_or("unverified");
+        let is_traced = q.traced.unwrap_or(false);
+        match role {
+            "human" => {
+                human_cnt += 1;
+                if is_traced {
+                    has_traced_human = true;
+                }
+            }
+            "human_accepted_ai" => coauth_cnt += 1,
+            "bot" | "proxy_sim" => bot_cnt += 1,
+            "external" => ext_cnt += 1,
+            _ => {}
+        }
+        if let Some(lbl) = q
+            .author_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !authors
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(lbl))
+            {
+                authors.push(lbl.to_owned());
+            }
+        }
+    }
+
+    let model_cnt = coauth_cnt + bot_cnt;
+    let grounding = if has_traced_human {
+        "human_traced"
+    } else if human_cnt > 0 {
+        "human_voiced"
+    } else if coauth_cnt > 0 {
+        "coauthored"
+    } else if bot_cnt > 0 {
+        "model_only"
+    } else if ext_cnt > 0 {
+        "external_only"
+    } else {
+        "unverified"
+    };
+    (grounding.to_owned(), authors, human_cnt, model_cnt)
+}
+
+fn short_role_bucket(role: &str) -> &'static str {
+    match role {
+        "human" => "human",
+        "human_accepted_ai" => "coauthored",
+        "bot" | "proxy_sim" => "model",
+        "external" => "external",
+        _ => "unverified",
+    }
+}
+
+fn format_provenance_pair(newer_role: &str, older_role: &str) -> String {
+    format!(
+        "{} vs {}",
+        short_role_bucket(newer_role),
+        short_role_bucket(older_role)
+    )
 }
 
 #[derive(Clone, Debug)]

@@ -2159,3 +2159,365 @@ fn chronology_date_extraction_and_contradiction_supersession_audit() {
         |e| e.relation == "supersedes" && e.chronology_kind.as_deref() == Some("supersession")
     ));
 }
+
+#[test]
+fn quote_level_person_and_model_provenance_tracks_speakers_grounding_and_drift() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use stet_vault::v8::{
+        extract_inline_quote_attribution, extract_markdown_provenance, AuthorRole, ModelRoleSlot,
+        SetModelRoutingRequest,
+    };
+
+    // 1. Markdown YAML & inline provenance extraction (fail-closed when unlabelled).
+    let p_human =
+        extract_markdown_provenance("---\nauthor: geo\nsource: crucify-ai\n---\nBody", "b.md");
+    assert_eq!(p_human.author_role, "human");
+    assert_eq!(p_human.author_label, "geo");
+    assert!(!p_human.traced);
+
+    let p_coauth =
+        extract_markdown_provenance("---\nauthor: Peter Wei + Aji\n---\nBody", "apology.md");
+    assert_eq!(p_coauth.author_role, "human_accepted_ai");
+    assert_eq!(p_coauth.author_label, "Peter Wei + Aji");
+
+    let p_bot = extract_markdown_provenance(
+        "---\nprovenance: bot\nmodel: claude-opus-4\n---\nBody",
+        "draft.md",
+    );
+    assert_eq!(p_bot.author_role, "bot");
+    assert_eq!(p_bot.author_label, "claude-opus-4");
+
+    let p_gem = extract_markdown_provenance(
+        "# Draft\n\n*Source: past Gemini conversations*\n\nBody.",
+        "g.md",
+    );
+    assert_eq!(p_gem.author_role, "human_accepted_ai");
+    assert_eq!(p_gem.author_label, "Gemini (synthesis)");
+
+    let p_unv = extract_markdown_provenance("# Untitled Essay\n\nJust plain prose.", "plain.md");
+    assert_eq!(p_unv.author_role, "unverified");
+    assert_eq!(p_unv.provenance_source, "unverified_import");
+
+    // 2. Per-quote inline speaker/source attribution inside mixed-speaker Markdown blocks.
+    assert_eq!(
+        extract_inline_quote_attribution(
+            "> Faith Baptist...\n— Peter Wei, 21:59, 2026-12-20 · P-029"
+        ),
+        Some(("human".to_owned(), "Peter Wei".to_owned()))
+    );
+    assert_eq!(
+        extract_inline_quote_attribution(
+            "> Thus it was that when the Tao was lost...\n— Laozi, Daode Jing 38.5–6, tr. James Legge"
+        ),
+        Some((
+            "external".to_owned(),
+            "Laozi, Daode Jing 38.5–6, tr. James Legge".to_owned()
+        ))
+    );
+    assert_eq!(
+        extract_inline_quote_attribution("> Synthesized model summary\n— Claude Opus"),
+        Some(("bot".to_owned(), "Claude Opus".to_owned()))
+    );
+
+    // 3. End-to-end mixed-speaker vault: keystroke-traced human quote + external Laozi quote in
+    //    Essay 1 (`2026-04-13`), vs derived `bot` ("gemini-2.5-pro") Essay 2 (`2026-07-02`).
+    let vault = mem_vault();
+    let root_pk = vault.root_actor().unwrap().pubkey;
+    let gemini_actor = vault
+        .ensure_derived_actor(AuthorRole::Bot, "gemini-2.5-pro")
+        .unwrap();
+
+    let ts_apr = 1_776_038_400_000_i64; // 2026-04-13T00:00:00Z
+    let ts_jul = 1_782_950_400_000_i64; // 2026-07-02T00:00:00Z
+
+    let e1_root = vault
+        .create_document(CreateDocumentRequest {
+            text: "# Human Grounded Essay".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: Some(json!({
+                "title": "Human Grounded Essay",
+                "authored_at": ts_apr,
+                "date_source": "yaml_frontmatter",
+                "provenance_role": "human",
+                "provenance_label": "Peter Wei",
+                "provenance_source": "yaml_frontmatter"
+            })),
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "b_human_traced".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk.clone(),
+            parent_id: Some(e1_root.id.clone()),
+            span: None,
+            content: "Conscious presence is universal and never switches on at a threshold; only organizational intensity is graded.".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: Some(
+                json!({
+                    "trace_root_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                })
+                .to_string(),
+            ),
+            created_at: ts_apr + 1,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "b_ext_laozi".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk,
+            parent_id: Some(e1_root.id.clone()),
+            span: None,
+            content: "> When the Tao was lost, its attributes appeared; when benevolence was lost, propriety appeared.\n— Laozi, Daode Jing 38".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: ts_apr + 2,
+        })
+        .unwrap();
+
+    let e2_root_id = "doc_gemini_draft".to_owned();
+    vault
+        .insert_node(NewNode {
+            id: e2_root_id.clone(),
+            kind: NodeKind::Block,
+            author_pubkey: gemini_actor.pubkey.clone(),
+            parent_id: None,
+            span: None,
+            content: "# Gemini Model Synthesis".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: ts_jul,
+        })
+        .unwrap();
+    vault
+        .update_local_meta(
+            &e2_root_id,
+            json!({
+                "title": "Gemini Model Synthesis",
+                "authored_at": ts_jul,
+                "date_source": "yaml_frontmatter"
+            }),
+        )
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "b_gemini_shared".into(),
+            kind: NodeKind::Block,
+            author_pubkey: gemini_actor.pubkey.clone(),
+            parent_id: Some(e2_root_id.clone()),
+            span: None,
+            content: "Organizational intensity is graded along pace and friction while base presence remains distinct.".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: ts_jul + 1,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "b_gemini_drift".into(),
+            kind: NodeKind::Block,
+            author_pubkey: gemini_actor.pubkey,
+            parent_id: Some(e2_root_id),
+            span: None,
+            content: "Consciousness switches on abruptly only once a neural network crosses a binary complexity threshold.".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: ts_jul + 2,
+        })
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = thread::spawn(move || {
+        for call_idx in 0..3 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&raw[..split]);
+                        let content_len = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= split + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let inner = match call_idx {
+                    0 => json!({
+                        "action": "MEME_ARGUMENT_GRAPH",
+                        "thesis_memes": ["presence never ignites"],
+                        "memes": [
+                            {
+                                "meme": "presence never ignites",
+                                "statement": "Phenomenal presence is universal and never switches on at a threshold, whereas intensity is graded.",
+                                "block_id": "P1",
+                                "excerpt": "Conscious presence is universal and never switches on at a threshold; only organizational intensity is graded.",
+                                "translation": "Separates universal presence from graded intensity."
+                            },
+                            {
+                                "meme": "propriety follows loss of tao",
+                                "statement": "Rigid external rules appear as an attenuated substitute once living alignment with the Tao is lost.",
+                                "block_id": "P2",
+                                "excerpt": "When the Tao was lost, its attributes appeared; when benevolence was lost, propriety appeared.",
+                                "translation": "Cites Laozi on the downward ladder from Tao to propriety."
+                            }
+                        ],
+                        "relations": []
+                    }),
+                    1 => json!({
+                        "action": "MEME_ARGUMENT_GRAPH",
+                        "thesis_memes": ["binary consciousness threshold"],
+                        "memes": [
+                            {
+                                "meme": "presence never ignites",
+                                "statement": "Phenomenal presence is universal and never switches on at a threshold, whereas intensity is graded.",
+                                "block_id": "P1",
+                                "excerpt": "Organizational intensity is graded along pace and friction while base presence remains distinct.",
+                                "translation": "Echoes the intensity/presence distinction."
+                            },
+                            {
+                                "meme": "binary consciousness threshold",
+                                "statement": "Consciousness switches on abruptly only after a system crosses a sharp complexity threshold.",
+                                "block_id": "P2",
+                                "excerpt": "Consciousness switches on abruptly only once a neural network crosses a binary complexity threshold.",
+                                "translation": "Asserts a binary ignition threshold for consciousness."
+                            }
+                        ],
+                        "relations": []
+                    }),
+                    _ => json!({
+                        "action": "CHRONOLOGY_AUDIT",
+                        "findings": [
+                            {
+                                "kind": "contradiction",
+                                "newer_meme": "binary consciousness threshold",
+                                "older_meme": "presence never ignites",
+                                "rationale": "Gemini Model Synthesis asserts consciousness switches on at a binary threshold, contradicting Human Grounded Essay's claim that presence never ignites."
+                            }
+                        ]
+                    }),
+                };
+                let envelope = json!({
+                    "choices": [{ "message": { "content": inner.to_string() } }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    envelope.len(),
+                    envelope
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        }
+    });
+
+    vault
+        .set_model_routing(SetModelRoutingRequest {
+            compile: Some(ModelRoleSlot {
+                route: Some("deepseek/deepseek-chat".into()),
+                endpoint: Some(format!("http://{addr}/v1/chat/completions")),
+                api_key_env: Some("STET_TEST_NONEXISTENT_KEY_ENV".into()),
+                enabled: Some(true),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let _m1 = vault
+        .analyze_essay_argument("Human Grounded Essay", false)
+        .unwrap();
+    let _m2 = vault
+        .analyze_essay_argument("Gemini Model Synthesis", false)
+        .unwrap();
+    let audit = vault
+        .audit_essay_chronology("Gemini Model Synthesis")
+        .unwrap();
+    server_handle.join().unwrap();
+
+    // Contradiction explicitly tracks model-vs-human drift!
+    assert_eq!(audit.contradictions.len(), 1);
+    let cf = &audit.contradictions[0];
+    assert_eq!(cf.newer_author_role.as_deref(), Some("bot"));
+    assert_eq!(cf.newer_author_label.as_deref(), Some("gemini-2.5-pro"));
+    assert_eq!(cf.older_author_role.as_deref(), Some("human"));
+    assert_eq!(cf.provenance_pair.as_deref(), Some("model vs human"));
+
+    let web = vault.export_meme_argument_web(&[]).unwrap();
+    assert_eq!(web.essays.len(), 2);
+    assert_eq!(web.essays[0].author_role, "human");
+    assert_eq!(web.essays[1].author_role, "bot");
+    assert_eq!(web.essays[1].author_label, "gemini-2.5-pro");
+
+    // Shared meme: backed by 1 keystroke-traced human quote + 1 Gemini bot quote!
+    let shared = web
+        .memes
+        .iter()
+        .find(|m| m.label == "presence never ignites")
+        .unwrap();
+    assert_eq!(shared.grounding, "human_traced");
+    assert_eq!(shared.human_quote_count, 1);
+    assert_eq!(shared.model_quote_count, 1);
+    assert!(shared
+        .quotes
+        .iter()
+        .any(|q| q.traced == Some(true) && q.author_role.as_deref() == Some("human")));
+    assert!(shared.quotes.iter().any(|q| {
+        q.author_role.as_deref() == Some("bot")
+            && q.author_label.as_deref() == Some("gemini-2.5-pro")
+    }));
+
+    // Model-only meme: zero human quotes -> explicitly flagged `model_only`!
+    let model_only = web
+        .memes
+        .iter()
+        .find(|m| m.label == "binary consciousness threshold")
+        .unwrap();
+    assert_eq!(model_only.grounding, "model_only");
+    assert_eq!(model_only.human_quote_count, 0);
+    assert_eq!(model_only.model_quote_count, 1);
+    assert_eq!(model_only.authors, vec!["gemini-2.5-pro".to_owned()]);
+
+    // Inline external quote attribution (`— Laozi, Daode Jing 38`) resolved per-block!
+    let ext_meme = web
+        .memes
+        .iter()
+        .find(|m| m.label == "propriety follows loss of tao")
+        .unwrap();
+    assert_eq!(ext_meme.grounding, "external_only");
+    assert_eq!(ext_meme.quotes[0].author_role.as_deref(), Some("external"));
+    assert_eq!(
+        ext_meme.quotes[0].author_label.as_deref(),
+        Some("Laozi, Daode Jing 38")
+    );
+}

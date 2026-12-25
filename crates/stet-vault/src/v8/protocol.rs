@@ -4332,8 +4332,8 @@ pub fn sanitize_meme_formula(raw: &str, meme_label: &str) -> Option<String> {
     }
 }
 
-/// One verbatim direct quote from a human-authored block paired 1-to-1 with its AI translation
-/// for a `#meme` concept (`local_meta_json.quote_glosses`).
+/// One verbatim direct quote from an authored block paired 1-to-1 with its AI translation and
+/// quote-level speaker/model provenance (`local_meta_json.quote_glosses`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemeQuoteGloss {
     pub block_id: String,
@@ -4341,6 +4341,14 @@ pub struct MemeQuoteGloss {
     pub essay: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traced: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_source: Option<String>,
     pub quote: String,
     pub translation: String,
 }
