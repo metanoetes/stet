@@ -934,6 +934,7 @@ fn run_compile_cmd(
     let mut dry_run = false;
     let mut llm = false;
     let mut synthesize_memes = false;
+    let mut embed = false;
     let mut force = false;
     let mut limit: Option<usize> = None;
     let mut i = 0;
@@ -941,7 +942,7 @@ fn run_compile_cmd(
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: stet compile [--llm] [--synthesize-memes] [--force] [--limit <N>] [--align] [--dry-run]"
+                    "Usage: stet compile [--llm] [--synthesize-memes] [--embed] [--force] [--limit <N>] [--align] [--dry-run]"
                 );
                 return Ok(());
             }
@@ -959,6 +960,10 @@ fn run_compile_cmd(
             }
             "--synthesize-memes" => {
                 synthesize_memes = true;
+                i += 1;
+            }
+            "--embed" => {
+                embed = true;
                 i += 1;
             }
             "--force" => {
@@ -981,6 +986,37 @@ fn run_compile_cmd(
     }
     let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
     let vault = open_configured_vault(&cfg)?;
+    if embed && !llm && !synthesize_memes && !align {
+        let model = vault.embedder_model();
+        let mut total_embedded = 0usize;
+        if !dry_run {
+            let max_total = limit.unwrap_or(usize::MAX);
+            while total_embedded < max_total {
+                let batch = (max_total - total_embedded).min(64);
+                let n = vault
+                    .backfill_semantic_embeddings(Some(batch))
+                    .map_err(|e| e.to_string())?;
+                total_embedded += n;
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = vault.close();
+        if json_out {
+            emit_json(&json!({
+                "model": model,
+                "embedded_nodes": total_embedded,
+                "dry_run": dry_run,
+            }))?;
+        } else if let Some(m) = model {
+            println!("Embedded {total_embedded} readable nodes into nodes_semantic_vec ({m})");
+        } else {
+            println!("No semantic embedder configured (configure via `stet models set embed ...`)");
+        }
+        return Ok(());
+    }
+
     let res = vault
         .compile_ontology(stet_vault::v8::CompileOntologyRequest {
             align,
@@ -991,6 +1027,21 @@ fn run_compile_cmd(
             limit,
         })
         .map_err(|e| e.to_string());
+    let mut embedded_nodes = 0usize;
+    if embed && !dry_run && res.is_ok() {
+        let max_total = limit.unwrap_or(usize::MAX);
+        while embedded_nodes < max_total {
+            let batch = (max_total - embedded_nodes).min(64);
+            let n = vault
+                .backfill_semantic_embeddings(Some(batch))
+                .map_err(|e| e.to_string())?;
+            embedded_nodes += n;
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    let embed_model = vault.embedder_model();
     let _ = vault.close();
     let outcome = res?;
     if json_out {
@@ -1003,6 +1054,13 @@ fn run_compile_cmd(
             outcome.created_arrows,
             outcome.promoted_motifs.len()
         );
+        if embed {
+            if let Some(m) = embed_model {
+                println!("Embedded {embedded_nodes} readable nodes into nodes_semantic_vec ({m})");
+            } else {
+                println!("Semantic embedding skipped: no `embed` model configured");
+            }
+        }
         if llm || synthesize_memes {
             if let Some(reason) = &outcome.llm_skipped_reason {
                 println!("LLM compiler pass skipped: {reason} (configure via `stet models set compile ...`)");

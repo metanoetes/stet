@@ -376,6 +376,8 @@ impl Vault {
             None => Connection::open_in_memory()?,
         };
         configure(&mut conn, &key, file_backed, entropy)?;
+        let routing_cfg = routing::load_model_routing_in_conn(&conn).unwrap_or_default();
+        let embedder = Arc::new(embedding::EmbedderGate::from_routing_or_env(&routing_cfg));
         let readers = match path {
             Some(p) if file_backed => {
                 ReaderPool::open_file_backed(p, &key, DEFAULT_READER_POOL_SIZE)?
@@ -386,7 +388,7 @@ impl Vault {
             readers,
             writer: Writer::spawn(conn),
             topology_cache: Mutex::new(None),
-            embedder: Arc::new(embedding::EmbedderGate::from_env()),
+            embedder,
             active: active::V8ActiveSession::new(),
             prompt_traces: prompt_essay::V8PromptTraceRing::new(),
         })
@@ -415,6 +417,11 @@ impl Vault {
         self.embedder
             .configure(config)
             .map_err(StoreError::InvalidInput)
+    }
+
+    /// Active semantic query/backfill embedding model name, if configured.
+    pub fn embedder_model(&self) -> Option<String> {
+        self.embedder.active_model()
     }
 
     /// Inject a custom/mock [`QueryEmbedder`] (for deterministic tests or local ONNX providers).

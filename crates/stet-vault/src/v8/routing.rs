@@ -1383,6 +1383,7 @@ impl Vault {
             Ok(cfg)
         })?;
 
+        self.embedder.sync_from_routing(&config);
         let effective = resolve_effective_routing(&config);
         Ok(ModelRoutingOverview { config, effective })
     }

@@ -1360,19 +1360,22 @@ impl Vault {
             })
             .collect();
 
-        // Precompute ghost-heavy memes and multi-thread bridging memes for `spar` / `crossover`.
+        // Always compute `#meme` `tagged_with` hub degree for IDF inverse-log damping so generic
+        // super-hubs (e.g. `#scar`, `#note`, `#draft`) do not bleed across unrelated domains.
         let mut meme_ghost_totals: BTreeMap<&str, i64> = BTreeMap::new();
         let mut meme_distinct_sources: BTreeMap<&str, usize> = BTreeMap::new();
         let mut incoming_support_targets: BTreeSet<&str> = BTreeSet::new();
         let mut incoming_load_targets: BTreeSet<&str> = BTreeSet::new();
-        if matches!(lens, TopologyLens::Spar | TopologyLens::Crossover) {
-            for a in &filtered_arrows {
-                if a.arrow_type == ArrowType::TaggedWith {
+        for a in &filtered_arrows {
+            if a.arrow_type == ArrowType::TaggedWith {
+                *meme_distinct_sources
+                    .entry(a.target_id.as_str())
+                    .or_insert(0) += 1;
+                if matches!(lens, TopologyLens::Spar | TopologyLens::Crossover) {
                     *meme_ghost_totals.entry(a.target_id.as_str()).or_insert(0) += a.ghost_hits;
-                    *meme_distinct_sources
-                        .entry(a.target_id.as_str())
-                        .or_insert(0) += 1;
                 }
+            }
+            if matches!(lens, TopologyLens::Spar | TopologyLens::Crossover) {
                 if a.arrow_type == ArrowType::Supports {
                     incoming_support_targets.insert(a.target_id.as_str());
                 }
@@ -1426,10 +1429,23 @@ impl Vault {
                         _ => 1.0,
                     },
                 };
+                // IDF hub-degree damping on `#meme` `tagged_with` edges:
+                // `weight / (1.0 + ln(degree))` preserves strong conduction through specific
+                // topic memes while suppressing cross-domain bleed through high-degree super-hubs.
+                let idf_factor = if arrow.arrow_type == ArrowType::TaggedWith {
+                    let deg = meme_distinct_sources
+                        .get(arrow.target_id.as_str())
+                        .copied()
+                        .unwrap_or(1)
+                        .max(1);
+                    1.0 / (1.0 + (deg as f64).ln())
+                } else {
+                    1.0
+                };
                 SignedPprEdge {
                     source: arrow.source_id.clone(),
                     target: arrow.target_id.clone(),
-                    weight: (arrow.weight * mult).max(1e-6),
+                    weight: (arrow.weight * mult * idf_factor).max(1e-6),
                     stance,
                 }
             })

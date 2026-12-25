@@ -2969,3 +2969,198 @@ fn milestone_1b_portable_sensor_trace_staging_binds_prompt_hooks_and_blocks_past
 
     vault.close().unwrap();
 }
+
+#[test]
+fn retrieval_hardening_idf_hub_damping_scoped_open_tensions_and_model_routing_embedder() {
+    use stet_vault::v8::{
+        ArrowRole, ArrowStatus, ArrowType, ModelRoleSlot, NewArrow, NewNode, NodeKind,
+        SetModelRoutingRequest, TopicBriefRequest, WalkArrowsRequest,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("vault.db");
+    let vault = Vault::open_with_entropy(
+        &db_path,
+        Key::from_bytes(KEY),
+        RootEntropy::from_bytes(ENTROPY),
+    )
+    .unwrap();
+    let root = vault.root_actor().unwrap().pubkey;
+    let ts = 1_766_534_400_000i64;
+
+    // Seed node + specific meme (`#constellation-anchor`, degree 2) + generic super-hub (`#note`, degree 22).
+    let add_node = |id: &str, kind: NodeKind, content: &str| {
+        vault
+            .insert_node(NewNode {
+                id: id.into(),
+                kind,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: content.into(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: None,
+                created_at: ts,
+            })
+            .unwrap();
+    };
+    let add_arrow = |src: &str, dst: &str, atype: ArrowType| {
+        vault
+            .insert_arrow(NewArrow {
+                id: String::new(),
+                source_id: src.into(),
+                target_id: dst.into(),
+                role: ArrowRole::Associative,
+                arrow_type: atype,
+                author_pubkey: root.clone(),
+                status: ArrowStatus::Canon,
+                rationale: Some("test link".into()),
+                meta_json: None,
+                valid_from: ts,
+                valid_until: None,
+                created_at: ts,
+            })
+            .unwrap();
+    };
+
+    add_node(
+        "seed_a",
+        NodeKind::Block,
+        "Constellation phenomenology distinguishes presence from intensity.",
+    );
+    add_node(
+        "specific_peer",
+        NodeKind::Block,
+        "Presence never ignites because feltness is universal.",
+    );
+    add_node(
+        "specific_rival",
+        NodeKind::Block,
+        "Intensity creates presence from dark neural loops.",
+    );
+    add_node(
+        "unrelated_x",
+        NodeKind::Block,
+        "Sourdough hydration percentage changes oven spring.",
+    );
+    add_node(
+        "unrelated_y",
+        NodeKind::Block,
+        "Low hydration dough produces denser crumb structure.",
+    );
+    add_node("meme_specific", NodeKind::Meme, "constellation-presence");
+    add_node("meme_generic", NodeKind::Meme, "note");
+
+    // Link seed_a and specific_peer via low-degree specific meme (degree = 2).
+    add_arrow("seed_a", "meme_specific", ArrowType::TaggedWith);
+    add_arrow("specific_peer", "meme_specific", ArrowType::TaggedWith);
+    // Genuine topic contradiction touching `specific_peer` (shares specific meme with seed).
+    add_arrow("specific_rival", "specific_peer", ArrowType::Contradicts);
+
+    // Link seed_a, unrelated_x, and 20 filler nodes into generic super-hub `#note` (degree = 22).
+    add_arrow("seed_a", "meme_generic", ArrowType::TaggedWith);
+    add_arrow("unrelated_x", "meme_generic", ArrowType::TaggedWith);
+    // Unrelated contradiction between unrelated_x and unrelated_y (only bridged via `#note`!).
+    add_arrow("unrelated_x", "unrelated_y", ArrowType::Contradicts);
+    for i in 0..20 {
+        let fid = format!("filler_{i}");
+        add_node(
+            &fid,
+            NodeKind::Block,
+            &format!("Generic grocery checklist note number {i}."),
+        );
+        add_arrow(&fid, "meme_generic", ArrowType::TaggedWith);
+    }
+
+    // 1. IDF hub-degree damping: `specific_peer` (via degree-2 `#constellation-presence`) MUST
+    //    outrank `unrelated_x` (via degree-22 `#note` super-hub) cleanly in PPR walk!
+    let walk = vault
+        .walk_arrows(WalkArrowsRequest {
+            seed_ids: vec!["seed_a".into()],
+            min_score: Some(0.0001),
+            limit: Some(50),
+            ..WalkArrowsRequest::default()
+        })
+        .unwrap();
+    let score_specific = walk
+        .nodes
+        .iter()
+        .find(|n| n.node.id == "specific_peer")
+        .map(|n| n.score)
+        .unwrap_or(0.0);
+    let score_unrelated = walk
+        .nodes
+        .iter()
+        .find(|n| n.node.id == "unrelated_x")
+        .map(|n| n.score)
+        .unwrap_or(0.0);
+    assert!(
+        score_specific > score_unrelated * 2.0,
+        "IDF hub damping must suppress generic super-hub bleed: specific={score_specific} vs unrelated={score_unrelated}"
+    );
+
+    // 2. Scoped `open_tensions` & `live_canon`: query matching ONLY `seed_a` MUST pull
+    //    `specific_peer` through the degree-2 `#constellation-presence` meme and surface
+    //    `specific_rival <-> specific_peer` in `open_tensions`, while EXCLUDING the unrelated
+    //    sourdough nodes (`unrelated_x`, `unrelated_y`) bridged only via the `#note` super-hub!
+    let brief = vault
+        .get_topic_brief(TopicBriefRequest {
+            query: "Constellation phenomenology".into(),
+            ..TopicBriefRequest::default()
+        })
+        .unwrap();
+    assert!(
+        brief
+            .live_canon
+            .iter()
+            .all(|c| c.node_id != "unrelated_x" && c.node_id != "unrelated_y"),
+        "super-hub bleed must NOT leak unrelated nodes into live_canon: {:?}",
+        brief.live_canon
+    );
+    assert!(
+        brief
+            .open_tensions
+            .iter()
+            .any(|t| t.source_id == "specific_rival" && t.target_id == "specific_peer"),
+        "topic-scoped contradiction must appear in open_tensions: {:?}",
+        brief.open_tensions
+    );
+    assert!(
+        brief
+            .open_tensions
+            .iter()
+            .all(|t| t.source_id != "unrelated_x" && t.target_id != "unrelated_y"),
+        "unrelated contradiction bridged only via super-hub #note must NOT leak into open_tensions: {:?}",
+        brief.open_tensions
+    );
+
+    // 3. `model_routing.embed` auto-configures `EmbedderGate` live AND on cold `Vault::open`!
+    vault
+        .set_model_routing(SetModelRoutingRequest {
+            embed: Some(ModelRoleSlot {
+                route: Some("ollama/nomic-embed-text".into()),
+                endpoint: Some("http://127.0.0.1:11434/api/embed".into()),
+                api_key_env: None,
+                enabled: Some(true),
+            }),
+            ..SetModelRoutingRequest::default()
+        })
+        .unwrap();
+    assert_eq!(vault.embedder_model().as_deref(), Some("nomic-embed-text"));
+    vault.close().unwrap();
+
+    // Cold reopen picks up persisted `vault_meta['model_routing'].embed` with zero env vars!
+    let reopened = Vault::open_with_entropy(
+        &db_path,
+        Key::from_bytes(KEY),
+        RootEntropy::from_bytes(ENTROPY),
+    )
+    .unwrap();
+    assert_eq!(
+        reopened.embedder_model().as_deref(),
+        Some("nomic-embed-text")
+    );
+    reopened.close().unwrap();
+}

@@ -5,7 +5,7 @@
 //! `pivot_trail`, `voice_and_posture`, plus a `subgraph_watermark`-gated `compilation.distills`
 //! cache)—providing O(1) agent context efficiency with zero destructive overwrites of human canon.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -541,8 +541,100 @@ impl Vault {
         }
 
         let mut active_subgraph_arrows: BTreeSet<String> = BTreeSet::new();
-        let mut tension_arrows: Vec<(String, String, String, ArrowStatus)> = Vec::new();
+        let mut raw_tension_arrows: Vec<(String, String, String, ArrowStatus)> = Vec::new();
         let mut meme_hit_totals: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        let mut meme_vault_degree: BTreeMap<String, usize> = BTreeMap::new();
+
+        // Precompute vault-wide `#meme` `tagged_with` degrees so `live_canon` and `open_tensions`
+        // scoping can distinguish specific topic memes from generic super-hubs (`#scar`, `#note`,
+        // `#draft`). Any `#meme` with degree > `SPECIFIC_MEME_MAX_DEGREE` that was NOT directly
+        // matched as a query seed is treated as a generic super-hub and blocked from bridging
+        // unrelated nodes into `live_canon` or `open_tensions`.
+        const SPECIFIC_MEME_MAX_DEGREE: usize = 12;
+        for arrow in &snapshot.arrows {
+            if arrow.status == ArrowStatus::Pruned
+                || arrow.valid_from > as_of
+                || arrow.valid_until.is_some_and(|u| u <= as_of)
+            {
+                continue;
+            }
+            if arrow.role == ArrowRole::Associative
+                && arrow.arrow_type == ArrowType::TaggedWith
+                && snapshot.readable_node_at(&arrow.source_id, as_of).is_some()
+                && snapshot.readable_node_at(&arrow.target_id, as_of).is_some()
+            {
+                *meme_vault_degree
+                    .entry(arrow.target_id.clone())
+                    .or_insert(0) += 1;
+            }
+        }
+        let seed_set: BTreeSet<String> = seed_ids.iter().cloned().collect();
+        let super_hub_memes: BTreeSet<String> = meme_vault_degree
+            .iter()
+            .filter(|(mid, &deg)| deg > SPECIFIC_MEME_MAX_DEGREE && !seed_set.contains(*mid))
+            .map(|(mid, _)| mid.clone())
+            .collect();
+
+        // Compute `topic_core_ids`: nodes in `neighborhood_ids` reachable from `seed_set` without
+        // bridging through generic `super_hub_memes` or chaining across `contradicts`/`rejects`.
+        let mut core_adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for arrow in &snapshot.arrows {
+            if arrow.status == ArrowStatus::Pruned
+                || arrow.valid_from > as_of
+                || arrow.valid_until.is_some_and(|u| u <= as_of)
+            {
+                continue;
+            }
+            if arrow.role == ArrowRole::Compilation && arrow.arrow_type == ArrowType::Distills {
+                continue;
+            }
+            if distill_source_ids.contains(&arrow.source_id)
+                || distill_source_ids.contains(&arrow.target_id)
+            {
+                continue;
+            }
+            if matches!(
+                arrow.arrow_type,
+                ArrowType::Contradicts | ArrowType::Rejects
+            ) {
+                continue;
+            }
+            if arrow.role == ArrowRole::Associative
+                && arrow.arrow_type == ArrowType::TaggedWith
+                && super_hub_memes.contains(&arrow.target_id)
+            {
+                continue;
+            }
+            if !neighborhood_ids.contains(&arrow.source_id)
+                || !neighborhood_ids.contains(&arrow.target_id)
+            {
+                continue;
+            }
+            if snapshot.readable_node_at(&arrow.source_id, as_of).is_none()
+                || snapshot.readable_node_at(&arrow.target_id, as_of).is_none()
+            {
+                continue;
+            }
+            core_adj
+                .entry(arrow.source_id.clone())
+                .or_default()
+                .push(arrow.target_id.clone());
+            core_adj
+                .entry(arrow.target_id.clone())
+                .or_default()
+                .push(arrow.source_id.clone());
+        }
+        let mut topic_core_ids: BTreeSet<String> = seed_set.clone();
+        let mut bfs: VecDeque<String> = seed_set.iter().cloned().collect();
+        while let Some(cur) = bfs.pop_front() {
+            if let Some(neighbors) = core_adj.get(&cur) {
+                for next in neighbors {
+                    if topic_core_ids.insert(next.clone()) {
+                        bfs.push_back(next.clone());
+                    }
+                }
+            }
+        }
 
         for arrow in &snapshot.arrows {
             if arrow.status == ArrowStatus::Pruned
@@ -582,7 +674,7 @@ impl Vault {
                 }
             }
             if arrow.role == ArrowRole::Associative && arrow.arrow_type == ArrowType::Contradicts {
-                tension_arrows.push((
+                raw_tension_arrows.push((
                     arrow.id.clone(),
                     arrow.source_id.clone(),
                     arrow.target_id.clone(),
@@ -632,6 +724,10 @@ impl Vault {
         raw_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         for (cand_id, score) in raw_ranked {
+            // Never promote nodes reached *only* by bleeding through a generic super-hub `#meme`.
+            if !topic_core_ids.contains(&cand_id) {
+                continue;
+            }
             let (terminal_id, chain_ancestors) =
                 resolve_terminal_successor(&cand_id, &simple_replaced_by);
             // Record any `supersedes` edges traversed along the chain—and any `supersedes` pointing
@@ -688,6 +784,70 @@ impl Vault {
                 }
             }
         }
+
+        // Scope `open_tensions`: at least one endpoint must be a query seed, a `live_canon` node
+        // (or its superseded ancestor), or share a specific (non-super-hub) `#meme` with the
+        // query seeds. Prevents generic super-hubs from leaking unrelated contradictions.
+        let mut seed_specific_memes: BTreeSet<String> = BTreeSet::new();
+        for sid in &seed_ids {
+            if let Some(meta) = snapshot.readable_node_at(sid, as_of) {
+                if matches!(meta.kind, NodeKind::Meme | NodeKind::Motif)
+                    && meme_vault_degree.get(sid).copied().unwrap_or(0) <= SPECIFIC_MEME_MAX_DEGREE
+                {
+                    seed_specific_memes.insert(sid.clone());
+                }
+            }
+        }
+        for arrow in &snapshot.arrows {
+            if arrow.status == ArrowStatus::Pruned
+                || arrow.valid_from > as_of
+                || arrow.valid_until.is_some_and(|u| u <= as_of)
+            {
+                continue;
+            }
+            if arrow.role == ArrowRole::Associative
+                && arrow.arrow_type == ArrowType::TaggedWith
+                && seed_set.contains(&arrow.source_id)
+                && meme_vault_degree
+                    .get(&arrow.target_id)
+                    .copied()
+                    .unwrap_or(0)
+                    <= SPECIFIC_MEME_MAX_DEGREE
+            {
+                seed_specific_memes.insert(arrow.target_id.clone());
+            }
+        }
+
+        let mut scoped_tension_anchors: BTreeSet<String> = seed_set;
+        scoped_tension_anchors.extend(seed_specific_memes.iter().cloned());
+        for (tid, _, anc) in &ranked_candidates {
+            scoped_tension_anchors.insert(tid.clone());
+            scoped_tension_anchors.extend(anc.iter().cloned());
+        }
+        if !seed_specific_memes.is_empty() {
+            for arrow in &snapshot.arrows {
+                if arrow.status == ArrowStatus::Pruned
+                    || arrow.valid_from > as_of
+                    || arrow.valid_until.is_some_and(|u| u <= as_of)
+                {
+                    continue;
+                }
+                if arrow.role == ArrowRole::Associative
+                    && arrow.arrow_type == ArrowType::TaggedWith
+                    && seed_specific_memes.contains(&arrow.target_id)
+                    && snapshot.readable_node_at(&arrow.source_id, as_of).is_some()
+                {
+                    scoped_tension_anchors.insert(arrow.source_id.clone());
+                }
+            }
+        }
+
+        let tension_arrows: Vec<(String, String, String, ArrowStatus)> = raw_tension_arrows
+            .into_iter()
+            .filter(|(_, src, dst, _)| {
+                scoped_tension_anchors.contains(src) || scoped_tension_anchors.contains(dst)
+            })
+            .collect();
 
         let mut ids_to_hydrate: BTreeSet<String> = neighborhood_ids.clone();
         ids_to_hydrate.extend(relevant_memes.iter().cloned());

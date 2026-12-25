@@ -297,6 +297,55 @@ impl EmbedderConfig {
             enabled: Some(true),
         })
     }
+
+    /// Resolve embedder configuration from persisted `vault_meta['model_routing'].embed`
+    /// (falling back to process environment variables when unset). Strips provider prefixes such
+    /// as `ollama/` when speaking directly to local Ollama `/api/embed`.
+    pub fn from_model_routing(cfg: &super::routing::ModelRoutingConfig) -> Option<Self> {
+        let eff = super::routing::resolve_effective_routing(cfg).embed;
+        if !eff.enabled {
+            return None;
+        }
+        let endpoint = eff.endpoint?;
+        let model = eff.route.map(|raw| {
+            let trimmed = raw.trim();
+            if let Some((prov, rest)) = trimmed.split_once('/') {
+                if matches!(
+                    prov.trim().to_ascii_lowercase().as_str(),
+                    "ollama" | "local"
+                ) {
+                    return rest.trim().to_owned();
+                }
+            }
+            trimmed.to_owned()
+        });
+        let api_key = eff
+            .api_key_env
+            .as_deref()
+            .and_then(|name| std::env::var(name).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("STET_EMBEDDING_API_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+        let allow_remote_query_embed = !eff.is_remote
+            || std::env::var("STET_ALLOW_REMOTE_QUERY_EMBED")
+                .ok()
+                .is_some_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                });
+        Some(Self {
+            endpoint,
+            api_key,
+            model,
+            query_timeout_ms: None,
+            allow_remote_query_embed,
+            enabled: Some(true),
+        })
+    }
 }
 
 /// Dependency-free HTTP/1.1 embedder client supporting local Ollama (`/api/embed`) and
@@ -681,6 +730,33 @@ impl EmbedderGate {
             let _ = gate.configure(&cfg);
         }
         gate
+    }
+
+    /// Initialize from persisted `vault_meta['model_routing'].embed`, falling back to process env.
+    pub fn from_routing_or_env(routing: &super::routing::ModelRoutingConfig) -> Self {
+        let gate = Self::new();
+        gate.sync_from_routing(routing);
+        gate
+    }
+
+    /// Live-sync the active embedder provider from `vault_meta['model_routing'].embed` (or disable
+    /// if cleared/disabled), preserving zero-restart updates on `set_model_routing`.
+    pub fn sync_from_routing(&self, routing: &super::routing::ModelRoutingConfig) {
+        if let Some(cfg) = EmbedderConfig::from_model_routing(routing) {
+            let _ = self.configure(&cfg);
+        } else if routing.embed.enabled == Some(false) {
+            let _ = self.configure(&EmbedderConfig {
+                enabled: Some(false),
+                ..EmbedderConfig::default()
+            });
+        } else if let Some(env_cfg) = EmbedderConfig::from_env() {
+            let _ = self.configure(&env_cfg);
+        } else {
+            let _ = self.configure(&EmbedderConfig {
+                enabled: Some(false),
+                ..EmbedderConfig::default()
+            });
+        }
     }
 
     /// Configure or disable the HTTP embedder at runtime.
