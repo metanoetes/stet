@@ -53,7 +53,8 @@ fn print_top_help() {
            mcp       Start the zero-key stdio MCP gatekeeper\n  \
            models    Inspect or configure role-based model routing (gate, compile, draft, embed)\n  \
            ingest    Ingest agent turns, Markdown files/folders, or plain text\n  \
-           compile   Run headless L2.5 self-wiring, optional --llm arrow/formula pass, and --align sleep\n  \
+           compile   Run headless L2.5 self-wiring, optional --llm / --synthesize-memes, and --align sleep\n  \
+           analyze   Decompose a single essay into a Thesis -> Premises -> Evidence -> Objections argument graph\n  \
            census    Seed, answer, render Living Credo, and diff Genesis Census v1\n  \
            export    Export verified .stet.jsonl, Nostr NIP-01 events, or Living Credo\n  \
            import    Verify and import a peer .stet.jsonl or Nostr event stream\n  \
@@ -924,6 +925,72 @@ fn run_compile_cmd(
     Ok(())
 }
 
+fn run_analyze_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let mut force = false;
+    let mut selector_parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("Usage: stet analyze <essay_id_or_title> [--force]");
+                return Ok(());
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown analyze flag `{other}`"));
+            }
+            pos => {
+                selector_parts.push(pos.to_owned());
+                i += 1;
+            }
+        }
+    }
+    let selector = selector_parts.join(" ");
+    if selector.trim().is_empty() {
+        return Err("usage: stet analyze <essay_id_or_title> [--force]".into());
+    }
+    let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
+    let vault = open_configured_vault(&cfg)?;
+    let res = vault
+        .analyze_essay_argument(&selector, force)
+        .map_err(|e| e.to_string());
+    let _ = vault.close();
+    let map = res?;
+    if json_out {
+        emit_json(&map)?;
+    } else {
+        println!(
+            "Essay Argument Map: \"{}\" ({} claims/details, {} inferential edges, +{} vault arrows, model={})",
+            map.title,
+            map.nodes.len(),
+            map.edges.len(),
+            map.persisted_arrows,
+            map.model
+        );
+        if let Some(th) = map.nodes.iter().find(|n| n.id == map.thesis_id) {
+            println!(
+                "\nTHESIS: {}\n  Quote: \"{}\"\n  AI: {}",
+                th.label, th.quote, th.translation
+            );
+        }
+        println!("\nNodes by role:");
+        for n in &map.nodes {
+            println!(
+                "  [{:<10}] ({}) {} — {}",
+                n.role, n.id, n.label, n.translation
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run_models_cmd(
     vault_override: Option<&Path>,
     json_out: bool,
@@ -1496,6 +1563,7 @@ fn run() -> i32 {
         }
         "ingest" => run_ingest_cmd(vault_override.as_deref(), json_out, rest),
         "compile" => run_compile_cmd(vault_override.as_deref(), json_out, rest),
+        "analyze" => run_analyze_cmd(vault_override.as_deref(), json_out, rest),
         "models" => run_models_cmd(vault_override.as_deref(), json_out, rest),
         "census" => run_census_cmd(vault_override.as_deref(), json_out, rest),
         "export" => run_export_cmd(vault_override.as_deref(), json_out, rest),

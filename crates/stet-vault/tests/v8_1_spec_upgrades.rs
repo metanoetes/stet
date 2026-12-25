@@ -1410,3 +1410,189 @@ fn meme_synthesis_links_verbatim_quotes_translations_and_equivalents() {
         .equivalent_memes
         .contains(&"graded phenomenality".to_owned()));
 }
+
+#[test]
+fn essay_argument_map_extracts_thesis_supporting_details_and_persists_arrows() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use stet_vault::v8::{ModelRoleSlot, SetModelRoutingRequest};
+
+    let vault = mem_vault();
+    let root = vault
+        .create_document(CreateDocumentRequest {
+            text: "# Presence and Intensity".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: Some(json!({ "title": "Presence and Intensity" })),
+        })
+        .unwrap();
+    let b_thesis_id = "pi_block_thesis".to_owned();
+    let b_evidence_id = "pi_block_evidence".to_owned();
+    vault
+        .insert_node(NewNode {
+            id: b_thesis_id.clone(),
+            kind: NodeKind::Block,
+            author_pubkey: vault.root_actor().unwrap().pubkey,
+            parent_id: Some(root.id.clone()),
+            span: None,
+            content: "The claim of this essay is that presence and intensity have different explanations, different distributions, and different epistemologies.".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: 1_700_000_001,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: b_evidence_id.clone(),
+            kind: NodeKind::Block,
+            author_pubkey: vault.root_actor().unwrap().pubkey,
+            parent_id: Some(root.id.clone()),
+            span: None,
+            content: "In depersonalization, ownership drains while content and cognition persist — the world still shows up, but no longer for me.".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: 1_700_000_002,
+        })
+        .unwrap();
+    let _secret_essay = vault
+        .create_document(CreateDocumentRequest {
+            text: "TOP_SECRET_PRIVATE_ESSAY_BODY that must fail closed under stet analyze.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::VaultOnly),
+            meta: None,
+            local_meta: Some(json!({ "title": "Secret Private Diary" })),
+        })
+        .unwrap();
+
+    // Fail-closed: `vault_only` essay cannot be analyzed!
+    assert!(vault
+        .analyze_essay_argument("Secret Private Diary", false)
+        .is_err());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bt_id = b_thesis_id.clone();
+    let be_id = b_evidence_id.clone();
+
+    let server_handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&raw[..split]);
+                    let content_len = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= split + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            let inner = json!({
+                "action": "ARGUMENT_MAP",
+                "thesis_id": "thesis",
+                "nodes": [
+                    {
+                        "id": "thesis",
+                        "block_id": bt_id,
+                        "role": "thesis",
+                        "label": "Presence and intensity are separate explananda",
+                        "excerpt": "presence and intensity have different explanations, different distributions, and different epistemologies.",
+                        "translation": "Establishes the essay's central thesis splitting phenomenal presence from structural intensity."
+                    },
+                    {
+                        "id": "e1",
+                        "block_id": be_id,
+                        "role": "evidence",
+                        "label": "Depersonalization separates ownership from presence",
+                        "excerpt": "HALLUCINATED NONEXISTENT QUOTE THAT MUST BE REPLACED VERBATIM",
+                        "translation": "Uses clinical depersonalization to prove self-ownership can fail while phenomenal presence continues."
+                    }
+                ],
+                "edges": [
+                    {
+                        "source": "e1",
+                        "target": "thesis",
+                        "relation": "stet:exemplifies",
+                        "rationale": "Clinical dissociation concretely demonstrates that intensity/self-modeling varies independently of presence."
+                    }
+                ]
+            });
+            let envelope = json!({
+                "choices": [{ "message": { "content": inner.to_string() } }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                envelope.len(),
+                envelope
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+
+    vault
+        .set_model_routing(SetModelRoutingRequest {
+            compile: Some(ModelRoleSlot {
+                route: Some("deepseek/deepseek-chat".into()),
+                endpoint: Some(format!("http://{addr}/v1/chat/completions")),
+                api_key_env: Some("STET_TEST_NONEXISTENT_KEY_ENV".into()),
+                enabled: Some(true),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let map = vault
+        .analyze_essay_argument("Presence and Intensity", false)
+        .unwrap();
+    server_handle.join().unwrap();
+
+    assert_eq!(map.thesis_id, "thesis");
+    assert_eq!(map.nodes.len(), 2);
+    assert_eq!(map.edges.len(), 1);
+    assert_eq!(map.persisted_arrows, 1);
+    // Verbatim substring verified:
+    assert_eq!(
+        map.nodes[0].quote,
+        "presence and intensity have different explanations, different distributions, and different epistemologies."
+    );
+    // Hallucinated excerpt replaced verbatim from SQLCipher block!
+    assert!(map.nodes[1]
+        .quote
+        .contains("In depersonalization, ownership drains"));
+    // Real `stet:exemplifies` arrow persisted in SQLCipher `arrows`!
+    assert!(vault.list_arrows().unwrap().iter().any(|a| {
+        a.source_id == b_evidence_id
+            && a.target_id == b_thesis_id
+            && a.role == ArrowRole::Associative
+            && a.arrow_type.as_str() == "stet:exemplifies"
+            && a.status == ArrowStatus::Proposed
+    }));
+    // Second call hits cached `local_meta_json.argument_map` with 0 HTTP calls!
+    let cached = vault
+        .analyze_essay_argument("Presence and Intensity", false)
+        .unwrap();
+    assert_eq!(cached.nodes.len(), 2);
+}

@@ -45,9 +45,10 @@ use super::{
 /// `vault_meta` key storing the serialized [`ModelRoutingConfig`].
 pub const MODEL_ROUTING_META_KEY: &str = "model_routing";
 
-const DEFAULT_COMPILER_TIMEOUT_MS: u64 = 45_000;
+const DEFAULT_COMPILER_TIMEOUT_MS: u64 = 90_000;
 const DEFAULT_COMPILER_MAX_TOKENS: u32 = 2_200;
 const DEFAULT_SYNTHESIS_MAX_TOKENS: u32 = 4_096;
+const DEFAULT_ARGUMENT_MAX_TOKENS: u32 = 6_000;
 const COMPILER_BATCH_SIZE: usize = 6;
 const SYNTHESIS_BATCH_SIZE: usize = 3;
 const COMPILER_CONCURRENCY: usize = 4;
@@ -2596,6 +2597,721 @@ impl Vault {
 
         Ok(summary)
     }
+
+    /// Decompose a single readable (non-`vault_only`) essay into a structured Thesis → Premises →
+    /// Supporting Details / Evidence → Objections → Rebuttals → Concessions / Falsifiers argument
+    /// graph using the configured `compile` LLM, verifying every direct quote verbatim against
+    /// SQLCipher, persisting cross-block associative arrows (`supports`, `contradicts`,
+    /// `supersedes`, `synthesizes`, `abstracts`, `stet:exemplifies`, `stet:refutes`,
+    /// `stet:scopes`) with `arrow_witnesses`, and caching the map in `local_meta_json.argument_map`.
+    pub fn analyze_essay_argument(
+        &self,
+        essay_query: &str,
+        force: bool,
+    ) -> Result<EssayArgumentMap, StoreError> {
+        let query_clean = essay_query.trim().to_owned();
+        if query_clean.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "essay selector (doc_id or title) must be non-empty".into(),
+            ));
+        }
+        let query_low = query_clean.to_lowercase();
+
+        let (root_node, root_title, cached_map, ordered_blocks, memes_by_block) =
+            self.read_only(move |conn| {
+                // Fail-closed: never analyze or transmit `vault_only` essays over HTTP.
+                let root_sql = format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.kind = 'block' AND n.parent_id IS NULL \
+                       AND ev.effective_visibility <> 'vault_only' \
+                       AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                     ORDER BY n.created_at ASC, n.id ASC"
+                );
+                let mut r_stmt = conn.prepare(&root_sql)?;
+                let roots: Vec<Node> = r_stmt
+                    .query_map([], row_to_node)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+
+                let title_of = |n: &Node| -> String {
+                    if let Ok(Value::Object(lm)) = serde_json::from_str::<Value>(&n.local_meta_json)
+                    {
+                        if let Some(t) = lm
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return t.to_owned();
+                        }
+                    }
+                    n.content
+                        .lines()
+                        .next()
+                        .unwrap_or("Untitled Essay")
+                        .trim_start_matches('#')
+                        .trim()
+                        .to_owned()
+                };
+
+                let mut matched: Option<(Node, String)> = None;
+                for r in &roots {
+                    let t = title_of(r);
+                    if r.id == query_clean || t.to_lowercase() == query_low {
+                        matched = Some((r.clone(), t));
+                        break;
+                    }
+                }
+                if matched.is_none() {
+                    let prefix_hits: Vec<(Node, String)> = roots
+                        .iter()
+                        .filter_map(|r| {
+                            let t = title_of(r);
+                            if r.id.starts_with(&query_clean)
+                                || t.to_lowercase().contains(&query_low)
+                            {
+                                Some((r.clone(), t))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if prefix_hits.len() == 1 {
+                        matched = Some(prefix_hits[0].clone());
+                    } else if prefix_hits.len() > 1 {
+                        let names = prefix_hits
+                            .iter()
+                            .take(6)
+                            .map(|(_, t)| t.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(StoreError::InvalidInput(format!(
+                            "ambiguous essay selector `{query_clean}` matched multiple essays: {names}"
+                        )));
+                    }
+                }
+
+                let Some((root, title)) = matched else {
+                    return Err(StoreError::PostNotFound(format!(
+                        "readable non-vault_only essay matching `{query_clean}` not found"
+                    )));
+                };
+
+                let cached: Option<EssayArgumentMap> =
+                    serde_json::from_str::<Value>(&root.local_meta_json)
+                        .ok()
+                        .and_then(|v| v.get("argument_map").cloned())
+                        .and_then(|am| serde_json::from_value::<EssayArgumentMap>(am).ok());
+
+                // Load ordered readable child blocks under `root.id` (excluding any `vault_only` block).
+                let blk_sql = format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE (n.parent_id = ?1 OR n.id = ?1) \
+                       AND n.kind = 'block' \
+                       AND ev.effective_visibility <> 'vault_only' \
+                       AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                     ORDER BY CASE WHEN n.id = ?1 THEN 0 ELSE 1 END, n.created_at ASC, n.id ASC"
+                );
+                let mut b_stmt = conn.prepare(&blk_sql)?;
+                let raw_blocks: Vec<Node> = b_stmt
+                    .query_map(params![root.id], row_to_node)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+
+                // Walk blocks in order, tracking nearest ATX heading for each substantive paragraph.
+                let mut current_section: Option<String> = None;
+                let mut body_blocks: Vec<(Node, Option<String>)> = Vec::new();
+                for b in raw_blocks {
+                    let t = b.content.trim();
+                    if t.is_empty() || t == "---" {
+                        continue;
+                    }
+                    if t.starts_with("---") && (t.ends_with("---") || t.contains("\nname:") || t.contains("\ntitle:")) {
+                        continue;
+                    }
+                    if t.starts_with('#') && !t.contains('\n') {
+                        let heading = t.trim_start_matches('#').trim().to_owned();
+                        if !heading.is_empty() && !heading.eq_ignore_ascii_case(&title) {
+                            current_section = Some(heading);
+                        }
+                        continue;
+                    }
+                    if t.chars().count() < 45 {
+                        continue;
+                    }
+                    body_blocks.push((b, current_section.clone()));
+                }
+
+                // Collect existing `#meme` tags attached to any of these blocks.
+                let mut memes_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                if !body_blocks.is_empty() {
+                    let mut m_stmt = conn.prepare(
+                        "SELECT a.source_id, m.content FROM arrows a \
+                         JOIN nodes m ON m.id = a.target_id \
+                         WHERE a.role = 'associative' AND a.type = 'tagged_with' \
+                           AND a.status <> 'pruned' AND a.valid_until IS NULL \
+                           AND m.kind = 'meme'",
+                    )?;
+                    let bset: BTreeSet<String> =
+                        body_blocks.iter().map(|(n, _)| n.id.clone()).collect();
+                    let m_rows = m_stmt.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    for row in m_rows {
+                        let (src, lbl) = row?;
+                        if bset.contains(&src) {
+                            let entry = memes_map.entry(src).or_default();
+                            if !entry.contains(&lbl) {
+                                entry.push(lbl);
+                            }
+                        }
+                    }
+                }
+
+                Ok((root, title, cached, body_blocks, memes_map))
+            })?;
+
+        if !force {
+            if let Some(map) = cached_map {
+                if !map.nodes.is_empty() {
+                    return Ok(map);
+                }
+            }
+        }
+
+        if ordered_blocks.is_empty() {
+            return Err(StoreError::InvalidInput(format!(
+                "essay `{root_title}` has no substantive readable paragraphs to analyze"
+            )));
+        }
+
+        let routing = self.read_only(load_model_routing_in_conn)?;
+        let Some(client) = HttpChatEndpoint::resolve_for_compile(&routing)? else {
+            return Err(StoreError::InvalidInput(
+                "no `compile` model endpoint configured (configure via `stet models set compile ...`)"
+                    .into(),
+            ));
+        };
+        let clean_model = normalize_optional_model_id(Some(&client.model))?
+            .unwrap_or_else(|| client.model.clone());
+        let bot_label = derived_bot_label("stet-mcp", Some(&clean_model))?;
+
+        // Cap at 36 evenly spaced paragraphs for ultra-long essays so the full arc fits in one holistic call.
+        let selected_blocks: Vec<(Node, Option<String>)> = if ordered_blocks.len() <= 36 {
+            ordered_blocks
+        } else {
+            let step = ordered_blocks.len() as f64 / 36.0;
+            (0..36)
+                .map(|i| {
+                    let idx = ((i as f64 * step).floor() as usize).min(ordered_blocks.len() - 1);
+                    ordered_blocks[idx].clone()
+                })
+                .collect()
+        };
+
+        let mut allowed_blocks: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+        let mut block_alias_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut essay_prompt = String::new();
+        for (idx, (blk, sec)) in selected_blocks.iter().enumerate() {
+            let ptag = format!("P{}", idx + 1);
+            allowed_blocks.insert(blk.id.clone(), (blk.content.clone(), sec.clone()));
+            block_alias_map.insert(ptag.clone(), blk.id.clone());
+            block_alias_map.insert(ptag.to_lowercase(), blk.id.clone());
+            block_alias_map.insert(blk.id.clone(), blk.id.clone());
+            if blk.id.len() >= 8 {
+                block_alias_map.insert(blk.id[..8].to_owned(), blk.id.clone());
+            }
+            let sec_tag = sec
+                .as_deref()
+                .map(|s| format!(" section=\"{s}\""))
+                .unwrap_or_default();
+            essay_prompt.push_str(&format!(
+                "\n[{ptag}{sec_tag}]\n{}\n",
+                compact_snippet(&blk.content, 1100)
+            ));
+        }
+
+        let system = concat!(
+            "You are Stet's essay argument-structure analyzer. Given every ordered paragraph of an essay (labeled `[P1]`, `[P2]`, ... with section headings), decompose the entire essay into an explicit, complete directed argument graph showing how the essay's central thesis is built, supported, challenged, defended, scoped, and falsified.\n",
+            "Return STRICT JSON ONLY (no markdown fences) following these rules:\n",
+            "1. Identify exactly ONE `thesis` node (the central overarching claim of the essay, id `\"thesis\"`).\n",
+            "2. Decompose the rest of the essay into 12 to 22 crisp argument nodes covering EVERY major section, assigning each node an explicit rhetorical `role`:\n",
+            "   - `thesis`: the essay's central overarching claim (exactly 1 node)\n",
+            "   - `premise`: a core load-bearing philosophical, formal, or structural step advancing the thesis\n",
+            "   - `evidence`: a concrete example, thought experiment, clinical/empirical case, etymology, or mechanism illustrating or backing a premise\n",
+            "   - `objection`: an explicit rival view, counterargument, or trap raised by the essay\n",
+            "   - `rebuttal`: the author's direct answer or dissolution of an objection\n",
+            "   - `concession`: an explicit cost owned, scope limit, honest boundary, or admitted downgrade\n",
+            "   - `falsifier`: an explicit condition stating what would change the author's mind or refute a layer\n",
+            "3. For EVERY node, set `block_id` to the exact paragraph tag (`\"P1\"`, `\"P2\"`, ...), copy a concise 1-sentence VERBATIM `excerpt` character-for-character from that paragraph, and write a concise 1-sentence AI `translation` explaining what logical work that quote does in the argument.\n",
+            "4. Emit 16 to 30 directed inferential `edges` (`source -> target`) connecting supporting details -> premises -> thesis, objections -> what they challenge (`contradicts`), rebuttals -> objections (`stet:refutes` or `supersedes`), examples -> premises (`stet:exemplifies`), concessions/falsifiers -> what they bound (`stet:scopes`), and synthesis/summary moves (`synthesizes` / `abstracts`).\n",
+            "5. Ensure every non-thesis node connects (directly or via a chain) into the argument graph.\n",
+            "Schema:\n",
+            "{\"action\":\"ARGUMENT_MAP\",\"thesis_id\":\"thesis\",\"nodes\":[{\"id\":\"thesis\",\"block_id\":\"P2\",\"role\":\"thesis\"|\"premise\"|\"evidence\"|\"objection\"|\"rebuttal\"|\"concession\"|\"falsifier\",\"label\":\"<4-9 word claim title>\",\"excerpt\":\"<exact verbatim 1-sentence substring from that paragraph>\",\"translation\":\"<1-sentence AI translation of the logical move>\"}],\"edges\":[{\"source\":\"<node id>\",\"target\":\"<node id>\",\"relation\":\"supports\"|\"contradicts\"|\"supersedes\"|\"synthesizes\"|\"abstracts\"|\"stet:exemplifies\"|\"stet:refutes\"|\"stet:scopes\",\"rationale\":\"<1 concise sentence>\"}]}"
+        );
+
+        let user = format!("Essay Title: \"{root_title}\"\n\nOrdered Paragraphs:\n{essay_prompt}");
+        let raw_reply = call_chat_completion(&client, system, &user, DEFAULT_ARGUMENT_MAX_TOKENS)
+            .map_err(|e| {
+            StoreError::InvalidInput(format!("essay argument LLM call failed: {e}"))
+        })?;
+
+        let Some((thesis_id, parsed_nodes, parsed_edges)) =
+            parse_essay_argument_json(&raw_reply, &block_alias_map)
+        else {
+            let tail: String = raw_reply
+                .chars()
+                .rev()
+                .take(120)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            return Err(StoreError::InvalidInput(format!(
+                "compiler LLM returned invalid or empty ARGUMENT_MAP JSON (len={}, head={:?}, tail={:?})",
+                raw_reply.len(),
+                compact_snippet(&raw_reply, 120),
+                compact_snippet(&tail, 120)
+            )));
+        };
+
+        let mut verified_nodes: Vec<ArgumentNodeItem> = Vec::with_capacity(parsed_nodes.len());
+        let mut node_block_by_id: BTreeMap<String, String> = BTreeMap::new();
+        for pn in parsed_nodes {
+            let Some((full_text, sec)) = allowed_blocks.get(&pn.block_id) else {
+                continue;
+            };
+            let quote = verify_verbatim_quote_excerpt(full_text, pn.excerpt.as_deref(), 360);
+            let linked_memes = memes_by_block
+                .get(&pn.block_id)
+                .cloned()
+                .unwrap_or_default();
+            node_block_by_id.insert(pn.id.clone(), pn.block_id.clone());
+            verified_nodes.push(ArgumentNodeItem {
+                id: pn.id,
+                block_id: pn.block_id,
+                section: sec.clone(),
+                role: pn.role,
+                label: pn.label,
+                translation: pn.translation,
+                quote,
+                linked_memes,
+            });
+        }
+
+        let mut verified_edges: Vec<ArgumentEdgeItem> = Vec::with_capacity(parsed_edges.len());
+        for pe in parsed_edges {
+            let (Some(sb), Some(tb)) = (
+                node_block_by_id.get(&pe.source),
+                node_block_by_id.get(&pe.target),
+            ) else {
+                continue;
+            };
+            verified_edges.push(ArgumentEdgeItem {
+                source: pe.source,
+                target: pe.target,
+                source_block_id: sb.clone(),
+                target_block_id: tb.clone(),
+                relation: pe.relation,
+                rationale: pe.rationale,
+            });
+        }
+
+        let analyzed_at = now_ms();
+        let doc_id = root_node.id.clone();
+        let title_clone = root_title.clone();
+        let model_clone = clean_model.clone();
+        let thesis_clone = thesis_id.clone();
+        let nodes_for_tx = verified_nodes.clone();
+        let edges_for_tx = verified_edges.clone();
+        let bot_lbl = bot_label.clone();
+
+        let persisted_arrows = self.writer.write_value(move |tx| {
+            let now = analyzed_at;
+            let bot = ensure_derived_actor_in_tx(tx, AuthorRole::Bot, &bot_lbl)?;
+            let mut arrow_count = 0usize;
+
+            // 1. Stamp rhetorical role metadata onto each participating block's `local_meta_json`.
+            let mut stamped_blocks = BTreeSet::new();
+            for item in &nodes_for_tx {
+                if !stamped_blocks.insert(item.block_id.clone()) {
+                    continue;
+                }
+                if let Some(bnode) = super::node_in_tx(tx, &item.block_id)? {
+                    let mut obj = serde_json::from_str::<Value>(&bnode.local_meta_json)
+                        .ok()
+                        .and_then(|v| v.as_object().cloned())
+                        .unwrap_or_default();
+                    obj.insert("argument_role".into(), Value::String(item.role.clone()));
+                    obj.insert("argument_label".into(), Value::String(item.label.clone()));
+                    obj.insert(
+                        "argument_translation".into(),
+                        Value::String(item.translation.clone()),
+                    );
+                    let next_local = Value::Object(obj).to_string();
+                    tx.execute(
+                        "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+                        params![next_local, bnode.id],
+                    )?;
+                }
+            }
+
+            // 2. Wire cross-block inferential edges as real `Proposed` associative arrows + witnesses.
+            for e in &edges_for_tx {
+                if e.source_block_id == e.target_block_id {
+                    continue;
+                }
+                let Some(arrow_type) = ArrowType::parse(&e.relation) else {
+                    continue;
+                };
+                let existing: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM arrows \
+                         WHERE source_id = ?1 AND target_id = ?2 \
+                           AND role = 'associative' AND type = ?3 \
+                           AND status <> 'pruned' AND valid_until IS NULL \
+                         LIMIT 1",
+                        params![e.source_block_id, e.target_block_id, arrow_type.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let aid = match existing {
+                    Some(id) => id,
+                    None => {
+                        let extra_meta = json!({
+                            "rationale": e.rationale,
+                            "argument_source_claim": e.source,
+                            "argument_target_claim": e.target,
+                        });
+                        let cand = NewArrow {
+                            id: String::new(),
+                            source_id: e.source_block_id.clone(),
+                            target_id: e.target_block_id.clone(),
+                            role: ArrowRole::Associative,
+                            arrow_type,
+                            author_pubkey: bot.pubkey.clone(),
+                            status: ArrowStatus::Proposed,
+                            rationale: Some(e.rationale.clone()),
+                            meta_json: Some(extra_meta.to_string()),
+                            valid_from: now,
+                            valid_until: None,
+                            created_at: now,
+                        };
+                        let merged = super::merge_meta(
+                            json!({ "rationale": e.rationale }),
+                            cand.meta_json.as_deref(),
+                        )?;
+                        let expected_id = super::signing::compute_arrow_id(&cand, &merged);
+                        if super::arrow_in_tx(tx, &expected_id)?.is_some() {
+                            expected_id
+                        } else {
+                            arrow_count += 1;
+                            insert_arrow_returning_id_in_tx(tx, &cand)?
+                        }
+                    }
+                };
+                upsert_witness_if_source_node_in_tx(tx, &e.source_block_id, &aid, true, now)?;
+            }
+
+            // 3. Cache complete `EssayArgumentMap` in the essay root's `local_meta_json`.
+            let full_map = EssayArgumentMap {
+                doc_id: doc_id.clone(),
+                title: title_clone,
+                model: model_clone,
+                analyzed_at: now,
+                thesis_id: thesis_clone,
+                nodes: nodes_for_tx,
+                edges: edges_for_tx,
+                persisted_arrows: arrow_count,
+            };
+            if let Some(rnode) = super::node_in_tx(tx, &doc_id)? {
+                let mut obj = serde_json::from_str::<Value>(&rnode.local_meta_json)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                obj.insert(
+                    "argument_map".into(),
+                    serde_json::to_value(&full_map).unwrap_or(Value::Null),
+                );
+                let next_local = Value::Object(obj).to_string();
+                tx.execute(
+                    "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+                    params![next_local, doc_id],
+                )?;
+            }
+
+            Ok(arrow_count)
+        })?;
+
+        Ok(EssayArgumentMap {
+            doc_id: root_node.id,
+            title: root_title,
+            model: clean_model,
+            analyzed_at,
+            thesis_id,
+            nodes: verified_nodes,
+            edges: verified_edges,
+            persisted_arrows,
+        })
+    }
+}
+
+/// One rhetorical claim/detail node in a single-essay [`EssayArgumentMap`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgumentNodeItem {
+    pub id: String,
+    pub block_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    pub role: String,
+    pub label: String,
+    pub translation: String,
+    pub quote: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_memes: Vec<String>,
+}
+
+/// One directed inferential link in a single-essay [`EssayArgumentMap`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgumentEdgeItem {
+    pub source: String,
+    pub target: String,
+    pub source_block_id: String,
+    pub target_block_id: String,
+    pub relation: String,
+    pub rationale: String,
+}
+
+/// Complete Thesis → Premises → Supporting Details → Objections / Rebuttals / Concessions argument
+/// graph decomposed from a single essay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EssayArgumentMap {
+    pub doc_id: String,
+    pub title: String,
+    pub model: String,
+    pub analyzed_at: i64,
+    pub thesis_id: String,
+    pub nodes: Vec<ArgumentNodeItem>,
+    pub edges: Vec<ArgumentEdgeItem>,
+    pub persisted_arrows: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedArgumentNode {
+    pub id: String,
+    pub block_id: String,
+    pub role: String,
+    pub label: String,
+    pub excerpt: Option<String>,
+    pub translation: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedArgumentEdge {
+    pub source: String,
+    pub target: String,
+    pub relation: String,
+    pub rationale: String,
+}
+
+/// Strictly parse and validate the `ARGUMENT_MAP` JSON emitted by the essay argument analyzer.
+pub fn parse_essay_argument_json(
+    raw: &str,
+    block_aliases: &BTreeMap<String, String>,
+) -> Option<(String, Vec<ParsedArgumentNode>, Vec<ParsedArgumentEdge>)> {
+    let cleaned = strip_json_fence(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(cleaned)
+        .or_else(|_| {
+            let start = cleaned.find('{').ok_or(())?;
+            let end = cleaned.rfind('}').ok_or(())?;
+            if end <= start {
+                return Err(());
+            }
+            serde_json::from_str(&cleaned[start..=end]).map_err(|_| ())
+        })
+        .ok()?;
+    let obj = parsed.as_object()?;
+    if let Some(action) = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+    {
+        if !action.is_empty() && action != "ARGUMENT_MAP" {
+            return None;
+        }
+    }
+
+    let raw_nodes = obj.get("nodes").and_then(Value::as_array)?;
+    let mut nodes = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut thesis_id = obj
+        .get("thesis_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    for entry in raw_nodes {
+        let Some(m) = entry.as_object() else {
+            continue;
+        };
+        let Some(id) = m
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 32)
+        else {
+            continue;
+        };
+        let raw_bid = m
+            .get("block_id")
+            .or_else(|| m.get("paragraph"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().trim_matches(|c| c == '[' || c == ']'))
+            .unwrap_or("");
+        let Some(block_id) = block_aliases
+            .get(raw_bid)
+            .or_else(|| block_aliases.get(&raw_bid.to_lowercase()))
+        else {
+            continue;
+        };
+        let role = match m
+            .get("role")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("thesis") => "thesis",
+            Some("premise") | Some("claim") => "premise",
+            Some("evidence") | Some("example") | Some("detail") => "evidence",
+            Some("objection") | Some("counterargument") => "objection",
+            Some("rebuttal") | Some("reply") => "rebuttal",
+            Some("concession") | Some("scope") | Some("boundary") => "concession",
+            Some("falsifier") => "falsifier",
+            _ => "premise",
+        };
+        let Some(label) = m
+            .get("label")
+            .and_then(Value::as_str)
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| s.chars().count() >= 4)
+        else {
+            continue;
+        };
+        let Some(translation) = m
+            .get("translation")
+            .and_then(Value::as_str)
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| s.chars().count() >= 10)
+        else {
+            continue;
+        };
+        if !seen_ids.insert(id.to_owned()) {
+            continue;
+        }
+        if role == "thesis" && thesis_id.is_none() {
+            thesis_id = Some(id.to_owned());
+        }
+        let excerpt = m
+            .get("excerpt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        nodes.push(ParsedArgumentNode {
+            id: id.to_owned(),
+            block_id: block_id.to_owned(),
+            role: role.to_owned(),
+            label: label.chars().take(96).collect(),
+            excerpt,
+            translation: translation.chars().take(320).collect(),
+        });
+        if nodes.len() >= 32 {
+            break;
+        }
+    }
+    if nodes.is_empty() {
+        return None;
+    }
+    let resolved_thesis = thesis_id
+        .filter(|tid| seen_ids.contains(tid))
+        .or_else(|| {
+            nodes
+                .iter()
+                .find(|n| n.role == "thesis")
+                .map(|n| n.id.clone())
+        })
+        .unwrap_or_else(|| nodes[0].id.clone());
+
+    let mut edges = Vec::new();
+    let mut seen_edges = BTreeSet::new();
+    if let Some(raw_edges) = obj.get("edges").and_then(Value::as_array) {
+        for entry in raw_edges {
+            let Some(m) = entry.as_object() else {
+                continue;
+            };
+            let Some(src) = m
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| seen_ids.contains(*id))
+            else {
+                continue;
+            };
+            let Some(dst) = m
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| seen_ids.contains(*id) && *id != src)
+            else {
+                continue;
+            };
+            let relation = match m
+                .get("relation")
+                .or_else(|| m.get("type"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("supports") => "supports",
+                Some("contradicts") => "contradicts",
+                Some("supersedes") => "supersedes",
+                Some("synthesizes") => "synthesizes",
+                Some("abstracts") => "abstracts",
+                Some("stet:exemplifies") | Some("exemplifies") => "stet:exemplifies",
+                Some("stet:refutes") | Some("refutes") => "stet:refutes",
+                Some("stet:scopes") | Some("scopes") => "stet:scopes",
+                _ => continue,
+            };
+            let Some(rationale) = m
+                .get("rationale")
+                .and_then(Value::as_str)
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| s.chars().count() >= 6)
+            else {
+                continue;
+            };
+            if !seen_edges.insert((src.to_owned(), dst.to_owned(), relation.to_owned())) {
+                continue;
+            }
+            edges.push(ParsedArgumentEdge {
+                source: src.to_owned(),
+                target: dst.to_owned(),
+                relation: relation.to_owned(),
+                rationale: rationale.chars().take(260).collect(),
+            });
+            if edges.len() >= 48 {
+                break;
+            }
+        }
+    }
+
+    Some((resolved_thesis, nodes, edges))
 }
 
 #[derive(Default)]
