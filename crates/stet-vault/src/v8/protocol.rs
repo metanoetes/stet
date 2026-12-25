@@ -4446,6 +4446,42 @@ pub(crate) fn update_meme_synthesis_in_tx(
     Ok(true)
 }
 
+/// Merge new verbatim quote-translation glosses onto a `#meme` hub without erasing quotes already
+/// collected from other essays. Deduplicates by `block_id` (updating an existing entry on re-run)
+/// while preserving any prior `definition` or `formula` unless newly supplied.
+pub(crate) fn merge_meme_quote_glosses_in_tx(
+    tx: &Transaction<'_>,
+    meme_id: &str,
+    definition: Option<&str>,
+    formula: Option<&str>,
+    new_glosses: &[MemeQuoteGloss],
+) -> Result<bool, StoreError> {
+    let Some(node) = node_in_tx(tx, meme_id)? else {
+        return Ok(false);
+    };
+    let existing = extract_meme_synthesis(&node);
+    let mut merged: Vec<MemeQuoteGloss> = existing.quote_glosses;
+    for gloss in new_glosses {
+        if let Some(slot) = merged.iter_mut().find(|g| g.block_id == gloss.block_id) {
+            *slot = gloss.clone();
+        } else {
+            merged.push(gloss.clone());
+        }
+    }
+    if merged.len() > 24 {
+        let drop_n = merged.len() - 24;
+        merged.drain(0..drop_n);
+    }
+    let next_def = definition
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(existing.definition.as_deref());
+    let next_formula = formula
+        .and_then(|raw| sanitize_meme_formula(raw, &node.content))
+        .or(existing.formula);
+    update_meme_synthesis_in_tx(tx, meme_id, next_def, next_formula.as_deref(), &merged)
+}
+
 pub(crate) fn ensure_meme_with_formula_in_tx(
     tx: &Transaction<'_>,
     raw_label: &str,

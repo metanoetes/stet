@@ -1412,13 +1412,14 @@ fn meme_synthesis_links_verbatim_quotes_translations_and_equivalents() {
 }
 
 #[test]
-fn essay_argument_map_extracts_thesis_supporting_details_and_persists_arrows() {
+fn essay_argument_map_uses_pure_memes_relational_roles_and_overlaps_across_essays() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use stet_vault::v8::{ModelRoleSlot, SetModelRoutingRequest};
+    use stet_vault::v8::{extract_meme_synthesis, ModelRoleSlot, SetModelRoutingRequest};
 
     let vault = mem_vault();
-    let root = vault
+    let root_pk = vault.root_actor().unwrap().pubkey;
+    let root1 = vault
         .create_document(CreateDocumentRequest {
             text: "# Presence and Intensity".into(),
             kind: Some(NodeKind::Block),
@@ -1433,8 +1434,8 @@ fn essay_argument_map_extracts_thesis_supporting_details_and_persists_arrows() {
         .insert_node(NewNode {
             id: b_thesis_id.clone(),
             kind: NodeKind::Block,
-            author_pubkey: vault.root_actor().unwrap().pubkey,
-            parent_id: Some(root.id.clone()),
+            author_pubkey: root_pk.clone(),
+            parent_id: Some(root1.id.clone()),
             span: None,
             content: "The claim of this essay is that presence and intensity have different explanations, different distributions, and different epistemologies.".into(),
             visibility: Visibility::Public,
@@ -1448,8 +1449,8 @@ fn essay_argument_map_extracts_thesis_supporting_details_and_persists_arrows() {
         .insert_node(NewNode {
             id: b_evidence_id.clone(),
             kind: NodeKind::Block,
-            author_pubkey: vault.root_actor().unwrap().pubkey,
-            parent_id: Some(root.id.clone()),
+            author_pubkey: root_pk.clone(),
+            parent_id: Some(root1.id.clone()),
             span: None,
             content: "In depersonalization, ownership drains while content and cognition persist — the world still shows up, but no longer for me.".into(),
             visibility: Visibility::Public,
@@ -1459,6 +1460,50 @@ fn essay_argument_map_extracts_thesis_supporting_details_and_persists_arrows() {
             created_at: 1_700_000_002,
         })
         .unwrap();
+
+    // Second essay invoking the SAME `#presence and intensity` meme + raising an objection meme!
+    let root2 = vault
+        .create_document(CreateDocumentRequest {
+            text: "# Construction and Givenness".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: Some(json!({ "title": "Construction and Givenness" })),
+        })
+        .unwrap();
+    let b2_shared_id = "cg_block_shared".to_owned();
+    let b2_obj_id = "cg_block_objection".to_owned();
+    vault
+        .insert_node(NewNode {
+            id: b2_shared_id.clone(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk.clone(),
+            parent_id: Some(root2.id.clone()),
+            span: None,
+            content: "Self-model theory explains intensity and ownership construction, while leaving presence as an unexplained base.".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: 1_700_000_003,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: b2_obj_id.clone(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk,
+            parent_id: Some(root2.id.clone()),
+            span: None,
+            content: "A radical illusionist objects that introspection manufactures certainty even in a completely dark system.".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: 1_700_000_004,
+        })
+        .unwrap();
+
     let _secret_essay = vault
         .create_document(CreateDocumentRequest {
             text: "TOP_SECRET_PRIVATE_ESSAY_BODY that must fail closed under stet analyze.".into(),
@@ -1476,79 +1521,105 @@ fn essay_argument_map_extracts_thesis_supporting_details_and_persists_arrows() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let bt_id = b_thesis_id.clone();
-    let be_id = b_evidence_id.clone();
 
     let server_handle = thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let mut raw = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let n = stream.read(&mut chunk).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&chunk[..n]);
-                if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let hdr = String::from_utf8_lossy(&raw[..split]);
-                    let content_len = hdr
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            if k.trim().eq_ignore_ascii_case("content-length") {
-                                v.trim().parse::<usize>().ok()
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or(0);
-                    if raw.len() >= split + 4 + content_len {
+        for call_idx in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
                         break;
                     }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&raw[..split]);
+                        let content_len = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= split + 4 + content_len {
+                            break;
+                        }
+                    }
                 }
+                let inner = if call_idx == 0 {
+                    json!({
+                        "action": "MEME_ARGUMENT_GRAPH",
+                        "thesis_memes": ["presence and intensity"],
+                        "memes": [
+                            {
+                                "meme": "presence and intensity",
+                                "block_id": "P1",
+                                "excerpt": "presence and intensity have different explanations, different distributions, and different epistemologies.",
+                                "translation": "Splits phenomenal presence from structural intensity as distinct explananda.",
+                                "formula": "presence ⊥ intensity -> separate epistemologies"
+                            },
+                            {
+                                "meme": "clinical depersonalization seams",
+                                "block_id": "P2",
+                                "excerpt": "HALLUCINATED NONEXISTENT QUOTE THAT MUST BE REPLACED VERBATIM",
+                                "translation": "Shows self-ownership can fail while phenomenal presence continues."
+                            }
+                        ],
+                        "relations": [
+                            {
+                                "source": "clinical depersonalization seams",
+                                "target": "presence and intensity",
+                                "relation": "stet:evidence_for",
+                                "rationale": "Clinical dissociation demonstrates that ownership/intensity varies independently of presence."
+                            }
+                        ]
+                    })
+                } else {
+                    json!({
+                        "action": "MEME_ARGUMENT_GRAPH",
+                        "thesis_memes": ["presence and intensity"],
+                        "memes": [
+                            {
+                                "meme": "presence and intensity",
+                                "block_id": "P1",
+                                "excerpt": "Self-model theory explains intensity and ownership construction, while leaving presence as an unexplained base.",
+                                "translation": "Recasts self-model theory as an intensity-only theory requiring a phenomenal base."
+                            },
+                            {
+                                "meme": "illusionist certainty debunker",
+                                "block_id": "P2",
+                                "excerpt": "introspection manufactures certainty even in a completely dark system.",
+                                "translation": "Challenges the phenomenal datum by arguing certainty could be generated without presence."
+                            }
+                        ],
+                        "relations": [
+                            {
+                                "source": "illusionist certainty debunker",
+                                "target": "presence and intensity",
+                                "relation": "stet:objection_to",
+                                "rationale": "Argues manufactured certainty undermines the base presence claim."
+                            }
+                        ]
+                    })
+                };
+                let envelope = json!({
+                    "choices": [{ "message": { "content": inner.to_string() } }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    envelope.len(),
+                    envelope
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
-            let inner = json!({
-                "action": "ARGUMENT_MAP",
-                "thesis_id": "thesis",
-                "nodes": [
-                    {
-                        "id": "thesis",
-                        "block_id": bt_id,
-                        "role": "thesis",
-                        "label": "Presence and intensity are separate explananda",
-                        "excerpt": "presence and intensity have different explanations, different distributions, and different epistemologies.",
-                        "translation": "Establishes the essay's central thesis splitting phenomenal presence from structural intensity."
-                    },
-                    {
-                        "id": "e1",
-                        "block_id": be_id,
-                        "role": "evidence",
-                        "label": "Depersonalization separates ownership from presence",
-                        "excerpt": "HALLUCINATED NONEXISTENT QUOTE THAT MUST BE REPLACED VERBATIM",
-                        "translation": "Uses clinical depersonalization to prove self-ownership can fail while phenomenal presence continues."
-                    }
-                ],
-                "edges": [
-                    {
-                        "source": "e1",
-                        "target": "thesis",
-                        "relation": "stet:exemplifies",
-                        "rationale": "Clinical dissociation concretely demonstrates that intensity/self-modeling varies independently of presence."
-                    }
-                ]
-            });
-            let envelope = json!({
-                "choices": [{ "message": { "content": inner.to_string() } }]
-            })
-            .to_string();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                envelope.len(),
-                envelope
-            );
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
-            let _ = stream.shutdown(std::net::Shutdown::Write);
         }
     });
 
@@ -1564,35 +1635,71 @@ fn essay_argument_map_extracts_thesis_supporting_details_and_persists_arrows() {
         })
         .unwrap();
 
-    let map = vault
+    let map1 = vault
         .analyze_essay_argument("Presence and Intensity", false)
+        .unwrap();
+    let map2 = vault
+        .analyze_essay_argument("Construction and Givenness", false)
         .unwrap();
     server_handle.join().unwrap();
 
-    assert_eq!(map.thesis_id, "thesis");
-    assert_eq!(map.nodes.len(), 2);
-    assert_eq!(map.edges.len(), 1);
-    assert_eq!(map.persisted_arrows, 1);
-    // Verbatim substring verified:
+    assert_eq!(map1.memes.len(), 2);
+    assert_eq!(map1.thesis_meme_ids.len(), 1);
+    // Verbatim substring verified on quote 0, hallucinated excerpt replaced verbatim on quote 1:
     assert_eq!(
-        map.nodes[0].quote,
+        map1.memes[0].quote,
         "presence and intensity have different explanations, different distributions, and different epistemologies."
     );
-    // Hallucinated excerpt replaced verbatim from SQLCipher block!
-    assert!(map.nodes[1]
+    assert!(map1.memes[1]
         .quote
         .contains("In depersonalization, ownership drains"));
-    // Real `stet:exemplifies` arrow persisted in SQLCipher `arrows`!
-    assert!(vault.list_arrows().unwrap().iter().any(|a| {
-        a.source_id == b_evidence_id
-            && a.target_id == b_thesis_id
-            && a.role == ArrowRole::Associative
-            && a.arrow_type.as_str() == "stet:exemplifies"
-            && a.status == ArrowStatus::Proposed
+
+    // Essay 2 REUSED the exact same raw `#presence and intensity` meme node!
+    assert_eq!(map2.reused_memes, 1);
+    assert_eq!(map2.memes[0].meme_id, map1.memes[0].meme_id);
+    assert!(map2.memes[0].reused);
+
+    // Merged verbatim quotes from BOTH essays live on the exact same `#meme` node!
+    let shared_node = vault.node(&map1.memes[0].meme_id).unwrap().unwrap();
+    assert_eq!(shared_node.kind, NodeKind::Meme);
+    let synth = extract_meme_synthesis(&shared_node);
+    assert_eq!(synth.quote_glosses.len(), 2);
+
+    // Relations are real SQLCipher arrows (`stet:thesis_of`, `stet:evidence_for`, `stet:objection_to`)!
+    let arrows = vault.list_arrows().unwrap();
+    assert!(arrows.iter().any(|a| {
+        a.source_id == map1.memes[0].meme_id
+            && a.target_id == root1.id
+            && a.arrow_type.as_str() == "stet:thesis_of"
     }));
-    // Second call hits cached `local_meta_json.argument_map` with 0 HTTP calls!
+    assert!(arrows.iter().any(|a| {
+        a.source_id == map1.memes[1].meme_id
+            && a.target_id == map1.memes[0].meme_id
+            && a.arrow_type.as_str() == "stet:evidence_for"
+    }));
+    assert!(arrows.iter().any(|a| {
+        a.source_id == map2.memes[1].meme_id
+            && a.target_id == map1.memes[0].meme_id
+            && a.arrow_type.as_str() == "stet:objection_to"
+    }));
+
+    // Multi-essay overlap web shows 1 shared `#meme` bridging both essays with 0 `vault_only` leaks!
+    let web = vault.export_meme_argument_web(&[]).unwrap();
+    assert_eq!(web.essays.len(), 2);
+    assert_eq!(web.overlapping_meme_count, 1);
+    assert_eq!(web.memes.len(), 3);
+    assert_eq!(web.edges.len(), 2);
+    let shared_web_meme = web
+        .memes
+        .iter()
+        .find(|m| m.label == "presence and intensity")
+        .unwrap();
+    assert_eq!(shared_web_meme.essays.len(), 2);
+    assert_eq!(shared_web_meme.quotes.len(), 2);
+
+    // Cached call hits `local_meta_json.argument_map` with 0 HTTP calls!
     let cached = vault
         .analyze_essay_argument("Presence and Intensity", false)
         .unwrap();
-    assert_eq!(cached.nodes.len(), 2);
+    assert_eq!(cached.memes.len(), 2);
 }

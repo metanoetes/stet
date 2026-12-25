@@ -931,16 +931,23 @@ fn run_analyze_cmd(
     args: &[String],
 ) -> Result<(), String> {
     let mut force = false;
+    let mut web_mode = false;
     let mut selector_parts: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                println!("Usage: stet analyze <essay_id_or_title> [--force]");
+                println!(
+                    "Usage:\n  stet analyze <essay_id_or_title> [--force]\n  stet analyze --web [essay1] [essay2] ..."
+                );
                 return Ok(());
             }
             "--force" => {
                 force = true;
+                i += 1;
+            }
+            "--web" => {
+                web_mode = true;
                 i += 1;
             }
             other if other.starts_with("--") => {
@@ -952,12 +959,48 @@ fn run_analyze_cmd(
             }
         }
     }
-    let selector = selector_parts.join(" ");
-    if selector.trim().is_empty() {
-        return Err("usage: stet analyze <essay_id_or_title> [--force]".into());
-    }
     let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
     let vault = open_configured_vault(&cfg)?;
+    if web_mode {
+        let res = vault
+            .export_meme_argument_web(&selector_parts)
+            .map_err(|e| e.to_string());
+        let _ = vault.close();
+        let web = res?;
+        if json_out {
+            emit_json(&web)?;
+        } else {
+            println!(
+                "Overlapping Pure-Meme Argument Web: {} essays, {} raw #memes ({} shared across >=2 essays), {} argumentative/epistemic relations",
+                web.essays.len(),
+                web.memes.len(),
+                web.overlapping_meme_count,
+                web.edges.len()
+            );
+            for e in &web.essays {
+                println!("  Essay: \"{}\" ({} #memes)", e.title, e.meme_count);
+            }
+            println!("\nShared #memes across essays:");
+            for m in web.memes.iter().filter(|m| m.essays.len() >= 2).take(15) {
+                println!(
+                    "  #{} ({} essays: {})",
+                    m.label,
+                    m.essays.len(),
+                    m.essays.join(" · ")
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let selector = selector_parts.join(" ");
+    if selector.trim().is_empty() {
+        let _ = vault.close();
+        return Err(
+            "usage: stet analyze <essay_id_or_title> [--force] | stet analyze --web [essays...]"
+                .into(),
+        );
+    }
     let res = vault
         .analyze_essay_argument(&selector, force)
         .map_err(|e| e.to_string());
@@ -967,24 +1010,28 @@ fn run_analyze_cmd(
         emit_json(&map)?;
     } else {
         println!(
-            "Essay Argument Map: \"{}\" ({} claims/details, {} inferential edges, +{} vault arrows, model={})",
+            "Pure-Meme Argument Graph: \"{}\" ({} #meme quotes: {} reused, {} minted; {} relations, +{} vault arrows, model={})",
             map.title,
-            map.nodes.len(),
-            map.edges.len(),
+            map.memes.len(),
+            map.reused_memes,
+            map.minted_memes,
+            map.relations.len(),
             map.persisted_arrows,
             map.model
         );
-        if let Some(th) = map.nodes.iter().find(|n| n.id == map.thesis_id) {
-            println!(
-                "\nTHESIS: {}\n  Quote: \"{}\"\n  AI: {}",
-                th.label, th.quote, th.translation
-            );
+        for tid in &map.thesis_meme_ids {
+            if let Some(th) = map.memes.iter().find(|m| &m.meme_id == tid) {
+                println!(
+                    "\n  #{} --[stet:thesis_of]--> \"{}\"\n    Quote: \"{}\"\n    AI: {}",
+                    th.label, map.title, th.quote, th.translation
+                );
+            }
         }
-        println!("\nNodes by role:");
-        for n in &map.nodes {
+        println!("\nRelations:");
+        for r in &map.relations {
             println!(
-                "  [{:<10}] ({}) {} — {}",
-                n.role, n.id, n.label, n.translation
+                "  #{} --[{}]--> {} — {}",
+                r.source_label, r.relation, r.target_label, r.rationale
             );
         }
     }

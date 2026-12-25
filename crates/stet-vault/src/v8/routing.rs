@@ -33,8 +33,9 @@ use super::embedding::{decode_http_response, is_loopback_host, parse_host_port};
 use super::model::{ArrowRole, ArrowStatus, ArrowType, AuthorRole, NewArrow, Node};
 use super::posture::{derived_bot_label, normalize_optional_model_id};
 use super::protocol::{
-    ensure_meme_with_formula_in_tx, extract_meme_formula, sanitize_meme_formula,
-    update_meme_synthesis_in_tx, upsert_witness_if_source_node_in_tx, MemeQuoteGloss,
+    ensure_meme_with_formula_in_tx, extract_meme_formula, extract_meme_synthesis,
+    merge_meme_quote_glosses_in_tx, sanitize_meme_formula, update_meme_synthesis_in_tx,
+    upsert_witness_if_source_node_in_tx, MemeQuoteGloss,
 };
 use super::schema::sha256_hex;
 use super::{
@@ -2598,12 +2599,15 @@ impl Vault {
         Ok(summary)
     }
 
-    /// Decompose a single readable (non-`vault_only`) essay into a structured Thesis → Premises →
-    /// Supporting Details / Evidence → Objections → Rebuttals → Concessions / Falsifiers argument
-    /// graph using the configured `compile` LLM, verifying every direct quote verbatim against
-    /// SQLCipher, persisting cross-block associative arrows (`supports`, `contradicts`,
-    /// `supersedes`, `synthesizes`, `abstracts`, `stet:exemplifies`, `stet:refutes`,
-    /// `stet:scopes`) with `arrow_witnesses`, and caching the map in `local_meta_json.argument_map`.
+    /// Decompose a readable (non-`vault_only`) essay purely into raw `#meme` nodes (each anchored
+    /// to verified verbatim quotes + 1-to-1 AI translations merged across essays) and pure
+    /// argumentative/epistemic relations (`stet:thesis_of`, `stet:premise_of`, `stet:evidence_for`,
+    /// `stet:objection_to`, `stet:rebuttal_to`, `stet:concession_on`, `stet:falsifier_of`,
+    /// `supersedes`, `synthesizes`, `abstracts`, `aliases`).
+    ///
+    /// Because no static role (`thesis`/`premise`/`objection`/etc.) is baked into a node, the same
+    /// `#meme` naturally overlaps across essays: a `#meme` can be `stet:thesis_of` one essay,
+    /// `stet:premise_of` another meme in a second essay, and `stet:objection_to` a third.
     pub fn analyze_essay_argument(
         &self,
         essay_query: &str,
@@ -2617,7 +2621,7 @@ impl Vault {
         }
         let query_low = query_clean.to_lowercase();
 
-        let (root_node, root_title, cached_map, ordered_blocks, memes_by_block) =
+        let (root_node, root_title, cached_map, ordered_blocks, glossary_labels) =
             self.read_only(move |conn| {
                 // Fail-closed: never analyze or transmit `vault_only` essays over HTTP.
                 let root_sql = format!(
@@ -2728,7 +2732,9 @@ impl Vault {
                     if t.is_empty() || t == "---" {
                         continue;
                     }
-                    if t.starts_with("---") && (t.ends_with("---") || t.contains("\nname:") || t.contains("\ntitle:")) {
+                    if t.starts_with("---")
+                        && (t.ends_with("---") || t.contains("\nname:") || t.contains("\ntitle:"))
+                    {
                         continue;
                     }
                     if t.starts_with('#') && !t.contains('\n') {
@@ -2744,38 +2750,111 @@ impl Vault {
                     body_blocks.push((b, current_section.clone()));
                 }
 
-                // Collect existing `#meme` tags attached to any of these blocks.
-                let mut memes_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                if !body_blocks.is_empty() {
-                    let mut m_stmt = conn.prepare(
-                        "SELECT a.source_id, m.content FROM arrows a \
-                         JOIN nodes m ON m.id = a.target_id \
-                         WHERE a.role = 'associative' AND a.type = 'tagged_with' \
-                           AND a.status <> 'pruned' AND a.valid_until IS NULL \
-                           AND m.kind = 'meme'",
-                    )?;
-                    let bset: BTreeSet<String> =
-                        body_blocks.iter().map(|(n, _)| n.id.clone()).collect();
-                    let m_rows = m_stmt.query_map([], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })?;
-                    for row in m_rows {
-                        let (src, lbl) = row?;
-                        if bset.contains(&src) {
-                            let entry = memes_map.entry(src).or_default();
-                            if !entry.contains(&lbl) {
-                                entry.push(lbl);
-                            }
+                // Build a prioritized vault `#meme` glossary so the analyzer REUSES existing
+                // `#meme` nodes across essays (creating direct cross-essay overlap).
+                // Priority: (1) `#meme`s already participating in argumentative relations or
+                // `stet:thesis_of`, (2) `#meme`s tagging blocks in this essay, (3) lexically
+                // relevant / high-mention non-`vault_only` vault `#meme`s.
+                let essay_stems: BTreeSet<String> = body_blocks
+                    .iter()
+                    .flat_map(|(b, _)| {
+                        b.content
+                            .split(|c: char| !c.is_alphanumeric())
+                            .filter(|w| w.len() >= 4)
+                            .map(|w| stem_word(&w.to_lowercase()))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                let bset: BTreeSet<String> =
+                    body_blocks.iter().map(|(n, _)| n.id.clone()).collect();
+
+                let mut arg_meme_ids: BTreeSet<String> = BTreeSet::new();
+                let mut arg_stmt = conn.prepare(
+                    "SELECT source_id, target_id FROM arrows \
+                     WHERE role = 'associative' AND status <> 'pruned' AND valid_until IS NULL \
+                       AND type IN ('stet:thesis_of','stet:premise_of','stet:evidence_for',\
+                                    'stet:objection_to','stet:rebuttal_to','stet:concession_on',\
+                                    'stet:falsifier_of','supersedes','synthesizes','abstracts')",
+                )?;
+                let arg_rows = arg_stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in arg_rows {
+                    let (s, t) = row?;
+                    arg_meme_ids.insert(s);
+                    arg_meme_ids.insert(t);
+                }
+
+                let mut tagged_here: BTreeSet<String> = BTreeSet::new();
+                let mut tag_stmt = conn.prepare(
+                    "SELECT source_id, target_id FROM arrows \
+                     WHERE role = 'associative' AND type = 'tagged_with' \
+                       AND status <> 'pruned' AND valid_until IS NULL",
+                )?;
+                let tag_rows = tag_stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in tag_rows {
+                    let (src, tgt) = row?;
+                    if bset.contains(&src) {
+                        tagged_here.insert(tgt);
+                    }
+                }
+
+                let mut gm_stmt = conn.prepare(
+                    "SELECT m.id, LOWER(TRIM(m.content)) AS lbl, \
+                            (SELECT COUNT(*) FROM arrows a \
+                             JOIN node_effective_visibility sev ON sev.node_id = a.source_id \
+                             WHERE a.target_id = m.id AND a.role = 'associative' \
+                               AND a.type = 'tagged_with' AND a.status <> 'pruned' \
+                               AND a.valid_until IS NULL AND sev.effective_visibility <> 'vault_only') AS hits \
+                     FROM nodes m \
+                     JOIN node_effective_visibility ev ON ev.node_id = m.id \
+                     WHERE m.kind = 'meme' AND ev.effective_visibility <> 'vault_only' \
+                       AND COALESCE(json_extract(m.meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(m.local_meta_json, '$.ui_state'), '') <> 'pruned'",
+                )?;
+                let mut scored: Vec<(i64, String)> = gm_stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .filter(|(_, lbl, _)| !lbl.is_empty())
+                    .map(|(id, lbl, hits)| {
+                        let in_arg = if arg_meme_ids.contains(&id) { 500 } else { 0 };
+                        let in_here = if tagged_here.contains(&id) { 300 } else { 0 };
+                        let lex: i64 = lbl
+                            .split(|c: char| !c.is_alphanumeric())
+                            .filter(|w| w.len() >= 4)
+                            .filter(|w| essay_stems.contains(&stem_word(w)))
+                            .count() as i64
+                            * 40;
+                        (in_arg + in_here + lex + hits.min(80), lbl)
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut glossary: Vec<String> = Vec::new();
+                let mut seen_lbl = BTreeSet::new();
+                for (_, lbl) in scored {
+                    if seen_lbl.insert(lbl.clone()) {
+                        glossary.push(lbl);
+                        if glossary.len() >= 220 {
+                            break;
                         }
                     }
                 }
 
-                Ok((root, title, cached, body_blocks, memes_map))
+                Ok((root, title, cached, body_blocks, glossary))
             })?;
 
         if !force {
             if let Some(map) = cached_map {
-                if !map.nodes.is_empty() {
+                if !map.memes.is_empty() {
                     return Ok(map);
                 }
             }
@@ -2833,33 +2912,57 @@ impl Vault {
             ));
         }
 
+        let glossary_text = if glossary_labels.is_empty() {
+            "(none yet)".to_owned()
+        } else {
+            glossary_labels
+                .iter()
+                .map(|l| format!("#{l}"))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let glossary_set: BTreeSet<String> = glossary_labels.into_iter().collect();
+
         let system = concat!(
-            "You are Stet's essay argument-structure analyzer. Given every ordered paragraph of an essay (labeled `[P1]`, `[P2]`, ... with section headings), decompose the entire essay into an explicit, complete directed argument graph showing how the essay's central thesis is built, supported, challenged, defended, scoped, and falsified.\n",
-            "Return STRICT JSON ONLY (no markdown fences) following these rules:\n",
-            "1. Identify exactly ONE `thesis` node (the central overarching claim of the essay, id `\"thesis\"`).\n",
-            "2. Decompose the rest of the essay into 12 to 22 crisp argument nodes covering EVERY major section, assigning each node an explicit rhetorical `role`:\n",
-            "   - `thesis`: the essay's central overarching claim (exactly 1 node)\n",
-            "   - `premise`: a core load-bearing philosophical, formal, or structural step advancing the thesis\n",
-            "   - `evidence`: a concrete example, thought experiment, clinical/empirical case, etymology, or mechanism illustrating or backing a premise\n",
-            "   - `objection`: an explicit rival view, counterargument, or trap raised by the essay\n",
-            "   - `rebuttal`: the author's direct answer or dissolution of an objection\n",
-            "   - `concession`: an explicit cost owned, scope limit, honest boundary, or admitted downgrade\n",
-            "   - `falsifier`: an explicit condition stating what would change the author's mind or refute a layer\n",
-            "3. For EVERY node, set `block_id` to the exact paragraph tag (`\"P1\"`, `\"P2\"`, ...), copy a concise 1-sentence VERBATIM `excerpt` character-for-character from that paragraph, and write a concise 1-sentence AI `translation` explaining what logical work that quote does in the argument.\n",
-            "4. Emit 16 to 30 directed inferential `edges` (`source -> target`) connecting supporting details -> premises -> thesis, objections -> what they challenge (`contradicts`), rebuttals -> objections (`stet:refutes` or `supersedes`), examples -> premises (`stet:exemplifies`), concessions/falsifiers -> what they bound (`stet:scopes`), and synthesis/summary moves (`synthesizes` / `abstracts`).\n",
-            "5. Ensure every non-thesis node connects (directly or via a chain) into the argument graph.\n",
+            "You are Stet's pure-meme relational argument compiler.\n",
+            "CRITICAL ONTOLOGY RULE: There are NO thesis/premise/objection/rebuttal node types! ",
+            "EVERY node in the graph is simply a raw `#meme` (an atomic idea, claim, principle, case, or tension, anchored to a verbatim direct quote and its 1-sentence AI translation). ",
+            "Thesis, premise, evidence, objection, rebuttal, concession, and falsifier are PURELY RELATIONS (edges) between `#meme`s (and `thesis_memes` marks which `#meme` serves as `stet:thesis_of` this essay).\n",
+            "CROSS-ESSAY OVERLAP RULE: You are given the existing vault `#meme` glossary from other essays. Whenever a paragraph expresses, invokes, challenges, or refines a concept already in that glossary, REUSE THE EXACT GLOSSARY `#meme` LABEL character-for-character so essays overlap on the same `#meme` nodes! Coin a concise new lowercase `#meme` label (2-7 words, <= 60 chars) only when no existing glossary `#meme` captures the concept.\n",
+            "Return STRICT JSON ONLY (no markdown fences):\n",
+            "1. `memes`: 12 to 24 raw `#meme` entries covering every major section of the essay. Each entry has:\n",
+            "   - `meme`: canonical lowercase `#meme` label (reused verbatim from glossary whenever possible, <= 60 chars)\n",
+            "   - `block_id`: exact paragraph tag (`\"P1\"`, `\"P2\"`, ...)\n",
+            "   - `excerpt`: exact character-for-character VERBATIM 1-sentence direct quote from that paragraph\n",
+            "   - `translation`: 1 crisp plain-English sentence translating what that quote claims\n",
+            "   - `formula` (optional): concise 1-line relational template (e.g. `structure ⊥ feeling -> dim presence base`)\n",
+            "2. `thesis_memes`: array of 1 (or at most 2) `#meme` labels from `memes` that are the central thesis of this essay (wired as `meme --[stet:thesis_of]--> essay`).\n",
+            "3. `relations`: 16 to 36 directed `#meme -> #meme` arrows where `source` is in `memes` and `target` is in `memes` OR in the existing vault glossary (for cross-essay links!). Allowed `relation` values:\n",
+            "   - `stet:premise_of` (source meme is a load-bearing premise supporting target meme)\n",
+            "   - `stet:evidence_for` (source meme gives concrete evidence, example, clinical/textual case, or mechanism backing target meme)\n",
+            "   - `stet:objection_to` (source meme raises an objection or counterargument challenging target meme)\n",
+            "   - `stet:rebuttal_to` (source meme answers, refutes, or dissolves objection target meme)\n",
+            "   - `stet:concession_on` (source meme concedes an owned cost, caveat, or scope boundary on target meme)\n",
+            "   - `stet:falsifier_of` (source meme specifies an explicit falsifier or test condition for target meme)\n",
+            "   - `supersedes` (source meme replaces or updates an older/prior meme)\n",
+            "   - `synthesizes` (source meme unifies/synthesizes target meme)\n",
+            "   - `abstracts` (source meme generalizes/abstracts target meme)\n",
+            "   - `aliases` (source meme is an equivalent formulation / register variant of target meme)\n",
+            "4. Every meme in `memes` should connect into the relational web (directly or via a chain to `thesis_memes`).\n",
             "Schema:\n",
-            "{\"action\":\"ARGUMENT_MAP\",\"thesis_id\":\"thesis\",\"nodes\":[{\"id\":\"thesis\",\"block_id\":\"P2\",\"role\":\"thesis\"|\"premise\"|\"evidence\"|\"objection\"|\"rebuttal\"|\"concession\"|\"falsifier\",\"label\":\"<4-9 word claim title>\",\"excerpt\":\"<exact verbatim 1-sentence substring from that paragraph>\",\"translation\":\"<1-sentence AI translation of the logical move>\"}],\"edges\":[{\"source\":\"<node id>\",\"target\":\"<node id>\",\"relation\":\"supports\"|\"contradicts\"|\"supersedes\"|\"synthesizes\"|\"abstracts\"|\"stet:exemplifies\"|\"stet:refutes\"|\"stet:scopes\",\"rationale\":\"<1 concise sentence>\"}]}"
+            "{\"action\":\"MEME_ARGUMENT_GRAPH\",\"thesis_memes\":[\"<meme label>\"],\"memes\":[{\"meme\":\"<lowercase meme label>\",\"block_id\":\"P2\",\"excerpt\":\"<exact verbatim 1-sentence quote>\",\"translation\":\"<1-sentence AI translation>\",\"formula\":\"<optional 1-line template>\"}],\"relations\":[{\"source\":\"<meme label>\",\"target\":\"<meme label>\",\"relation\":\"stet:premise_of\"|\"stet:evidence_for\"|\"stet:objection_to\"|\"stet:rebuttal_to\"|\"stet:concession_on\"|\"stet:falsifier_of\"|\"supersedes\"|\"synthesizes\"|\"abstracts\"|\"aliases\",\"rationale\":\"<1 concise sentence>\"}]}"
         );
 
-        let user = format!("Essay Title: \"{root_title}\"\n\nOrdered Paragraphs:\n{essay_prompt}");
+        let user = format!(
+            "Essay Title: \"{root_title}\"\n\nExisting vault #meme glossary (REUSE exact labels whenever concepts overlap!):\n{glossary_text}\n\nOrdered Paragraphs:\n{essay_prompt}"
+        );
         let raw_reply = call_chat_completion(&client, system, &user, DEFAULT_ARGUMENT_MAX_TOKENS)
             .map_err(|e| {
             StoreError::InvalidInput(format!("essay argument LLM call failed: {e}"))
         })?;
 
-        let Some((thesis_id, parsed_nodes, parsed_edges)) =
-            parse_essay_argument_json(&raw_reply, &block_alias_map)
+        let Some((parsed_theses, parsed_memes, parsed_edges)) =
+            parse_essay_argument_json(&raw_reply, &block_alias_map, &glossary_set)
         else {
             let tail: String = raw_reply
                 .chars()
@@ -2870,52 +2973,39 @@ impl Vault {
                 .rev()
                 .collect();
             return Err(StoreError::InvalidInput(format!(
-                "compiler LLM returned invalid or empty ARGUMENT_MAP JSON (len={}, head={:?}, tail={:?})",
+                "compiler LLM returned invalid or empty MEME_ARGUMENT_GRAPH JSON (len={}, head={:?}, tail={:?})",
                 raw_reply.len(),
                 compact_snippet(&raw_reply, 120),
                 compact_snippet(&tail, 120)
             )));
         };
 
-        let mut verified_nodes: Vec<ArgumentNodeItem> = Vec::with_capacity(parsed_nodes.len());
-        let mut node_block_by_id: BTreeMap<String, String> = BTreeMap::new();
-        for pn in parsed_nodes {
-            let Some((full_text, sec)) = allowed_blocks.get(&pn.block_id) else {
-                continue;
-            };
-            let quote = verify_verbatim_quote_excerpt(full_text, pn.excerpt.as_deref(), 360);
-            let linked_memes = memes_by_block
-                .get(&pn.block_id)
-                .cloned()
-                .unwrap_or_default();
-            node_block_by_id.insert(pn.id.clone(), pn.block_id.clone());
-            verified_nodes.push(ArgumentNodeItem {
-                id: pn.id,
-                block_id: pn.block_id,
-                section: sec.clone(),
-                role: pn.role,
-                label: pn.label,
-                translation: pn.translation,
-                quote,
-                linked_memes,
-            });
+        // Verify every direct quote character-for-character against SQLCipher block content.
+        struct VerifiedMemeOcc {
+            label: String,
+            block_id: String,
+            section: Option<String>,
+            quote: String,
+            translation: String,
+            formula: Option<String>,
         }
-
-        let mut verified_edges: Vec<ArgumentEdgeItem> = Vec::with_capacity(parsed_edges.len());
-        for pe in parsed_edges {
-            let (Some(sb), Some(tb)) = (
-                node_block_by_id.get(&pe.source),
-                node_block_by_id.get(&pe.target),
-            ) else {
+        let mut verified_occs: Vec<VerifiedMemeOcc> = Vec::with_capacity(parsed_memes.len());
+        let mut primary_block_by_label: BTreeMap<String, String> = BTreeMap::new();
+        for pm in parsed_memes {
+            let Some((full_text, sec)) = allowed_blocks.get(&pm.block_id) else {
                 continue;
             };
-            verified_edges.push(ArgumentEdgeItem {
-                source: pe.source,
-                target: pe.target,
-                source_block_id: sb.clone(),
-                target_block_id: tb.clone(),
-                relation: pe.relation,
-                rationale: pe.rationale,
+            let quote = verify_verbatim_quote_excerpt(full_text, pm.excerpt.as_deref(), 360);
+            primary_block_by_label
+                .entry(pm.label.clone())
+                .or_insert_with(|| pm.block_id.clone());
+            verified_occs.push(VerifiedMemeOcc {
+                label: pm.label,
+                block_id: pm.block_id,
+                section: sec.clone(),
+                quote,
+                translation: pm.translation,
+                formula: pm.formula,
             });
         }
 
@@ -2923,84 +3013,173 @@ impl Vault {
         let doc_id = root_node.id.clone();
         let title_clone = root_title.clone();
         let model_clone = clean_model.clone();
-        let thesis_clone = thesis_id.clone();
-        let nodes_for_tx = verified_nodes.clone();
-        let edges_for_tx = verified_edges.clone();
         let bot_lbl = bot_label.clone();
 
-        let persisted_arrows = self.writer.write_value(move |tx| {
+        let full_map = self.writer.write_value(move |tx| {
             let now = analyzed_at;
             let bot = ensure_derived_actor_in_tx(tx, AuthorRole::Bot, &bot_lbl)?;
-            let mut arrow_count = 0usize;
 
-            // 1. Stamp rhetorical role metadata onto each participating block's `local_meta_json`.
-            let mut stamped_blocks = BTreeSet::new();
-            for item in &nodes_for_tx {
-                if !stamped_blocks.insert(item.block_id.clone()) {
-                    continue;
-                }
-                if let Some(bnode) = super::node_in_tx(tx, &item.block_id)? {
-                    let mut obj = serde_json::from_str::<Value>(&bnode.local_meta_json)
-                        .ok()
-                        .and_then(|v| v.as_object().cloned())
-                        .unwrap_or_default();
-                    obj.insert("argument_role".into(), Value::String(item.role.clone()));
-                    obj.insert("argument_label".into(), Value::String(item.label.clone()));
-                    obj.insert(
-                        "argument_translation".into(),
-                        Value::String(item.translation.clone()),
-                    );
-                    let next_local = Value::Object(obj).to_string();
-                    tx.execute(
-                        "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
-                        params![next_local, bnode.id],
+            let mut label_to_id: BTreeMap<String, String> = BTreeMap::new();
+            let mut label_reused: BTreeMap<String, bool> = BTreeMap::new();
+            let mut reused_memes = 0usize;
+            let mut minted_memes = 0usize;
+            let mut arrow_count = 0usize;
+            let mut essay_memes: Vec<EssayMemeItem> = Vec::with_capacity(verified_occs.len());
+
+            // 1. Ensure/reuse every raw `#meme` node, merge its verbatim quote + AI translation
+            //    (preserving quotes from all other essays!), and link `block --[tagged_with]--> meme`.
+            for occ in &verified_occs {
+                let (meme_id, reused) = if let Some(mid) = label_to_id.get(&occ.label) {
+                    (mid.clone(), *label_reused.get(&occ.label).unwrap_or(&true))
+                } else {
+                    let outcome = ensure_meme_with_formula_in_tx(
+                        tx,
+                        &occ.label,
+                        false,
+                        occ.formula.as_deref(),
+                        now,
                     )?;
-                }
+                    if outcome.reused {
+                        reused_memes += 1;
+                    } else {
+                        minted_memes += 1;
+                    }
+                    label_to_id.insert(occ.label.clone(), outcome.node.id.clone());
+                    label_reused.insert(occ.label.clone(), outcome.reused);
+                    (outcome.node.id, outcome.reused)
+                };
+
+                let gloss = MemeQuoteGloss {
+                    block_id: occ.block_id.clone(),
+                    essay: Some(title_clone.clone()),
+                    quote: occ.quote.clone(),
+                    translation: occ.translation.clone(),
+                };
+                let _ = merge_meme_quote_glosses_in_tx(
+                    tx,
+                    &meme_id,
+                    None,
+                    occ.formula.as_deref(),
+                    &[gloss],
+                )?;
+
+                // Wire provenance: `block --[tagged_with]--> meme`
+                let existing_tag: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM arrows \
+                         WHERE source_id = ?1 AND target_id = ?2 \
+                           AND role = 'associative' AND type = 'tagged_with' \
+                           AND status <> 'pruned' AND valid_until IS NULL \
+                         LIMIT 1",
+                        params![occ.block_id, meme_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let tag_aid = match existing_tag {
+                    Some(id) => id,
+                    None => {
+                        let cand = NewArrow {
+                            id: String::new(),
+                            source_id: occ.block_id.clone(),
+                            target_id: meme_id.clone(),
+                            role: ArrowRole::Associative,
+                            arrow_type: ArrowType::TaggedWith,
+                            author_pubkey: bot.pubkey.clone(),
+                            status: ArrowStatus::Proposed,
+                            rationale: Some(occ.translation.clone()),
+                            meta_json: Some(json!({ "essay": title_clone }).to_string()),
+                            valid_from: now,
+                            valid_until: None,
+                            created_at: now,
+                        };
+                        let merged = super::merge_meta(
+                            json!({ "rationale": occ.translation }),
+                            cand.meta_json.as_deref(),
+                        )?;
+                        let expected_id = super::signing::compute_arrow_id(&cand, &merged);
+                        if super::arrow_in_tx(tx, &expected_id)?.is_some() {
+                            expected_id
+                        } else {
+                            insert_arrow_returning_id_in_tx(tx, &cand)?
+                        }
+                    }
+                };
+                upsert_witness_if_source_node_in_tx(tx, &occ.block_id, &tag_aid, true, now)?;
+
+                essay_memes.push(EssayMemeItem {
+                    meme_id,
+                    label: occ.label.clone(),
+                    reused,
+                    block_id: occ.block_id.clone(),
+                    section: occ.section.clone(),
+                    quote: occ.quote.clone(),
+                    translation: occ.translation.clone(),
+                    formula: occ.formula.clone(),
+                });
             }
 
-            // 2. Wire cross-block inferential edges as real `Proposed` associative arrows + witnesses.
-            for e in &edges_for_tx {
-                if e.source_block_id == e.target_block_id {
-                    continue;
-                }
-                let Some(arrow_type) = ArrowType::parse(&e.relation) else {
+            // Helper to resolve any existing glossary `#meme` target referenced cross-essay.
+            let lookup_existing_meme_id =
+                |tx: &Transaction<'_>, lbl: &str| -> Result<Option<String>, StoreError> {
+                    tx.query_row(
+                        "SELECT m.id FROM nodes m \
+                         JOIN node_effective_visibility ev ON ev.node_id = m.id \
+                         WHERE m.kind = 'meme' AND LOWER(TRIM(m.content)) = ?1 \
+                           AND ev.effective_visibility <> 'vault_only' \
+                           AND COALESCE(json_extract(m.meta_json, '$.ui_state'), '') <> 'pruned' \
+                           AND COALESCE(json_extract(m.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                         ORDER BY m.created_at, m.id LIMIT 1",
+                        params![lbl],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(Into::into)
+                };
+
+            let mut relations_out: Vec<MemeRelationItem> = Vec::new();
+            let mut thesis_meme_ids: Vec<String> = Vec::new();
+
+            // 2. Wire `meme --[stet:thesis_of]--> essay_root_id` relations!
+            let thesis_arrow_type = ArrowType::parse("stet:thesis_of").expect("valid namespaced predicate");
+            for t_lbl in &parsed_theses {
+                let Some(mid) = label_to_id.get(t_lbl).cloned() else {
                     continue;
                 };
+                if !thesis_meme_ids.contains(&mid) {
+                    thesis_meme_ids.push(mid.clone());
+                }
+                let witness_bid = primary_block_by_label.get(t_lbl).cloned();
+                let rationale = format!("#{t_lbl} is the central thesis of \"{title_clone}\".");
                 let existing: Option<String> = tx
                     .query_row(
                         "SELECT id FROM arrows \
                          WHERE source_id = ?1 AND target_id = ?2 \
-                           AND role = 'associative' AND type = ?3 \
+                           AND role = 'associative' AND type = 'stet:thesis_of' \
                            AND status <> 'pruned' AND valid_until IS NULL \
                          LIMIT 1",
-                        params![e.source_block_id, e.target_block_id, arrow_type.as_str()],
+                        params![mid, doc_id],
                         |r| r.get(0),
                     )
                     .optional()?;
                 let aid = match existing {
                     Some(id) => id,
                     None => {
-                        let extra_meta = json!({
-                            "rationale": e.rationale,
-                            "argument_source_claim": e.source,
-                            "argument_target_claim": e.target,
-                        });
                         let cand = NewArrow {
                             id: String::new(),
-                            source_id: e.source_block_id.clone(),
-                            target_id: e.target_block_id.clone(),
+                            source_id: mid.clone(),
+                            target_id: doc_id.clone(),
                             role: ArrowRole::Associative,
-                            arrow_type,
+                            arrow_type: thesis_arrow_type.clone(),
                             author_pubkey: bot.pubkey.clone(),
                             status: ArrowStatus::Proposed,
-                            rationale: Some(e.rationale.clone()),
-                            meta_json: Some(extra_meta.to_string()),
+                            rationale: Some(rationale.clone()),
+                            meta_json: Some(json!({ "essay": title_clone, "rationale": rationale }).to_string()),
                             valid_from: now,
                             valid_until: None,
                             created_at: now,
                         };
                         let merged = super::merge_meta(
-                            json!({ "rationale": e.rationale }),
+                            json!({ "rationale": rationale }),
                             cand.meta_json.as_deref(),
                         )?;
                         let expected_id = super::signing::compute_arrow_id(&cand, &merged);
@@ -3012,18 +3191,109 @@ impl Vault {
                         }
                     }
                 };
-                upsert_witness_if_source_node_in_tx(tx, &e.source_block_id, &aid, true, now)?;
+                if let Some(ref wbid) = witness_bid {
+                    upsert_witness_if_source_node_in_tx(tx, wbid, &aid, true, now)?;
+                }
+                relations_out.push(MemeRelationItem {
+                    source_meme_id: mid,
+                    source_label: t_lbl.clone(),
+                    target_id: doc_id.clone(),
+                    target_label: title_clone.clone(),
+                    relation: "stet:thesis_of".to_owned(),
+                    rationale,
+                    witness_block_id: witness_bid,
+                });
             }
 
-            // 3. Cache complete `EssayArgumentMap` in the essay root's `local_meta_json`.
+            // 3. Wire pure `#meme -> #meme` argumentative & epistemic relations!
+            for pe in &parsed_edges {
+                let Some(src_id) = label_to_id.get(&pe.source).cloned() else {
+                    continue;
+                };
+                let dst_id = match label_to_id.get(&pe.target).cloned() {
+                    Some(id) => id,
+                    None => match lookup_existing_meme_id(tx, &pe.target)? {
+                        Some(id) => id,
+                        None => continue,
+                    },
+                };
+                if src_id == dst_id {
+                    continue;
+                }
+                let Some(arrow_type) = ArrowType::parse(&pe.relation) else {
+                    continue;
+                };
+                let witness_bid = primary_block_by_label.get(&pe.source).cloned();
+                let existing: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM arrows \
+                         WHERE source_id = ?1 AND target_id = ?2 \
+                           AND role = 'associative' AND type = ?3 \
+                           AND status <> 'pruned' AND valid_until IS NULL \
+                         LIMIT 1",
+                        params![src_id, dst_id, arrow_type.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let aid = match existing {
+                    Some(id) => id,
+                    None => {
+                        let extra_meta = json!({
+                            "rationale": pe.rationale,
+                            "essay": title_clone,
+                        });
+                        let cand = NewArrow {
+                            id: String::new(),
+                            source_id: src_id.clone(),
+                            target_id: dst_id.clone(),
+                            role: ArrowRole::Associative,
+                            arrow_type,
+                            author_pubkey: bot.pubkey.clone(),
+                            status: ArrowStatus::Proposed,
+                            rationale: Some(pe.rationale.clone()),
+                            meta_json: Some(extra_meta.to_string()),
+                            valid_from: now,
+                            valid_until: None,
+                            created_at: now,
+                        };
+                        let merged = super::merge_meta(
+                            json!({ "rationale": pe.rationale }),
+                            cand.meta_json.as_deref(),
+                        )?;
+                        let expected_id = super::signing::compute_arrow_id(&cand, &merged);
+                        if super::arrow_in_tx(tx, &expected_id)?.is_some() {
+                            expected_id
+                        } else {
+                            arrow_count += 1;
+                            insert_arrow_returning_id_in_tx(tx, &cand)?
+                        }
+                    }
+                };
+                if let Some(ref wbid) = witness_bid {
+                    upsert_witness_if_source_node_in_tx(tx, wbid, &aid, true, now)?;
+                }
+                relations_out.push(MemeRelationItem {
+                    source_meme_id: src_id,
+                    source_label: pe.source.clone(),
+                    target_id: dst_id,
+                    target_label: pe.target.clone(),
+                    relation: pe.relation.clone(),
+                    rationale: pe.rationale.clone(),
+                    witness_block_id: witness_bid,
+                });
+            }
+
+            // 4. Cache `EssayArgumentMap` in the essay root's `local_meta_json`.
             let full_map = EssayArgumentMap {
                 doc_id: doc_id.clone(),
                 title: title_clone,
                 model: model_clone,
                 analyzed_at: now,
-                thesis_id: thesis_clone,
-                nodes: nodes_for_tx,
-                edges: edges_for_tx,
+                thesis_meme_ids,
+                memes: essay_memes,
+                relations: relations_out,
+                reused_memes,
+                minted_memes,
                 persisted_arrows: arrow_count,
             };
             if let Some(rnode) = super::node_in_tx(tx, &doc_id)? {
@@ -3042,85 +3312,521 @@ impl Vault {
                 )?;
             }
 
-            Ok(arrow_count)
+            Ok(full_map)
         })?;
 
-        Ok(EssayArgumentMap {
-            doc_id: root_node.id,
-            title: root_title,
-            model: clean_model,
-            analyzed_at,
-            thesis_id,
-            nodes: verified_nodes,
-            edges: verified_edges,
-            persisted_arrows,
+        Ok(full_map)
+    }
+
+    /// Export a unified overlapping pure-`#meme` argument web across one or more analyzed essays.
+    ///
+    /// Every node in the returned [`MemeArgumentWeb`] is a raw `#meme` carrying merged verbatim
+    /// quotes + AI translations from every selected essay that voices it; every argumentative role
+    /// (`stet:thesis_of`, `stet:premise_of`, `stet:evidence_for`, `stet:objection_to`,
+    /// `stet:rebuttal_to`, `stet:concession_on`, `stet:falsifier_of`, `supersedes`,
+    /// `synthesizes`, `abstracts`, `supports`, `contradicts`, `aliases`) is represented purely as
+    /// directed edges with essay witness provenance. Fail-closed against `vault_only` documents.
+    pub fn export_meme_argument_web(
+        &self,
+        essay_filters: &[String],
+    ) -> Result<MemeArgumentWeb, StoreError> {
+        let filters: Vec<String> = essay_filters
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        self.read_only(move |conn| {
+            let root_sql = format!(
+                "SELECT {NODE_COLUMNS} FROM nodes n \
+                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                 WHERE n.kind = 'block' AND n.parent_id IS NULL \
+                   AND ev.effective_visibility <> 'vault_only' \
+                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                 ORDER BY n.created_at ASC, n.id ASC"
+            );
+            let mut r_stmt = conn.prepare(&root_sql)?;
+            let all_roots: Vec<Node> = r_stmt
+                .query_map([], row_to_node)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            let title_of = |n: &Node| -> String {
+                if let Ok(Value::Object(lm)) = serde_json::from_str::<Value>(&n.local_meta_json) {
+                    if let Some(t) = lm
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return t.to_owned();
+                    }
+                }
+                n.content
+                    .lines()
+                    .next()
+                    .unwrap_or("Untitled Essay")
+                    .trim_start_matches('#')
+                    .trim()
+                    .to_owned()
+            };
+
+            let mut root_titles: BTreeMap<String, String> = BTreeMap::new();
+            let mut selected_roots: Vec<(Node, String, Option<EssayArgumentMap>)> = Vec::new();
+            for r in all_roots {
+                let title = title_of(&r);
+                root_titles.insert(r.id.clone(), title.clone());
+                let cached = serde_json::from_str::<Value>(&r.local_meta_json)
+                    .ok()
+                    .and_then(|v| v.get("argument_map").cloned())
+                    .and_then(|am| serde_json::from_value::<EssayArgumentMap>(am).ok())
+                    .filter(|m| !m.memes.is_empty());
+
+                let matches = if filters.is_empty() {
+                    cached.is_some()
+                } else {
+                    let tlow = title.to_lowercase();
+                    filters.iter().any(|f| {
+                        r.id == *f || r.id.starts_with(f) || tlow == *f || tlow.contains(f)
+                    })
+                };
+                if matches {
+                    selected_roots.push((r, title, cached));
+                }
+            }
+
+            let selected_doc_ids: BTreeSet<String> = selected_roots
+                .iter()
+                .map(|(r, _, _)| r.id.clone())
+                .collect();
+            let selected_titles: BTreeSet<String> =
+                selected_roots.iter().map(|(_, t, _)| t.clone()).collect();
+
+            // Map every readable block_id -> owning essay title for witness attribution.
+            let mut block_to_essay: BTreeMap<String, String> = BTreeMap::new();
+            for (rid, title) in &root_titles {
+                block_to_essay.insert(rid.clone(), title.clone());
+            }
+            let mut b_stmt = conn.prepare(
+                "SELECT n.id, n.parent_id FROM nodes n \
+                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                 WHERE n.kind = 'block' AND n.parent_id IS NOT NULL \
+                   AND ev.effective_visibility <> 'vault_only'",
+            )?;
+            let b_rows =
+                b_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in b_rows {
+                let (bid, pid) = row?;
+                if let Some(title) = root_titles.get(&pid) {
+                    block_to_essay.insert(bid, title.clone());
+                }
+            }
+
+            // Collect participating `#meme` IDs, per-meme essay memberships, and `stet:thesis_of`.
+            let mut meme_essays: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut meme_thesis_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut essay_theses: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut active_meme_ids: BTreeSet<String> = BTreeSet::new();
+
+            for (root, title, cached) in &selected_roots {
+                if let Some(am) = cached {
+                    for m in &am.memes {
+                        active_meme_ids.insert(m.meme_id.clone());
+                        meme_essays
+                            .entry(m.meme_id.clone())
+                            .or_default()
+                            .insert(title.clone());
+                    }
+                    for tid in &am.thesis_meme_ids {
+                        active_meme_ids.insert(tid.clone());
+                        meme_essays
+                            .entry(tid.clone())
+                            .or_default()
+                            .insert(title.clone());
+                        meme_thesis_of
+                            .entry(tid.clone())
+                            .or_default()
+                            .insert(title.clone());
+                        let entry = essay_theses.entry(root.id.clone()).or_default();
+                        if !entry.contains(tid) {
+                            entry.push(tid.clone());
+                        }
+                    }
+                    // Also pull in cross-essay target `#meme`s directly linked from this essay's relations.
+                    for rel in &am.relations {
+                        if rel.relation != "stet:thesis_of" {
+                            active_meme_ids.insert(rel.target_id.clone());
+                        }
+                    }
+                }
+            }
+
+            // Also honor persisted `stet:thesis_of` arrows in SQLCipher for selected docs.
+            let mut th_stmt = conn.prepare(
+                "SELECT source_id, target_id FROM arrows \
+                 WHERE role = 'associative' AND type = 'stet:thesis_of' \
+                   AND status <> 'pruned' AND valid_until IS NULL",
+            )?;
+            let th_rows =
+                th_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in th_rows {
+                let (mid, did) = row?;
+                if selected_doc_ids.contains(&did) {
+                    if let Some(title) = root_titles.get(&did) {
+                        active_meme_ids.insert(mid.clone());
+                        meme_essays
+                            .entry(mid.clone())
+                            .or_default()
+                            .insert(title.clone());
+                        meme_thesis_of
+                            .entry(mid.clone())
+                            .or_default()
+                            .insert(title.clone());
+                        let entry = essay_theses.entry(did).or_default();
+                        if !entry.contains(&mid) {
+                            entry.push(mid);
+                        }
+                    }
+                }
+            }
+
+            // Enrich `meme_essays` from `tagged_with` arrows whose source block belongs to any selected essay.
+            let mut tg_stmt = conn.prepare(
+                "SELECT source_id, target_id FROM arrows \
+                 WHERE role = 'associative' AND type = 'tagged_with' \
+                   AND status <> 'pruned' AND valid_until IS NULL",
+            )?;
+            let tg_rows =
+                tg_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in tg_rows {
+                let (bid, mid) = row?;
+                if active_meme_ids.contains(&mid) {
+                    if let Some(title) = block_to_essay.get(&bid) {
+                        if selected_titles.contains(title) {
+                            meme_essays.entry(mid).or_default().insert(title.clone());
+                        }
+                    }
+                }
+            }
+
+            // Load active non-`vault_only` `#meme` nodes.
+            let m_sql = format!(
+                "SELECT {NODE_COLUMNS} FROM nodes n \
+                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                 WHERE n.kind = 'meme' AND ev.effective_visibility <> 'vault_only' \
+                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned'"
+            );
+            let mut m_stmt = conn.prepare(&m_sql)?;
+            let all_meme_nodes: Vec<Node> = m_stmt
+                .query_map([], row_to_node)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            let mut id_to_label: BTreeMap<String, String> = BTreeMap::new();
+            let mut web_memes: Vec<WebMemeNode> = Vec::new();
+            for mn in all_meme_nodes {
+                if !active_meme_ids.contains(&mn.id) {
+                    continue;
+                }
+                let synth = extract_meme_synthesis(&mn);
+                let mut essays_set = meme_essays.remove(&mn.id).unwrap_or_default();
+                let mut quotes: Vec<MemeQuoteGloss> = Vec::new();
+                for mut g in synth.quote_glosses {
+                    // Fail-closed: only keep quotes from readable non-`vault_only` blocks.
+                    let Some(owner_essay) = block_to_essay.get(&g.block_id) else {
+                        continue;
+                    };
+                    if g.essay.is_none() {
+                        g.essay = Some(owner_essay.clone());
+                    }
+                    if selected_titles.is_empty() || selected_titles.contains(owner_essay) {
+                        essays_set.insert(owner_essay.clone());
+                        quotes.push(g);
+                    }
+                }
+                id_to_label.insert(mn.id.clone(), mn.content.clone());
+                let essays_vec: Vec<String> = essays_set.into_iter().collect();
+                let thesis_vec: Vec<String> = meme_thesis_of
+                    .remove(&mn.id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                web_memes.push(WebMemeNode {
+                    id: mn.id,
+                    label: mn.content,
+                    definition: synth.definition,
+                    formula: synth.formula,
+                    essays: essays_vec,
+                    thesis_of_essays: thesis_vec,
+                    quotes,
+                });
+            }
+            web_memes.sort_by(|a, b| {
+                b.essays
+                    .len()
+                    .cmp(&a.essays.len())
+                    .then_with(|| b.thesis_of_essays.len().cmp(&a.thesis_of_essays.len()))
+                    .then_with(|| a.label.cmp(&b.label))
+            });
+            let valid_meme_ids: BTreeSet<String> = web_memes.iter().map(|m| m.id.clone()).collect();
+
+            // Load witness essay attribution for arrows (`arrow_id -> set of essay titles`).
+            let mut arrow_essays: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut w_stmt = conn.prepare(
+                "SELECT arrow_id, content_node_id FROM arrow_witnesses WHERE survived = 1",
+            )?;
+            let w_rows =
+                w_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in w_rows {
+                let (aid, cnode) = row?;
+                if let Some(title) = block_to_essay.get(&cnode) {
+                    if selected_titles.is_empty() || selected_titles.contains(title) {
+                        arrow_essays.entry(aid).or_default().insert(title.clone());
+                    }
+                }
+            }
+
+            // Load all associative `#meme -> #meme` argumentative & equivalence edges between active memes.
+            let mut e_stmt = conn.prepare(
+                "SELECT id, source_id, target_id, type, meta_json FROM arrows \
+                 WHERE role = 'associative' AND status <> 'pruned' AND valid_until IS NULL \
+                   AND type IN ('stet:premise_of','stet:evidence_for','stet:objection_to',\
+                                'stet:rebuttal_to','stet:concession_on','stet:falsifier_of',\
+                                'supersedes','synthesizes','abstracts','supports',\
+                                'contradicts','aliases')",
+            )?;
+            let e_rows = e_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+
+            let mut web_edges: Vec<WebMemeEdge> = Vec::new();
+            let mut seen_edge_triples: BTreeSet<(String, String, String)> = BTreeSet::new();
+            for row in e_rows {
+                let (aid, sid, tid, rtype, meta_raw) = row?;
+                if !valid_meme_ids.contains(&sid) || !valid_meme_ids.contains(&tid) || sid == tid {
+                    continue;
+                }
+                if !seen_edge_triples.insert((sid.clone(), tid.clone(), rtype.clone())) {
+                    continue;
+                }
+                let meta_val = serde_json::from_str::<Value>(&meta_raw).ok();
+                let rationale = meta_val
+                    .as_ref()
+                    .and_then(|v| v.get("rationale").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let mut essays_set = arrow_essays.remove(&aid).unwrap_or_default();
+                if let Some(em) = meta_val
+                    .as_ref()
+                    .and_then(|v| v.get("essay").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if selected_titles.is_empty() || selected_titles.contains(em) {
+                        essays_set.insert(em.to_owned());
+                    }
+                }
+                web_edges.push(WebMemeEdge {
+                    id: aid,
+                    source_label: id_to_label.get(&sid).cloned().unwrap_or_default(),
+                    target_label: id_to_label.get(&tid).cloned().unwrap_or_default(),
+                    source_id: sid,
+                    target_id: tid,
+                    relation: rtype,
+                    rationale,
+                    essays: essays_set.into_iter().collect(),
+                });
+            }
+
+            let overlapping_meme_count = web_memes.iter().filter(|m| m.essays.len() >= 2).count();
+            let essays_summary: Vec<WebEssaySummary> = selected_roots
+                .into_iter()
+                .map(|(r, title, _)| {
+                    let count = web_memes
+                        .iter()
+                        .filter(|m| m.essays.contains(&title))
+                        .count();
+                    let thesis_ids = essay_theses.remove(&r.id).unwrap_or_default();
+                    WebEssaySummary {
+                        doc_id: r.id,
+                        title,
+                        thesis_meme_ids: thesis_ids,
+                        meme_count: count,
+                    }
+                })
+                .collect();
+
+            Ok(MemeArgumentWeb {
+                essays: essays_summary,
+                memes: web_memes,
+                edges: web_edges,
+                overlapping_meme_count,
+            })
         })
     }
 }
 
-/// One rhetorical claim/detail node in a single-essay [`EssayArgumentMap`].
+/// One raw `#meme` occurrence anchored to a verified verbatim quote + AI translation in an essay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArgumentNodeItem {
-    pub id: String,
+pub struct EssayMemeItem {
+    pub meme_id: String,
+    pub label: String,
+    pub reused: bool,
     pub block_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
-    pub role: String,
-    pub label: String,
-    pub translation: String,
     pub quote: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub linked_memes: Vec<String>,
+    pub translation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
 }
 
-/// One directed inferential link in a single-essay [`EssayArgumentMap`].
+/// One directed argumentative or epistemic relation (`stet:thesis_of`, `stet:premise_of`,
+/// `stet:evidence_for`, `stet:objection_to`, `stet:rebuttal_to`, `stet:concession_on`,
+/// `stet:falsifier_of`, `supersedes`, `synthesizes`, `abstracts`, `aliases`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArgumentEdgeItem {
-    pub source: String,
-    pub target: String,
-    pub source_block_id: String,
-    pub target_block_id: String,
+pub struct MemeRelationItem {
+    pub source_meme_id: String,
+    pub source_label: String,
+    pub target_id: String,
+    pub target_label: String,
     pub relation: String,
     pub rationale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_block_id: Option<String>,
 }
 
-/// Complete Thesis → Premises → Supporting Details → Objections / Rebuttals / Concessions argument
-/// graph decomposed from a single essay.
+/// Pure-meme decomposition of a single essay: raw `#meme` nodes + argumentative relations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EssayArgumentMap {
     pub doc_id: String,
     pub title: String,
     pub model: String,
     pub analyzed_at: i64,
-    pub thesis_id: String,
-    pub nodes: Vec<ArgumentNodeItem>,
-    pub edges: Vec<ArgumentEdgeItem>,
+    pub thesis_meme_ids: Vec<String>,
+    pub memes: Vec<EssayMemeItem>,
+    pub relations: Vec<MemeRelationItem>,
+    pub reused_memes: usize,
+    pub minted_memes: usize,
     pub persisted_arrows: usize,
 }
 
-#[derive(Clone, Debug)]
-pub struct ParsedArgumentNode {
+/// Essay summary inside a multi-essay [`MemeArgumentWeb`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebEssaySummary {
+    pub doc_id: String,
+    pub title: String,
+    pub thesis_meme_ids: Vec<String>,
+    pub meme_count: usize,
+}
+
+/// Raw `#meme` node inside a multi-essay [`MemeArgumentWeb`] carrying merged verbatim quotes + AI
+/// translations across every essay that voices it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebMemeNode {
     pub id: String,
-    pub block_id: String,
-    pub role: String,
     pub label: String,
-    pub excerpt: Option<String>,
-    pub translation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    pub essays: Vec<String>,
+    pub thesis_of_essays: Vec<String>,
+    pub quotes: Vec<MemeQuoteGloss>,
+}
+
+/// Directed `#meme -> #meme` argumentative or equivalence relation inside a [`MemeArgumentWeb`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebMemeEdge {
+    pub id: String,
+    pub source_id: String,
+    pub source_label: String,
+    pub target_id: String,
+    pub target_label: String,
+    pub relation: String,
+    pub rationale: String,
+    pub essays: Vec<String>,
+}
+
+/// Unified overlapping pure-`#meme` argument web across multiple essays.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemeArgumentWeb {
+    pub essays: Vec<WebEssaySummary>,
+    pub memes: Vec<WebMemeNode>,
+    pub edges: Vec<WebMemeEdge>,
+    pub overlapping_meme_count: usize,
 }
 
 #[derive(Clone, Debug)]
-pub struct ParsedArgumentEdge {
+pub struct ParsedEssayMeme {
+    pub label: String,
+    pub block_id: String,
+    pub excerpt: Option<String>,
+    pub translation: String,
+    pub formula: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedMemeRelation {
     pub source: String,
     pub target: String,
     pub relation: String,
     pub rationale: String,
 }
 
-/// Strictly parse and validate the `ARGUMENT_MAP` JSON emitted by the essay argument analyzer.
+fn canonical_meme_label_capped(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('#')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = cleaned
+        .trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '"' | '\''))
+        .trim()
+        .to_lowercase();
+    if trimmed.chars().count() < 2 {
+        return None;
+    }
+    if trimmed.chars().count() <= 64 {
+        return Some(trimmed);
+    }
+    // Truncate cleanly on a word boundary so `ensure_meme_with_formula_in_tx` (<= 64 chars) never rejects it.
+    let mut out = String::new();
+    for word in trimmed.split_whitespace() {
+        let next_len = if out.is_empty() {
+            word.chars().count()
+        } else {
+            out.chars().count() + 1 + word.chars().count()
+        };
+        if next_len > 64 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.chars().count() >= 2 {
+        Some(out)
+    } else {
+        Some(trimmed.chars().take(64).collect())
+    }
+}
+
+/// Strictly parse and validate the `MEME_ARGUMENT_GRAPH` JSON emitted by the pure-meme analyzer.
 pub fn parse_essay_argument_json(
     raw: &str,
     block_aliases: &BTreeMap<String, String>,
-) -> Option<(String, Vec<ParsedArgumentNode>, Vec<ParsedArgumentEdge>)> {
+    glossary_labels: &BTreeSet<String>,
+) -> Option<(Vec<String>, Vec<ParsedEssayMeme>, Vec<ParsedMemeRelation>)> {
     let cleaned = strip_json_fence(raw);
     if cleaned.is_empty() {
         return None;
@@ -3141,30 +3847,30 @@ pub fn parse_essay_argument_json(
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_uppercase())
     {
-        if !action.is_empty() && action != "ARGUMENT_MAP" {
+        if !action.is_empty() && action != "MEME_ARGUMENT_GRAPH" && action != "ARGUMENT_MAP" {
             return None;
         }
     }
 
-    let raw_nodes = obj.get("nodes").and_then(Value::as_array)?;
-    let mut nodes = Vec::new();
-    let mut seen_ids = BTreeSet::new();
-    let mut thesis_id = obj
-        .get("thesis_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let raw_memes = obj
+        .get("memes")
+        .or_else(|| obj.get("nodes"))
+        .and_then(Value::as_array)?;
+    let mut memes = Vec::new();
+    let mut seen_pair = BTreeSet::new();
+    let mut local_labels = BTreeSet::new();
+    // Optional id -> label fallback in case an LLM emits short local IDs alongside labels.
+    let mut id_to_label: BTreeMap<String, String> = BTreeMap::new();
 
-    for entry in raw_nodes {
+    for entry in raw_memes {
         let Some(m) = entry.as_object() else {
             continue;
         };
-        let Some(id) = m
-            .get("id")
+        let Some(label) = m
+            .get("meme")
+            .or_else(|| m.get("label"))
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 32)
+            .and_then(canonical_meme_label_capped)
         else {
             continue;
         };
@@ -3180,29 +3886,6 @@ pub fn parse_essay_argument_json(
         else {
             continue;
         };
-        let role = match m
-            .get("role")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("thesis") => "thesis",
-            Some("premise") | Some("claim") => "premise",
-            Some("evidence") | Some("example") | Some("detail") => "evidence",
-            Some("objection") | Some("counterargument") => "objection",
-            Some("rebuttal") | Some("reply") => "rebuttal",
-            Some("concession") | Some("scope") | Some("boundary") => "concession",
-            Some("falsifier") => "falsifier",
-            _ => "premise",
-        };
-        let Some(label) = m
-            .get("label")
-            .and_then(Value::as_str)
-            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|s| s.chars().count() >= 4)
-        else {
-            continue;
-        };
         let Some(translation) = m
             .get("translation")
             .and_then(Value::as_str)
@@ -3211,46 +3894,82 @@ pub fn parse_essay_argument_json(
         else {
             continue;
         };
-        if !seen_ids.insert(id.to_owned()) {
+        if !seen_pair.insert((label.clone(), block_id.clone())) {
             continue;
         }
-        if role == "thesis" && thesis_id.is_none() {
-            thesis_id = Some(id.to_owned());
+        if let Some(id_str) = m.get("id").and_then(Value::as_str).map(str::trim) {
+            if !id_str.is_empty() {
+                id_to_label.insert(id_str.to_owned(), label.clone());
+            }
         }
+        local_labels.insert(label.clone());
         let excerpt = m
             .get("excerpt")
+            .or_else(|| m.get("quote"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        nodes.push(ParsedArgumentNode {
-            id: id.to_owned(),
-            block_id: block_id.to_owned(),
-            role: role.to_owned(),
-            label: label.chars().take(96).collect(),
+        let formula = m
+            .get("formula")
+            .and_then(Value::as_str)
+            .and_then(|f| sanitize_meme_formula(f, &label));
+        memes.push(ParsedEssayMeme {
+            label,
+            block_id: block_id.clone(),
             excerpt,
             translation: translation.chars().take(320).collect(),
+            formula,
         });
-        if nodes.len() >= 32 {
+        if memes.len() >= 36 {
             break;
         }
     }
-    if nodes.is_empty() {
+    if memes.is_empty() {
         return None;
     }
-    let resolved_thesis = thesis_id
-        .filter(|tid| seen_ids.contains(tid))
-        .or_else(|| {
-            nodes
-                .iter()
-                .find(|n| n.role == "thesis")
-                .map(|n| n.id.clone())
-        })
-        .unwrap_or_else(|| nodes[0].id.clone());
 
-    let mut edges = Vec::new();
+    let resolve_lbl = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        if let Some(mapped) = id_to_label.get(trimmed) {
+            return Some(mapped.clone());
+        }
+        canonical_meme_label_capped(trimmed)
+    };
+
+    let mut thesis_memes: Vec<String> = Vec::new();
+    if let Some(arr) = obj.get("thesis_memes").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(lbl) = v.as_str().and_then(&resolve_lbl) {
+                if local_labels.contains(&lbl) && !thesis_memes.contains(&lbl) {
+                    thesis_memes.push(lbl);
+                }
+            }
+        }
+    }
+    if thesis_memes.is_empty() {
+        if let Some(single) = obj
+            .get("thesis_meme")
+            .or_else(|| obj.get("thesis_id"))
+            .and_then(Value::as_str)
+            .and_then(&resolve_lbl)
+        {
+            if local_labels.contains(&single) {
+                thesis_memes.push(single);
+            }
+        }
+    }
+    if thesis_memes.is_empty() {
+        thesis_memes.push(memes[0].label.clone());
+    }
+
+    let mut relations = Vec::new();
     let mut seen_edges = BTreeSet::new();
-    if let Some(raw_edges) = obj.get("edges").and_then(Value::as_array) {
+    if let Some(raw_edges) = obj
+        .get("relations")
+        .or_else(|| obj.get("edges"))
+        .and_then(Value::as_array)
+    {
         for entry in raw_edges {
             let Some(m) = entry.as_object() else {
                 continue;
@@ -3258,16 +3977,16 @@ pub fn parse_essay_argument_json(
             let Some(src) = m
                 .get("source")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| seen_ids.contains(*id))
+                .and_then(&resolve_lbl)
+                .filter(|l| local_labels.contains(l))
             else {
                 continue;
             };
             let Some(dst) = m
                 .get("target")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| seen_ids.contains(*id) && *id != src)
+                .and_then(&resolve_lbl)
+                .filter(|l| (local_labels.contains(l) || glossary_labels.contains(l)) && *l != src)
             else {
                 continue;
             };
@@ -3278,14 +3997,40 @@ pub fn parse_essay_argument_json(
                 .map(|s| s.trim().to_ascii_lowercase())
                 .as_deref()
             {
-                Some("supports") => "supports",
-                Some("contradicts") => "contradicts",
+                Some("stet:premise_of")
+                | Some("premise_of")
+                | Some("premise")
+                | Some("supports") => "stet:premise_of",
+                Some("stet:evidence_for")
+                | Some("evidence_for")
+                | Some("evidence")
+                | Some("stet:exemplifies")
+                | Some("exemplifies") => "stet:evidence_for",
+                Some("stet:objection_to")
+                | Some("objection_to")
+                | Some("objection")
+                | Some("objects_to")
+                | Some("contradicts") => "stet:objection_to",
+                Some("stet:rebuttal_to")
+                | Some("rebuttal_to")
+                | Some("rebuttal")
+                | Some("rebuts")
+                | Some("stet:refutes")
+                | Some("refutes") => "stet:rebuttal_to",
+                Some("stet:concession_on")
+                | Some("concession_on")
+                | Some("concession")
+                | Some("concedes")
+                | Some("stet:scopes")
+                | Some("scopes") => "stet:concession_on",
+                Some("stet:falsifier_of")
+                | Some("falsifier_of")
+                | Some("falsifier")
+                | Some("falsifies") => "stet:falsifier_of",
                 Some("supersedes") => "supersedes",
                 Some("synthesizes") => "synthesizes",
                 Some("abstracts") => "abstracts",
-                Some("stet:exemplifies") | Some("exemplifies") => "stet:exemplifies",
-                Some("stet:refutes") | Some("refutes") => "stet:refutes",
-                Some("stet:scopes") | Some("scopes") => "stet:scopes",
+                Some("aliases") | Some("equivalent") | Some("equivalent_to") => "aliases",
                 _ => continue,
             };
             let Some(rationale) = m
@@ -3296,22 +4041,22 @@ pub fn parse_essay_argument_json(
             else {
                 continue;
             };
-            if !seen_edges.insert((src.to_owned(), dst.to_owned(), relation.to_owned())) {
+            if !seen_edges.insert((src.clone(), dst.clone(), relation.to_owned())) {
                 continue;
             }
-            edges.push(ParsedArgumentEdge {
-                source: src.to_owned(),
-                target: dst.to_owned(),
+            relations.push(ParsedMemeRelation {
+                source: src,
+                target: dst,
                 relation: relation.to_owned(),
                 rationale: rationale.chars().take(260).collect(),
             });
-            if edges.len() >= 48 {
+            if relations.len() >= 56 {
                 break;
             }
         }
     }
 
-    Some((resolved_thesis, nodes, edges))
+    Some((thesis_memes, memes, relations))
 }
 
 #[derive(Default)]

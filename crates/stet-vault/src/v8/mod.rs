@@ -120,9 +120,11 @@ pub use retrieval::{
 };
 pub use routing::{
     ensure_compile_meta_table, parse_compiler_json, parse_essay_argument_json,
-    parse_meme_synthesis_json, resolve_effective_routing, ArgumentEdgeItem, ArgumentNodeItem,
-    EffectiveRoleRoute, EffectiveRoutingTable, EssayArgumentMap, ModelRole, ModelRoleSlot,
-    ModelRoutingConfig, ModelRoutingOverview, SetModelRoutingRequest, MODEL_ROUTING_META_KEY,
+    parse_meme_synthesis_json, resolve_effective_routing, EffectiveRoleRoute,
+    EffectiveRoutingTable, EssayArgumentMap, EssayMemeItem, MemeArgumentWeb, MemeRelationItem,
+    ModelRole, ModelRoleSlot, ModelRoutingConfig, ModelRoutingOverview, ParsedEssayMeme,
+    ParsedMemeRelation, SetModelRoutingRequest, WebEssaySummary, WebMemeEdge, WebMemeNode,
+    MODEL_ROUTING_META_KEY,
 };
 pub use schema::{MigrationReport, SCHEMA_VERSION_V7, SCHEMA_VERSION_V8};
 pub use settle_gate::{
