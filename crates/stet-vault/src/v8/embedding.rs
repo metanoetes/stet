@@ -449,12 +449,19 @@ impl HttpQueryEmbedder {
             json!({ "model": self.model, "input": texts })
         };
         let payload = serde_json::to_vec(&body_json).map_err(|e| e.to_string())?;
+        // Single-query interactive search stays tightly bounded by `self.timeout` (default 1500ms);
+        // multi-node batch backfill gets at least 30s so local Ollama/Metal batches never time out.
+        let io_timeout = if texts.len() > 1 {
+            self.timeout.max(Duration::from_secs(30))
+        } else {
+            self.timeout
+        };
 
         if self.scheme == "unix" {
             let mut stream = UnixStream::connect(&self.host)
                 .map_err(|e| format!("connect unix `{}` failed: {e}", self.host))?;
-            let _ = stream.set_read_timeout(Some(self.timeout));
-            let _ = stream.set_write_timeout(Some(self.timeout));
+            let _ = stream.set_read_timeout(Some(io_timeout));
+            let _ = stream.set_write_timeout(Some(io_timeout));
             let mut req = format!(
                 "POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
                 self.path,
@@ -497,8 +504,8 @@ impl HttpQueryEmbedder {
 
         let mut stream = TcpStream::connect_timeout(&addr, self.timeout)
             .map_err(|e| format!("connect `{addr}` failed: {e}"))?;
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
+        let _ = stream.set_read_timeout(Some(io_timeout));
+        let _ = stream.set_write_timeout(Some(io_timeout));
 
         let mut req = format!(
             "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",

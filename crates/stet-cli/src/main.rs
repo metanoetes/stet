@@ -992,7 +992,7 @@ fn run_compile_cmd(
         if !dry_run {
             let max_total = limit.unwrap_or(usize::MAX);
             while total_embedded < max_total {
-                let batch = (max_total - total_embedded).min(64);
+                let batch = (max_total - total_embedded).min(32);
                 let n = vault
                     .backfill_semantic_embeddings(Some(batch))
                     .map_err(|e| e.to_string())?;
@@ -1031,7 +1031,7 @@ fn run_compile_cmd(
     if embed && !dry_run && res.is_ok() {
         let max_total = limit.unwrap_or(usize::MAX);
         while embedded_nodes < max_total {
-            let batch = (max_total - embedded_nodes).min(64);
+            let batch = (max_total - embedded_nodes).min(32);
             let n = vault
                 .backfill_semantic_embeddings(Some(batch))
                 .map_err(|e| e.to_string())?;
