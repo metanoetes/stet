@@ -1,29 +1,35 @@
 //! `stet ingest` — deterministic, idempotent RFC 8785 JCS content-addressed ingestion for harness
 //! turns, Markdown documents, and raw text streams.
 
+use std::env;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use stet_vault::v8::{
     extract_inline_quote_attribution, extract_markdown_authored_at_ms, extract_markdown_provenance,
-    ArrowRole, ArrowStatus, ArrowType, AuthorRole, NewArrow, NewNode, NodeKind, QuoteProvenance,
-    Vault, Visibility,
+    extract_mermaid_flowchart_block, is_credo_frontmatter, now_ms, parse_mermaid_credo,
+    read_hermes_user_prompts_readonly, AuthorRole, NewNode, NodeKind, PreparedTurnNode,
+    QuoteProvenance, Vault, Visibility,
 };
 
 /// Fixed deterministic epoch for idempotent content-addressed ingestion when input carries no
 /// explicit timestamp (`2026-12-22T00:00:00Z`).
 const INGEST_BASE_EPOCH_MS: i64 = 1_766_361_600_000;
+/// Default minimum character length when `--prompts-only` filters operational chatter.
+const DEFAULT_PROMPTS_ONLY_MIN_CHARS: usize = 24;
+/// Upper character bound for `--prompts-only` to skip accidental giant log/JSON pastes.
+const MAX_PROMPT_QUOTE_CHARS: usize = 16_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IngestFormat {
     Turns,
     Markdown,
+    Mermaid,
     Text,
 }
 
@@ -32,6 +38,7 @@ impl IngestFormat {
         match raw.trim().to_ascii_lowercase().as_str() {
             "turns" | "turn" | "jsonl" | "ndjson" => Some(IngestFormat::Turns),
             "markdown" | "md" => Some(IngestFormat::Markdown),
+            "mermaid" | "credo" => Some(IngestFormat::Mermaid),
             "text" | "txt" | "plain" => Some(IngestFormat::Text),
             _ => None,
         }
@@ -41,9 +48,35 @@ impl IngestFormat {
         match self {
             IngestFormat::Turns => "turns",
             IngestFormat::Markdown => "markdown",
+            IngestFormat::Mermaid => "mermaid",
             IngestFormat::Text => "text",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptBackfillSource {
+    Hermes,
+    Antigravity,
+}
+
+impl PromptBackfillSource {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hermes" => Some(Self::Hermes),
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IngestOptions {
+    pub prompts_only: bool,
+    pub min_chars: Option<usize>,
+    pub hook_mode: bool,
+    pub source_kind: Option<PromptBackfillSource>,
+    pub provenance_override: Option<(AuthorRole, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -56,7 +89,13 @@ pub struct IngestReport {
     pub skipped_duplicates: usize,
     pub autowired_memes: usize,
     pub autowired_arrows: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub filtered_noise: usize,
     pub root_node_ids: Vec<String>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,6 +112,33 @@ struct TurnRecord {
     role: Option<String>,
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    timestamp: Option<Value>,
+    #[serde(default)]
+    created_at: Option<Value>,
+    #[serde(default)]
+    host: Option<String>,
+    // Native Antigravity PreInvocation / Stop hook fields (camelCase protojson)
+    #[serde(default, rename = "conversationId")]
+    conversation_id: Option<String>,
+    #[serde(default, rename = "lastUserInput")]
+    last_user_input: Option<String>,
+    #[serde(default, rename = "invocationNum")]
+    invocation_num: Option<u64>,
+    #[serde(default, rename = "hookEventName")]
+    hook_event_name_camel: Option<String>,
+    // Native Hermes shell hook fields (`pre_llm_call` / `post_llm_call`)
+    #[serde(default)]
+    hook_event_name: Option<String>,
+    #[serde(default)]
+    extra: Option<Value>,
+    // Antigravity transcript.jsonl entry fields
+    #[serde(default, rename = "type")]
+    entry_type: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    step_index: Option<usize>,
 }
 
 struct NormalizedTurn {
@@ -80,6 +146,161 @@ struct NormalizedTurn {
     turn_index: usize,
     prompt: Option<String>,
     response: Option<String>,
+    timestamp_ms: Option<i64>,
+    host: Option<String>,
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m64 = m as u64;
+    let d64 = d as u64;
+    let doy = (153 * (if m64 > 2 { m64 - 3 } else { m64 + 9 }) + 2) / 5 + d64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_iso8601_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut secs = days_from_civil(year, month, day) * 86_400;
+    if s.len() >= 19 && (b[10] == b'T' || b[10] == b' ') {
+        let hour: i64 = s[11..13].parse().ok()?;
+        let min: i64 = s[14..16].parse().ok()?;
+        let sec: i64 = s[17..19].parse().ok()?;
+        secs += hour * 3600 + min * 60 + sec;
+        // Parse optional timezone offset like `-08:00` or `+05:30`
+        let tail = &s[19..];
+        if let Some(pos) = tail.find(['+', '-']) {
+            let tz = &tail[pos..];
+            if tz.len() >= 6 && tz.as_bytes().get(3) == Some(&b':') {
+                let sign = if tz.starts_with('-') { -1 } else { 1 };
+                if let (Ok(th), Ok(tm)) = (tz[1..3].parse::<i64>(), tz[4..6].parse::<i64>()) {
+                    secs -= sign * (th * 3600 + tm * 60);
+                }
+            }
+        }
+    }
+    Some((secs * 1000).max(0))
+}
+
+fn parse_flexible_timestamp_ms(val: Option<&Value>) -> Option<i64> {
+    let v = val?;
+    if let Some(i) = v.as_i64() {
+        return Some(if i < 100_000_000_000 {
+            i.saturating_mul(1000)
+        } else {
+            i
+        });
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= 0.0 {
+            let ms = if f < 100_000_000_000.0 {
+                (f * 1000.0).round() as i64
+            } else {
+                f.round() as i64
+            };
+            return Some(ms);
+        }
+    }
+    if let Some(s) = v.as_str() {
+        if let Ok(i) = s.trim().parse::<i64>() {
+            return Some(if i < 100_000_000_000 {
+                i.saturating_mul(1000)
+            } else {
+                i
+            });
+        }
+        return parse_iso8601_ms(s);
+    }
+    None
+}
+
+fn extract_antigravity_user_request(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("<SYSTEM_MESSAGE>") {
+        return None;
+    }
+    if let Some(start) = trimmed.find("<USER_REQUEST>") {
+        let after = &trimmed[start + "<USER_REQUEST>".len()..];
+        let body = match after.find("</USER_REQUEST>") {
+            Some(end) => &after[..end],
+            None => after,
+        };
+        let clean = body.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        return Some(clean.to_owned());
+    }
+    if trimmed.starts_with("<CONTEXT_SUMMARY>") {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn is_substantive_prompt(text: &str, min_chars: usize) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let char_count = trimmed.chars().count();
+    if char_count > MAX_PROMPT_QUOTE_CHARS {
+        return false;
+    }
+    if trimmed.starts_with("<SYSTEM_MESSAGE>") || trimmed.starts_with("<CONTEXT_SUMMARY>") {
+        return false;
+    }
+    if min_chars == 0 {
+        return true;
+    }
+    if char_count < min_chars {
+        return false;
+    }
+    if trimmed.starts_with('/') && !trimmed.contains(' ') {
+        return false;
+    }
+    let low = trimmed
+        .to_ascii_lowercase()
+        .trim_end_matches(['.', '!', '?'])
+        .to_owned();
+    if matches!(
+        low.as_str(),
+        "ok" | "okay"
+            | "yes"
+            | "no"
+            | "y"
+            | "n"
+            | "sure"
+            | "proceed"
+            | "continue"
+            | "go"
+            | "status"
+            | "stuats"
+            | "commit"
+            | "commit, then proceed"
+            | "thanks"
+            | "thank you"
+            | "all 3"
+            | "actually 3"
+            | "act ually 3"
+    ) {
+        return false;
+    }
+    true
 }
 
 fn read_input_text(target: Option<&str>) -> Result<(String, String), String> {
@@ -149,7 +370,7 @@ fn detect_format(target: Option<&str>, sample_content: Option<&str>) -> IngestFo
     if let Some(body) = sample_content {
         let trimmed = body.trim_start();
         if (trimmed.starts_with('{') || trimmed.starts_with('['))
-            && parse_turns(trimmed, "probe").is_ok()
+            && parse_turns(trimmed, "probe", false).is_ok()
         {
             return IngestFormat::Turns;
         }
@@ -157,9 +378,16 @@ fn detect_format(target: Option<&str>, sample_content: Option<&str>) -> IngestFo
     IngestFormat::Text
 }
 
-fn parse_turns(raw: &str, default_session: &str) -> Result<Vec<NormalizedTurn>, String> {
+fn parse_turns(
+    raw: &str,
+    default_session: &str,
+    allow_empty_hook: bool,
+) -> Result<Vec<NormalizedTurn>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
+        if allow_empty_hook {
+            return Ok(Vec::new());
+        }
         return Err("turns input is empty".into());
     }
 
@@ -182,10 +410,112 @@ fn parse_turns(raw: &str, default_session: &str) -> Result<Vec<NormalizedTurn>, 
     };
 
     let mut out = Vec::new();
-    let mut pending_role_prompt: Option<(String, String)> = None;
+    let mut pending_role_prompt: Option<(String, String, Option<i64>, Option<String>)> = None;
     let mut auto_idx = 0usize;
 
     for rec in records {
+        let ts_ms = parse_flexible_timestamp_ms(rec.timestamp.as_ref())
+            .or_else(|| parse_flexible_timestamp_ms(rec.created_at.as_ref()));
+
+        // 1. Native Antigravity PreInvocation / Stop hook JSON payload
+        if rec.hook_event_name_camel.is_some() || rec.last_user_input.is_some() {
+            // Only capture once per user prompt (`invocationNum == 0` when present).
+            if rec.invocation_num.is_some_and(|n| n > 0) {
+                continue;
+            }
+            let sess = rec
+                .conversation_id
+                .as_deref()
+                .or(rec.session_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_session)
+                .to_owned();
+            if let Some(prompt) = rec
+                .last_user_input
+                .as_deref()
+                .and_then(extract_antigravity_user_request)
+            {
+                let idx = rec.turn_index.unwrap_or(auto_idx);
+                auto_idx = idx + 1;
+                out.push(NormalizedTurn {
+                    session_id: sess,
+                    turn_index: idx,
+                    prompt: Some(prompt),
+                    response: None,
+                    timestamp_ms: Some(ts_ms.unwrap_or_else(now_ms)),
+                    host: Some("antigravity".to_owned()),
+                });
+            }
+            continue;
+        }
+
+        // 2. Native Hermes shell hook JSON payload (`pre_llm_call` / `post_llm_call`)
+        if rec.hook_event_name.is_some() {
+            let sess = rec
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_session)
+                .to_owned();
+            let user_msg = rec
+                .extra
+                .as_ref()
+                .and_then(|e| e.get("user_message").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let assistant_resp = rec
+                .extra
+                .as_ref()
+                .and_then(|e| e.get("assistant_response").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if user_msg.is_some() || assistant_resp.is_some() {
+                let idx = rec.turn_index.unwrap_or(auto_idx);
+                auto_idx = idx + 1;
+                out.push(NormalizedTurn {
+                    session_id: sess,
+                    turn_index: idx,
+                    prompt: user_msg,
+                    response: assistant_resp,
+                    timestamp_ms: Some(ts_ms.unwrap_or_else(now_ms)),
+                    host: Some("hermes".to_owned()),
+                });
+            }
+            continue;
+        }
+
+        // 3. Antigravity transcript.jsonl entry (`type == "USER_INPUT"`)
+        if let Some(ref etype) = rec.entry_type {
+            if etype == "USER_INPUT"
+                && rec
+                    .source
+                    .as_deref()
+                    .is_none_or(|s| s == "USER_EXPLICIT" || s == "USER")
+            {
+                if let Some(prompt) = rec
+                    .content
+                    .as_deref()
+                    .and_then(extract_antigravity_user_request)
+                {
+                    let idx = rec.step_index.or(rec.turn_index).unwrap_or(auto_idx);
+                    auto_idx = idx + 1;
+                    out.push(NormalizedTurn {
+                        session_id: default_session.to_owned(),
+                        turn_index: idx,
+                        prompt: Some(prompt),
+                        response: None,
+                        timestamp_ms: ts_ms,
+                        host: Some("antigravity".to_owned()),
+                    });
+                }
+            }
+            continue;
+        }
+
         let session = rec
             .session_id
             .as_deref()
@@ -195,12 +525,14 @@ fn parse_turns(raw: &str, default_session: &str) -> Result<Vec<NormalizedTurn>, 
             .to_owned();
 
         if rec.prompt.is_some() || rec.response.is_some() {
-            if let Some((prev_sess, prev_prompt)) = pending_role_prompt.take() {
+            if let Some((prev_sess, prev_prompt, prev_ts, prev_host)) = pending_role_prompt.take() {
                 out.push(NormalizedTurn {
                     session_id: prev_sess,
                     turn_index: auto_idx,
                     prompt: Some(prev_prompt),
                     response: None,
+                    timestamp_ms: prev_ts,
+                    host: prev_host,
                 });
                 auto_idx += 1;
             }
@@ -211,13 +543,16 @@ fn parse_turns(raw: &str, default_session: &str) -> Result<Vec<NormalizedTurn>, 
                 turn_index: idx,
                 prompt: rec.prompt.filter(|s| !s.trim().is_empty()),
                 response: rec.response.filter(|s| !s.trim().is_empty()),
+                timestamp_ms: ts_ms,
+                host: rec.host,
             });
             continue;
         }
 
         let Some(role) = rec.role.as_deref() else {
             return Err(
-                "turn object must include either `prompt`/`response` or `role`/`content`".into(),
+                "turn object must include either `prompt`/`response`, `role`/`content`, or hook fields"
+                    .into(),
             );
         };
         let text = rec
@@ -227,24 +562,32 @@ fn parse_turns(raw: &str, default_session: &str) -> Result<Vec<NormalizedTurn>, 
 
         match role {
             "user" | "human" => {
-                if let Some((prev_sess, prev_prompt)) = pending_role_prompt.take() {
+                if let Some((prev_sess, prev_prompt, prev_ts, prev_host)) =
+                    pending_role_prompt.take()
+                {
                     out.push(NormalizedTurn {
                         session_id: prev_sess,
                         turn_index: auto_idx,
                         prompt: Some(prev_prompt),
                         response: None,
+                        timestamp_ms: prev_ts,
+                        host: prev_host,
                     });
                     auto_idx += 1;
                 }
-                pending_role_prompt = Some((session, text));
+                pending_role_prompt = Some((session, text, ts_ms, rec.host));
             }
             "assistant" | "bot" | "model" => {
-                if let Some((prev_sess, prev_prompt)) = pending_role_prompt.take() {
+                if let Some((prev_sess, prev_prompt, prev_ts, prev_host)) =
+                    pending_role_prompt.take()
+                {
                     out.push(NormalizedTurn {
                         session_id: prev_sess,
                         turn_index: auto_idx,
                         prompt: Some(prev_prompt),
                         response: Some(text),
+                        timestamp_ms: prev_ts.or(ts_ms),
+                        host: prev_host.or(rec.host),
                     });
                 } else {
                     out.push(NormalizedTurn {
@@ -252,6 +595,8 @@ fn parse_turns(raw: &str, default_session: &str) -> Result<Vec<NormalizedTurn>, 
                         turn_index: auto_idx,
                         prompt: None,
                         response: Some(text),
+                        timestamp_ms: ts_ms,
+                        host: rec.host,
                     });
                 }
                 auto_idx += 1;
@@ -260,16 +605,18 @@ fn parse_turns(raw: &str, default_session: &str) -> Result<Vec<NormalizedTurn>, 
         }
     }
 
-    if let Some((prev_sess, prev_prompt)) = pending_role_prompt.take() {
+    if let Some((prev_sess, prev_prompt, prev_ts, prev_host)) = pending_role_prompt.take() {
         out.push(NormalizedTurn {
             session_id: prev_sess,
             turn_index: auto_idx,
             prompt: Some(prev_prompt),
             response: None,
+            timestamp_ms: prev_ts,
+            host: prev_host,
         });
     }
 
-    if out.is_empty() {
+    if out.is_empty() && !allow_empty_hook {
         return Err("no non-empty turns found to ingest".into());
     }
     Ok(out)
@@ -351,20 +698,159 @@ fn record_node(
     Ok(id)
 }
 
-fn record_arrow(
-    vault: &Vault,
-    arrow: NewArrow,
-    report: &mut IngestReport,
-) -> Result<String, String> {
-    let (id, inserted) = vault
-        .insert_content_arrow_idempotent(arrow)
-        .map_err(|e| format!("failed to insert arrow: {e}"))?;
-    if inserted {
-        report.ingested_arrows += 1;
-    } else {
-        report.skipped_duplicates += 1;
+fn collect_antigravity_transcripts(root: &Path, out: &mut Vec<(String, PathBuf)>) {
+    if root.is_file() {
+        let conv = root
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .unwrap_or("antigravity")
+            .to_owned();
+        out.push((conv, root.to_path_buf()));
+        return;
     }
-    Ok(id)
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    dirs.sort();
+    for entry in dirs {
+        if !entry.is_dir() {
+            continue;
+        }
+        let transcript = entry
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        if transcript.is_file() {
+            let conv_id = entry
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("antigravity")
+                .to_owned();
+            out.push((conv_id, transcript));
+        }
+    }
+}
+
+fn ingest_normalized_turns_batch(
+    vault: &Vault,
+    turns: Vec<NormalizedTurn>,
+    source_ref: &str,
+    visibility: Visibility,
+    options: &IngestOptions,
+    report: &mut IngestReport,
+) -> Result<(), String> {
+    let root = vault.root_actor().map_err(|e| e.to_string())?;
+    let bot = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-ingest")
+        .map_err(|e| e.to_string())?;
+    let min_chars = options.min_chars.unwrap_or(if options.prompts_only {
+        DEFAULT_PROMPTS_ONLY_MIN_CHARS
+    } else {
+        0
+    });
+    let author_label = options
+        .provenance_override
+        .as_ref()
+        .map(|(_, l)| l.clone())
+        .unwrap_or_else(|| "Peter Wei".to_owned());
+
+    let mut prepared: Vec<PreparedTurnNode> = Vec::with_capacity(turns.len() * 2);
+    for turn in turns {
+        let base_ts = turn
+            .timestamp_ms
+            .unwrap_or_else(|| INGEST_BASE_EPOCH_MS + (turn.turn_index as i64) * 2);
+        let session_key = turn.session_id.clone();
+
+        if let Some(prompt_text) = turn.prompt {
+            if options.prompts_only && !is_substantive_prompt(&prompt_text, min_chars) {
+                report.filtered_noise += 1;
+            } else {
+                let mut meta_obj = json!({
+                    "source_ref": source_ref,
+                    "session_id": turn.session_id,
+                    "turn_index": turn.turn_index,
+                    "provenance_role": "human",
+                    "provenance_label": author_label,
+                    "provenance_source": "prompt_capture",
+                });
+                if let Some(ref h) = turn.host {
+                    meta_obj["host"] = json!(h);
+                }
+                prepared.push(PreparedTurnNode {
+                    node: NewNode {
+                        id: String::new(),
+                        kind: NodeKind::TurnUser,
+                        author_pubkey: root.pubkey.clone(),
+                        parent_id: None,
+                        span: None,
+                        content: prompt_text,
+                        visibility,
+                        publish_after: None,
+                        heads: vec![],
+                        meta_json: Some(meta_obj.to_string()),
+                        created_at: base_ts,
+                    },
+                    local_meta_json: r#"{"ui_state":"canon"}"#.to_owned(),
+                    replies_to_prev_in_session: !options.prompts_only,
+                    session_key: session_key.clone(),
+                });
+            }
+        }
+
+        if !options.prompts_only {
+            if let Some(resp_text) = turn.response {
+                let mut meta_obj = json!({
+                    "source_ref": source_ref,
+                    "session_id": turn.session_id,
+                    "turn_index": turn.turn_index,
+                    "provenance_role": "bot",
+                    "provenance_label": "stet-ingest",
+                    "provenance_source": "actor_signature",
+                });
+                if let Some(ref h) = turn.host {
+                    meta_obj["host"] = json!(h);
+                }
+                prepared.push(PreparedTurnNode {
+                    node: NewNode {
+                        id: String::new(),
+                        kind: NodeKind::TurnAssistant,
+                        author_pubkey: bot.pubkey.clone(),
+                        parent_id: None,
+                        span: None,
+                        content: resp_text,
+                        visibility,
+                        publish_after: None,
+                        heads: vec![],
+                        meta_json: Some(meta_obj.to_string()),
+                        created_at: base_ts + 1,
+                    },
+                    local_meta_json: r#"{"ui_state":"canon"}"#.to_owned(),
+                    replies_to_prev_in_session: true,
+                    session_key,
+                });
+            }
+        }
+    }
+
+    if prepared.is_empty() {
+        return Ok(());
+    }
+    let (roots, n_in, a_in, dup, m_auto, a_auto) = vault
+        .ingest_turns_batch_atomic(prepared)
+        .map_err(|e| format!("failed to ingest turns batch: {e}"))?;
+    if report.root_node_ids.is_empty() {
+        report.root_node_ids.extend(roots);
+    }
+    report.ingested_nodes += n_in;
+    report.ingested_arrows += a_in;
+    report.skipped_duplicates += dup;
+    report.autowired_memes += m_auto;
+    report.autowired_arrows += a_auto;
+    Ok(())
 }
 
 pub fn execute_ingest(
@@ -373,14 +859,113 @@ pub fn execute_ingest(
     explicit_source_ref: Option<&str>,
     visibility: Visibility,
     target: Option<&str>,
-    provenance_override: Option<(AuthorRole, String)>,
+    options: IngestOptions,
 ) -> Result<IngestReport, String> {
+    // 1. Direct prompt backfill from Hermes SQLite or Antigravity transcripts.
+    if let Some(source_kind) = options.source_kind {
+        let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
+        let mut opts = options.clone();
+        opts.prompts_only = true;
+        match source_kind {
+            PromptBackfillSource::Hermes => {
+                let db_path = target
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".hermes").join("state.db"));
+                let rows = read_hermes_user_prompts_readonly(&db_path)
+                    .map_err(|e| format!("failed to read Hermes prompts: {e}"))?;
+                let source_ref = explicit_source_ref
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("hermes:{}", db_path.display()));
+                let mut report = IngestReport {
+                    format: IngestFormat::Turns.as_str().to_owned(),
+                    source_ref: source_ref.clone(),
+                    visibility: visibility.as_str().to_owned(),
+                    ingested_nodes: 0,
+                    ingested_arrows: 0,
+                    skipped_duplicates: 0,
+                    autowired_memes: 0,
+                    autowired_arrows: 0,
+                    filtered_noise: 0,
+                    root_node_ids: Vec::new(),
+                };
+                let turns: Vec<NormalizedTurn> = rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, r)| NormalizedTurn {
+                        session_id: r.session_id,
+                        turn_index: idx,
+                        prompt: Some(r.content),
+                        response: None,
+                        timestamp_ms: Some(r.timestamp_ms),
+                        host: Some("hermes".to_owned()),
+                    })
+                    .collect();
+                ingest_normalized_turns_batch(
+                    vault,
+                    turns,
+                    &source_ref,
+                    visibility,
+                    &opts,
+                    &mut report,
+                )?;
+                return Ok(report);
+            }
+            PromptBackfillSource::Antigravity => {
+                let brain_dir = target
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".gemini").join("antigravity").join("brain"));
+                let mut transcripts = Vec::new();
+                collect_antigravity_transcripts(&brain_dir, &mut transcripts);
+                if transcripts.is_empty() {
+                    return Err(format!(
+                        "no Antigravity transcript.jsonl files found under {}",
+                        brain_dir.display()
+                    ));
+                }
+                let source_ref = explicit_source_ref
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("antigravity:{}", brain_dir.display()));
+                let mut report = IngestReport {
+                    format: IngestFormat::Turns.as_str().to_owned(),
+                    source_ref: source_ref.clone(),
+                    visibility: visibility.as_str().to_owned(),
+                    ingested_nodes: 0,
+                    ingested_arrows: 0,
+                    skipped_duplicates: 0,
+                    autowired_memes: 0,
+                    autowired_arrows: 0,
+                    filtered_noise: 0,
+                    root_node_ids: Vec::new(),
+                };
+                let mut all_turns = Vec::new();
+                for (conv_id, path) in transcripts {
+                    let Ok(raw) = fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    if let Ok(mut parsed) = parse_turns(&raw, &conv_id, true) {
+                        all_turns.append(&mut parsed);
+                    }
+                }
+                ingest_normalized_turns_batch(
+                    vault,
+                    all_turns,
+                    &source_ref,
+                    visibility,
+                    &opts,
+                    &mut report,
+                )?;
+                return Ok(report);
+            }
+        }
+    }
+
     if let Some(t) = target {
         if t != "-" && Path::new(t).is_dir() {
             if let Some(fmt) = explicit_format {
-                if fmt != IngestFormat::Markdown {
+                if fmt != IngestFormat::Markdown && fmt != IngestFormat::Mermaid {
                     return Err(
-                        "directory ingestion is only supported with `--format markdown`".into(),
+                        "directory ingestion is only supported with `--format markdown` or `mermaid`"
+                            .into(),
                     );
                 }
             }
@@ -399,6 +984,7 @@ pub fn execute_ingest(
                 skipped_duplicates: 0,
                 autowired_memes: 0,
                 autowired_arrows: 0,
+                filtered_noise: 0,
                 root_node_ids: Vec::new(),
             };
             for file in files {
@@ -419,7 +1005,8 @@ pub fn execute_ingest(
                     &text,
                     file_mtime_ms,
                     visibility,
-                    provenance_override.as_ref(),
+                    options.provenance_override.as_ref(),
+                    explicit_format == Some(IngestFormat::Mermaid),
                     &mut report,
                 )?;
             }
@@ -442,127 +1029,23 @@ pub fn execute_ingest(
         skipped_duplicates: 0,
         autowired_memes: 0,
         autowired_arrows: 0,
+        filtered_noise: 0,
         root_node_ids: Vec::new(),
     };
 
     match format {
         IngestFormat::Turns => {
-            let turns = parse_turns(&content, &source_ref)?;
-            let root = vault.root_actor().map_err(|e| e.to_string())?;
-            let bot = vault
-                .ensure_derived_actor(AuthorRole::Bot, "stet-ingest")
-                .map_err(|e| e.to_string())?;
-            let mut prev_tail_id: Option<String> = None;
-
-            for turn in turns {
-                let ts = INGEST_BASE_EPOCH_MS + (turn.turn_index as i64) * 2;
-                let mut current_prompt_id: Option<String> = None;
-
-                if let Some(prompt_text) = turn.prompt {
-                    let meta = json!({
-                        "source_ref": source_ref,
-                        "session_id": turn.session_id,
-                        "turn_index": turn.turn_index,
-                    })
-                    .to_string();
-                    let uid = record_node(
-                        vault,
-                        NewNode {
-                            id: String::new(),
-                            kind: NodeKind::TurnUser,
-                            author_pubkey: root.pubkey.clone(),
-                            parent_id: prev_tail_id.clone(),
-                            span: None,
-                            content: prompt_text,
-                            visibility,
-                            publish_after: None,
-                            heads: vec![],
-                            meta_json: Some(meta),
-                            created_at: ts,
-                        },
-                        r#"{"ui_state":"canon"}"#,
-                        &mut report,
-                    )?;
-                    if report.root_node_ids.is_empty() {
-                        report.root_node_ids.push(uid.clone());
-                    }
-                    if let Some(prev) = &prev_tail_id {
-                        record_arrow(
-                            vault,
-                            NewArrow {
-                                id: String::new(),
-                                source_id: uid.clone(),
-                                target_id: prev.clone(),
-                                role: ArrowRole::Causal,
-                                arrow_type: ArrowType::RepliesTo,
-                                author_pubkey: root.pubkey.clone(),
-                                status: ArrowStatus::Canon,
-                                rationale: Some("sequential harness turn".into()),
-                                meta_json: None,
-                                valid_from: ts,
-                                valid_until: None,
-                                created_at: ts,
-                            },
-                            &mut report,
-                        )?;
-                    }
-                    current_prompt_id = Some(uid.clone());
-                    prev_tail_id = Some(uid);
-                }
-
-                if let Some(resp_text) = turn.response {
-                    let meta = json!({
-                        "source_ref": source_ref,
-                        "session_id": turn.session_id,
-                        "turn_index": turn.turn_index,
-                    })
-                    .to_string();
-                    let aid = record_node(
-                        vault,
-                        NewNode {
-                            id: String::new(),
-                            kind: NodeKind::TurnAssistant,
-                            author_pubkey: bot.pubkey.clone(),
-                            parent_id: current_prompt_id.clone().or_else(|| prev_tail_id.clone()),
-                            span: None,
-                            content: resp_text,
-                            visibility,
-                            publish_after: None,
-                            heads: vec![],
-                            meta_json: Some(meta),
-                            created_at: ts + 1,
-                        },
-                        r#"{"ui_state":"canon"}"#,
-                        &mut report,
-                    )?;
-                    if report.root_node_ids.is_empty() {
-                        report.root_node_ids.push(aid.clone());
-                    }
-                    if let Some(reply_target) = current_prompt_id.or_else(|| prev_tail_id.clone()) {
-                        record_arrow(
-                            vault,
-                            NewArrow {
-                                id: String::new(),
-                                source_id: aid.clone(),
-                                target_id: reply_target,
-                                role: ArrowRole::Causal,
-                                arrow_type: ArrowType::RepliesTo,
-                                author_pubkey: root.pubkey.clone(),
-                                status: ArrowStatus::Canon,
-                                rationale: Some("ingested assistant response".into()),
-                                meta_json: None,
-                                valid_from: ts + 1,
-                                valid_until: None,
-                                created_at: ts + 1,
-                            },
-                            &mut report,
-                        )?;
-                    }
-                    prev_tail_id = Some(aid);
-                }
-            }
+            let turns = parse_turns(&content, &source_ref, options.hook_mode)?;
+            ingest_normalized_turns_batch(
+                vault,
+                turns,
+                &source_ref,
+                visibility,
+                &options,
+                &mut report,
+            )?;
         }
-        IngestFormat::Markdown => {
+        IngestFormat::Markdown | IngestFormat::Mermaid => {
             let file_mtime_ms = target
                 .filter(|t| *t != "-")
                 .and_then(|t| fs::metadata(t).ok())
@@ -575,7 +1058,8 @@ pub fn execute_ingest(
                 &content,
                 file_mtime_ms,
                 visibility,
-                provenance_override.as_ref(),
+                options.provenance_override.as_ref(),
+                format == IngestFormat::Mermaid,
                 &mut report,
             )?;
         }
@@ -701,10 +1185,20 @@ fn signing_pubkey_for_provenance(
                 .map(|a| a.pubkey)
                 .map_err(|e| e.to_string())
         }
+        "unverified" => {
+            // Never sign unlabelled/unverified historical imports with the human `root_pubkey`:
+            // route them through a derived `proxy_sim` actor (`import:unverified`) so Taste Profile
+            // and `live_canon` remain strictly clean of unverified or model-drafted prose.
+            vault
+                .ensure_derived_actor(AuthorRole::ProxySim, "import:unverified")
+                .map(|a| a.pubkey)
+                .map_err(|e| e.to_string())
+        }
         _ => Ok(root_pubkey.to_owned()),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ingest_markdown_doc(
     vault: &Vault,
     source_ref: &str,
@@ -712,6 +1206,7 @@ fn ingest_markdown_doc(
     file_mtime_ms: Option<i64>,
     visibility: Visibility,
     provenance_override: Option<&(AuthorRole, String)>,
+    force_mermaid: bool,
     report: &mut IngestReport,
 ) -> Result<(), String> {
     let blocks = split_markdown_blocks(markdown);
@@ -741,6 +1236,58 @@ fn ingest_markdown_doc(
         &essay_prov.author_role,
         &essay_prov.author_label,
     )?;
+
+    // Deterministic Mermaid Credo DAG compilation (zero LLM call, zero truncation).
+    let mermaid_block = extract_mermaid_flowchart_block(markdown);
+    let should_compile_mermaid = force_mermaid
+        || (mermaid_block.is_some()
+            && (is_credo_frontmatter(markdown)
+                || mermaid_block
+                    .as_deref()
+                    .is_some_and(|mb| mb.len() * 2 >= markdown.len().saturating_sub(400))));
+    if should_compile_mermaid {
+        let Some(parsed) = parse_mermaid_credo(markdown) else {
+            if force_mermaid {
+                return Err(format!(
+                    "failed to parse Mermaid flowchart DAG from `{source_ref}`"
+                ));
+            }
+            // Fall back to regular markdown if not a valid flowchart
+            return ingest_markdown_doc(
+                vault,
+                source_ref,
+                markdown,
+                file_mtime_ms,
+                visibility,
+                provenance_override,
+                false,
+                report,
+            );
+        };
+        if force_mermaid || is_credo_frontmatter(markdown) || parsed.nodes.len() >= 5 {
+            let out = vault
+                .ingest_mermaid_credo_atomic(
+                    source_ref.to_owned(),
+                    display_title,
+                    markdown.to_owned(),
+                    authored_at,
+                    date_source.to_owned(),
+                    visibility,
+                    doc_author_pubkey,
+                    essay_prov,
+                    parsed,
+                )
+                .map_err(|e| format!("failed to ingest mermaid credo `{source_ref}`: {e}"))?;
+            report.format = IngestFormat::Mermaid.as_str().to_owned();
+            report.root_node_ids.push(out.doc_id);
+            report.ingested_nodes += out.ingested_nodes;
+            report.ingested_arrows += out.ingested_arrows;
+            report.skipped_duplicates += out.skipped_duplicates;
+            report.autowired_memes += out.minted_memes + out.reused_memes;
+            report.autowired_arrows += out.entailment_arrows;
+            return Ok(());
+        }
+    }
     let doc_meta = json!({
         "source_ref": source_ref,
         "ingest_format": "markdown",

@@ -88,6 +88,8 @@ pub enum ModelRole {
     Gate,
     /// Cheap structured-JSON `#meme` + `formula` + associative arrow compiler.
     Compile,
+    /// Stronger reasoning/judgment model for chronological contradiction & mind-change auditing.
+    Audit,
     /// Mid/strong Active Mode margin-card drafter (post-gate) & topic distillation writer.
     Draft,
     /// Semantic vector backfill & query embedding model.
@@ -95,12 +97,19 @@ pub enum ModelRole {
 }
 
 impl ModelRole {
-    pub const ALL: [Self; 4] = [Self::Gate, Self::Compile, Self::Draft, Self::Embed];
+    pub const ALL: [Self; 5] = [
+        Self::Gate,
+        Self::Compile,
+        Self::Audit,
+        Self::Draft,
+        Self::Embed,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Gate => "gate",
             Self::Compile => "compile",
+            Self::Audit => "audit",
             Self::Draft => "draft",
             Self::Embed => "embed",
         }
@@ -110,6 +119,7 @@ impl ModelRole {
         match raw.trim().to_ascii_lowercase().as_str() {
             "gate" => Some(Self::Gate),
             "compile" | "ontology" => Some(Self::Compile),
+            "audit" | "judge" => Some(Self::Audit),
             "draft" => Some(Self::Draft),
             "embed" | "embedding" => Some(Self::Embed),
             _ => None,
@@ -222,7 +232,7 @@ fn validate_env_var_name(name: &str, role: ModelRole) -> Result<(), StoreError> 
     Ok(())
 }
 
-/// Vault-persisted 4-slot model routing configuration (`vault_meta['model_routing']`).
+/// Vault-persisted 5-slot model routing configuration (`vault_meta['model_routing']`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelRoutingConfig {
@@ -231,11 +241,13 @@ pub struct ModelRoutingConfig {
     #[serde(default)]
     pub compile: ModelRoleSlot,
     #[serde(default)]
+    pub audit: ModelRoleSlot,
+    #[serde(default)]
     pub draft: ModelRoleSlot,
     #[serde(default)]
     pub embed: ModelRoleSlot,
     /// Allow `draft` (low-frequency Active Mode card writer) to fall back to the host's active chat
-    /// model when `draft.route` is unset. `gate` and `compile` NEVER fall back to the chat model.
+    /// model when `draft.route` is unset. `gate`, `compile`, and `audit` NEVER fall back to the chat model.
     #[serde(default = "default_true")]
     pub allow_chat_fallback_for_draft: bool,
 }
@@ -245,6 +257,7 @@ impl Default for ModelRoutingConfig {
         Self {
             gate: ModelRoleSlot::default(),
             compile: ModelRoleSlot::default(),
+            audit: ModelRoleSlot::default(),
             draft: ModelRoleSlot::default(),
             embed: ModelRoleSlot::default(),
             allow_chat_fallback_for_draft: true,
@@ -257,6 +270,7 @@ impl ModelRoutingConfig {
         match role {
             ModelRole::Gate => &self.gate,
             ModelRole::Compile => &self.compile,
+            ModelRole::Audit => &self.audit,
             ModelRole::Draft => &self.draft,
             ModelRole::Embed => &self.embed,
         }
@@ -266,6 +280,7 @@ impl ModelRoutingConfig {
         match role {
             ModelRole::Gate => &mut self.gate,
             ModelRole::Compile => &mut self.compile,
+            ModelRole::Audit => &mut self.audit,
             ModelRole::Draft => &mut self.draft,
             ModelRole::Embed => &mut self.embed,
         }
@@ -280,6 +295,8 @@ pub struct SetModelRoutingRequest {
     pub gate: Option<ModelRoleSlot>,
     #[serde(default)]
     pub compile: Option<ModelRoleSlot>,
+    #[serde(default)]
+    pub audit: Option<ModelRoleSlot>,
     #[serde(default)]
     pub draft: Option<ModelRoleSlot>,
     #[serde(default)]
@@ -304,11 +321,12 @@ pub struct EffectiveRoleRoute {
     pub source: String,
 }
 
-/// Full effective routing status across all four role slots.
+/// Full effective routing status across all five role slots.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectiveRoutingTable {
     pub gate: EffectiveRoleRoute,
     pub compile: EffectiveRoleRoute,
+    pub audit: EffectiveRoleRoute,
     pub draft: EffectiveRoleRoute,
     pub embed: EffectiveRoleRoute,
 }
@@ -488,6 +506,40 @@ pub fn resolve_effective_routing(cfg: &ModelRoutingConfig) -> EffectiveRoutingTa
         };
     }
 
+    let mut audit = resolve_slot_with_env(
+        ModelRole::Audit,
+        &cfg.audit,
+        "STET_AUDIT_URL",
+        "STET_AUDIT_MODEL",
+        "STET_AUDIT_API_KEY",
+        false,
+        "unconfigured",
+    );
+    if cfg.audit.enabled != Some(false) {
+        if audit.route.is_none() && audit.endpoint.is_none() && compile.enabled {
+            audit = EffectiveRoleRoute {
+                role: ModelRole::Audit,
+                enabled: true,
+                route: compile.route.clone(),
+                endpoint: compile.endpoint.clone(),
+                api_key_env: compile.api_key_env.clone(),
+                api_key_present: compile.api_key_present,
+                is_remote: compile.is_remote,
+                allow_chat_fallback: false,
+                source: "fallback:compile".to_owned(),
+            };
+        } else if audit.route.is_some() && audit.endpoint.is_none() && compile.endpoint.is_some() {
+            // Allow setting just `stet models set audit deepseek/deepseek-reasoner` to reuse
+            // `compile`'s configured endpoint & API key env seamlessly.
+            audit.endpoint = compile.endpoint.clone();
+            if audit.api_key_env.is_none() {
+                audit.api_key_env = compile.api_key_env.clone();
+                audit.api_key_present = compile.api_key_present;
+            }
+            audit.is_remote = compile.is_remote;
+        }
+    }
+
     let draft = resolve_slot_with_env(
         ModelRole::Draft,
         &cfg.draft,
@@ -511,6 +563,7 @@ pub fn resolve_effective_routing(cfg: &ModelRoutingConfig) -> EffectiveRoutingTa
     EffectiveRoutingTable {
         gate,
         compile,
+        audit,
         draft,
         embed,
     }
@@ -589,6 +642,38 @@ impl HttpChatEndpoint {
             model,
             api_key,
             timeout: Duration::from_millis(DEFAULT_COMPILER_TIMEOUT_MS),
+        }))
+    }
+
+    /// Resolve the judgment/contradiction-audit chat endpoint (`audit` role, falling back to
+    /// `compile` when unset). Supports longer reasoning timeouts (e.g. `deepseek-reasoner`).
+    pub fn resolve_for_audit(cfg: &ModelRoutingConfig) -> Result<Option<Self>, StoreError> {
+        let eff = resolve_effective_routing(cfg).audit;
+        if !eff.enabled {
+            return Ok(None);
+        }
+        let Some(endpoint) = eff.endpoint.clone() else {
+            return Ok(None);
+        };
+        let raw_route = eff.route.clone().ok_or_else(|| {
+            StoreError::InvalidInput(
+                "audit.route (model name) is required when audit.endpoint is set".into(),
+            )
+        })?;
+        let model = normalize_http_model_name(&endpoint, &raw_route);
+        let api_key = eff
+            .api_key_env
+            .as_deref()
+            .and_then(env_non_empty)
+            .or_else(|| env_non_empty("STET_AUDIT_API_KEY"))
+            .or_else(|| env_non_empty("STET_COMPILE_API_KEY"));
+
+        Ok(Some(Self {
+            is_remote: endpoint_is_remote(&endpoint),
+            endpoint,
+            model,
+            api_key,
+            timeout: Duration::from_millis(DEFAULT_COMPILER_TIMEOUT_MS.max(120_000)),
         }))
     }
 }
@@ -1254,6 +1339,11 @@ impl Vault {
             .as_ref()
             .map(|s| s.sanitize(ModelRole::Compile))
             .transpose()?;
+        let next_audit = request
+            .audit
+            .as_ref()
+            .map(|s| s.sanitize(ModelRole::Audit))
+            .transpose()?;
         let next_draft = request
             .draft
             .as_ref()
@@ -1276,6 +1366,9 @@ impl Vault {
             }
             if let Some(slot) = next_compile {
                 cfg.compile = slot;
+            }
+            if let Some(slot) = next_audit {
+                cfg.audit = slot;
             }
             if let Some(slot) = next_draft {
                 cfg.draft = slot;
@@ -2920,9 +3013,9 @@ impl Vault {
         }
 
         let routing = self.read_only(load_model_routing_in_conn)?;
-        let Some(client) = HttpChatEndpoint::resolve_for_compile(&routing)? else {
+        let Some(client) = HttpChatEndpoint::resolve_for_audit(&routing)? else {
             return Err(StoreError::InvalidInput(
-                "no `compile` model endpoint configured (configure via `stet models set compile ...`)"
+                "no `audit` or `compile` model endpoint configured (configure via `stet models set audit ...` or `stet models set compile ...`)"
                     .into(),
             ));
         };
@@ -3777,9 +3870,9 @@ impl Vault {
         }
 
         let routing = self.read_only(load_model_routing_in_conn)?;
-        let Some(client) = HttpChatEndpoint::resolve_for_compile(&routing)? else {
+        let Some(client) = HttpChatEndpoint::resolve_for_audit(&routing)? else {
             return Err(StoreError::InvalidInput(
-                "no `compile` model endpoint configured (configure via `stet models set compile ...`)"
+                "no `audit` or `compile` model endpoint configured (configure via `stet models set audit ...` or `stet models set compile ...`)"
                     .into(),
             ));
         };
@@ -4410,7 +4503,7 @@ impl Vault {
                  WHERE role = 'associative' AND status <> 'pruned' AND valid_until IS NULL \
                    AND type IN ('stet:premise_of','stet:evidence_for','stet:objection_to',\
                                 'stet:rebuttal_to','stet:concession_on','stet:falsifier_of',\
-                                'supersedes','synthesizes','abstracts','supports',\
+                                'stet:entails','supersedes','synthesizes','abstracts','supports',\
                                 'contradicts','aliases')",
             )?;
             let e_rows = e_stmt.query_map([], |r| {
@@ -5572,15 +5665,27 @@ pub(crate) fn resolve_essay_provenance_in_conn(conn: &Connection, root: &Node) -
     }
 
     // 2. Cryptographic non-human actor signature (`bot`, `human_accepted_ai`, `proxy_sim`).
+    // Unverified historical imports are signed with derived `proxy_sim` (`import:unverified`)
+    // so they never pollute human Taste Profile / `live_canon`, while still reporting honest
+    // `"unverified"` provenance (re-checking Markdown headers/content below if unverified).
     if root.author_role != AuthorRole::Human {
         let lbl = actor_display_label_in_conn(conn, &root.author_pubkey)
             .unwrap_or_else(|| root.author_role.as_str().to_owned());
-        return QuoteProvenance {
-            author_role: root.author_role.as_str().to_owned(),
-            author_label: lbl,
-            traced: false,
-            provenance_source: "actor_signature".to_owned(),
-        };
+        let is_unverified_actor = root.author_role == AuthorRole::ProxySim
+            && (lbl == "import:unverified"
+                || meta_val
+                    .as_ref()
+                    .and_then(|v| v.get("provenance_role"))
+                    .and_then(Value::as_str)
+                    == Some("unverified"));
+        if !is_unverified_actor {
+            return QuoteProvenance {
+                author_role: root.author_role.as_str().to_owned(),
+                author_label: lbl,
+                traced: false,
+                provenance_source: "actor_signature".to_owned(),
+            };
+        }
     }
 
     // 3. Verified biometric keystroke trace on human root block.
@@ -5714,12 +5819,21 @@ pub(crate) fn resolve_block_provenance_in_conn(
     if block.author_role != AuthorRole::Human {
         let lbl = actor_display_label_in_conn(conn, &block.author_pubkey)
             .unwrap_or_else(|| block.author_role.as_str().to_owned());
-        return QuoteProvenance {
-            author_role: block.author_role.as_str().to_owned(),
-            author_label: lbl,
-            traced: false,
-            provenance_source: "actor_signature".to_owned(),
-        };
+        let is_unverified_actor = block.author_role == AuthorRole::ProxySim
+            && (lbl == "import:unverified"
+                || meta_val
+                    .as_ref()
+                    .and_then(|v| v.get("provenance_role"))
+                    .and_then(Value::as_str)
+                    == Some("unverified"));
+        if !is_unverified_actor {
+            return QuoteProvenance {
+                author_role: block.author_role.as_str().to_owned(),
+                author_label: lbl,
+                traced: false,
+                provenance_source: "actor_signature".to_owned(),
+            };
+        }
     }
 
     // 5. Inline speaker/author attribution right inside this block (mixed-speaker Markdown).

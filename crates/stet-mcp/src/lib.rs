@@ -96,7 +96,7 @@ fn tools() -> Value {
         },
         {
             "name": "get_topic_brief",
-            "description": "Fold a topic neighborhood in one call into a witness-cited epistemic brief: live_canon (automatically walking forward past supersedes chains), open_tensions, optional peer_fault_lines, negative_space_signals (ghost_hits ruts + dpo_pairs contrasts), pivot_trail, voice_and_posture rules, and a subgraph_watermark-validated distills cache.",
+            "description": "Fold a topic neighborhood in one call into a witness-cited epistemic brief: verified human live_canon (automatically walking forward past supersedes chains and excluding unverified imports), active #memes with grounding status (human_traced/human_voiced/coauthored/model_only/unverified), verbatim quote provenance, typed argument relations, open_tensions, chronology_findings, matching human prompt_quotes, negative_space_signals, pivot_trail, voice_and_posture rules, and a subgraph_watermark-validated distills cache.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -257,6 +257,37 @@ fn tools() -> Value {
                 }
             },
             "annotations": {"readOnlyHint": false, "openWorldHint": false}
+        },
+        {
+            "name": "get_meme_web",
+            "description": "Query the Layer 2 pure-#meme argument & Credo web across readable essays (including Mermaid Credo DAGs): returns standalone #memes with verified verbatim quotes, quote-level speaker/model provenance, grounding status (human_traced|human_voiced|coauthored|model_only|external_only|unverified), directed argument/entailment edges (stet:entails, stet:premise_of, stet:objection_to, contradicts, supersedes, etc.), chronology_findings, and optional matching human prompt_quotes. Fail-closed against vault_only.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "essay_filters": {"type": "array", "maxItems": 32, "items": {"type": "string", "minLength": 1, "maxLength": 256}},
+                    "grounding": {"enum": ["human_traced", "human_voiced", "coauthored", "model_only", "external_only", "unverified"]},
+                    "query": {"type": "string", "minLength": 1, "maxLength": 1024},
+                    "include_prompt_quotes": {"type": "boolean"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "get_chronology_findings",
+            "description": "List diachronic contradictions, explicit mind-changes (supersedes), and scope refinements across readable essays with speaker/model provenance pairs (e.g. human vs unverified, human vs bot). Fail-closed against vault_only.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "essay": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "kind": {"enum": ["contradiction", "supersession", "refinement"]},
+                    "provenance_pair": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
         }
     ])
 }
@@ -863,6 +894,106 @@ fn validate_margin_card(args: &Value) -> Validation {
     Ok(())
 }
 
+fn validate_meme_web(args: &Value) -> Result<(), (&'static str, String)> {
+    fn invalid(msg: impl Into<String>) -> (&'static str, String) {
+        ("invalid_params", msg.into())
+    }
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    for key in object.keys() {
+        if ![
+            "essay_filters",
+            "grounding",
+            "query",
+            "include_prompt_quotes",
+            "limit",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(invalid(format!("unknown argument: {key}")));
+        }
+    }
+    if let Some(filters) = object.get("essay_filters") {
+        let arr = filters
+            .as_array()
+            .ok_or_else(|| invalid("essay_filters must be an array of strings"))?;
+        if arr.len() > 32 {
+            return Err(invalid("essay_filters may contain at most 32 entries"));
+        }
+        for item in arr {
+            validate_string(item, "essay_filters[]", 256).map_err(invalid)?;
+        }
+    }
+    if let Some(g) = object.get("grounding") {
+        let s = g
+            .as_str()
+            .ok_or_else(|| invalid("grounding must be a string"))?;
+        if ![
+            "human_traced",
+            "human_voiced",
+            "coauthored",
+            "model_only",
+            "external_only",
+            "unverified",
+        ]
+        .contains(&s)
+        {
+            return Err(invalid(format!("unknown grounding `{s}`")));
+        }
+    }
+    if let Some(q) = object.get("query") {
+        validate_string(q, "query", 1024).map_err(invalid)?;
+    }
+    if let Some(flag) = object.get("include_prompt_quotes") {
+        if !flag.is_boolean() {
+            return Err(invalid("include_prompt_quotes must be a boolean"));
+        }
+    }
+    if let Some(lim) = object.get("limit") {
+        match lim.as_u64() {
+            Some(v) if (1..=200).contains(&v) => {}
+            _ => return Err(invalid("limit must be an integer between 1 and 200")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_chronology_findings(args: &Value) -> Result<(), (&'static str, String)> {
+    fn invalid(msg: impl Into<String>) -> (&'static str, String) {
+        ("invalid_params", msg.into())
+    }
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    for key in object.keys() {
+        if !["essay", "kind", "provenance_pair", "limit"].contains(&key.as_str()) {
+            return Err(invalid(format!("unknown argument: {key}")));
+        }
+    }
+    if let Some(e) = object.get("essay") {
+        validate_string(e, "essay", 256).map_err(invalid)?;
+    }
+    if let Some(k) = object.get("kind") {
+        let s = k.as_str().ok_or_else(|| invalid("kind must be a string"))?;
+        if !["contradiction", "supersession", "refinement"].contains(&s) {
+            return Err(invalid(format!(
+                "kind must be contradiction, supersession, or refinement (got `{s}`)"
+            )));
+        }
+    }
+    if let Some(pp) = object.get("provenance_pair") {
+        validate_string(pp, "provenance_pair", 128).map_err(invalid)?;
+    }
+    if let Some(lim) = object.get("limit") {
+        match lim.as_u64() {
+            Some(v) if (1..=200).contains(&v) => {}
+            _ => return Err(invalid("limit must be an integer between 1 and 200")),
+        }
+    }
+    Ok(())
+}
+
 fn default_socket_path() -> PathBuf {
     if let Ok(value) = env::var("STET_IPC_SOCKET") {
         if !value.trim().is_empty() {
@@ -891,12 +1022,15 @@ fn default_socket_path() -> PathBuf {
     }
     let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
     let standalone_dir = home.join(".stet");
+    let dsh_web_dir = home.join(".dsh").join("profiles").join("web").join("stet");
     let dsh_dir = home.join(".dsh").join("stet");
-    if !standalone_dir.join("vault.sock").exists()
-        && !standalone_dir.join("vault.db").exists()
-        && (dsh_dir.join("vault.sock").exists() || dsh_dir.join("vault.db").exists())
-    {
-        return dsh_dir.join("vault.sock");
+    if !standalone_dir.join("vault.sock").exists() && !standalone_dir.join("vault.db").exists() {
+        if dsh_web_dir.join("vault.sock").exists() || dsh_web_dir.join("vault.db").exists() {
+            return dsh_web_dir.join("vault.sock");
+        }
+        if dsh_dir.join("vault.sock").exists() || dsh_dir.join("vault.db").exists() {
+            return dsh_dir.join("vault.sock");
+        }
     }
     standalone_dir.join("vault.sock")
 }
@@ -1051,6 +1185,8 @@ fn handle_call(socket_override: Option<&Path>, id: &Value, params: &Value) -> Va
         "get_cognitive_profile" => validate_cognitive(&args),
         "compute_superposition" => validate_superposition(&args),
         "propose_margin_card" => validate_margin_card(&args),
+        "get_meme_web" => validate_meme_web(&args),
+        "get_chronology_findings" => validate_chronology_findings(&args),
         _ => return tool_error(id, format!("unknown tool: {name}"), "unknown_tool"),
     };
     if let Err((code, message)) = validation {

@@ -158,7 +158,7 @@ fn seed_vault(path: &Path) {
     vault.close().unwrap();
 }
 
-const TOOL_NAMES: [&str; 12] = [
+const TOOL_NAMES: [&str; 14] = [
     "search_field",
     "walk_arrows",
     "get_node_subgraph",
@@ -171,6 +171,8 @@ const TOOL_NAMES: [&str; 12] = [
     "get_cognitive_profile",
     "compute_superposition",
     "propose_margin_card",
+    "get_meme_web",
+    "get_chronology_findings",
 ];
 
 struct Harness {
@@ -546,6 +548,30 @@ fn mcp_exposes_the_section_10_2_tools_fail_closed_through_the_daemon() {
     ));
     assert_eq!(ok_bot_node["node"]["author_role"], "bot");
     assert_eq!(ok_bot_node["proposed_arrows"][0]["status"], "proposed");
+
+    // New Milestone 1A read-only Layer 2 MCP tools (`get_meme_web` & `get_chronology_findings`).
+    let meme_web = payload_of(&h.call(
+        64,
+        "get_meme_web",
+        json!({"grounding": "human_voiced", "include_prompt_quotes": true, "limit": 20}),
+    ));
+    assert!(meme_web["memes"].is_array());
+    assert!(meme_web["edges"].is_array());
+    seen.push(text_of(&h.call(
+        65,
+        "get_meme_web",
+        json!({"include_prompt_quotes": true}),
+    )));
+
+    let bad_grounding = h.call(66, "get_meme_web", json!({"grounding": "fabricated"}));
+    assert_eq!(error_code(&bad_grounding), "invalid_params");
+
+    let chrono = payload_of(&h.call(67, "get_chronology_findings", json!({"limit": 10})));
+    assert_eq!(chrono["total_findings"], 0);
+    assert!(chrono["findings"].is_array());
+
+    let bad_kind = h.call(68, "get_chronology_findings", json!({"kind": "not_a_kind"}));
+    assert_eq!(error_code(&bad_kind), "invalid_params");
 
     // The proposal never changed node or projection text.
     {

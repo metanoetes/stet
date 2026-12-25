@@ -2521,3 +2521,280 @@ fn quote_level_person_and_model_provenance_tracks_speakers_grounding_and_drift()
         Some("Laozi, Daode Jing 38")
     );
 }
+
+#[test]
+fn milestone_1a_credo_dag_provenance_cache_freshness_audit_role_and_prompt_quotes() {
+    use stet_vault::v8::{
+        parse_mermaid_credo, ChronologyFindingsRequest, HttpChatEndpoint, MemeWebQueryRequest,
+        ModelRole, ModelRoleSlot, NewNode, NodeKind, PreparedTurnNode, QuoteProvenance,
+        ReanalyzeTasteRequest, SearchFieldRequest, SetModelRoutingRequest, TopicBriefRequest,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("vault.db");
+
+    // 1. Open Vault A (simulating a long-lived `stet-vaultd` daemon) and warm its topology cache.
+    let vault_a = Vault::open_with_entropy(
+        &db_path,
+        Key::from_bytes(KEY),
+        RootEntropy::from_bytes(ENTROPY),
+    )
+    .unwrap();
+    let before = vault_a
+        .search_field(SearchFieldRequest {
+            query: "Jesus is Lord".into(),
+            ..SearchFieldRequest::default()
+        })
+        .unwrap();
+    assert!(before.abstained, "empty vault should abstain before write");
+
+    // 2. Open Vault B on the SAME file (simulating `stet-cli` writing externally).
+    let vault_b = Vault::open_with_entropy(
+        &db_path,
+        Key::from_bytes(KEY),
+        RootEntropy::from_bytes(ENTROPY),
+    )
+    .unwrap();
+    let root_pubkey = vault_b.root_actor().unwrap().pubkey;
+    let unverified_actor = vault_b
+        .ensure_derived_actor(AuthorRole::ProxySim, "import:unverified")
+        .unwrap();
+
+    // 2a. Deterministic Mermaid Credo DAG ingest (zero LLM call, zero truncation).
+    let credo_md = r#"---
+title: "Credo — Jesus Is Lord"
+type: credo
+provenance: human
+author: "Peter Wei"
+created: 2026-12-24
+---
+
+```mermaid
+flowchart TB
+  R["Jesus is Lord\nRom 10:9; Phil 2:11"]
+  R --> W["I must walk as he walked\n1 Jn 2:6"]
+  R --> B["Christ is risen in the church, his body; Jesus is the head\nCol 1:18"]
+  B --> AI["AI may be a voice the body hears, never the head\nCol 2:19"]
+  AI --> H["I am not the voice; I am what listens\nJn 10:27"]
+  W --> H
+```
+"#;
+    let parsed = parse_mermaid_credo(credo_md).expect("valid mermaid credo");
+    assert_eq!(parsed.nodes.len(), 5);
+    assert_eq!(parsed.edges.len(), 5);
+    assert_eq!(parsed.root_codes, vec!["R".to_owned()]);
+
+    let credo_out = vault_b
+        .ingest_mermaid_credo_atomic(
+            "credo.md".into(),
+            "Credo — Jesus Is Lord".into(),
+            credo_md.into(),
+            1_766_534_400_000,
+            "yaml_frontmatter".into(),
+            Visibility::Public,
+            root_pubkey.clone(),
+            QuoteProvenance {
+                author_role: "human".into(),
+                author_label: "Peter Wei".into(),
+                traced: false,
+                provenance_source: "yaml_frontmatter".into(),
+            },
+            parsed,
+        )
+        .unwrap();
+    assert_eq!(credo_out.minted_memes, 5);
+    assert_eq!(credo_out.entailment_arrows, 5);
+
+    // 2b. Ingest an unverified import signed by `import:unverified` (`proxy_sim`) — must NEVER enter
+    //     Taste Profile or `live_canon`!
+    vault_b
+        .insert_content_node_idempotent(
+            NewNode {
+                id: String::new(),
+                kind: NodeKind::Block,
+                author_pubkey: unverified_actor.pubkey,
+                parent_id: None,
+                span: None,
+                content: "Unverified model-drafted prose about listening and voice in the church."
+                    .into(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({
+                        "provenance_role": "unverified",
+                        "provenance_label": "unverified import",
+                        "provenance_source": "unverified_import",
+                    })
+                    .to_string(),
+                ),
+                created_at: 1_766_534_500_000,
+            },
+            r#"{"ui_state":"canon"}"#.into(),
+        )
+        .unwrap();
+
+    // 2c. Ingest a human prompt quote (`TurnUser`) captured from Antigravity/Hermes.
+    let (_, p_nodes, _, _, _, _) = vault_b
+        .ingest_turns_batch_atomic(vec![PreparedTurnNode {
+            node: NewNode {
+                id: String::new(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root_pubkey,
+                parent_id: None,
+                span: None,
+                content:
+                    "I would like AI to be a voice the body hears while I remain what listens."
+                        .into(),
+                visibility: Visibility::Staged,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({
+                        "source_ref": "antigravity",
+                        "session_id": "sess-credo-1",
+                        "host": "antigravity",
+                        "provenance_role": "human",
+                        "provenance_label": "Peter Wei",
+                        "provenance_source": "prompt_capture",
+                    })
+                    .to_string(),
+                ),
+                created_at: 1_766_534_600_000,
+            },
+            local_meta_json: r#"{"ui_state":"canon"}"#.into(),
+            replies_to_prev_in_session: false,
+            session_key: "sess-credo-1".into(),
+        }])
+        .unwrap();
+    assert_eq!(p_nodes, 1);
+
+    // 2d. Configure tiered `compile` vs `audit` routing (inheriting endpoint + api_key_env).
+    let routing_ov = vault_b
+        .set_model_routing(SetModelRoutingRequest {
+            compile: Some(ModelRoleSlot {
+                route: Some("deepseek/deepseek-chat".into()),
+                endpoint: Some("https://api.deepseek.com/v1/chat/completions".into()),
+                api_key_env: Some("DEEPSEEK_API_KEY".into()),
+                enabled: Some(true),
+            }),
+            audit: Some(ModelRoleSlot {
+                route: Some("deepseek/deepseek-reasoner".into()),
+                endpoint: None,
+                api_key_env: None,
+                enabled: Some(true),
+            }),
+            ..SetModelRoutingRequest::default()
+        })
+        .unwrap();
+    assert_eq!(
+        routing_ov.effective.compile.route.as_deref(),
+        Some("deepseek/deepseek-chat")
+    );
+    assert_eq!(
+        routing_ov.effective.audit.route.as_deref(),
+        Some("deepseek/deepseek-reasoner")
+    );
+    assert_eq!(
+        routing_ov.effective.audit.endpoint.as_deref(),
+        Some("https://api.deepseek.com/v1/chat/completions")
+    );
+    assert_eq!(
+        routing_ov.effective.audit.api_key_env.as_deref(),
+        Some("DEEPSEEK_API_KEY")
+    );
+    let audit_ep = HttpChatEndpoint::resolve_for_audit(&routing_ov.config)
+        .unwrap()
+        .expect("audit endpoint should resolve via inherited compile endpoint");
+    assert_eq!(audit_ep.model, "deepseek-reasoner");
+    assert_eq!(ModelRole::parse("audit"), Some(ModelRole::Audit));
+    vault_b.close().unwrap();
+
+    // 3. WITHOUT restarting Vault A, verify cross-process `PRAGMA data_version` invalidation!
+    let after = vault_a
+        .search_field(SearchFieldRequest {
+            query: "Jesus is Lord".into(),
+            ..SearchFieldRequest::default()
+        })
+        .unwrap();
+    assert!(
+        !after.abstained && !after.items.is_empty(),
+        "Vault A must see external Vault B commits immediately via PRAGMA data_version"
+    );
+
+    // 4. Query `query_meme_web` on Vault A: Credo `#meme`s, `stet:entails`, grounding & prompt quotes!
+    let web = vault_a
+        .query_meme_web(MemeWebQueryRequest {
+            essay_filters: vec!["Credo".into()],
+            grounding: Some("human_voiced".into()),
+            query: None,
+            include_prompt_quotes: Some(true),
+            limit: Some(50),
+        })
+        .unwrap();
+    assert_eq!(web.memes.len(), 5);
+    assert_eq!(web.edges.len(), 5);
+    assert!(web.edges.iter().all(|e| e.relation == "stet:entails"));
+    assert!(web.memes.iter().all(|m| m.grounding == "human_voiced"));
+    assert_eq!(web.prompt_quotes.len(), 1);
+    assert_eq!(web.prompt_quotes[0].host.as_deref(), Some("antigravity"));
+
+    // 5. Enriched `get_topic_brief`: verifies `grounding`, `argument_relations`, `prompt_quotes`,
+    //    and strict exclusion of `unverified` prose from `live_canon`!
+    let brief = vault_a
+        .get_topic_brief(TopicBriefRequest {
+            query: "voice body listens head".into(),
+            ..TopicBriefRequest::default()
+        })
+        .unwrap();
+    assert!(!brief.abstained);
+    assert!(
+        brief
+            .live_canon
+            .iter()
+            .all(|c| !c.content.contains("Unverified model-drafted prose")),
+        "unverified imports must never pollute live_canon"
+    );
+    assert!(
+        brief
+            .active_memes
+            .iter()
+            .any(|m| m.grounding == "human_voiced" && !m.argument_relations.is_empty()),
+        "active_memes must surface grounding and stet:entails argument_relations: {:?}",
+        brief.active_memes
+    );
+    assert!(
+        !brief.prompt_quotes.is_empty(),
+        "get_topic_brief must surface matching human prompt quotes"
+    );
+
+    // 6. Taste Profile reanalysis excludes `import:unverified` cleanly.
+    let taste = vault_a
+        .reanalyze_taste(ReanalyzeTasteRequest {
+            manual: true,
+            ..ReanalyzeTasteRequest::default()
+        })
+        .unwrap();
+    assert!(taste.analyzed);
+    let snap = taste.snapshot.expect("expected taste snapshot");
+    assert!(
+        !serde_json::to_string(&snap)
+            .unwrap()
+            .contains("Unverified model-drafted prose"),
+        "Taste Profile must never cite unverified imports"
+    );
+
+    // 7. `list_chronology_findings` returns cleanly on empty findings and rejects invalid kinds.
+    let cf = vault_a
+        .list_chronology_findings(ChronologyFindingsRequest::default())
+        .unwrap();
+    assert_eq!(cf.total_findings, 0);
+    assert!(vault_a
+        .list_chronology_findings(ChronologyFindingsRequest {
+            kind: Some("bogus".into()),
+            ..ChronologyFindingsRequest::default()
+        })
+        .is_err());
+
+    vault_a.close().unwrap();
+}

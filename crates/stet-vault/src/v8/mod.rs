@@ -31,6 +31,7 @@ pub mod active;
 pub mod autowire;
 pub mod brief;
 pub mod census;
+pub mod credo_prompts;
 pub mod daemon;
 pub mod embedding;
 pub mod identity;
@@ -63,9 +64,16 @@ pub use autowire::{
     ProposeNodeRequest, ProposedNodeArrowInput, MAX_PROPOSED_BOT_NODES_PER_HOUR,
 };
 pub use brief::{
-    BriefCanonItem, BriefDpoContrast, BriefGhostMeme, BriefMemeItem, BriefNegativeSpace,
-    BriefPivotItem, BriefTensionItem, BriefVoiceAndPosture, CachedDistillation, TopicBrief,
-    TopicBriefRequest,
+    BriefCanonItem, BriefDpoContrast, BriefGhostMeme, BriefMemeItem, BriefMemeRelation,
+    BriefNegativeSpace, BriefPivotItem, BriefTensionItem, BriefVoiceAndPosture, CachedDistillation,
+    TopicBrief, TopicBriefRequest,
+};
+pub use credo_prompts::{
+    extract_mermaid_flowchart_block, is_credo_frontmatter, parse_mermaid_credo,
+    read_hermes_user_prompts_readonly, ChronologyFindingsRequest, ChronologyFindingsResponse,
+    HermesPromptRow, MemeWebQueryRequest, MemeWebQueryResponse, MermaidCredoEdge,
+    MermaidCredoIngestOutcome, MermaidCredoNode, ParsedMermaidCredo, PreparedTurnNode,
+    PromptQuoteHit,
 };
 pub use embedding::{
     EmbedderConfig, EmbedderGate, HttpQueryEmbedder, QueryEmbedder, ACTIVE_EMBEDDING_SPACE_KEY,
@@ -123,10 +131,10 @@ pub use routing::{
     extract_markdown_authored_at_ms, extract_markdown_provenance, format_epoch_ms_iso_date,
     parse_chronology_audit_json, parse_compiler_json, parse_essay_argument_json,
     parse_meme_synthesis_json, resolve_effective_routing, ChronologyAuditReport, ChronologyFinding,
-    EffectiveRoleRoute, EffectiveRoutingTable, EssayArgumentMap, EssayMemeItem, MemeArgumentWeb,
-    MemeRelationItem, ModelRole, ModelRoleSlot, ModelRoutingConfig, ModelRoutingOverview,
-    ParsedEssayMeme, ParsedMemeRelation, QuoteProvenance, SetModelRoutingRequest, WebEssaySummary,
-    WebMemeEdge, WebMemeNode, MODEL_ROUTING_META_KEY,
+    EffectiveRoleRoute, EffectiveRoutingTable, EssayArgumentMap, EssayMemeItem, HttpChatEndpoint,
+    MemeArgumentWeb, MemeRelationItem, ModelRole, ModelRoleSlot, ModelRoutingConfig,
+    ModelRoutingOverview, ParsedEssayMeme, ParsedMemeRelation, QuoteProvenance,
+    SetModelRoutingRequest, WebEssaySummary, WebMemeEdge, WebMemeNode, MODEL_ROUTING_META_KEY,
 };
 pub use schema::{MigrationReport, SCHEMA_VERSION_V7, SCHEMA_VERSION_V8};
 pub use settle_gate::{

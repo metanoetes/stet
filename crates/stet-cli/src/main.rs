@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use ingest::{execute_ingest, IngestFormat};
+use ingest::{execute_ingest, IngestFormat, IngestOptions, PromptBackfillSource};
 use serve::{run_serve, ServeOptions};
 use setup::{execute_setup, McpHost};
 use stet_vault::store::Key;
@@ -198,6 +198,10 @@ fn run_ingest_cmd(
     let mut author_role_arg: Option<stet_vault::v8::AuthorRole> = None;
     let mut author_label_arg: Option<String> = None;
     let mut model_flag_used = false;
+    let mut prompts_only = false;
+    let mut min_chars: Option<usize> = None;
+    let mut hook_mode = false;
+    let mut source_kind: Option<PromptBackfillSource> = None;
     let mut positional: Option<String> = None;
 
     let mut i = 0;
@@ -205,8 +209,9 @@ fn run_ingest_cmd(
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: stet ingest [--format <turns|markdown|text>] [--source-ref <ref>] \
-                     [--visibility <staged|public|vault_only>] \
+                    "Usage: stet ingest [--format <turns|markdown|mermaid|text>] \
+                     [--source <hermes|antigravity>] [--prompts-only] [--min-chars <N>] [--hook] \
+                     [--source-ref <ref>] [--visibility <staged|public|vault_only>] \
                      [--author-role <human|human_accepted_ai|bot>] \
                      [--author <name> | --model <model_name>] [<path_or_dash>]"
                 );
@@ -215,9 +220,35 @@ fn run_ingest_cmd(
             "--format" => {
                 let val = args.get(i + 1).ok_or("--format requires a value")?;
                 format = Some(IngestFormat::parse(val).ok_or_else(|| {
-                    format!("unknown ingest format `{val}` (expected turns|markdown|text)")
+                    format!("unknown ingest format `{val}` (expected turns|markdown|mermaid|text)")
                 })?);
                 i += 2;
+            }
+            "--source" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or("--source requires hermes|antigravity")?;
+                source_kind = Some(PromptBackfillSource::parse(val).ok_or_else(|| {
+                    format!("unknown --source `{val}` (expected hermes|antigravity)")
+                })?);
+                i += 2;
+            }
+            "--prompts-only" => {
+                prompts_only = true;
+                i += 1;
+            }
+            "--min-chars" => {
+                let val = args.get(i + 1).ok_or("--min-chars requires an integer")?;
+                min_chars = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| "--min-chars must be a non-negative integer".to_owned())?,
+                );
+                i += 2;
+            }
+            "--hook" => {
+                hook_mode = true;
+                prompts_only = true;
+                i += 1;
             }
             "--source-ref" => {
                 let val = args.get(i + 1).ok_or("--source-ref requires a value")?;
@@ -300,20 +331,34 @@ fn run_ingest_cmd(
         source_ref.as_deref(),
         visibility,
         positional.as_deref(),
-        provenance_override,
+        IngestOptions {
+            prompts_only,
+            min_chars,
+            hook_mode,
+            source_kind,
+            provenance_override,
+        },
     )?;
     vault.close().map_err(|e| e.to_string())?;
 
-    if json_out {
+    if hook_mode {
+        // Strict protojson / Hermes shell-hook no-op response on stdout.
+        println!("{{}}");
+    } else if json_out {
         emit_json(&report)?;
     } else {
         println!(
-            "Ingested {} ({}) — +{} nodes, +{} arrows ({} duplicates skipped)",
+            "Ingested {} ({}) — +{} nodes, +{} arrows ({} duplicates skipped{})",
             report.source_ref,
             report.format,
             report.ingested_nodes,
             report.ingested_arrows,
-            report.skipped_duplicates
+            report.skipped_duplicates,
+            if report.filtered_noise > 0 {
+                format!(", {} short/noise filtered", report.filtered_noise)
+            } else {
+                String::new()
+            }
         );
     }
     Ok(())
@@ -1228,13 +1273,13 @@ fn run_models_cmd(
                 "Usage: stet models <SUBCOMMAND>\n\n\
                  SUBCOMMANDS:\n  \
                    status | list\n      \
-                     Show configured and effective models for gate, compile, draft, and embed\n  \
-                   set <gate|compile|draft|embed> <provider/model> [--endpoint <url>] [--api-key-env <ENV>] [--disable|--enable]\n      \
+                     Show configured and effective models for gate, compile, audit, draft, and embed\n  \
+                   set <gate|compile|audit|draft|embed> <provider/model> [--endpoint <url>] [--api-key-env <ENV>] [--disable|--enable]\n      \
                      Assign a cheap or specific model route to a role slot\n  \
-                   clear <gate|compile|draft|embed|all>\n      \
+                   clear <gate|compile|audit|draft|embed|all>\n      \
                      Clear explicit vault routing for a role slot\n  \
                    chat-fallback <on|off>\n      \
-                     Toggle whether `draft` may fall back to the active chat model (`gate` & `compile` never do)"
+                     Toggle whether `draft` may fall back to the active chat model (`gate`, `compile` & `audit` never do)"
             );
             Ok(())
         }
@@ -1249,6 +1294,7 @@ fn run_models_cmd(
                 for eff in [
                     &overview.effective.gate,
                     &overview.effective.compile,
+                    &overview.effective.audit,
                     &overview.effective.draft,
                     &overview.effective.embed,
                 ] {
@@ -1272,9 +1318,9 @@ fn run_models_cmd(
         "set" => {
             let role_raw = rest
                 .first()
-                .ok_or("models set requires <gate|compile|draft|embed> and <route>")?;
+                .ok_or("models set requires <gate|compile|audit|draft|embed> and <route>")?;
             let role = ModelRole::parse(role_raw).ok_or_else(|| {
-                format!("unknown model role `{role_raw}` (expected gate|compile|draft|embed)")
+                format!("unknown model role `{role_raw}` (expected gate|compile|audit|draft|embed)")
             })?;
             let mut route: Option<String> = None;
             let mut endpoint: Option<String> = None;
@@ -1330,6 +1376,7 @@ fn run_models_cmd(
             match role {
                 ModelRole::Gate => req.gate = Some(slot),
                 ModelRole::Compile => req.compile = Some(slot),
+                ModelRole::Audit => req.audit = Some(slot),
                 ModelRole::Draft => req.draft = Some(slot),
                 ModelRole::Embed => req.embed = Some(slot),
             }
@@ -1348,12 +1395,12 @@ fn run_models_cmd(
         "clear" => {
             let target = rest
                 .first()
-                .ok_or("models clear requires <gate|compile|draft|embed|all>")?;
+                .ok_or("models clear requires <gate|compile|audit|draft|embed|all>")?;
             let roles = if target.eq_ignore_ascii_case("all") {
                 ModelRole::ALL.to_vec()
             } else {
                 vec![ModelRole::parse(target).ok_or_else(|| {
-                    format!("unknown model role `{target}` (expected gate|compile|draft|embed|all)")
+                    format!("unknown model role `{target}` (expected gate|compile|audit|draft|embed|all)")
                 })?]
             };
             let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
@@ -1421,7 +1468,7 @@ fn run_setup_cmd(
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: stet setup [--host <all|claude-code|cursor|antigravity|codex|dsh>] \
+                    "Usage: stet setup [--host <all|claude-code|cursor|antigravity|codex|dsh|hermes>] \
                      [--target-dir <dir>] [--with-hooks] [--dry-run]"
                 );
                 return Ok(());

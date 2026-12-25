@@ -349,6 +349,7 @@ pub(crate) struct CompactArrowMeta {
 #[derive(Clone, Debug)]
 pub(crate) struct TopologySnapshot {
     pub epoch: u64,
+    pub external_epoch: u64,
     pub nodes: Vec<CompactNodeMeta>,
     pub node_index: BTreeMap<String, u32>,
     pub arrows: Vec<CompactArrowMeta>,
@@ -357,7 +358,11 @@ pub(crate) struct TopologySnapshot {
 }
 
 impl TopologySnapshot {
-    pub(crate) fn load(conn: &Connection, epoch: u64) -> Result<Self, StoreError> {
+    pub(crate) fn load(
+        conn: &Connection,
+        epoch: u64,
+        external_epoch: u64,
+    ) -> Result<Self, StoreError> {
         let pruned_reply_sources: BTreeSet<String> = {
             let mut stmt = conn.prepare(
                 "SELECT source_id FROM arrows \
@@ -468,6 +473,7 @@ impl TopologySnapshot {
 
         Ok(Self {
             epoch,
+            external_epoch,
             nodes,
             node_index,
             arrows,
@@ -832,17 +838,21 @@ pub(crate) fn semantic_embedding_models(
 }
 
 impl Vault {
-    /// Return (or atomically refresh on `ReaderPool`) the epoch-stamped [`TopologySnapshot`] (`WP-U2`).
+    /// Return (or atomically refresh on `ReaderPool`) the epoch-stamped [`TopologySnapshot`] (`WP-U2`),
+    /// invalidating automatically on both in-process writes (`writer.epoch()`) and cross-process
+    /// SQLite commits (`PRAGMA data_version`).
     pub(crate) fn topology_snapshot(&self) -> Result<Arc<TopologySnapshot>, StoreError> {
         let target_epoch = self.writer.epoch();
+        let target_ext_epoch = self.readers.external_epoch()?;
         if let Ok(guard) = self.topology_cache.lock() {
             if let Some(existing) = &*guard {
-                if existing.epoch == target_epoch {
+                if existing.epoch == target_epoch && existing.external_epoch == target_ext_epoch {
                     return Ok(Arc::clone(existing));
                 }
             }
         }
-        let built = self.read_only(move |conn| TopologySnapshot::load(conn, target_epoch))?;
+        let built = self
+            .read_only(move |conn| TopologySnapshot::load(conn, target_epoch, target_ext_epoch))?;
         let arc = Arc::new(built);
         if let Ok(mut guard) = self.topology_cache.lock() {
             let live_epoch = self.writer.epoch();

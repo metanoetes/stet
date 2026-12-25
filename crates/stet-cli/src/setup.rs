@@ -1,5 +1,5 @@
 //! `stet setup` — one-command MCP registration across AI hosts (`claude-code`, `cursor`,
-//! `antigravity`, `codex`, `dsh`).
+//! `antigravity`, `codex`, `dsh`, `hermes`).
 //!
 //! Security invariant: raw vault encryption keys (`vault.key` contents) are NEVER written into host
 //! configuration files or printed to stdout. Configurations pass only `STET_VAULT_DB`,
@@ -21,6 +21,7 @@ pub enum McpHost {
     Antigravity,
     Codex,
     Dsh,
+    Hermes,
 }
 
 impl McpHost {
@@ -30,6 +31,7 @@ impl McpHost {
         McpHost::Antigravity,
         McpHost::Codex,
         McpHost::Dsh,
+        McpHost::Hermes,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -39,6 +41,7 @@ impl McpHost {
             McpHost::Antigravity => "antigravity",
             McpHost::Codex => "codex",
             McpHost::Dsh => "dsh",
+            McpHost::Hermes => "hermes",
         }
     }
 
@@ -50,8 +53,9 @@ impl McpHost {
             "antigravity" | "agy" => Ok(vec![McpHost::Antigravity]),
             "codex" => Ok(vec![McpHost::Codex]),
             "dsh" => Ok(vec![McpHost::Dsh]),
+            "hermes" => Ok(vec![McpHost::Hermes]),
             other => Err(format!(
-                "unknown --host `{other}` (expected all|claude-code|cursor|antigravity|codex|dsh)"
+                "unknown --host `{other}` (expected all|claude-code|cursor|antigravity|codex|dsh|hermes)"
             )),
         }
     }
@@ -64,18 +68,17 @@ impl McpHost {
                 McpHost::Antigravity => dir.join("antigravity_mcp_config.json"),
                 McpHost::Codex => dir.join(".codex").join("mcp.json"),
                 McpHost::Dsh => dir.join("dsh.stet-mcp.json"),
+                McpHost::Hermes => dir.join("hermes.stet-mcp.json"),
             };
         }
         let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
         match self {
             McpHost::ClaudeCode => home.join(".claude.json"),
             McpHost::Cursor => home.join(".cursor").join("mcp.json"),
-            McpHost::Antigravity => home
-                .join(".gemini")
-                .join("antigravity")
-                .join("mcp_config.json"),
+            McpHost::Antigravity => home.join(".gemini").join("config").join("mcp_config.json"),
             McpHost::Codex => home.join(".codex").join("mcp.json"),
             McpHost::Dsh => home.join(".dsh").join("stet-mcp.json"),
+            McpHost::Hermes => home.join(".hermes").join("stet-mcp.json"),
         }
     }
     fn hook_target_path(self, target_dir: Option<&Path>) -> Option<PathBuf> {
@@ -84,7 +87,8 @@ impl McpHost {
                 McpHost::ClaudeCode => Some(dir.join(".claude").join("settings.json")),
                 McpHost::Cursor => Some(dir.join(".cursor").join("hooks.json")),
                 McpHost::Codex => Some(dir.join(".codex").join("hooks.json")),
-                McpHost::Antigravity | McpHost::Dsh => None,
+                McpHost::Antigravity => Some(dir.join(".gemini").join("hooks.json")),
+                McpHost::Dsh | McpHost::Hermes => None,
             };
         }
         let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
@@ -92,7 +96,8 @@ impl McpHost {
             McpHost::ClaudeCode => Some(home.join(".claude").join("settings.json")),
             McpHost::Cursor => Some(home.join(".cursor").join("hooks.json")),
             McpHost::Codex => Some(home.join(".codex").join("hooks.json")),
-            McpHost::Antigravity | McpHost::Dsh => None,
+            McpHost::Antigravity => Some(home.join(".gemini").join("config").join("hooks.json")),
+            McpHost::Dsh | McpHost::Hermes => None,
         }
     }
 }
@@ -148,13 +153,46 @@ fn merge_mcp_config(existing: Option<&str>, server_entry: &Value) -> Value {
     root
 }
 
-fn build_hook_ingest_cmd(stet_exe: &Path, runtime: &VaultRuntimeConfig, host_name: &str) -> String {
-    format!(
-        "STET_VAULT_KEY_FILE=\"{}\" \"{}\" --vault \"{}\" ingest --format turns --source-ref \"{host_name}\" -",
-        runtime.key_file.display(),
-        stet_exe.display(),
-        runtime.db_path.display()
-    )
+fn build_hook_ingest_cmd(
+    stet_exe: &Path,
+    runtime: &VaultRuntimeConfig,
+    host_name: &str,
+    prompt_hook_mode: bool,
+) -> String {
+    if prompt_hook_mode {
+        format!(
+            "STET_VAULT_KEY_FILE=\"{}\" \"{}\" --vault \"{}\" ingest --format turns --prompts-only --hook --source-ref \"{host_name}\" -",
+            runtime.key_file.display(),
+            stet_exe.display(),
+            runtime.db_path.display()
+        )
+    } else {
+        format!(
+            "STET_VAULT_KEY_FILE=\"{}\" \"{}\" --vault \"{}\" ingest --format turns --source-ref \"{host_name}\" -",
+            runtime.key_file.display(),
+            stet_exe.display(),
+            runtime.db_path.display()
+        )
+    }
+}
+
+fn merge_antigravity_hook_config(existing: Option<&str>, hook_cmd: &str) -> Value {
+    let mut root = existing
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let root_obj = root.as_object_mut().expect("object");
+    root_obj.insert(
+        "stet-prompt-capture".to_owned(),
+        json!({
+            "PreInvocation": [{
+                "type": "command",
+                "command": hook_cmd,
+                "timeout": 10
+            }]
+        }),
+    );
+    root
 }
 
 fn merge_hook_config(existing: Option<&str>, hook_cmd: &str) -> Value {
@@ -223,9 +261,14 @@ pub fn execute_setup(
         let mut hook_written = false;
         if with_hooks {
             if let Some(hpath) = host.hook_target_path(target_dir) {
-                let hook_cmd = build_hook_ingest_cmd(&stet_exe, runtime, host.as_str());
+                let is_agy = host == McpHost::Antigravity;
+                let hook_cmd = build_hook_ingest_cmd(&stet_exe, runtime, host.as_str(), is_agy);
                 let prev = fs::read_to_string(&hpath).ok();
-                let merged_hook = merge_hook_config(prev.as_deref(), &hook_cmd);
+                let merged_hook = if is_agy {
+                    merge_antigravity_hook_config(prev.as_deref(), &hook_cmd)
+                } else {
+                    merge_hook_config(prev.as_deref(), &hook_cmd)
+                };
                 if !dry_run {
                     if let Some(parent) = hpath.parent() {
                         if !parent.as_os_str().is_empty() {

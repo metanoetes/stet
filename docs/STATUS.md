@@ -1,6 +1,22 @@
 # STATUS — DSH-first disk handoff
 
-## Role-Based Model Routing (`gate` / `compile` / `draft` / `embed`), Headless Remote/Local Compiler & Meme Formulas (2026-12-24)
+## Milestone 1A: Truthful Agent-MCP Loop, Deterministic Mermaid Credo, Prompt-Quote Capture & Tiered Audit Routing (2026-12-24)
+
+- **Layer 2 MCP/Daemon Exposure & Enriched `get_topic_brief` (`v8/credo_prompts.rs`, `v8/daemon.rs`, `v8/brief.rs`, `crates/stet-mcp/src/lib.rs`):**
+  - Exposed two new read-only, fail-closed MCP tools (`get_meme_web`, `get_chronology_findings`; total 14 MCP tools) backed by `stet-vaultd` RPCs so Antigravity, Hermes, and Claude Code can inspect standalone `#meme` argument webs, grounding status, provenance-paired contradictions/supersessions, and matching human prompt quotes directly over stdio.
+  - Enriched `get_topic_brief` with verified `provenance_role`/`provenance_label`/`traced` on `live_canon` (strictly excluding `unverified` imports), per-`#meme` `grounding`, `authors`, up to 4 provenance-tagged `quote_glosses`, typed `argument_relations` (`stet:*`, `supports`, `contradicts`, `supersedes`, `synthesizes`, `abstracts`), `chronology_findings`, and matching human `prompt_quotes`.
+- **Provenance Boundary Integrity (`stet-cli/src/ingest.rs`, `v8/active.rs`, `v8/routing.rs`):**
+  - Unlabelled/unverified historical Markdown imports are now signed by a derived `proxy_sim` actor (`import:unverified`) instead of `root_pubkey`, and both `collect_v8_taste_corpus` and `get_topic_brief` explicitly exclude `provenance_role == "unverified"`, keeping Author Taste Profile and `live_canon` strictly free of unverified or model-drafted prose.
+- **Deterministic Mermaid Credo DAG Compiler & Prompt-Quote Capture (`v8/credo_prompts.rs`, `stet-cli/src/ingest.rs`, `stet-cli/src/setup.rs`):**
+  - `parse_mermaid_credo` + `Vault::ingest_mermaid_credo_atomic` deterministically compile `type: credo` / ```` ```mermaid ```` flowchart DAGs into human-signed verbatim blocks, standalone `#meme` nodes citing scriptural/source witnesses, `stet:thesis_of` root links, `stet:entails` canon arrows, and an immediately queryable `EssayArgumentMap` (zero LLM call, zero truncation).
+  - `stet ingest` now supports `--prompts-only`, `--min-chars <N>`, `--hook` (emitting strict `{}` on stdout for native Antigravity `PreInvocation` and Hermes `pre_llm_call` shell hooks), real turn timestamps, and read-only historical backfill via `--source hermes` (`~/.hermes/state.db`) and `--source antigravity` (`transcript.jsonl`).
+  - `stet setup` fixes Antigravity's global MCP path to `~/.gemini/config/mcp_config.json`, emits Antigravity `PreInvocation` prompt-capture hooks in `~/.gemini/config/hooks.json`, and adds `--host hermes`.
+- **Daemon Concurrency, Cross-Process Freshness, Unified Path & `audit` Role (`v8/daemon.rs`, `v8/writer.rs`, `v8/retrieval.rs`, `v8/routing.rs`):**
+  - Replaced `Arc<Mutex<Vault>>` with `Arc<Vault>` in `stet-vaultd` so concurrent MCP/UI reads utilize `ReaderPool` without stalling behind slow writes; added SQLite `PRAGMA data_version` external-epoch checks to `ReaderPool` + `TopologySnapshot` so CLI writes immediately invalidate a live daemon's cached topology.
+  - Unified default vault/socket auto-discovery across CLI, daemon, and MCP to prefer `~/.dsh/profiles/web/stet/vault.db` when `~/.stet/vault.db` does not exist.
+  - Added `ModelRole::Audit` (`stet models set audit ...`, inheriting `compile`'s endpoint/API key env when unset) and routed `audit_essay_chronology` through `HttpChatEndpoint::resolve_for_audit`.
+
+## Role-Based Model Routing (`gate` / `compile` / `audit` / `draft` / `embed`), Headless Remote/Local Compiler & Meme Formulas (2026-12-24)
 
 - **4-Slot Role-Based Model Router (`crates/stet-vault/src/v8/routing.rs`, `host/active-llm.js`, `host/v8-ontology.js`):**
   - Persists explicit per-role model slots (`gate`, `compile`, `draft`, `embed`) inside SQLCipher `vault_meta['model_routing']` (`get_model_routing` / `set_model_routing` RPCs + `field_state.model_routing` + `stet models` CLI).

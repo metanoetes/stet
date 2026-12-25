@@ -55,11 +55,28 @@ pub struct BriefCanonItem {
     pub node_id: String,
     pub kind: NodeKind,
     pub author_role: AuthorRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_label: Option<String>,
+    #[serde(default)]
+    pub traced: bool,
     pub parent_id: Option<String>,
     pub content: String,
     pub score: f64,
     pub superseded_ancestors: Vec<String>,
     pub created_at: i64,
+}
+
+/// One typed argumentative or diachronic relation incident on a [`BriefMemeItem`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefMemeRelation {
+    pub direction: String,
+    pub relation: String,
+    pub peer_meme_id: String,
+    pub peer_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
 }
 
 /// One unresolved `associative.contradicts` pair in [`TopicBrief::open_tensions`].
@@ -86,10 +103,16 @@ pub struct BriefMemeItem {
     pub formula: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition: Option<String>,
+    #[serde(default)]
+    pub grounding: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quote_glosses: Vec<super::protocol::MemeQuoteGloss>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub equivalent_memes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argument_relations: Vec<BriefMemeRelation>,
     pub canon_hits: i64,
     pub ghost_hits: i64,
 }
@@ -160,6 +183,10 @@ pub struct TopicBrief {
     pub unbacked_claims: Vec<String>,
     pub negative_space_signals: BriefNegativeSpace,
     pub pivot_trail: Vec<BriefPivotItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chronology_findings: Vec<super::routing::ChronologyFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_quotes: Vec<super::credo_prompts::PromptQuoteHit>,
     pub voice_and_posture: BriefVoiceAndPosture,
 }
 
@@ -422,6 +449,8 @@ impl Vault {
                 unbacked_claims: Vec::new(),
                 negative_space_signals: BriefNegativeSpace::default(),
                 pivot_trail: Vec::new(),
+                chronology_findings: Vec::new(),
+                prompt_quotes: Vec::new(),
                 voice_and_posture: voice,
             });
         }
@@ -713,10 +742,18 @@ impl Vault {
                 .filter_map(|(nid, score, ancestors)| {
                     let node = hydrated.get(&nid)?;
                     let meta = snapshot.readable_node_at(&nid, as_of)?;
+                    let prov = super::routing::resolve_block_provenance_in_conn(conn, node, None);
+                    // Exclude unverified historical imports from verified human `live_canon`.
+                    if prov.author_role == "unverified" {
+                        return None;
+                    }
                     Some(BriefCanonItem {
                         node_id: node.id.clone(),
                         kind: meta.kind,
                         author_role: meta.author_role,
+                        provenance_role: Some(prov.author_role),
+                        provenance_label: Some(prov.author_label),
+                        traced: prov.traced,
                         parent_id: meta.parent_id.clone(),
                         content: node.content.clone(),
                         score,
@@ -753,17 +790,31 @@ impl Vault {
                 });
             }
 
-            // Collect non-pruned `associative.aliases` peer `#meme` IDs so `active_memes` surfaces
-            // equivalent formulations across registers/essays.
+            // Collect non-pruned `associative.aliases` peer `#meme` IDs AND typed argumentative /
+            // diachronic relations (`stet:*`, `supports`, `contradicts`, `supersedes`, etc.).
             let mut equiv_peer_ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-            let mut extra_equiv_ids: BTreeSet<String> = BTreeSet::new();
+            let mut meme_arg_edges: BTreeMap<String, Vec<(String, String, String, String)>> =
+                BTreeMap::new();
+            let mut extra_peer_ids: BTreeSet<String> = BTreeSet::new();
+            let is_argument_rel = |at: &ArrowType| -> bool {
+                matches!(
+                    at,
+                    ArrowType::Supports
+                        | ArrowType::Contradicts
+                        | ArrowType::Supersedes
+                        | ArrowType::Synthesizes
+                        | ArrowType::Abstracts
+                ) || at.as_str().starts_with("stet:")
+            };
             for arrow in &snapshot.arrows {
-                if arrow.role == ArrowRole::Associative
-                    && arrow.arrow_type == ArrowType::Aliases
-                    && arrow.status != ArrowStatus::Pruned
-                    && arrow.valid_from <= as_of
-                    && arrow.valid_until.is_none_or(|u| u > as_of)
+                if arrow.role != ArrowRole::Associative
+                    || arrow.status == ArrowStatus::Pruned
+                    || arrow.valid_from > as_of
+                    || arrow.valid_until.is_some_and(|u| u <= as_of)
                 {
+                    continue;
+                }
+                if arrow.arrow_type == ArrowType::Aliases {
                     if relevant_memes.contains(&arrow.source_id)
                         && snapshot.readable_node_at(&arrow.target_id, as_of).is_some()
                     {
@@ -772,7 +823,7 @@ impl Vault {
                             .or_default()
                             .insert(arrow.target_id.clone());
                         if !hydrated.contains_key(&arrow.target_id) {
-                            extra_equiv_ids.insert(arrow.target_id.clone());
+                            extra_peer_ids.insert(arrow.target_id.clone());
                         }
                     }
                     if relevant_memes.contains(&arrow.target_id)
@@ -783,12 +834,46 @@ impl Vault {
                             .or_default()
                             .insert(arrow.source_id.clone());
                         if !hydrated.contains_key(&arrow.source_id) {
-                            extra_equiv_ids.insert(arrow.source_id.clone());
+                            extra_peer_ids.insert(arrow.source_id.clone());
+                        }
+                    }
+                } else if is_argument_rel(&arrow.arrow_type) {
+                    let rel_str = arrow.arrow_type.as_str().to_owned();
+                    if relevant_memes.contains(&arrow.source_id)
+                        && snapshot.readable_node_at(&arrow.target_id, as_of).is_some()
+                    {
+                        meme_arg_edges
+                            .entry(arrow.source_id.clone())
+                            .or_default()
+                            .push((
+                                "outgoing".to_owned(),
+                                rel_str.clone(),
+                                arrow.target_id.clone(),
+                                arrow.id.clone(),
+                            ));
+                        if !hydrated.contains_key(&arrow.target_id) {
+                            extra_peer_ids.insert(arrow.target_id.clone());
+                        }
+                    }
+                    if relevant_memes.contains(&arrow.target_id)
+                        && snapshot.readable_node_at(&arrow.source_id, as_of).is_some()
+                    {
+                        meme_arg_edges
+                            .entry(arrow.target_id.clone())
+                            .or_default()
+                            .push((
+                                "incoming".to_owned(),
+                                rel_str,
+                                arrow.source_id.clone(),
+                                arrow.id.clone(),
+                            ));
+                        if !hydrated.contains_key(&arrow.source_id) {
+                            extra_peer_ids.insert(arrow.source_id.clone());
                         }
                     }
                 }
             }
-            let extra_equiv_nodes = hydrate_nodes_map(conn, &extra_equiv_ids)?;
+            let extra_equiv_nodes = hydrate_nodes_map(conn, &extra_peer_ids)?;
 
             let mut active_memes: Vec<BriefMemeItem> = relevant_memes
                 .iter()
@@ -796,8 +881,24 @@ impl Vault {
                     let m_node = hydrated.get(mid)?;
                     let (ch, gh) = meme_hit_totals.get(mid).copied().unwrap_or((0, 0));
                     let synth = super::protocol::extract_meme_synthesis(m_node);
-                    let mut quote_glosses = synth.quote_glosses;
-                    quote_glosses.truncate(2);
+                    let mut quote_glosses = Vec::new();
+                    for mut g in synth.quote_glosses {
+                        if snapshot.readable_node_at(&g.block_id, as_of).is_none() {
+                            continue;
+                        }
+                        if let Ok(Some(bnode)) = super::node_in_tx(conn, &g.block_id) {
+                            let qprov =
+                                super::routing::resolve_block_provenance_in_conn(conn, &bnode, None);
+                            g.author_role = Some(qprov.author_role);
+                            g.author_label = Some(qprov.author_label);
+                            g.traced = Some(qprov.traced);
+                            g.provenance_source = Some(qprov.provenance_source);
+                        }
+                        quote_glosses.push(g);
+                    }
+                    let (grounding, authors, _, _) =
+                        super::routing::classify_meme_grounding(&quote_glosses);
+                    quote_glosses.truncate(4);
                     let mut equivalent_memes: Vec<String> = equiv_peer_ids
                         .get(mid)
                         .into_iter()
@@ -813,14 +914,44 @@ impl Vault {
                     equivalent_memes.sort();
                     equivalent_memes.dedup();
                     equivalent_memes.truncate(6);
+                    let mut argument_relations: Vec<BriefMemeRelation> = Vec::new();
+                    if let Some(edges) = meme_arg_edges.get(mid) {
+                        for (dir, rel, peer_id, aid) in edges.iter().take(8) {
+                            let Some(peer_node) =
+                                hydrated.get(peer_id).or_else(|| extra_equiv_nodes.get(peer_id))
+                            else {
+                                continue;
+                            };
+                            let rat: Option<String> = conn
+                                .query_row(
+                                    "SELECT json_extract(meta_json, '$.rationale') FROM arrows WHERE id = ?1",
+                                    params![aid],
+                                    |r| r.get(0),
+                                )
+                                .optional()
+                                .ok()
+                                .flatten()
+                                .flatten();
+                            argument_relations.push(BriefMemeRelation {
+                                direction: dir.clone(),
+                                relation: rel.clone(),
+                                peer_meme_id: peer_id.clone(),
+                                peer_label: excerpt(&peer_node.content, 120),
+                                rationale: rat.map(|r| excerpt(&r, 180)),
+                            });
+                        }
+                    }
                     Some(BriefMemeItem {
                         meme_id: mid.clone(),
                         kind: m_node.kind,
                         label: m_node.content.clone(),
                         formula: synth.formula,
                         definition: synth.definition,
+                        grounding,
+                        authors,
                         quote_glosses,
                         equivalent_memes,
+                        argument_relations,
                         canon_hits: ch,
                         ghost_hits: gh,
                     })
@@ -923,9 +1054,62 @@ impl Vault {
                 });
             }
 
+            // Collect stored chronological audit findings touching any active `#meme` in this brief.
+            let mut chronology_findings: Vec<super::routing::ChronologyFinding> = Vec::new();
+            if !relevant_memes.is_empty() {
+                let mut f_seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+                let mut ca_stmt = conn.prepare(
+                    "SELECT n.local_meta_json FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.kind = 'block' AND n.parent_id IS NULL \
+                       AND ev.effective_visibility <> 'vault_only' \
+                       AND json_extract(n.local_meta_json, '$.chronology_audit') IS NOT NULL",
+                )?;
+                let ca_rows = ca_stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for row in ca_rows {
+                    let raw = row?;
+                    let Some(audit) = serde_json::from_str::<Value>(&raw)
+                        .ok()
+                        .and_then(|v| v.get("chronology_audit").cloned())
+                        .and_then(|a| {
+                            serde_json::from_value::<super::routing::ChronologyAuditReport>(a).ok()
+                        })
+                    else {
+                        continue;
+                    };
+                    for f in audit
+                        .contradictions
+                        .into_iter()
+                        .chain(audit.supersessions)
+                        .chain(audit.refinements)
+                    {
+                        if (relevant_memes.contains(&f.newer_meme_id)
+                            || relevant_memes.contains(&f.older_meme_id))
+                            && f_seen.insert((
+                                f.newer_meme_id.clone(),
+                                f.older_meme_id.clone(),
+                                f.relation.clone(),
+                            ))
+                        {
+                            chronology_findings.push(f);
+                        }
+                    }
+                }
+                chronology_findings.truncate(10);
+            }
+
+            let prompt_quotes = super::credo_prompts::query_matching_prompt_quotes_in_conn(
+                conn,
+                Some(&query),
+                6,
+            )?;
+
             Ok(TopicBrief {
                 query,
-                abstained: live_canon.is_empty() && open_tensions.is_empty(),
+                abstained: live_canon.is_empty()
+                    && open_tensions.is_empty()
+                    && active_memes.is_empty()
+                    && prompt_quotes.is_empty(),
                 slice_id,
                 peer_slice_id,
                 lens: lens.as_str().to_owned(),
@@ -942,6 +1126,8 @@ impl Vault {
                     dpo_contrasts,
                 },
                 pivot_trail,
+                chronology_findings,
+                prompt_quotes,
                 voice_and_posture: voice,
             })
         })

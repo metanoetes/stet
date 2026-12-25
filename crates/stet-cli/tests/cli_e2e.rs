@@ -337,7 +337,7 @@ fn ingest_turns_and_markdown_and_setup_host_configs_never_leak_keys() {
         &["setup", "--target-dir", setup_dir.to_str().unwrap()],
     );
     let hosts = setup_out["hosts"].as_array().unwrap();
-    assert_eq!(hosts.len(), 5);
+    assert_eq!(hosts.len(), 6);
     for h in hosts {
         let cfg_path = PathBuf::from(h["config_path"].as_str().unwrap());
         assert!(
@@ -677,4 +677,8 @@ fn ingest_autowires_memes_compile_runs_sleep_alignment_and_setup_hooks_never_lea
     let claude_hooks = fs::read_to_string(hook_dir.join(".claude").join("settings.json")).unwrap();
     assert!(claude_hooks.contains("ingest --format turns"));
     assert!(!claude_hooks.contains(&raw_key_hex));
+    let agy_hooks = fs::read_to_string(hook_dir.join(".gemini").join("hooks.json")).unwrap();
+    assert!(agy_hooks.contains("PreInvocation"));
+    assert!(agy_hooks.contains("--prompts-only --hook"));
+    assert!(!agy_hooks.contains(&raw_key_hex));
 }

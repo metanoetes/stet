@@ -443,6 +443,8 @@ fn collect_v8_taste_corpus(
              WHERE ev.effective_visibility <> 'vault_only' \
                AND n.author_role = 'human' \
                AND n.kind IN ('block', 'turn_user') \
+               AND COALESCE(json_extract(n.meta_json, '$.provenance_role'), '') <> 'unverified' \
+               AND COALESCE(json_extract(n.local_meta_json, '$.provenance_role'), '') <> 'unverified' \
                AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
                AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
              ORDER BY n.created_at, n.id",

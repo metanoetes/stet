@@ -309,7 +309,7 @@ pub struct AutowireReport {
     pub elevated_to_vault_only: bool,
 }
 
-fn ensure_meme_in_tx(
+pub(crate) fn ensure_meme_in_tx(
     tx: &Transaction<'_>,
     normalized_label: &str,
     by_human: bool,

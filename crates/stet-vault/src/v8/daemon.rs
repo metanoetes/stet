@@ -11,7 +11,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,7 @@ use super::census::{
     diff_census_jsonl, find_census_prompt, CensusAnswerMode, CensusAnswerRequest, CensusPreference,
     CredoFormat,
 };
+use super::credo_prompts::{ChronologyFindingsRequest, MemeWebQueryRequest};
 use super::embedding::EmbedderConfig;
 use super::mcp_tools::{
     CognitiveProfileRequest, FrictionRequest, LineageRequest, MarginCardAction, McpToolError,
@@ -162,9 +163,20 @@ pub fn resolve_default_vault_db_path() -> PathBuf {
     let home = env::var("HOME").unwrap_or_else(|_| ".".into());
     let home_path = PathBuf::from(home);
     let standalone_db = home_path.join(".stet").join("vault.db");
+    let dsh_web_db = home_path
+        .join(".dsh")
+        .join("profiles")
+        .join("web")
+        .join("stet")
+        .join("vault.db");
     let dsh_db = home_path.join(".dsh").join("stet").join("vault.db");
-    if !standalone_db.exists() && dsh_db.exists() {
-        return dsh_db;
+    if !standalone_db.exists() {
+        if dsh_web_db.exists() {
+            return dsh_web_db;
+        }
+        if dsh_db.exists() {
+            return dsh_db;
+        }
     }
     standalone_db
 }
@@ -1354,6 +1366,16 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             )?;
             to_rpc_json(outcome, "margin card")
         }
+        "get_meme_web" => {
+            let req: MemeWebQueryRequest = parse_params(params)?;
+            let web = vault.query_meme_web(req)?;
+            to_rpc_json(web, "meme web")
+        }
+        "get_chronology_findings" => {
+            let req: ChronologyFindingsRequest = parse_params(params)?;
+            let report = vault.list_chronology_findings(req)?;
+            to_rpc_json(report, "chronology findings")
+        }
         _ => Err(RpcError::new(
             "unknown_method",
             format!("unknown method `{method}`"),
@@ -1369,7 +1391,7 @@ fn now_epoch_ms_u64() -> u64 {
 
 fn handle_client(
     mut stream: UnixStream,
-    vault: Arc<Mutex<Vault>>,
+    vault: Arc<Vault>,
     active_clients: Arc<AtomicUsize>,
     last_activity_ms: Arc<AtomicU64>,
 ) {
@@ -1411,15 +1433,9 @@ fn handle_client(
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
-                match vault.lock() {
-                    Ok(vault_guard) => match dispatch_value(&vault_guard, method, params) {
-                        Ok(value) => json!({"id": id, "ok": true, "value": value}),
-                        Err(error) => json!({"id": id, "ok": false, "error": error}),
-                    },
-                    Err(_) => json!({
-                        "id": id, "ok": false,
-                        "error": {"code": "vault_unavailable", "message": "vault lock poisoned"}
-                    }),
+                match dispatch_value(&vault, method, params) {
+                    Ok(value) => json!({"id": id, "ok": true, "value": value}),
+                    Err(error) => json!({"id": id, "ok": false, "error": error}),
                 }
             }
             _ => json!({
@@ -1490,7 +1506,7 @@ pub fn serve_daemon(config: VaultRuntimeConfig, create_key_on_missing: bool) -> 
     let _ = fs::set_permissions(&config.socket_path, fs::Permissions::from_mode(0o600));
     eprintln!("stet-vaultd listening on {}", config.socket_path.display());
 
-    let vault = Arc::new(Mutex::new(vault));
+    let vault = Arc::new(vault);
     let active_clients = Arc::new(AtomicUsize::new(0));
     let last_activity_ms = Arc::new(AtomicU64::new(now_epoch_ms_u64()));
 
