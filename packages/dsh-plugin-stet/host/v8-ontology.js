@@ -227,6 +227,28 @@ export function parseOntologyCompileJson(rawText, allowedTargetIds = new Set()) 
     return out
   }
 
+  const sanitizeMemeRelations = (list) => {
+    if (!Array.isArray(list)) return []
+    const out = []
+    const seen = new Set()
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue
+      const src = normalizeMemeLabel(item.source ?? item.source_meme ?? item.from ?? '')
+      const dst = normalizeMemeLabel(item.target ?? item.target_meme ?? item.to ?? '')
+      const type = typeof item.type === 'string' ? item.type.trim().toLowerCase() : ''
+      const rationale = typeof item.rationale === 'string' ? item.rationale.trim().slice(0, 240) : ''
+      if (!src || !dst || src === dst) continue
+      if (!ALLOWED_RELATION_TYPES.has(type)) continue
+      if (!rationale) continue
+      const key = `${src}->${dst}:${type}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({ source: src, target: dst, type, rationale })
+      if (out.length >= 4) break
+    }
+    return out
+  }
+
   // Multi-block edition response shape
   if (Array.isArray(obj.blocks)) {
     const blocks = []
@@ -236,11 +258,13 @@ export function parseOntologyCompileJson(rawText, allowedTargetIds = new Set()) 
       if (!nodeId) continue
       const { memes, formulas } = parseMemesWithFormulas(entry.memes)
       const relations = sanitizeRelations(entry.relations)
-      if (memes.length > 0 || relations.length > 0) {
+      const memeRelations = sanitizeMemeRelations(entry.meme_relations)
+      if (memes.length > 0 || relations.length > 0 || memeRelations.length > 0) {
         blocks.push({
           node_id: nodeId,
           memes,
           relations,
+          ...(memeRelations.length > 0 ? { memeRelations } : {}),
           ...(formulas ? { memeFormulas: formulas } : {}),
         })
       }
@@ -250,11 +274,13 @@ export function parseOntologyCompileJson(rawText, allowedTargetIds = new Set()) 
 
   const { memes, formulas } = parseMemesWithFormulas(obj.memes)
   const relations = sanitizeRelations(obj.relations)
-  if (memes.length === 0 && relations.length === 0) return { action: 'NO_OP' }
+  const memeRelations = sanitizeMemeRelations(obj.meme_relations)
+  if (memes.length === 0 && relations.length === 0 && memeRelations.length === 0) return { action: 'NO_OP' }
   return {
     action: 'COMPILE',
     memes,
     relations,
+    ...(memeRelations.length > 0 ? { memeRelations } : {}),
     ...(formulas ? { memeFormulas: formulas } : {}),
   }
 }
@@ -596,9 +622,11 @@ export function createV8OntologyCompiler({
     rationalePrefix,
     model = null,
     memeFormulas = null,
+    memeRelations = null,
   ) {
     let wrote = 0
     const cleanModel = typeof model === 'string' && model.trim() ? model.trim() : null
+    const memeIdByLabel = new Map()
     for (const label of memes) {
       const formula = memeFormulas && typeof memeFormulas[label] === 'string' ? memeFormulas[label] : undefined
       const ensured = unwrapOk(await hostCall('ensure_meme', {
@@ -607,6 +635,7 @@ export function createV8OntologyCompiler({
         ...(formula ? { formula } : {}),
       }))
       if (!ensured?.node?.id) continue
+      memeIdByLabel.set(label, ensured.node.id)
       const arrow = unwrapOk(await hostCall('propose_arrow', {
         source_id: sourceTagNodeId,
         target_id: ensured.node.id,
@@ -616,6 +645,36 @@ export function createV8OntologyCompiler({
         ...(cleanModel ? { model: cleanModel } : {}),
       }))
       if (arrow) wrote += 1
+    }
+    if (Array.isArray(memeRelations)) {
+      for (const mr of memeRelations) {
+        let srcId = memeIdByLabel.get(mr.source)
+        if (!srcId) {
+          const ens = unwrapOk(await hostCall('ensure_meme', { label: mr.source, by_human: false }))
+          if (ens?.node?.id) {
+            srcId = ens.node.id
+            memeIdByLabel.set(mr.source, srcId)
+          }
+        }
+        let dstId = memeIdByLabel.get(mr.target)
+        if (!dstId) {
+          const ens = unwrapOk(await hostCall('ensure_meme', { label: mr.target, by_human: false }))
+          if (ens?.node?.id) {
+            dstId = ens.node.id
+            memeIdByLabel.set(mr.target, dstId)
+          }
+        }
+        if (!srcId || !dstId || srcId === dstId) continue
+        const mArrow = unwrapOk(await hostCall('propose_arrow', {
+          source_id: srcId,
+          target_id: dstId,
+          role: 'associative',
+          type: mr.type,
+          rationale: mr.rationale,
+          ...(cleanModel ? { model: cleanModel } : {}),
+        }))
+        if (mArrow) wrote += 1
+      }
     }
     for (const rel of relations) {
       if (rel.target_id === sourceRelationNodeId || rel.target_id === sourceTagNodeId) continue
@@ -765,6 +824,7 @@ export function createV8OntologyCompiler({
       `Ontological concept in chat turn #${turn}`,
       routeModelTag,
       parsed.memeFormulas || null,
+      parsed.memeRelations || null,
     )
     return { action: 'COMPILE', memes: parsed.memes, relations: parsed.relations, wrote, model: routeModelTag }
   }
@@ -851,6 +911,7 @@ export function createV8OntologyCompiler({
         `Committed Edition ${edition} block concept`,
         routeModelTag,
         entry.memeFormulas || null,
+        entry.memeRelations || null,
       )
     }
     // Also mirror the top 3 edition memes onto the parent composition motif (`docId`) so the

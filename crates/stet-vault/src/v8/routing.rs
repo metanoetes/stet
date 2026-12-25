@@ -46,10 +46,12 @@ use super::{
 pub const MODEL_ROUTING_META_KEY: &str = "model_routing";
 
 const DEFAULT_COMPILER_TIMEOUT_MS: u64 = 45_000;
-const DEFAULT_COMPILER_MAX_TOKENS: u32 = 1_800;
+const DEFAULT_COMPILER_MAX_TOKENS: u32 = 2_200;
 const COMPILER_BATCH_SIZE: usize = 6;
+const COMPILER_CONCURRENCY: usize = 4;
 const MAX_MEMES_PER_BLOCK: usize = 3;
 const MAX_RELATIONS_PER_BLOCK: usize = 3;
+const MAX_MEME_RELATIONS_PER_BLOCK: usize = 4;
 
 const COMPILE_META_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS v8_compile_meta (
@@ -856,10 +858,19 @@ pub struct CompiledRelationSpec {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledMemeRelationSpec {
+    pub source_meme: String,
+    pub target_meme: String,
+    pub arrow_type: ArrowType,
+    pub rationale: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledBlockSpec {
     pub node_id: String,
     pub memes: Vec<CompiledMemeSpec>,
     pub relations: Vec<CompiledRelationSpec>,
+    pub meme_relations: Vec<CompiledMemeRelationSpec>,
 }
 
 fn strip_json_fence(raw: &str) -> &str {
@@ -969,6 +980,75 @@ fn parse_relations_array(
     out
 }
 
+fn parse_meme_relations_array(val: Option<&Value>) -> Vec<CompiledMemeRelationSpec> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in arr {
+        let Some(map) = entry.as_object() else {
+            continue;
+        };
+        let Some(src_lbl) = map
+            .get("source")
+            .or_else(|| map.get("source_meme"))
+            .or_else(|| map.get("from"))
+            .and_then(Value::as_str)
+            .and_then(normalize_meme_label)
+        else {
+            continue;
+        };
+        let Some(dst_lbl) = map
+            .get("target")
+            .or_else(|| map.get("target_meme"))
+            .or_else(|| map.get("to"))
+            .and_then(Value::as_str)
+            .and_then(normalize_meme_label)
+        else {
+            continue;
+        };
+        if src_lbl == dst_lbl {
+            continue;
+        }
+        let Some(type_raw) = map.get("type").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let arrow_type = match type_raw.to_ascii_lowercase().as_str() {
+            "supports" => ArrowType::Supports,
+            "contradicts" => ArrowType::Contradicts,
+            "synthesizes" => ArrowType::Synthesizes,
+            "abstracts" => ArrowType::Abstracts,
+            "supersedes" => ArrowType::Supersedes,
+            "aliases" => ArrowType::Aliases,
+            _ => continue,
+        };
+        let Some(rationale) = map
+            .get("rationale")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let dedup_key = format!("{src_lbl}->{dst_lbl}:{}", arrow_type.as_str());
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        let clipped_rat: String = rationale.chars().take(240).collect();
+        out.push(CompiledMemeRelationSpec {
+            source_meme: src_lbl,
+            target_meme: dst_lbl,
+            arrow_type,
+            rationale: clipped_rat,
+        });
+        if out.len() >= MAX_MEME_RELATIONS_PER_BLOCK {
+            break;
+        }
+    }
+    out
+}
+
 /// Parse constrained JSON output from the Ontology & Formula Compiler (`NO_OP` or `COMPILE`).
 pub fn parse_compiler_json(
     raw_text: &str,
@@ -1015,11 +1095,13 @@ pub fn parse_compiler_json(
             };
             let memes = parse_meme_array(b_map.get("memes"));
             let relations = parse_relations_array(b_map.get("relations"), allowed_targets);
-            if !memes.is_empty() || !relations.is_empty() {
+            let meme_relations = parse_meme_relations_array(b_map.get("meme_relations"));
+            if !memes.is_empty() || !relations.is_empty() || !meme_relations.is_empty() {
                 out.push(CompiledBlockSpec {
                     node_id: nid.to_owned(),
                     memes,
                     relations,
+                    meme_relations,
                 });
             }
         }
@@ -1030,13 +1112,15 @@ pub fn parse_compiler_json(
         let only_id = valid_block_ids.iter().next()?.clone();
         let memes = parse_meme_array(obj.get("memes"));
         let relations = parse_relations_array(obj.get("relations"), allowed_targets);
-        if memes.is_empty() && relations.is_empty() {
+        let meme_relations = parse_meme_relations_array(obj.get("meme_relations"));
+        if memes.is_empty() && relations.is_empty() && meme_relations.is_empty() {
             return Some(Vec::new());
         }
         return Some(vec![CompiledBlockSpec {
             node_id: only_id,
             memes,
             relations,
+            meme_relations,
         }]);
     }
     Some(Vec::new())
@@ -1206,6 +1290,7 @@ impl Vault {
         &self,
         limit: usize,
         dry_run: bool,
+        force: bool,
     ) -> Result<LlmCompileSummary, StoreError> {
         let routing = self.read_only(load_model_routing_in_conn)?;
         let Some(client) = HttpChatEndpoint::resolve_for_compile(&routing)? else {
@@ -1244,7 +1329,7 @@ impl Vault {
                 );
                 let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt.query_map([], row_to_node)?;
-                let mut pending = Vec::new();
+                let mut raw_candidates: Vec<(Node, String)> = Vec::new();
                 let mut priors = Vec::new();
                 let mut titles: BTreeMap<String, String> = BTreeMap::new();
                 for row in rows {
@@ -1275,20 +1360,65 @@ impl Vault {
                         continue;
                     }
                     let chash = sha256_hex(node.content.as_bytes());
-                    let already: Option<(String, String)> = conn
-                        .query_row(
-                            "SELECT model, content_hash FROM v8_compile_meta WHERE node_id = ?1",
-                            params![node.id],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .optional()?;
-                    let up_to_date = already
-                        .as_ref()
-                        .is_some_and(|(m, h)| m == &model_for_scan && h == &chash);
+                    let up_to_date = if force {
+                        false
+                    } else {
+                        let already: Option<(String, String)> = conn
+                            .query_row(
+                                "SELECT model, content_hash FROM v8_compile_meta WHERE node_id = ?1",
+                                params![node.id],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()?;
+                        already
+                            .as_ref()
+                            .is_some_and(|(m, h)| m == &model_for_scan && h == &chash)
+                    };
                     priors.push(node.clone());
-                    if !up_to_date && pending.len() < max_items {
-                        pending.push((node, chash));
+                    if !up_to_date {
+                        raw_candidates.push((node, chash));
                     }
+                }
+
+                // Group pending blocks by root document (preferring substantive >= 120-char prose
+                // argument paragraphs ahead of short headings) and interleave round-robin across
+                // documents so `--limit N` samples across the entire corpus evenly.
+                let mut by_doc: BTreeMap<String, Vec<(Node, String)>> = BTreeMap::new();
+                let mut doc_order: Vec<String> = Vec::new();
+                for (node, chash) in raw_candidates {
+                    let rid = node.parent_id.clone().unwrap_or_else(|| node.id.clone());
+                    if !by_doc.contains_key(&rid) {
+                        doc_order.push(rid.clone());
+                    }
+                    by_doc.entry(rid).or_default().push((node, chash));
+                }
+                for list in by_doc.values_mut() {
+                    list.sort_by_key(|(n, _)| {
+                        let t = n.content.trim();
+                        let is_heading = t.starts_with('#');
+                        let is_substantive = t.chars().count() >= 140 && !is_heading;
+                        (!is_substantive, is_heading, n.created_at)
+                    });
+                }
+                let mut pending = Vec::with_capacity(max_items.min(priors.len()));
+                let mut round = 0usize;
+                loop {
+                    let mut progressed = false;
+                    for rid in &doc_order {
+                        if let Some(list) = by_doc.get(rid) {
+                            if let Some(item) = list.get(round) {
+                                pending.push(item.clone());
+                                progressed = true;
+                                if pending.len() >= max_items {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !progressed || pending.len() >= max_items {
+                        break;
+                    }
+                    round += 1;
                 }
 
                 let meme_sql = format!(
@@ -1297,7 +1427,7 @@ impl Vault {
                      WHERE n.kind = 'meme' AND {vis_clause} \
                        AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
                        AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                     ORDER BY n.created_at ASC, n.id ASC LIMIT 48"
+                     ORDER BY n.created_at ASC, n.id ASC LIMIT 64"
                 );
                 let mut m_stmt = conn.prepare(&meme_sql)?;
                 let m_rows = m_stmt.query_map([], row_to_node)?;
@@ -1331,20 +1461,24 @@ impl Vault {
         };
         let mut live_memes: BTreeMap<String, Option<String>> = existing_memes.into_iter().collect();
 
-        for chunk in pending_nodes.chunks(COMPILER_BATCH_SIZE) {
-            let batch_ids: BTreeSet<String> = chunk.iter().map(|(n, _)| n.id.clone()).collect();
-            let candidate_priors: Vec<&Node> =
-                select_relevant_priors(chunk, &prior_pool, &batch_ids, 16);
-            let mut allowed_targets: BTreeSet<String> =
-                candidate_priors.iter().map(|n| n.id.clone()).collect();
-            allowed_targets.extend(batch_ids.iter().cloned());
+        let all_chunks: Vec<&[(Node, String)]> =
+            pending_nodes.chunks(COMPILER_BATCH_SIZE).collect();
+
+        for wave in all_chunks.chunks(COMPILER_CONCURRENCY) {
+            struct PreparedBatch {
+                batch_ids: BTreeSet<String>,
+                allowed_targets: BTreeSet<String>,
+                chunk_meta: Vec<(String, String)>,
+                system: String,
+                user: String,
+            }
 
             let memes_prompt = if live_memes.is_empty() {
                 "(none yet)".to_owned()
             } else {
                 live_memes
                     .iter()
-                    .take(40)
+                    .take(48)
                     .map(|(lbl, form)| match form {
                         Some(f) => format!("{lbl} [formula: {f}]"),
                         None => lbl.clone(),
@@ -1359,108 +1493,176 @@ impl Vault {
                     .map(|t| format!(" essay=\"{}\"", compact_snippet(t, 56)))
                     .unwrap_or_default()
             };
-            let priors_prompt = if candidate_priors.is_empty() {
-                "Candidate prior nodes: (none)".to_owned()
-            } else {
-                format!(
-                    "Candidate prior nodes:\n{}",
-                    candidate_priors
-                        .iter()
-                        .map(|n| format!(
-                            "- {} ({}{}): {}",
-                            n.id,
-                            n.kind.as_str(),
-                            doc_label(n),
-                            compact_snippet(&n.content, 200)
-                        ))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                )
-            };
-            let blocks_prompt = chunk
-                .iter()
-                .map(|(n, _)| {
-                    format!(
-                        "[node_id={} kind={}{}]\n{}",
-                        n.id,
-                        n.kind.as_str(),
-                        doc_label(n),
-                        compact_snippet(&n.content, 650)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n");
 
             let system = [
                 "You are the Stet v8 Ontological Graph & Formula Compiler.",
-                "For each substantive block/turn, extract 1 to 3 concise lowercase domain meme concepts (reusing existing meme labels verbatim whenever applicable), an optional 1-line structural `formula` capturing the repeatable relational invariant across domains (omit if merely a plain topic noun), and directed epistemic/ontological relations (`source -> target_id`) to candidate prior nodes or sibling target nodes:",
-                "- `supersedes`: this node replaces, updates, or retires an earlier draft/formulation in `target_id`",
-                "- `contradicts`: this node falsifies, challenges, or stands in tension with `target_id`",
-                "- `synthesizes`: this node reconciles or unifies `target_id` with another framework",
-                "- `abstracts`: this node extracts a higher-level invariant or law generalizing `target_id`",
-                "- `supports`: this node supplies formalization, evidence, or grounding for `target_id`",
-                "- `aliases`: exact same thesis stated in a different register",
+                "For each substantive block/turn, extract:",
+                "1. `memes`: 1 to 3 concise lowercase theoretical concepts, mechanisms, claims, or structural patterns INSIDE the prose (NEVER emit essay/book titles or filenames as memes; reuse existing concept labels verbatim when applicable), with an optional 1-line `formula` capturing the repeatable relational invariant across domains.",
+                "2. `meme_relations`: directed concept-to-concept ontological edges (`source -> target`) between specific meme concepts whenever the prose argues or demonstrates a conceptual move:",
+                "   - `supersedes`: concept `source` replaces, refines, or retires an earlier/flawed concept `target`",
+                "   - `contradicts`: concept `source` falsifies, refutes, or stands in structural tension with concept `target`",
+                "   - `abstracts`: concept `source` extracts a higher-level invariant or law generalizing concept `target`",
+                "   - `synthesizes`: concept `source` unifies or reconciles concept `target` with a complementary pole",
+                "   - `supports`: concept `source` supplies formalization, mechanism, or evidence for concept `target`",
+                "3. `relations`: optional block-to-block relations (`node_id -> target_id`) to listed candidate prior nodes.",
                 "Skip purely operational/mechanical text.",
                 "Return raw JSON only (no markdown fences) in one of these exact shapes:",
                 "{\"action\":\"NO_OP\",\"reason\":\"...\"}",
-                "{\"action\":\"COMPILE\",\"blocks\":[{\"node_id\":\"<exact node_id>\",\"memes\":[{\"label\":\"<concept>\",\"formula\":\"<optional 1-line invariant template>\"}],\"relations\":[{\"target_id\":\"<exact candidate or target node_id>\",\"type\":\"supersedes\"|\"contradicts\"|\"synthesizes\"|\"abstracts\"|\"supports\"|\"aliases\",\"rationale\":\"<one concise sentence>\"}]}]}",
+                "{\"action\":\"COMPILE\",\"blocks\":[{\"node_id\":\"<exact node_id>\",\"memes\":[{\"label\":\"<concept>\",\"formula\":\"<optional 1-line invariant template>\"}],\"meme_relations\":[{\"source\":\"<concept x>\",\"target\":\"<concept y>\",\"type\":\"supersedes\"|\"contradicts\"|\"abstracts\"|\"synthesizes\"|\"supports\",\"rationale\":\"<one concise sentence>\"}],\"relations\":[{\"target_id\":\"<exact candidate or target node_id>\",\"type\":\"supersedes\"|\"contradicts\"|\"synthesizes\"|\"abstracts\"|\"supports\"|\"aliases\",\"rationale\":\"<one concise sentence>\"}]}]}",
             ]
             .join("\n");
 
-            let user = format!(
-                "Existing meme hubs: {memes_prompt}\n\n{priors_prompt}\n\nTarget nodes:\n{blocks_prompt}\n\nReturn raw JSON only."
-            );
+            let prepared: Vec<PreparedBatch> = wave
+                .iter()
+                .map(|chunk| {
+                    let batch_ids: BTreeSet<String> =
+                        chunk.iter().map(|(n, _)| n.id.clone()).collect();
+                    let candidate_priors: Vec<&Node> =
+                        select_relevant_priors(chunk, &prior_pool, &batch_ids, 14);
+                    let mut allowed_targets: BTreeSet<String> =
+                        candidate_priors.iter().map(|n| n.id.clone()).collect();
+                    allowed_targets.extend(batch_ids.iter().cloned());
+                    let priors_prompt = if candidate_priors.is_empty() {
+                        "Candidate prior nodes: (none)".to_owned()
+                    } else {
+                        format!(
+                            "Candidate prior nodes:\n{}",
+                            candidate_priors
+                                .iter()
+                                .map(|n| format!(
+                                    "- {} ({}{}): {}",
+                                    n.id,
+                                    n.kind.as_str(),
+                                    doc_label(n),
+                                    compact_snippet(&n.content, 190)
+                                ))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        )
+                    };
+                    let blocks_prompt = chunk
+                        .iter()
+                        .map(|(n, _)| {
+                            format!(
+                                "[node_id={} kind={}{}]\n{}",
+                                n.id,
+                                n.kind.as_str(),
+                                doc_label(n),
+                                compact_snippet(&n.content, 650)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    let user = format!(
+                        "Existing meme hubs: {memes_prompt}\n\n{priors_prompt}\n\nTarget nodes:\n{blocks_prompt}\n\nReturn raw JSON only."
+                    );
+                    let chunk_meta: Vec<(String, String)> = chunk
+                        .iter()
+                        .map(|(n, chash)| (n.id.clone(), chash.clone()))
+                        .collect();
+                    PreparedBatch {
+                        batch_ids,
+                        allowed_targets,
+                        chunk_meta,
+                        system: system.clone(),
+                        user,
+                    }
+                })
+                .collect();
 
-            summary.batches += 1;
-            let raw_reply =
-                call_chat_completion(&client, &system, &user, DEFAULT_COMPILER_MAX_TOKENS)
-                    .map_err(|e| {
-                        StoreError::InvalidInput(format!("compile LLM call failed: {e}"))
-                    })?;
-
-            let Some(compiled_blocks) =
-                parse_compiler_json(&raw_reply, &batch_ids, &allowed_targets)
-            else {
-                continue;
+            summary.batches += prepared.len();
+            let replies: Vec<Result<String, String>> = if prepared.len() == 1 {
+                vec![call_chat_completion(
+                    &client,
+                    &prepared[0].system,
+                    &prepared[0].user,
+                    DEFAULT_COMPILER_MAX_TOKENS,
+                )]
+            } else {
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = prepared
+                        .iter()
+                        .map(|pb| {
+                            let c = &client;
+                            s.spawn(move || {
+                                call_chat_completion(
+                                    c,
+                                    &pb.system,
+                                    &pb.user,
+                                    DEFAULT_COMPILER_MAX_TOKENS,
+                                )
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .unwrap_or_else(|_| Err("compiler worker panicked".into()))
+                        })
+                        .collect()
+                })
             };
 
-            for b in &compiled_blocks {
-                for m in &b.memes {
-                    let entry = live_memes.entry(m.label.clone()).or_insert(None);
-                    if entry.is_none() && m.formula.is_some() {
-                        *entry = m.formula.clone();
+            for (pb, reply_res) in prepared.into_iter().zip(replies) {
+                let raw_reply = reply_res.map_err(|e| {
+                    StoreError::InvalidInput(format!("compile LLM call failed: {e}"))
+                })?;
+                let Some(compiled_blocks) =
+                    parse_compiler_json(&raw_reply, &pb.batch_ids, &pb.allowed_targets)
+                else {
+                    continue;
+                };
+
+                for b in &compiled_blocks {
+                    for m in &b.memes {
+                        let entry = live_memes.entry(m.label.clone()).or_insert(None);
+                        if entry.is_none() && m.formula.is_some() {
+                            *entry = m.formula.clone();
+                        }
+                    }
+                    for mr in &b.meme_relations {
+                        live_memes.entry(mr.source_meme.clone()).or_insert(None);
+                        live_memes.entry(mr.target_meme.clone()).or_insert(None);
                     }
                 }
-            }
 
-            let chunk_meta: Vec<(String, String)> = chunk
-                .iter()
-                .map(|(n, chash)| (n.id.clone(), chash.clone()))
-                .collect();
-            let bot_lbl = bot_label.clone();
-            let model_tag = clean_model.clone();
+                let chunk_len = pb.chunk_meta.len();
+                let chunk_meta = pb.chunk_meta;
+                let bot_lbl = bot_label.clone();
+                let model_tag = clean_model.clone();
 
-            let (minted, arrows_created) = self.writer.write_value(move |tx| {
-                ensure_compile_meta_table(tx)?;
-                let now = now_ms();
-                let bot = ensure_derived_actor_in_tx(tx, AuthorRole::Bot, &bot_lbl)?;
-                let mut minted_count = 0usize;
-                let mut arrow_count = 0usize;
-                let mut compiled_set = BTreeSet::new();
+                let (minted, arrows_created) = self.writer.write_value(move |tx| {
+                    ensure_compile_meta_table(tx)?;
+                    let now = now_ms();
+                    let bot = ensure_derived_actor_in_tx(tx, AuthorRole::Bot, &bot_lbl)?;
+                    let mut minted_count = 0usize;
+                    let mut arrow_count = 0usize;
+                    let mut compiled_set = BTreeSet::new();
 
-                for block in &compiled_blocks {
-                    compiled_set.insert(block.node_id.clone());
-                    for meme_spec in &block.memes {
-                        let outcome = ensure_meme_with_formula_in_tx(
-                            tx,
-                            &meme_spec.label,
-                            false,
-                            meme_spec.formula.as_deref(),
-                            now,
-                        )?;
-                        if !outcome.reused {
-                            minted_count += 1;
-                        }
+                    let resolve_canonical_meme_id =
+                        |tx: &Transaction<'_>, meme_id: &str| -> Result<String, StoreError> {
+                            Ok(tx
+                                .query_row(
+                                    "SELECT target_id FROM arrows \
+                                     WHERE source_id = ?1 AND role = 'associative' AND type = 'aliases' \
+                                       AND status = 'canon' AND valid_until IS NULL \
+                                     ORDER BY created_at, id LIMIT 1",
+                                    params![meme_id],
+                                    |r| r.get(0),
+                                )
+                                .optional()?
+                                .unwrap_or_else(|| meme_id.to_owned()))
+                        };
+
+                    let ensure_block_tag = |tx: &Transaction<'_>,
+                                            block_id: &str,
+                                            meme_id: &str,
+                                            meme_content: &str,
+                                            bot_pubkey: &str,
+                                            arrow_count: &mut usize|
+                     -> Result<(), StoreError> {
+                        let canon_mid = resolve_canonical_meme_id(tx, meme_id)?;
                         let existing_tag: Option<String> = tx
                             .query_row(
                                 "SELECT id FROM arrows \
@@ -1468,27 +1670,26 @@ impl Vault {
                                    AND role = 'associative' AND type = 'tagged_with' \
                                    AND status <> 'pruned' AND valid_until IS NULL \
                                  LIMIT 1",
-                                params![block.node_id, outcome.node.id],
+                                params![block_id, canon_mid],
                                 |r| r.get(0),
                             )
                             .optional()?;
                         let aid = match existing_tag {
                             Some(id) => id,
                             None => {
-                                arrow_count += 1;
+                                *arrow_count += 1;
                                 insert_arrow_returning_id_in_tx(
                                     tx,
                                     &NewArrow {
                                         id: String::new(),
-                                        source_id: block.node_id.clone(),
-                                        target_id: outcome.node.id.clone(),
+                                        source_id: block_id.to_owned(),
+                                        target_id: canon_mid,
                                         role: ArrowRole::Associative,
                                         arrow_type: ArrowType::TaggedWith,
-                                        author_pubkey: bot.pubkey.clone(),
+                                        author_pubkey: bot_pubkey.to_owned(),
                                         status: ArrowStatus::Proposed,
                                         rationale: Some(format!(
-                                            "Compiled concept #{}",
-                                            outcome.node.content
+                                            "Compiled concept #{meme_content}"
                                         )),
                                         meta_json: None,
                                         valid_from: now,
@@ -1498,31 +1699,147 @@ impl Vault {
                                 )?
                             }
                         };
-                        upsert_witness_if_source_node_in_tx(tx, &block.node_id, &aid, true, now)?;
-                    }
+                        upsert_witness_if_source_node_in_tx(tx, block_id, &aid, true, now)?;
+                        Ok(())
+                    };
 
-                    for rel in &block.relations {
-                        if rel.target_id == block.node_id {
-                            continue;
+                    for block in &compiled_blocks {
+                        compiled_set.insert(block.node_id.clone());
+                        for meme_spec in &block.memes {
+                            let outcome = ensure_meme_with_formula_in_tx(
+                                tx,
+                                &meme_spec.label,
+                                false,
+                                meme_spec.formula.as_deref(),
+                                now,
+                            )?;
+                            if !outcome.reused {
+                                minted_count += 1;
+                            }
+                            ensure_block_tag(
+                                tx,
+                                &block.node_id,
+                                &outcome.node.id,
+                                &outcome.node.content,
+                                &bot.pubkey,
+                                &mut arrow_count,
+                            )?;
                         }
-                        let existing_rel: Option<String> = tx
-                            .query_row(
-                                "SELECT id FROM arrows \
-                                 WHERE source_id = ?1 AND target_id = ?2 \
-                                   AND role = 'associative' AND type = ?3 \
-                                   AND status <> 'pruned' AND valid_until IS NULL \
-                                 LIMIT 1",
-                                params![block.node_id, rel.target_id, rel.arrow_type.as_str()],
-                                |r| r.get(0),
-                            )
-                            .optional()?;
-                        let aid = match existing_rel {
-                            Some(id) => id,
-                            None => {
-                                arrow_count += 1;
-                                insert_arrow_returning_id_in_tx(
-                                    tx,
-                                    &NewArrow {
+
+                        // First-class `#meme_X --[epistemic]--> #meme_Y` concept arrows witnessed by `block.node_id`!
+                        for mrel in &block.meme_relations {
+                            let src_out = ensure_meme_with_formula_in_tx(
+                                tx,
+                                &mrel.source_meme,
+                                false,
+                                None,
+                                now,
+                            )?;
+                            if !src_out.reused {
+                                minted_count += 1;
+                            }
+                            let dst_out = ensure_meme_with_formula_in_tx(
+                                tx,
+                                &mrel.target_meme,
+                                false,
+                                None,
+                                now,
+                            )?;
+                            if !dst_out.reused {
+                                minted_count += 1;
+                            }
+                            ensure_block_tag(
+                                tx,
+                                &block.node_id,
+                                &src_out.node.id,
+                                &src_out.node.content,
+                                &bot.pubkey,
+                                &mut arrow_count,
+                            )?;
+                            ensure_block_tag(
+                                tx,
+                                &block.node_id,
+                                &dst_out.node.id,
+                                &dst_out.node.content,
+                                &bot.pubkey,
+                                &mut arrow_count,
+                            )?;
+
+                            let src_id = resolve_canonical_meme_id(tx, &src_out.node.id)?;
+                            let dst_id = resolve_canonical_meme_id(tx, &dst_out.node.id)?;
+                            if src_id == dst_id {
+                                continue;
+                            }
+                            let existing_mrel: Option<String> = tx
+                                .query_row(
+                                    "SELECT id FROM arrows \
+                                     WHERE source_id = ?1 AND target_id = ?2 \
+                                       AND role = 'associative' AND type = ?3 \
+                                       AND status <> 'pruned' AND valid_until IS NULL \
+                                     LIMIT 1",
+                                    params![src_id, dst_id, mrel.arrow_type.as_str()],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                            let maid = match existing_mrel {
+                                Some(id) => id,
+                                None => {
+                                    let cand = NewArrow {
+                                        id: String::new(),
+                                        source_id: src_id,
+                                        target_id: dst_id,
+                                        role: ArrowRole::Associative,
+                                        arrow_type: mrel.arrow_type.clone(),
+                                        author_pubkey: bot.pubkey.clone(),
+                                        status: ArrowStatus::Proposed,
+                                        rationale: Some(mrel.rationale.clone()),
+                                        meta_json: None,
+                                        valid_from: now,
+                                        valid_until: None,
+                                        created_at: now,
+                                    };
+                                    let merged = super::merge_meta(
+                                        json!({ "rationale": mrel.rationale }),
+                                        None,
+                                    )?;
+                                    let expected_id =
+                                        super::signing::compute_arrow_id(&cand, &merged);
+                                    if super::arrow_in_tx(tx, &expected_id)?.is_some() {
+                                        expected_id
+                                    } else {
+                                        arrow_count += 1;
+                                        insert_arrow_returning_id_in_tx(tx, &cand)?
+                                    }
+                                }
+                            };
+                            upsert_witness_if_source_node_in_tx(
+                                tx,
+                                &block.node_id,
+                                &maid,
+                                true,
+                                now,
+                            )?;
+                        }
+
+                        for rel in &block.relations {
+                            if rel.target_id == block.node_id {
+                                continue;
+                            }
+                            let existing_rel: Option<String> = tx
+                                .query_row(
+                                    "SELECT id FROM arrows \
+                                     WHERE source_id = ?1 AND target_id = ?2 \
+                                       AND role = 'associative' AND type = ?3 \
+                                       AND status <> 'pruned' AND valid_until IS NULL \
+                                     LIMIT 1",
+                                    params![block.node_id, rel.target_id, rel.arrow_type.as_str()],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                            let aid = match existing_rel {
+                                Some(id) => id,
+                                None => {
+                                    let cand = NewArrow {
                                         id: String::new(),
                                         source_id: block.node_id.clone(),
                                         target_id: rel.target_id.clone(),
@@ -1535,38 +1852,56 @@ impl Vault {
                                         valid_from: now,
                                         valid_until: None,
                                         created_at: now,
-                                    },
-                                )?
-                            }
-                        };
-                        upsert_witness_if_source_node_in_tx(tx, &block.node_id, &aid, true, now)?;
+                                    };
+                                    let merged = super::merge_meta(
+                                        json!({ "rationale": rel.rationale }),
+                                        None,
+                                    )?;
+                                    let expected_id =
+                                        super::signing::compute_arrow_id(&cand, &merged);
+                                    if super::arrow_in_tx(tx, &expected_id)?.is_some() {
+                                        expected_id
+                                    } else {
+                                        arrow_count += 1;
+                                        insert_arrow_returning_id_in_tx(tx, &cand)?
+                                    }
+                                }
+                            };
+                            upsert_witness_if_source_node_in_tx(
+                                tx,
+                                &block.node_id,
+                                &aid,
+                                true,
+                                now,
+                            )?;
+                        }
                     }
-                }
 
-                for (nid, chash) in &chunk_meta {
-                    let act = if compiled_set.contains(nid) {
-                        "COMPILE"
-                    } else {
-                        "NO_OP"
-                    };
-                    tx.execute(
-                        "INSERT INTO v8_compile_meta(node_id, model, content_hash, action, updated_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5) \
-                         ON CONFLICT(node_id) DO UPDATE SET \
-                           model = excluded.model, \
-                           content_hash = excluded.content_hash, \
-                           action = excluded.action, \
-                           updated_at = excluded.updated_at",
-                        params![nid, model_tag, chash, act, now],
-                    )?;
-                }
+                    for (nid, chash) in &chunk_meta {
+                        let act = if compiled_set.contains(nid) {
+                            "COMPILE"
+                        } else {
+                            "NO_OP"
+                        };
+                        tx.execute(
+                            "INSERT INTO v8_compile_meta(node_id, model, content_hash, action, updated_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5) \
+                             ON CONFLICT(node_id) DO UPDATE SET \
+                               model = excluded.model, \
+                               content_hash = excluded.content_hash, \
+                               action = excluded.action, \
+                               updated_at = excluded.updated_at",
+                            params![nid, model_tag, chash, act, now],
+                        )?;
+                    }
 
-                Ok((minted_count, arrow_count))
-            })?;
+                    Ok((minted_count, arrow_count))
+                })?;
 
-            summary.compiled_nodes += chunk.len();
-            summary.minted_memes += minted;
-            summary.created_arrows += arrows_created;
+                summary.compiled_nodes += chunk_len;
+                summary.minted_memes += minted;
+                summary.created_arrows += arrows_created;
+            }
         }
 
         Ok(summary)

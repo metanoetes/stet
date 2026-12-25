@@ -829,12 +829,15 @@ fn run_compile_cmd(
     let mut align = false;
     let mut dry_run = false;
     let mut llm = false;
+    let mut force = false;
     let mut limit: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                println!("Usage: stet compile [--llm] [--limit <N>] [--align] [--dry-run]");
+                println!(
+                    "Usage: stet compile [--llm] [--force] [--limit <N>] [--align] [--dry-run]"
+                );
                 return Ok(());
             }
             "--align" => {
@@ -847,6 +850,10 @@ fn run_compile_cmd(
             }
             "--llm" => {
                 llm = true;
+                i += 1;
+            }
+            "--force" => {
+                force = true;
                 i += 1;
             }
             "--limit" => {
@@ -870,6 +877,7 @@ fn run_compile_cmd(
             align,
             dry_run,
             llm,
+            force,
             limit,
         })
         .map_err(|e| e.to_string());

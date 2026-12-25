@@ -1037,6 +1037,17 @@ fn role_based_model_routing_meme_formulas_and_llm_compiler_batching_with_vault_o
                             {
                                 "label": "commutation invariance",
                                 "formula": "coarse_grain(evolve(x)) approx evolve_macro(coarse_grain(x))"
+                            },
+                            {
+                                "label": "tactical sabaki"
+                            }
+                        ],
+                        "meme_relations": [
+                            {
+                                "source": "commutation invariance",
+                                "target": "tactical sabaki",
+                                "type": "abstracts",
+                                "rationale": "Commutation invariance generalizes tactical sabaki across frames."
                             }
                         ],
                         "relations": [
@@ -1087,6 +1098,7 @@ fn role_based_model_routing_meme_formulas_and_llm_compiler_batching_with_vault_o
             align: true,
             dry_run: false,
             llm: true,
+            force: false,
             limit: Some(16),
         })
         .unwrap();
@@ -1112,6 +1124,7 @@ fn role_based_model_routing_meme_formulas_and_llm_compiler_batching_with_vault_o
             align: false,
             dry_run: false,
             llm: true,
+            force: false,
             limit: Some(16),
         })
         .unwrap();
@@ -1129,6 +1142,24 @@ fn role_based_model_routing_meme_formulas_and_llm_compiler_batching_with_vault_o
     assert_eq!(
         extract_meme_formula(&meme_node).as_deref(),
         Some("coarse_grain(evolve(x)) approx evolve_macro(coarse_grain(x))")
+    );
+
+    let sabaki_meme = vault
+        .list_nodes()
+        .unwrap()
+        .into_iter()
+        .find(|n| n.kind == NodeKind::Meme && n.content == "tactical sabaki")
+        .expect("target meme hub exists");
+    let all_arrows = vault.list_arrows().unwrap();
+    assert!(
+        all_arrows.iter().any(|a| {
+            a.source_id == meme_node.id
+                && a.target_id == sabaki_meme.id
+                && a.role == ArrowRole::Associative
+                && a.arrow_type == ArrowType::Abstracts
+                && a.status == ArrowStatus::Proposed
+        }),
+        "expected first-class #meme -> #meme abstracts arrow in vault"
     );
 
     let brief = vault

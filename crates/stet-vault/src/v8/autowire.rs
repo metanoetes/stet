@@ -707,7 +707,7 @@ pub struct ProposeNodeOutcome {
     pub autowire: AutowireReport,
 }
 
-/// Input to `compile_ontology` (`stet compile [--llm] [--limit <N>] [--align]`).
+/// Input to `compile_ontology` (`stet compile [--llm] [--force] [--limit <N>] [--align]`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompileOntologyRequest {
@@ -720,6 +720,9 @@ pub struct CompileOntologyRequest {
     /// Also run batched LLM semantic `#meme` + `formula` + associative arrow compilation via the `compile` role slot.
     #[serde(default)]
     pub llm: bool,
+    /// Recompile eligible blocks via the `compile` LLM even if already recorded in `v8_compile_meta`.
+    #[serde(default)]
+    pub force: bool,
     /// Maximum uncompiled nodes to pass to the `compile` LLM (default `24`, cap `200`).
     #[serde(default)]
     pub limit: Option<usize>,
@@ -1380,7 +1383,11 @@ impl Vault {
             })?;
 
         let llm_summary = if request.llm {
-            let s = self.run_llm_ontology_pass(request.limit.unwrap_or(24), request.dry_run)?;
+            let s = self.run_llm_ontology_pass(
+                request.limit.unwrap_or(24),
+                request.dry_run,
+                request.force,
+            )?;
             minted_memes += s.minted_memes;
             created_arrows += s.created_arrows;
             if s.created_arrows > 0 && !request.dry_run {
