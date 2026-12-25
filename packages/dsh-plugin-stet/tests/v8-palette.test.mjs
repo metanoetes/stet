@@ -26,6 +26,7 @@ import vm from 'node:vm'
 import {
   HEAD_PROMPTER_GUARDRAIL,
   createPaletteStore,
+  createV8Palette,
   formatHeadPrompterRef,
   insertIntoHeadPrompter,
 } from '../src/v8-palette.js'
@@ -1039,4 +1040,219 @@ test('Off-the-Record Scratch Mode toggle disables Commit and Shred wipes the scr
   click(workbenchHost.querySelector('[data-stet-palette-scratch-shred]'))
   await waitFor(() => vault.calls.some((c) => c.method === 'shred_scratchpad'))
   assert.equal(vault.state.live_projections.length, 0, 'shredded scratchpad projections wiped')
+})
+
+test('v8-palette source guards: editEpochRef preserves dirty on concurrent edit, editor-owned local_meta never clobbers off_the_record, Shred awaits in-flight save and blocks onBlur, and Commit aborts if save fails', async (t) => {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', {
+    url: 'http://127.0.0.1:3080/',
+    pretendToBeVisual: true,
+  })
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const { createRoot } = require('react-dom/client')
+
+  const state = {
+    author_pubkey: 'aa'.repeat(32),
+    schema_version: 8,
+    nodes: [
+      {
+        id: 'doc_otr',
+        kind: 'motif',
+        author_pubkey: 'aa'.repeat(32),
+        author_role: 'human',
+        parent_id: null,
+        content: '# Private Scratch',
+        visibility: 'vault_only',
+        meta_json: '{}',
+        local_meta_json: JSON.stringify({
+          essay: true,
+          pinned: true,
+          title: 'Private Scratch',
+          off_the_record: true,
+          custom_server_flag: 'keep_me',
+        }),
+        created_at: 1000,
+      },
+    ],
+    arrows: [],
+    live_projections: [
+      { doc_id: 'doc_otr', block_id: 'b_0', ordinal: 0, kind: 'heading', content: '# Private Scratch', head_hash: 'h0', updated_at: 1000 },
+    ],
+    margin_cards: [],
+  }
+
+  let failNextSave = false
+  let holdNextSave = null
+  const rpcLog = []
+  const fetchImpl = async (_url, init) => {
+    const { method, params } = JSON.parse(init.body)
+    rpcLog.push({ method, params })
+    if (method === 'field_state') {
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: JSON.parse(JSON.stringify(state)) }) }
+    }
+    if (method === 'load_essay_automerge') {
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: { automerge_doc_base64: null } }) }
+    }
+    if (method === 'set_active_composition' || method === 'composition_sync') {
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: { active_doc_id: 'doc_otr', agent_revision: 0 } }) }
+    }
+    if (method === 'save_essay_draft') {
+      if (holdNextSave) {
+        const gate = holdNextSave
+        holdNextSave = null
+        await gate.promise
+      }
+      if (failNextSave) {
+        failNextSave = false
+        return { ok: true, status: 200, json: async () => ({ ok: false, error: { code: 'io_error', message: 'disk full' } }) }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, value: { doc_id: params.doc_id, head_hash: 'h1', updated_at: 2000, blocks: params.blocks } }),
+      }
+    }
+    if (method === 'shred_scratchpad') {
+      state.live_projections = []
+      state.nodes[0].local_meta_json = JSON.stringify({ ui_state: 'pruned', essay: false, pinned: false, shredded: true })
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: { doc_id: params.doc_id, shredded: true } }) }
+    }
+    if (method === 'settle_edition') {
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: { edition: 1, minted_blocks: [] } }) }
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+  }
+
+  let mockText = '# Private Scratch'
+  let triggerDocChange = null
+  const mockMountEditor = async ({ onDocChange }) => {
+    triggerDocChange = (next) => {
+      mockText = next
+      onDocChange(next)
+    }
+    return {
+      getText: () => mockText,
+      getBlocks: () => [{ block_id: 'b_0', ordinal: 0, kind: 'heading', content: mockText }],
+      getAutomergeSnapshot: () => null,
+      getBlockMoves: () => ({}),
+      getGhostHistory: () => ({ frames: [], deletedPassages: [] }),
+      flushPulse: async () => true,
+      dispose: () => {},
+    }
+  }
+
+  const store = createPaletteStore({ storage: null })
+  const { EssayWorkbench } = createV8Palette(React, {
+    paletteStore: store,
+    fetchImpl,
+    mountEditor: mockMountEditor,
+    autosaveMs: 5000,
+    syncPollMs: 0,
+  })
+
+  const host = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    dom.window.close()
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+  })
+
+  await act(async () => {
+    root.render(React.createElement(EssayWorkbench))
+    await sleep(30)
+  })
+  assert.ok(triggerDocChange, 'mock editor mounted')
+
+  // 1. Concurrent edit during in-flight save preserves dirty=true (editEpochRef) AND only sends editor-owned local_meta keys
+  let releaseSave1
+  holdNextSave = { promise: new Promise((r) => { releaseSave1 = r }) }
+  const cmHost = host.querySelector('[data-stet-v8-editor-host]')
+  await act(async () => {
+    triggerDocChange('# Private Scratch v1')
+    cmHost.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
+    await sleep(10)
+  })
+  // While save #1 is in-flight, user makes another edit!
+  await act(async () => {
+    triggerDocChange('# Private Scratch v2')
+    releaseSave1()
+    await sleep(30)
+  })
+  const saveCall1 = rpcLog.find((c) => c.method === 'save_essay_draft')
+  assert.ok(saveCall1)
+  assert.deepEqual(Object.keys(saveCall1.params.local_meta).sort(), ['essay', 'pinned', 'title'])
+  assert.equal('off_the_record' in saveCall1.params.local_meta, false, 'stale activeLocalMeta keys are NOT spread')
+  assert.equal('custom_server_flag' in saveCall1.params.local_meta, false)
+  assert.equal(
+    host.querySelector('[data-stet-palette-status]').getAttribute('data-stet-state'),
+    'unsaved',
+    'dirty stays true when a newer edit happened during an in-flight save',
+  )
+
+  // 2. Clicking Shred awaits any in-flight save BEFORE calling shred_scratchpad and suppresses subsequent onBlur saves
+  const saveOrder = []
+  let releaseSave2
+  holdNextSave = {
+    promise: new Promise((r) => {
+      releaseSave2 = () => {
+        saveOrder.push('save_done')
+        r()
+      }
+    }),
+  }
+  await act(async () => {
+    cmHost.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
+    await sleep(10)
+  })
+  const shredBtn = host.querySelector('[data-stet-palette-scratch-shred]')
+  assert.ok(shredBtn)
+  await act(async () => {
+    shredBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+    // Firing another blur while shred is pending must NOT issue another save_essay_draft
+    cmHost.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
+    await sleep(15)
+  })
+  assert.equal(rpcLog.some((c) => c.method === 'shred_scratchpad'), false, 'shred_scratchpad waits for in-flight save')
+  await act(async () => {
+    releaseSave2()
+    await sleep(35)
+  })
+  const saveCountAfterShred = rpcLog.filter((c) => c.method === 'save_essay_draft').length
+  assert.equal(saveCountAfterShred, 2, 'blur during shred did not launch a resurrecting save')
+  assert.equal(rpcLog.some((c) => c.method === 'shred_scratchpad'), true)
+
+  // 3. settleEditionNow aborts before settle_edition if save_essay_draft fails
+  state.nodes.push({
+    id: 'doc_pub',
+    kind: 'motif',
+    author_pubkey: 'aa'.repeat(32),
+    author_role: 'human',
+    parent_id: null,
+    content: '# Public Doc',
+    visibility: 'public',
+    meta_json: '{}',
+    local_meta_json: JSON.stringify({ essay: true, pinned: true, title: 'Public Doc' }),
+    created_at: 3000,
+  })
+  state.live_projections.push({
+    doc_id: 'doc_pub', block_id: 'b_0', ordinal: 0, kind: 'heading', content: '# Public Doc', head_hash: 'h2', updated_at: 3000,
+  })
+  await act(async () => {
+    store.setFieldState(state)
+    store.openEssay('doc_pub')
+    await sleep(30)
+  })
+  failNextSave = true
+  await act(async () => {
+    triggerDocChange('# Public Doc unsaved')
+    host.querySelector('[data-stet-palette-settle]').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+    await sleep(30)
+  })
+  assert.equal(rpcLog.some((c) => c.method === 'settle_edition'), false, 'settle_edition must NOT fire when save fails')
 })

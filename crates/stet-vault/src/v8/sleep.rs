@@ -28,10 +28,15 @@ use serde_json::json;
 use crate::store::StoreError;
 
 use super::embedding::{cosine_similarity, vector_from_blob, EMBEDDING_DIM};
-use super::model::{ArrowRole, ArrowStatus, ArrowType, AttestationStanding, NewArrow, Node};
+use super::model::{
+    ArrowRole, ArrowStatus, ArrowType, AttestationStanding, AuthorRole, NewArrow, Node,
+};
 use super::protocol::{insert_root_attestation_in_tx, upsert_witness_if_source_node_in_tx};
 use super::retrieval::semantic_embedding_models;
-use super::{insert_arrow_returning_id_in_tx, now_ms, root_seed, row_to_node, Vault};
+use super::{
+    ensure_derived_actor_in_tx, insert_arrow_returning_id_in_tx, now_ms, root_seed, row_to_node,
+    Vault,
+};
 
 const DEFAULT_SIMILARITY_THRESHOLD: f64 = 0.68;
 const DEFAULT_NOISE_MIN_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
@@ -181,12 +186,182 @@ fn load_meme_vectors(
 struct IncomingTagRow {
     arrow_id: String,
     source_id: String,
+    author_pubkey: String,
     status: ArrowStatus,
     weight: f64,
     votes: i64,
     canon_hits: i64,
     ghost_hits: i64,
+    valid_from: i64,
     created_at: i64,
+}
+
+fn hub_rank(
+    m: &Node,
+    incoming_tags: &BTreeMap<String, Vec<IncomingTagRow>>,
+) -> (
+    usize,
+    usize,
+    i64,
+    std::cmp::Reverse<usize>,
+    std::cmp::Reverse<String>,
+) {
+    let tags = incoming_tags.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
+    let canon_cnt = tags
+        .iter()
+        .filter(|t| t.status == ArrowStatus::Canon)
+        .count();
+    let total_cnt = tags.len();
+    (
+        canon_cnt,
+        total_cnt,
+        -m.created_at,
+        std::cmp::Reverse(m.content.len()),
+        std::cmp::Reverse(m.id.clone()),
+    )
+}
+
+fn resolve_canon(start: &str, canon_of: &BTreeMap<String, String>) -> String {
+    let mut cur = start.to_owned();
+    let mut visited = BTreeSet::new();
+    while visited.insert(cur.clone()) {
+        if let Some(next) = canon_of.get(&cur) {
+            cur = next.clone();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn load_active_incoming_tags_for_meme_in_tx(
+    tx: &Transaction<'_>,
+    meme_id: &str,
+) -> Result<Vec<IncomingTagRow>, StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT a.id, a.source_id, a.author_pubkey, a.status, a.weight, a.votes, \
+                a.canon_hits, a.ghost_hits, a.valid_from, a.created_at \
+         FROM arrows a \
+         JOIN node_effective_visibility ev_s ON ev_s.node_id = a.source_id \
+         LEFT JOIN node_effective_visibility ev_t ON ev_t.node_id = a.target_id \
+         WHERE a.target_id = ?1 AND a.role = 'associative' AND a.type = 'tagged_with' \
+           AND a.status <> 'pruned' AND a.valid_until IS NULL \
+           AND ev_s.effective_visibility <> 'vault_only' \
+           AND COALESCE(ev_t.effective_visibility, 'public') <> 'vault_only' \
+         ORDER BY a.created_at, a.id",
+    )?;
+    let rows = stmt.query_map(params![meme_id], |r| {
+        Ok(IncomingTagRow {
+            arrow_id: r.get(0)?,
+            source_id: r.get(1)?,
+            author_pubkey: r.get(2)?,
+            status: ArrowStatus::from_stored(&r.get::<_, String>(3)?).map_err(super::stored_err)?,
+            weight: r.get(4)?,
+            votes: r.get(5)?,
+            canon_hits: r.get(6)?,
+            ghost_hits: r.get(7)?,
+            valid_from: r.get(8)?,
+            created_at: r.get(9)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn repoint_prior_aliases_in_tx(
+    tx: &Transaction<'_>,
+    dup_id: &str,
+    canon_id: &str,
+    root_pubkey: &str,
+    auto_fold: bool,
+    now: i64,
+) -> Result<(), StoreError> {
+    let prior_aliases: Vec<(String, String, ArrowStatus, i64, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT a.id, a.source_id, a.status, a.created_at, a.valid_from \
+             FROM arrows a \
+             JOIN node_effective_visibility ev_s ON ev_s.node_id = a.source_id \
+             WHERE a.target_id = ?1 AND a.role = 'associative' AND a.type = 'aliases' \
+               AND a.status <> 'pruned' AND a.valid_until IS NULL \
+               AND ev_s.effective_visibility <> 'vault_only' \
+             ORDER BY a.created_at, a.id",
+        )?;
+        let rows = stmt.query_map(params![dup_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                ArrowStatus::from_stored(&r.get::<_, String>(2)?).map_err(super::stored_err)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    for (old_aid, alias_src, old_status, old_created, old_valid_from) in prior_aliases {
+        let retire_ts = now
+            .max(old_created.saturating_add(1))
+            .max(old_valid_from.saturating_add(1));
+        tx.execute(
+            "UPDATE arrows SET valid_until = ?1 WHERE id = ?2 AND valid_until IS NULL",
+            params![retire_ts, old_aid],
+        )?;
+        if alias_src == canon_id {
+            continue;
+        }
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM arrows \
+                 WHERE source_id = ?1 AND target_id = ?2 \
+                   AND role = 'associative' AND type = 'aliases' \
+                   AND status <> 'pruned' AND valid_until IS NULL \
+                 LIMIT 1",
+                params![alias_src, canon_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.is_none() {
+            let status = if auto_fold || old_status == ArrowStatus::Canon {
+                ArrowStatus::Canon
+            } else {
+                ArrowStatus::Proposed
+            };
+            let author_pubkey = if status == ArrowStatus::Proposed {
+                ensure_derived_actor_in_tx(tx, AuthorRole::Bot, "stet:autowire")?.pubkey
+            } else {
+                root_pubkey.to_owned()
+            };
+            let minted = insert_arrow_returning_id_in_tx(
+                tx,
+                &NewArrow {
+                    id: String::new(),
+                    source_id: alias_src.clone(),
+                    target_id: canon_id.to_owned(),
+                    role: ArrowRole::Associative,
+                    arrow_type: ArrowType::Aliases,
+                    author_pubkey,
+                    status,
+                    rationale: Some(format!(
+                        "align_memes repointed transitive alias via `{dup_id}` -> `{canon_id}`"
+                    )),
+                    meta_json: Some(
+                        json!({
+                            "origin": "align_memes_repoint",
+                            "repointed_from_meme_id": dup_id,
+                        })
+                        .to_string(),
+                    ),
+                    valid_from: now,
+                    valid_until: None,
+                    created_at: now,
+                },
+            )?;
+            if status == ArrowStatus::Canon {
+                insert_root_attestation_in_tx(tx, &minted, AttestationStanding::Canon, None, now)?;
+            }
+            upsert_witness_if_source_node_in_tx(tx, &alias_src, &minted, true, now)?;
+        }
+    }
+    Ok(())
 }
 
 fn rehome_tags_and_pool_witnesses_in_tx(
@@ -199,6 +374,17 @@ fn rehome_tags_and_pool_witnesses_in_tx(
 ) -> Result<usize, StoreError> {
     let mut rehomed = 0usize;
     for tag in incoming {
+        let retire_ts = now
+            .max(tag.created_at.saturating_add(1))
+            .max(tag.valid_from.saturating_add(1));
+        if tag.source_id == canon_id {
+            tx.execute(
+                "UPDATE arrows SET valid_until = ?1 WHERE id = ?2 AND valid_until IS NULL",
+                params![retire_ts, tag.arrow_id],
+            )?;
+            rehomed += 1;
+            continue;
+        }
         // Ensure `source_id -> canon_id` `tagged_with` arrow exists with at least `tag.status` / `tag.weight`.
         let existing_canon_tag: Option<(String, String, f64, i64, i64)> = tx
             .query_row(
@@ -233,6 +419,27 @@ fn rehome_tags_and_pool_witnesses_in_tx(
                 aid
             }
             None => {
+                let signer_pubkey = if tag.status == ArrowStatus::Proposed {
+                    // Never sign rehomed `proposed` arrows with the human `root_pubkey`: preserve
+                    // the original local derived bot actor if available, else use `stet:autowire`.
+                    let is_local_bot: bool = tx
+                        .query_row(
+                            "SELECT 1 FROM actors \
+                             WHERE pubkey = ?1 AND author_role = 'bot' \
+                               AND key_origin = 'derived_child' AND operator_key = ?2",
+                            params![tag.author_pubkey, root_pubkey],
+                            |_| Ok(true),
+                        )
+                        .optional()?
+                        .unwrap_or(false);
+                    if is_local_bot {
+                        tag.author_pubkey.clone()
+                    } else {
+                        ensure_derived_actor_in_tx(tx, AuthorRole::Bot, "stet:autowire")?.pubkey
+                    }
+                } else {
+                    root_pubkey.to_owned()
+                };
                 let aid = insert_arrow_returning_id_in_tx(
                     tx,
                     &NewArrow {
@@ -241,7 +448,7 @@ fn rehome_tags_and_pool_witnesses_in_tx(
                         target_id: canon_id.to_owned(),
                         role: ArrowRole::Associative,
                         arrow_type: ArrowType::TaggedWith,
-                        author_pubkey: root_pubkey.to_owned(),
+                        author_pubkey: signer_pubkey,
                         status: tag.status,
                         rationale: Some(format!("folded from alias meme `{dup_id}`")),
                         meta_json: Some(
@@ -291,7 +498,7 @@ fn rehome_tags_and_pool_witnesses_in_tx(
         // Retire duplicate `tagged_with` arrow via bi-temporal `valid_until` without deleting history.
         tx.execute(
             "UPDATE arrows SET valid_until = ?1 WHERE id = ?2 AND valid_until IS NULL",
-            params![now.max(tag.created_at + 1), tag.arrow_id],
+            params![retire_ts, tag.arrow_id],
         )?;
         rehomed += 1;
     }
@@ -342,18 +549,24 @@ impl Vault {
             let sem_models = semantic_embedding_models(tx)?;
             let vectors = load_meme_vectors(tx, &meme_ids, &sem_models)?;
 
-            // Gather active incoming `tagged_with` arrows and associative neighborhood per meme.
+            // Gather active incoming `tagged_with` arrows and associative neighborhood per meme
+            // strictly over non-`vault_only` endpoints so private nodes/edges never leak into alignment.
             let mut incoming_tags: BTreeMap<String, Vec<IncomingTagRow>> = BTreeMap::new();
             let mut neighborhood: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
             let mut existing_aliases: BTreeMap<(String, String), ArrowStatus> = BTreeMap::new();
+            let mut directed_canon_aliases: Vec<(String, String)> = Vec::new();
 
             {
                 let mut stmt = tx.prepare(
-                    "SELECT id, source_id, target_id, type, status, weight, votes, \
-                            canon_hits, ghost_hits, created_at \
-                     FROM arrows \
-                     WHERE role = 'associative' AND status <> 'pruned' AND valid_until IS NULL \
-                     ORDER BY created_at, id",
+                    "SELECT a.id, a.source_id, a.target_id, a.type, a.status, a.weight, a.votes, \
+                            a.canon_hits, a.ghost_hits, a.created_at, a.valid_from, a.author_pubkey \
+                     FROM arrows a \
+                     JOIN node_effective_visibility ev_s ON ev_s.node_id = a.source_id \
+                     LEFT JOIN node_effective_visibility ev_t ON ev_t.node_id = a.target_id \
+                     WHERE a.role = 'associative' AND a.status <> 'pruned' AND a.valid_until IS NULL \
+                       AND ev_s.effective_visibility <> 'vault_only' \
+                       AND COALESCE(ev_t.effective_visibility, 'public') <> 'vault_only' \
+                     ORDER BY a.created_at, a.id",
                 )?;
                 let rows = stmt.query_map([], |r| {
                     Ok((
@@ -367,23 +580,30 @@ impl Vault {
                         r.get::<_, i64>(7)?,
                         r.get::<_, i64>(8)?,
                         r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, String>(11)?,
                     ))
                 })?;
                 for row in rows {
-                    let (aid, src, dst, atype, status, weight, votes, ch, gh, ts) = row?;
+                    let (aid, src, dst, atype, status, weight, votes, ch, gh, ts, vf, apk) = row?;
                     if atype == "tagged_with" && meme_id_set.contains(&dst) {
                         incoming_tags.entry(dst.clone()).or_default().push(IncomingTagRow {
                             arrow_id: aid,
                             source_id: src.clone(),
+                            author_pubkey: apk,
                             status,
                             weight,
                             votes,
                             canon_hits: ch,
                             ghost_hits: gh,
+                            valid_from: vf,
                             created_at: ts,
                         });
                         neighborhood.entry(dst).or_default().insert(src);
                     } else if atype == "aliases" && meme_id_set.contains(&src) && meme_id_set.contains(&dst) {
+                        if status == ArrowStatus::Canon && src != dst {
+                            directed_canon_aliases.push((src.clone(), dst.clone()));
+                        }
                         let key = if src <= dst { (src, dst) } else { (dst, src) };
                         existing_aliases.insert(key, status);
                     } else {
@@ -403,24 +623,25 @@ impl Vault {
                 }
             }
 
+            // Pre-seed transitive canonical map only for prior `canon` aliases whose duplicate
+            // hub already has zero remaining active incoming tags (so manual `aliases` arrows
+            // with un-rehomed tags still fold cleanly during this pass).
+            let mut canon_of: BTreeMap<String, String> = BTreeMap::new();
+            for (src, dst) in directed_canon_aliases {
+                if incoming_tags.get(&src).is_none_or(Vec::is_empty) {
+                    canon_of.insert(src, dst);
+                }
+            }
+
             let stems_by_id: BTreeMap<String, BTreeSet<String>> = memes
                 .iter()
                 .map(|m| (m.id.clone(), normalized_meme_stems(&m.content)))
                 .collect();
-
-            // Rank each meme hub so canonical selection is deterministic.
-            let hub_rank = |m: &Node| -> (usize, usize, i64, std::cmp::Reverse<usize>, std::cmp::Reverse<String>) {
-                let tags = incoming_tags.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
-                let canon_cnt = tags.iter().filter(|t| t.status == ArrowStatus::Canon).count();
-                let total_cnt = tags.len();
-                (
-                    canon_cnt,
-                    total_cnt,
-                    -m.created_at,
-                    std::cmp::Reverse(m.content.len()),
-                    std::cmp::Reverse(m.id.clone()),
-                )
-            };
+            let meme_idx_by_id: BTreeMap<String, usize> = memes
+                .iter()
+                .enumerate()
+                .map(|(idx, m)| (m.id.clone(), idx))
+                .collect();
 
             let mut candidate_pairs: Vec<(f64, f64, f64, f64, usize, usize)> = Vec::new();
             for i in 0..memes.len() {
@@ -447,7 +668,7 @@ impl Vault {
 
                     // Only compare `nodes_vec` when both memes share the exact same vector space!
                     let same_vec_space = sem_models.get(&ma.id) == sem_models.get(&mb.id);
-                    let is_neural_space = sem_models.contains_key(&ma.id);
+                    let is_neural_space = same_vec_space && sem_models.contains_key(&ma.id);
                     let vec_sim = if same_vec_space {
                         match (vectors.get(&ma.id), vectors.get(&mb.id)) {
                             (Some(va), Some(vb)) => cosine_similarity(va, vb).max(0.0),
@@ -492,25 +713,44 @@ impl Vault {
                 }
             }
 
-            // Highest-confidence folds execute first; once a duplicate is folded into a canonical hub,
-            // skip folding it a second time in the same pass.
+            // Highest-confidence folds execute first; transitive `canon_of` compression + live
+            // `incoming_tags` refresh + prior alias re-pointing ensure 3-way folds (`C -> B` then
+            // `B -> A`) never strand tags or aliases on an intermediate duplicate hub.
             candidate_pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.4.cmp(&b.4)).then_with(|| a.5.cmp(&b.5)));
             let (root_pubkey, _) = root_seed(tx)?;
             let mut folded_duplicates: BTreeSet<String> = BTreeSet::new();
             let mut aligned_pairs = Vec::new();
 
             for (score, stem_sim, vec_sim, nb_overlap, i, j) in candidate_pairs {
-                let ma = &memes[i];
-                let mb = &memes[j];
+                let eff_a_id = resolve_canon(&memes[i].id, &canon_of);
+                let eff_b_id = resolve_canon(&memes[j].id, &canon_of);
+                if eff_a_id == eff_b_id {
+                    continue;
+                }
+                let ma = meme_idx_by_id
+                    .get(&eff_a_id)
+                    .map(|&idx| &memes[idx])
+                    .unwrap_or(&memes[i]);
+                let mb = meme_idx_by_id
+                    .get(&eff_b_id)
+                    .map(|&idx| &memes[idx])
+                    .unwrap_or(&memes[j]);
                 if folded_duplicates.contains(&ma.id) || folded_duplicates.contains(&mb.id) {
                     continue;
                 }
-                let (canon, dup) = if hub_rank(ma) >= hub_rank(mb) {
-                    (ma, mb)
-                } else {
-                    (mb, ma)
-                };
+                let (canon, dup) =
+                    if hub_rank(ma, &incoming_tags) >= hub_rank(mb, &incoming_tags) {
+                        (ma, mb)
+                    } else {
+                        (mb, ma)
+                    };
                 folded_duplicates.insert(dup.id.clone());
+                canon_of.insert(dup.id.clone(), canon.id.clone());
+                for target in canon_of.values_mut() {
+                    if *target == dup.id {
+                        *target = canon.id.clone();
+                    }
+                }
 
                 let mut alias_arrow_id = None;
                 let mut rehomed_tag_count = 0usize;
@@ -534,6 +774,12 @@ impl Vault {
                             } else {
                                 ArrowStatus::Proposed
                             };
+                            let alias_author_pubkey = if status == ArrowStatus::Proposed {
+                                ensure_derived_actor_in_tx(tx, AuthorRole::Bot, "stet:autowire")?
+                                    .pubkey
+                            } else {
+                                root_pubkey.clone()
+                            };
                             let minted = insert_arrow_returning_id_in_tx(
                                 tx,
                                 &NewArrow {
@@ -542,7 +788,7 @@ impl Vault {
                                     target_id: canon.id.clone(),
                                     role: ArrowRole::Associative,
                                     arrow_type: ArrowType::Aliases,
-                                    author_pubkey: root_pubkey.clone(),
+                                    author_pubkey: alias_author_pubkey,
                                     status,
                                     rationale: Some(format!(
                                         "align_memes consolidated #{} -> #{} (score {:.2})",
@@ -579,10 +825,7 @@ impl Vault {
                     alias_arrow_id = Some(aid);
 
                     if auto_fold {
-                        let dup_tags = incoming_tags
-                            .get(&dup.id)
-                            .cloned()
-                            .unwrap_or_default();
+                        let dup_tags = incoming_tags.remove(&dup.id).unwrap_or_default();
                         rehomed_tag_count = rehome_tags_and_pool_witnesses_in_tx(
                             tx,
                             &dup.id,
@@ -591,6 +834,12 @@ impl Vault {
                             &root_pubkey,
                             now,
                         )?;
+                        // Refresh `incoming_tags[canon.id]` from DB so any subsequent transitive
+                        // fold (`B -> A` after `C -> B`) re-homes ALL accumulated tags cleanly.
+                        let refreshed = load_active_incoming_tags_for_meme_in_tx(tx, &canon.id)?;
+                        incoming_tags.insert(canon.id.clone(), refreshed);
+                        // Re-point any prior active `aliases` targeting `dup.id` directly to `canon.id`.
+                        repoint_prior_aliases_in_tx(tx, &dup.id, &canon.id, &root_pubkey, auto_fold, now)?;
                         // Preserve any structural `formula` on `dup` when `canon` lacks one.
                         if let (Some(canon_node), Some(dup_node)) = (
                             super::node_in_tx(tx, &canon.id)?,
@@ -612,7 +861,14 @@ impl Vault {
                         }
                     }
                 } else if auto_fold {
-                    rehomed_tag_count = incoming_tags.get(&dup.id).map_or(0, Vec::len);
+                    let dup_tags = incoming_tags.remove(&dup.id).unwrap_or_default();
+                    rehomed_tag_count = dup_tags.len();
+                    let target_tags = incoming_tags.entry(canon.id.clone()).or_default();
+                    for tag in dup_tags {
+                        if !target_tags.iter().any(|t| t.source_id == tag.source_id) {
+                            target_tags.push(tag);
+                        }
+                    }
                 }
 
                 aligned_pairs.push(AlignedMemePair {
@@ -634,7 +890,7 @@ impl Vault {
             let mut decayed_arrow_ids = Vec::new();
             let mut retired_noise_arrow_ids = Vec::new();
             for m in &memes {
-                if folded_duplicates.contains(&m.id) {
+                if folded_duplicates.contains(&m.id) || canon_of.contains_key(&m.id) {
                     continue;
                 }
                 let Some(tags) = incoming_tags.get(&m.id) else {
@@ -664,9 +920,12 @@ impl Vault {
                 let next_weight = ((only.weight * NOISE_DECAY_FACTOR) * 10_000.0).round() / 10_000.0;
                 if next_weight < NOISE_RETIRE_WEIGHT_FLOOR {
                     if !dry_run {
+                        let retire_ts = now
+                            .max(only.created_at.saturating_add(1))
+                            .max(only.valid_from.saturating_add(1));
                         tx.execute(
                             "UPDATE arrows SET valid_until = ?1 WHERE id = ?2 AND valid_until IS NULL",
-                            params![now.max(only.created_at + 1), only.arrow_id],
+                            params![retire_ts, only.arrow_id],
                         )?;
                     }
                     retired_noise_arrow_ids.push(only.arrow_id.clone());

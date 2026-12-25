@@ -19,8 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use secp256k1::SecretKey;
@@ -57,37 +59,47 @@ pub fn coarsen_utc_day_ms(ts_ms: i64) -> i64 {
     }
 }
 
-/// Strip all biometric, stylometric, and local-lineage metadata (`trace`, `burst`, `heads`,
-/// `head_hash`, `dsh`, `source_ref`, and identifying `settled_from` pointers) before signing an
-/// `obfuscated` record under an unlinked `ephemeral_ghost` keypair.
+const ALLOWED_GHOST_META_KEYS: &[&str] = &[
+    "stet_profile",
+    "census_id",
+    "census_code",
+    "census_role",
+    "census_prompt_jcs_id",
+    "census_option_key",
+    "markdown_kind",
+    "block_count",
+    "ordinal",
+    "meme_slug",
+];
+
+const ALLOWED_GHOST_SETTLED_FROM_KEYS: &[&str] = &["edition", "quoted"];
+
+/// Retain ONLY a strict allowlist of non-identifying protocol metadata keys (plus non-identifying
+/// `settled_from` fields `edition` and `quoted`), dropping all biometric, stylometric, provenance,
+/// session, host, and local-lineage metadata before signing an `obfuscated` record under an
+/// unlinked `ephemeral_ghost` keypair.
 pub fn strip_stylometric_trace_meta(raw_meta_json: &str) -> String {
     let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(raw_meta_json) else {
         return "{}".to_owned();
     };
-    for forbidden in [
-        "trace",
-        "burst",
-        "heads",
-        "head_hash",
-        "dsh",
-        "source_ref",
-        "snapshot_role",
-        "author_hint",
-    ] {
-        map.remove(forbidden);
-    }
-    if let Some(Value::Object(mut sf)) = map.remove("settled_from") {
-        sf.remove("doc_id");
-        sf.remove("block_id");
-        sf.remove("moved_from_block_id");
-        sf.remove("projection_updated_at");
-        sf.remove("projection_head_hash");
-        sf.remove("source_turn_id");
-        if !sf.is_empty() {
-            map.insert("settled_from".into(), Value::Object(sf));
+    let mut kept = Map::new();
+    for key in ALLOWED_GHOST_META_KEYS {
+        if let Some(val) = map.remove(*key) {
+            kept.insert((*key).to_owned(), val);
         }
     }
-    signing::canonicalize_jcs(&Value::Object(map))
+    if let Some(Value::Object(mut sf)) = map.remove("settled_from") {
+        let mut kept_sf = Map::new();
+        for key in ALLOWED_GHOST_SETTLED_FROM_KEYS {
+            if let Some(val) = sf.remove(*key) {
+                kept_sf.insert((*key).to_owned(), val);
+            }
+        }
+        if !kept_sf.is_empty() {
+            kept.insert("settled_from".into(), Value::Object(kept_sf));
+        }
+    }
+    signing::canonicalize_jcs(&Value::Object(kept))
 }
 
 fn generate_unlinked_ghost_secret_key() -> Result<SecretKey, StoreError> {
@@ -407,6 +419,68 @@ fn manifest_path_for(db_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.manifest.json", db_path.display()))
 }
 
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_temp_suffix() -> String {
+    let pid = std::process::id();
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{pid}.{seq}")
+}
+
+fn canonical_path_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let parent_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(canon_parent) = fs::canonicalize(parent_dir) {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+    also_wal_shm: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf, also_wal_shm: bool) -> Self {
+        Self {
+            path: Some(path),
+            also_wal_shm,
+        }
+    }
+
+    fn remove_wal_shm(&self) {
+        if let Some(ref p) = self.path {
+            let _ = fs::remove_file(PathBuf::from(format!("{}-wal", p.display())));
+            let _ = fs::remove_file(PathBuf::from(format!("{}-shm", p.display())));
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            if self.also_wal_shm {
+                let _ = fs::remove_file(PathBuf::from(format!("{}-wal", p.display())));
+                let _ = fs::remove_file(PathBuf::from(format!("{}-shm", p.display())));
+            }
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 impl Vault {
     /// Export `.stet.jsonl` for `public` (and optionally `staged`) records, optionally appending
     /// trace-stripped, unlinked `ephemeral_ghost`-signed records for `obfuscated` nodes.
@@ -507,6 +581,28 @@ impl Vault {
                     "UPDATE live_projections SET visibility = 'vault_only' WHERE doc_id = ?1",
                     params![doc_id],
                 )?;
+                let purge_ids: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "WITH RECURSIVE sub(id) AS ( \
+                           SELECT ?1 \
+                           UNION \
+                           SELECT n.id FROM nodes n JOIN sub s ON n.parent_id = s.id \
+                         ) \
+                         SELECT id FROM sub",
+                    )?;
+                    let rows = stmt.query_map(params![doc_id], |r| r.get::<_, String>(0))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                for nid in &purge_ids {
+                    tx.execute(
+                        "DELETE FROM nodes_semantic_vec WHERE node_id = ?1",
+                        params![nid],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM v8_embedding_meta WHERE node_id = ?1",
+                        params![nid],
+                    )?;
+                }
             }
             Ok(SetOffTheRecordOutcome {
                 doc_id,
@@ -608,29 +704,56 @@ impl Vault {
                 let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
             }
         }
-        if dest_db.exists() {
-            if !request.overwrite {
+        let live_db_path: Option<PathBuf> = self.writer.read(|conn| {
+            let mut stmt = conn.prepare("PRAGMA database_list")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            })?;
+            for row in rows {
+                let (name, file) = row?;
+                if name == "main" && !file.is_empty() {
+                    return Ok(Some(PathBuf::from(file)));
+                }
+            }
+            Ok(None)
+        })?;
+        if let Some(live_path) = live_db_path {
+            if canonical_path_best_effort(&live_path) == canonical_path_best_effort(&dest_db) {
                 return Err(StoreError::InvalidInput(format!(
-                    "backup destination {} already exists (pass overwrite=true to replace)",
+                    "backup destination {} must not point to the live open vault",
                     dest_db.display()
                 )));
             }
-            fs::remove_file(&dest_db).map_err(|e| {
-                StoreError::Internal(format!(
-                    "cannot remove existing backup {}: {e}",
-                    dest_db.display()
-                ))
-            })?;
         }
-        let dest_str = dest_db.to_string_lossy().into_owned();
+        if dest_db.exists() && !request.overwrite {
+            return Err(StoreError::InvalidInput(format!(
+                "backup destination {} already exists (pass overwrite=true to replace)",
+                dest_db.display()
+            )));
+        }
+        let manifest_path = manifest_path_for(&dest_db);
+        let suffix = next_temp_suffix();
+        let tmp_db = PathBuf::from(format!("{}.backup-tmp.{suffix}", dest_db.display()));
+        let tmp_manifest = PathBuf::from(format!("{}.tmp.{suffix}", manifest_path.display()));
+        let _ = fs::remove_file(&tmp_db);
+        let _ = fs::remove_file(&tmp_manifest);
+        let mut tmp_db_guard = TempFileGuard::new(tmp_db.clone(), true);
+        let mut tmp_manifest_guard = TempFileGuard::new(tmp_manifest.clone(), false);
+
+        let tmp_db_str = tmp_db.to_string_lossy().into_owned();
         let (node_count, arrow_count) = self.writer.read(move |conn| {
-            conn.execute("VACUUM INTO ?1", params![dest_str])?;
+            conn.execute("VACUUM INTO ?1", params![tmp_db_str])?;
             let n_cnt: i64 = conn.query_row("SELECT count(*) FROM nodes", [], |r| r.get(0))?;
             let a_cnt: i64 = conn.query_row("SELECT count(*) FROM arrows", [], |r| r.get(0))?;
             Ok((n_cnt, a_cnt))
         })?;
-        let _ = fs::set_permissions(&dest_db, fs::Permissions::from_mode(0o600));
-        let (sha256, size_bytes) = sha256_file_hex(&dest_db)?;
+        fs::set_permissions(&tmp_db, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            StoreError::Internal(format!(
+                "failed setting 0600 permissions on backup temp file {}: {e}",
+                tmp_db.display()
+            ))
+        })?;
+        let (sha256, size_bytes) = sha256_file_hex(&tmp_db)?;
         let snapshot_filename = dest_db
             .file_name()
             .map(|f| f.to_string_lossy().into_owned())
@@ -645,7 +768,6 @@ impl Vault {
             arrow_count,
             created_at: now_ms(),
         };
-        let manifest_path = manifest_path_for(&dest_db);
         let manifest_json = serde_json::to_string_pretty(&manifest)
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         let mut mfile = OpenOptions::new()
@@ -653,18 +775,39 @@ impl Vault {
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(&manifest_path)
+            .open(&tmp_manifest)
             .map_err(|e| {
                 StoreError::Internal(format!(
                     "cannot write backup manifest {}: {e}",
-                    manifest_path.display()
+                    tmp_manifest.display()
                 ))
             })?;
         mfile
             .write_all(format!("{manifest_json}\n").as_bytes())
             .and_then(|_| mfile.flush())
             .map_err(|e| StoreError::Internal(format!("flush backup manifest: {e}")))?;
-        let _ = fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600));
+        drop(mfile);
+        fs::set_permissions(&tmp_manifest, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            StoreError::Internal(format!(
+                "failed setting 0600 permissions on backup manifest {}: {e}",
+                tmp_manifest.display()
+            ))
+        })?;
+
+        fs::rename(&tmp_db, &dest_db).map_err(|e| {
+            StoreError::Internal(format!(
+                "failed renaming backup snapshot into {}: {e}",
+                dest_db.display()
+            ))
+        })?;
+        tmp_db_guard.disarm();
+        fs::rename(&tmp_manifest, &manifest_path).map_err(|e| {
+            StoreError::Internal(format!(
+                "failed renaming backup manifest into {}: {e}",
+                manifest_path.display()
+            ))
+        })?;
+        tmp_manifest_guard.disarm();
 
         Ok(BackupVaultOutcome {
             snapshot_path: dest_db.display().to_string(),
@@ -694,6 +837,16 @@ pub fn restore_encrypted_snapshot(
             target_db.display()
         )));
     }
+    let sock_dir = target_db
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if UnixStream::connect(sock_dir.join("vault.sock")).is_ok() {
+        return Err(StoreError::InvalidInput(
+            "a live stet-vaultd daemon is serving this vault; stop the daemon before restoring"
+                .into(),
+        ));
+    }
     let (actual_sha256, _) = sha256_file_hex(snapshot_path)?;
     let manifest_path = manifest_path_for(snapshot_path);
     if manifest_path.is_file() {
@@ -713,18 +866,6 @@ pub fn restore_encrypted_snapshot(
         }
     }
 
-    // Prove the snapshot unlocks and passes full v8 schema verification BEFORE touching target_db!
-    let (node_count, arrow_count) = {
-        let verified_vault = Vault::open(snapshot_path, key)?;
-        let counts = verified_vault.writer.read(|conn| {
-            let n_cnt: i64 = conn.query_row("SELECT count(*) FROM nodes", [], |r| r.get(0))?;
-            let a_cnt: i64 = conn.query_row("SELECT count(*) FROM arrows", [], |r| r.get(0))?;
-            Ok((n_cnt, a_cnt))
-        })?;
-        verified_vault.close()?;
-        counts
-    };
-
     if let Some(parent) = target_db.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -736,14 +877,40 @@ pub fn restore_encrypted_snapshot(
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    let tmp_target = PathBuf::from(format!("{}.restore-tmp", target_db.display()));
+    let tmp_target = PathBuf::from(format!(
+        "{}.restore-tmp.{}",
+        target_db.display(),
+        next_temp_suffix()
+    ));
+    let _ = fs::remove_file(&tmp_target);
+    let mut staged_guard = TempFileGuard::new(tmp_target.clone(), true);
+
     fs::copy(snapshot_path, &tmp_target).map_err(|e| {
         StoreError::Internal(format!(
             "failed staging restore snapshot to {}: {e}",
             tmp_target.display()
         ))
     })?;
-    let _ = fs::set_permissions(&tmp_target, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(&tmp_target, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        StoreError::Internal(format!(
+            "failed setting 0600 permissions on staged restore snapshot {}: {e}",
+            tmp_target.display()
+        ))
+    })?;
+
+    // Prove the staged copy unlocks and passes full v8 schema verification WITHOUT mutating
+    // `snapshot_path` or touching `target_db`!
+    let (node_count, arrow_count) = {
+        let verified_vault = Vault::open(&tmp_target, key)?;
+        let counts = verified_vault.writer.read(|conn| {
+            let n_cnt: i64 = conn.query_row("SELECT count(*) FROM nodes", [], |r| r.get(0))?;
+            let a_cnt: i64 = conn.query_row("SELECT count(*) FROM arrows", [], |r| r.get(0))?;
+            Ok((n_cnt, a_cnt))
+        })?;
+        verified_vault.close()?;
+        counts
+    };
+    staged_guard.remove_wal_shm();
 
     // Remove any stale WAL/SHM siblings on target_db right before the atomic rename.
     let wal = PathBuf::from(format!("{}-wal", target_db.display()));
@@ -751,12 +918,12 @@ pub fn restore_encrypted_snapshot(
     let _ = fs::remove_file(&wal);
     let _ = fs::remove_file(&shm);
     fs::rename(&tmp_target, target_db).map_err(|e| {
-        let _ = fs::remove_file(&tmp_target);
         StoreError::Internal(format!(
             "failed renaming restored vault into {}: {e}",
             target_db.display()
         ))
     })?;
+    staged_guard.disarm();
 
     Ok(RestoreVaultOutcome {
         restored_from: snapshot_path.display().to_string(),
@@ -823,6 +990,18 @@ pub fn read_key_from_macos_keychain(service: &str, account: &str) -> Result<Stri
     Ok(hex_key)
 }
 
+fn validate_security_interactive_arg(raw: &str, field: &str) -> Result<(), String> {
+    if raw
+        .bytes()
+        .any(|b| matches!(b, b'\n' | b'\r' | b'\0' | b'"' | b'\\'))
+    {
+        return Err(format!(
+            "macOS Keychain {field} contains unsupported control, quote, or backslash character"
+        ));
+    }
+    Ok(())
+}
+
 /// Move a plaintext `0600` `vault.key` hex into the macOS login Keychain and replace `vault.key`
 /// with a non-secret `keychain:stet-vault-v8:<canonical_path>` sentinel stub.
 pub fn wrap_key_file_in_macos_keychain(key_file: &Path) -> Result<KeychainStatus, String> {
@@ -846,19 +1025,42 @@ pub fn wrap_key_file_in_macos_keychain(key_file: &Path) -> Result<KeychainStatus
     let canonical = fs::canonicalize(key_file).unwrap_or_else(|_| key_file.to_path_buf());
     let account = canonical.display().to_string();
 
-    let output = Command::new("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-s",
-            KEYCHAIN_SERVICE,
-            "-a",
-            &account,
-            "-w",
-            &normalized,
-        ])
-        .output()
+    validate_security_interactive_arg(KEYCHAIN_SERVICE, "service")?;
+    validate_security_interactive_arg(&account, "account")?;
+
+    let mut child = Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("failed invoking /usr/bin/security: {e}"))?;
+
+    let write_res = {
+        let cmd_line = format!(
+            "add-generic-password -U -s \"{KEYCHAIN_SERVICE}\" -a \"{account}\" -w \"{normalized}\"\n"
+        );
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(cmd_line.as_bytes())
+                .and_then(|_| stdin.flush())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "missing stdin pipe for /usr/bin/security",
+            ))
+        }
+    };
+    // Always reap the child even if writing stdin failed.
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for /usr/bin/security: {e}"))?;
+    if let Err(e) = write_res {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(format!(
+            "failed writing vault key command to /usr/bin/security stdin: {e} ({stderr})"
+        ));
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(format!(

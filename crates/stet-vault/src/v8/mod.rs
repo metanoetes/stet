@@ -1231,15 +1231,20 @@ fn settle_in_tx(
     if doc_id.is_empty() {
         return Err(StoreError::InvalidInput("doc_id must not be empty".into()));
     }
-    let document: Option<String> = tx
+    let doc_local_meta: Option<String> = tx
         .query_row(
-            "SELECT id FROM nodes WHERE id = ?1",
+            "SELECT local_meta_json FROM nodes WHERE id = ?1",
             params![doc_id],
             |row| row.get(0),
         )
         .optional()?;
-    if document.is_none() {
+    let Some(doc_local_meta) = doc_local_meta else {
         return Err(StoreError::PostNotFound(doc_id.to_owned()));
+    };
+    if privacy::is_off_the_record_local_meta(&doc_local_meta) {
+        return Err(StoreError::InvalidInput(
+            "cannot settle an Off-the-Record scratchpad; disable Scratch mode first".into(),
+        ));
     }
     // Inherited privacy: a child of a `vault_only` document is itself `vault_only`, whatever a
     // scratchpad row would say. The view ranks `vault_only > obfuscated > staged > public`.
@@ -1363,23 +1368,43 @@ fn settle_in_tx(
     })
 }
 
-/// True when adding `source -> target` would make a cycle among non-pruned acyclic-role arrows.
+/// True when adding or re-activating `source -> target` (under an acyclic role) would make a cycle
+/// among non-pruned acyclic-role arrows (excluding `exclude_arrow_id` if provided).
 /// A cycle exists exactly when `source` is already reachable from `target`.
-fn arrow_would_cycle(conn: &Connection, source: &str, target: &str) -> Result<bool, StoreError> {
+pub(crate) fn arrow_would_cycle(
+    conn: &Connection,
+    role: ArrowRole,
+    source: &str,
+    target: &str,
+    exclude_arrow_id: Option<&str>,
+) -> Result<bool, StoreError> {
+    if !matches!(
+        role,
+        ArrowRole::Causal | ArrowRole::Structural | ArrowRole::Compilation
+    ) {
+        return Ok(false);
+    }
     if source == target {
         return Ok(true);
     }
     let mut stmt = conn.prepare(
-        "SELECT source_id, target_id FROM arrows \
+        "SELECT id, source_id, target_id FROM arrows \
          WHERE status <> 'pruned' AND role IN ('causal','structural','compilation')",
     )?;
     let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
     })?;
     let mut adjacency: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
     for row in rows {
-        let (from, to) = row?;
+        let (id, from, to) = row?;
+        if exclude_arrow_id == Some(id.as_str()) {
+            continue;
+        }
         adjacency.entry(from).or_default().push(to);
     }
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -1399,6 +1424,102 @@ fn arrow_would_cycle(conn: &Connection, source: &str, target: &str) -> Result<bo
         }
     }
     Ok(false)
+}
+
+/// Verify that `endpoint_id` (a node or an arrow, walking referenced arrow endpoints transitively
+/// up to depth 32) exists, has no cycles or excessive nesting, and reaches no `vault_only` or
+/// `off_the_record` node. When `reject_pruned` is `true`, also rejects pruned nodes (`ui_state =
+/// 'pruned'`) and pruned arrows (`status = 'pruned'`). Fails closed on unknown or cyclic chains.
+pub(crate) fn endpoint_is_non_vault_only_in(
+    conn: &Connection,
+    endpoint_id: &str,
+    reject_pruned: bool,
+) -> Result<bool, StoreError> {
+    const MAX_ARROW_ENDPOINT_DEPTH: usize = 32;
+
+    fn visit(
+        conn: &Connection,
+        id: &str,
+        reject_pruned: bool,
+        depth: usize,
+        on_stack: &mut std::collections::BTreeSet<String>,
+        checked_safe: &mut std::collections::BTreeSet<String>,
+    ) -> Result<bool, StoreError> {
+        if depth > MAX_ARROW_ENDPOINT_DEPTH {
+            return Ok(false);
+        }
+        if checked_safe.contains(id) {
+            return Ok(true);
+        }
+        if !on_stack.insert(id.to_owned()) {
+            return Ok(false);
+        }
+        let node_row: Option<(String, bool, bool)> = conn
+            .query_row(
+                "SELECT ev.effective_visibility, \
+                        (COALESCE(json_extract(n.meta_json, '$.ui_state'), '') = 'pruned' \
+                         OR COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') = 'pruned'), \
+                        (COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) = 1) \
+                 FROM nodes n \
+                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                 WHERE n.id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get::<_, i64>(1)? != 0,
+                        row.get::<_, i64>(2)? != 0,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((eff_vis, is_pruned, is_otr)) = node_row {
+            on_stack.remove(id);
+            if eff_vis == "vault_only" || is_otr || (reject_pruned && is_pruned) {
+                return Ok(false);
+            }
+            checked_safe.insert(id.to_owned());
+            return Ok(true);
+        }
+        let arrow_row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT source_id, target_id, status FROM arrows WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((src, dst, status)) = arrow_row {
+            if reject_pruned && status == "pruned" {
+                on_stack.remove(id);
+                return Ok(false);
+            }
+            let src_ok = visit(conn, &src, reject_pruned, depth + 1, on_stack, checked_safe)?;
+            let dst_ok = if src_ok {
+                visit(conn, &dst, reject_pruned, depth + 1, on_stack, checked_safe)?
+            } else {
+                false
+            };
+            on_stack.remove(id);
+            if src_ok && dst_ok {
+                checked_safe.insert(id.to_owned());
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        on_stack.remove(id);
+        Ok(false)
+    }
+
+    let mut on_stack = std::collections::BTreeSet::new();
+    let mut checked_safe = std::collections::BTreeSet::new();
+    visit(
+        conn,
+        endpoint_id,
+        reject_pruned,
+        0,
+        &mut on_stack,
+        &mut checked_safe,
+    )
 }
 
 pub(crate) fn arrow_in_tx(conn: &Connection, id: &str) -> Result<Option<Arrow>, StoreError> {
@@ -1433,11 +1554,7 @@ pub(crate) fn insert_arrow_returning_id_in_tx(
     // Causal, structural and compilation arrows are DAGs. All three classes share one acyclicity
     // rule here: proposed/active (non-pruned) arrows constrain the new edge, and endpoints may be
     // nodes or other arrows because the whole id namespace is one graph.
-    if matches!(
-        input.role,
-        ArrowRole::Causal | ArrowRole::Structural | ArrowRole::Compilation
-    ) && arrow_would_cycle(tx, &input.source_id, &input.target_id)?
-    {
+    if arrow_would_cycle(tx, input.role, &input.source_id, &input.target_id, None)? {
         return Err(StoreError::EdgeConflict(format!(
             "arrow {} -> {} would create a cycle in the acyclic Arrow roles",
             input.source_id, input.target_id
@@ -1468,15 +1585,7 @@ pub(crate) fn insert_arrow_returning_id_in_tx(
     let author_role = author_role_in_tx(tx, &input.author_pubkey)?;
     if author_role != AuthorRole::Human {
         for endpoint in [&input.source_id, &input.target_id] {
-            let hidden: Option<String> = tx
-                .query_row(
-                    "SELECT effective_visibility FROM node_effective_visibility \
-                     WHERE node_id = ?1 AND effective_visibility = 'vault_only'",
-                    params![endpoint],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if hidden.is_some() {
+            if !endpoint_is_non_vault_only_in(tx, endpoint, false)? {
                 return Err(StoreError::VaultOnly(endpoint.clone()));
             }
         }

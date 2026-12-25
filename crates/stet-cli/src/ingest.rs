@@ -21,7 +21,7 @@ use stet_vault::v8::{
 /// explicit timestamp (`2026-12-22T00:00:00Z`).
 const INGEST_BASE_EPOCH_MS: i64 = 1_766_361_600_000;
 /// Default minimum character length when `--prompts-only` filters operational chatter.
-const DEFAULT_PROMPTS_ONLY_MIN_CHARS: usize = 24;
+const DEFAULT_PROMPTS_ONLY_MIN_CHARS: usize = 10;
 /// Upper character bound for `--prompts-only` to skip accidental giant log/JSON pastes.
 const MAX_PROMPT_QUOTE_CHARS: usize = 16_000;
 
@@ -163,33 +163,35 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 fn parse_iso8601_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.len() < 10 {
+    if s.len() < 10 || !s.is_ascii() {
         return None;
     }
     let b = s.as_bytes();
     if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     let mut secs = days_from_civil(year, month, day) * 86_400;
     if s.len() >= 19 && (b[10] == b'T' || b[10] == b' ') {
-        let hour: i64 = s[11..13].parse().ok()?;
-        let min: i64 = s[14..16].parse().ok()?;
-        let sec: i64 = s[17..19].parse().ok()?;
+        let hour: i64 = s.get(11..13)?.parse().ok()?;
+        let min: i64 = s.get(14..16)?.parse().ok()?;
+        let sec: i64 = s.get(17..19)?.parse().ok()?;
         secs += hour * 3600 + min * 60 + sec;
         // Parse optional timezone offset like `-08:00` or `+05:30`
-        let tail = &s[19..];
+        let tail = s.get(19..)?;
         if let Some(pos) = tail.find(['+', '-']) {
-            let tz = &tail[pos..];
+            let tz = tail.get(pos..)?;
             if tz.len() >= 6 && tz.as_bytes().get(3) == Some(&b':') {
                 let sign = if tz.starts_with('-') { -1 } else { 1 };
-                if let (Ok(th), Ok(tm)) = (tz[1..3].parse::<i64>(), tz[4..6].parse::<i64>()) {
-                    secs -= sign * (th * 3600 + tm * 60);
+                if let (Some(th_s), Some(tm_s)) = (tz.get(1..3), tz.get(4..6)) {
+                    if let (Ok(th), Ok(tm)) = (th_s.parse::<i64>(), tm_s.parse::<i64>()) {
+                        secs -= sign * (th * 3600 + tm * 60);
+                    }
                 }
             }
         }
@@ -1186,6 +1188,7 @@ fn signing_pubkey_for_provenance(
 ) -> Result<String, String> {
     let clean_lbl = label.trim();
     match role {
+        "human" => Ok(root_pubkey.to_owned()),
         "bot" => {
             let actor_lbl = if clean_lbl.is_empty() {
                 "import:model".to_owned()
@@ -1208,16 +1211,25 @@ fn signing_pubkey_for_provenance(
                 .map(|a| a.pubkey)
                 .map_err(|e| e.to_string())
         }
-        "unverified" => {
-            // Never sign unlabelled/unverified historical imports with the human `root_pubkey`:
-            // route them through a derived `proxy_sim` actor (`import:unverified`) so Taste Profile
-            // and `live_canon` remain strictly clean of unverified or model-drafted prose.
+        "external" => {
+            let actor_lbl = if clean_lbl.is_empty() {
+                "external:citation".to_owned()
+            } else {
+                format!("external:{clean_lbl}")
+            };
             vault
-                .ensure_derived_actor(AuthorRole::ProxySim, "import:unverified")
+                .ensure_derived_actor(AuthorRole::ProxySim, &actor_lbl)
                 .map(|a| a.pubkey)
                 .map_err(|e| e.to_string())
         }
-        _ => Ok(root_pubkey.to_owned()),
+        // Covers `"unverified"` and any unknown provenance role: never sign unlabelled,
+        // unverified, or unknown-role imports with the human `root_pubkey`. Route them through a
+        // derived `proxy_sim` actor (`import:unverified`) so Taste Profile and `live_canon` remain
+        // strictly clean of unverified or model-drafted prose.
+        _ => vault
+            .ensure_derived_actor(AuthorRole::ProxySim, "import:unverified")
+            .map(|a| a.pubkey)
+            .map_err(|e| e.to_string()),
     }
 }
 
@@ -1269,46 +1281,34 @@ fn ingest_markdown_doc(
                     .as_deref()
                     .is_some_and(|mb| mb.len() * 2 >= markdown.len().saturating_sub(400))));
     if should_compile_mermaid {
-        let Some(parsed) = parse_mermaid_credo(markdown) else {
-            if force_mermaid {
-                return Err(format!(
-                    "failed to parse Mermaid flowchart DAG from `{source_ref}`"
-                ));
+        if let Some(parsed) = parse_mermaid_credo(markdown) {
+            if force_mermaid || is_credo_frontmatter(markdown) || parsed.nodes.len() >= 5 {
+                let out = vault
+                    .ingest_mermaid_credo_atomic(
+                        source_ref.to_owned(),
+                        display_title,
+                        markdown.to_owned(),
+                        authored_at,
+                        date_source.to_owned(),
+                        visibility,
+                        doc_author_pubkey,
+                        essay_prov,
+                        parsed,
+                    )
+                    .map_err(|e| format!("failed to ingest mermaid credo `{source_ref}`: {e}"))?;
+                report.format = IngestFormat::Mermaid.as_str().to_owned();
+                report.root_node_ids.push(out.doc_id);
+                report.ingested_nodes += out.ingested_nodes;
+                report.ingested_arrows += out.ingested_arrows;
+                report.skipped_duplicates += out.skipped_duplicates;
+                report.autowired_memes += out.minted_memes + out.reused_memes;
+                report.autowired_arrows += out.entailment_arrows;
+                return Ok(());
             }
-            // Fall back to regular markdown if not a valid flowchart
-            return ingest_markdown_doc(
-                vault,
-                source_ref,
-                markdown,
-                file_mtime_ms,
-                visibility,
-                provenance_override,
-                false,
-                report,
-            );
-        };
-        if force_mermaid || is_credo_frontmatter(markdown) || parsed.nodes.len() >= 5 {
-            let out = vault
-                .ingest_mermaid_credo_atomic(
-                    source_ref.to_owned(),
-                    display_title,
-                    markdown.to_owned(),
-                    authored_at,
-                    date_source.to_owned(),
-                    visibility,
-                    doc_author_pubkey,
-                    essay_prov,
-                    parsed,
-                )
-                .map_err(|e| format!("failed to ingest mermaid credo `{source_ref}`: {e}"))?;
-            report.format = IngestFormat::Mermaid.as_str().to_owned();
-            report.root_node_ids.push(out.doc_id);
-            report.ingested_nodes += out.ingested_nodes;
-            report.ingested_arrows += out.ingested_arrows;
-            report.skipped_duplicates += out.skipped_duplicates;
-            report.autowired_memes += out.minted_memes + out.reused_memes;
-            report.autowired_arrows += out.entailment_arrows;
-            return Ok(());
+        } else if force_mermaid {
+            return Err(format!(
+                "failed to parse Mermaid flowchart DAG from `{source_ref}`"
+            ));
         }
     }
     let doc_meta = json!({
@@ -1398,4 +1398,48 @@ fn ingest_markdown_doc(
     report.autowired_arrows += a_auto;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_substantive_prompt, parse_iso8601_ms, DEFAULT_PROMPTS_ONLY_MIN_CHARS};
+
+    #[test]
+    fn default_prompts_only_min_chars_is_ten() {
+        assert_eq!(DEFAULT_PROMPTS_ONLY_MIN_CHARS, 10);
+        assert!(!is_substantive_prompt(
+            "123456789",
+            DEFAULT_PROMPTS_ONLY_MIN_CHARS
+        ));
+        assert!(is_substantive_prompt(
+            "1234567890",
+            DEFAULT_PROMPTS_ONLY_MIN_CHARS
+        ));
+        assert!(is_substantive_prompt(
+            "is stet recording this?",
+            DEFAULT_PROMPTS_ONLY_MIN_CHARS
+        ));
+        assert!(!is_substantive_prompt(
+            "proceed",
+            DEFAULT_PROMPTS_ONLY_MIN_CHARS
+        ));
+        assert!(!is_substantive_prompt(
+            "actually 3",
+            DEFAULT_PROMPTS_ONLY_MIN_CHARS
+        ));
+        assert!(!is_substantive_prompt(
+            "commit, then proceed",
+            DEFAULT_PROMPTS_ONLY_MIN_CHARS
+        ));
+    }
+
+    #[test]
+    fn parse_iso8601_ms_handles_non_ascii_without_panicking() {
+        assert_eq!(parse_iso8601_ms("éé-12-25T00:00:00Z"), None);
+        assert_eq!(parse_iso8601_ms("2026-12-25T12:00:00+0é:00"), None);
+        assert_eq!(
+            parse_iso8601_ms("2026-12-25T00:00:00Z"),
+            Some(1_798_156_800_000)
+        );
+    }
 }

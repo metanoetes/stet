@@ -19,6 +19,20 @@ export const DEFAULT_BATCH_TIMEOUT_MS = 15_000
 export const DEFAULT_BACKFILL_BATCH_SIZE = 16
 export const DEFAULT_QUERY_CACHE_MAX = 128
 
+/**
+ * Strip leading `ollama/` or `local/` routing prefixes (case-insensitive) to match Rust's
+ * `normalize_embedding_model_id`, keeping `nodes_semantic_vec` homogeneous across Node & Rust.
+ */
+export function normalizeEmbeddingModelId(raw) {
+  let trimmed = String(raw ?? '').trim()
+  while (trimmed.length > 0) {
+    const stripped = trimmed.replace(/^(?:ollama|local)\//i, '').trim()
+    if (stripped === trimmed) break
+    trimmed = stripped
+  }
+  return trimmed
+}
+
 function unwrapOk(envelope) {
   return envelope && envelope.ok === true ? envelope.value : null
 }
@@ -142,9 +156,10 @@ export function createV8SemanticEmbedder({
   const apiKey = typeof embCfg.apiKey === 'string' && embCfg.apiKey.trim()
     ? embCfg.apiKey.trim()
     : (typeof env?.STET_EMBEDDING_API_KEY === 'string' ? env.STET_EMBEDDING_API_KEY.trim() : '')
-  const model = (typeof embCfg.model === 'string' && embCfg.model.trim())
+  const rawModel = (typeof embCfg.model === 'string' && embCfg.model.trim())
     || (typeof env?.STET_EMBEDDING_MODEL === 'string' && env.STET_EMBEDDING_MODEL.trim())
     || DEFAULT_EMBEDDING_MODEL
+  const model = normalizeEmbeddingModelId(rawModel) || DEFAULT_EMBEDDING_MODEL
   const queryTimeoutMs = Number.isFinite(embCfg.queryTimeoutMs) && embCfg.queryTimeoutMs > 0
     ? embCfg.queryTimeoutMs
     : DEFAULT_QUERY_TIMEOUT_MS

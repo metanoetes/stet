@@ -154,6 +154,7 @@ export function extractPrompt(events) {
   for (const event of Array.isArray(events) ? events : []) {
     if (!isPlainObject(event) || event.type !== 'user/message') continue
     const message = isPlainObject(event.data) ? event.data : null
+    if (!message) continue
     if (!isPlainObject(message.source) || message.source.kind !== 'user') continue
     eventSeqs.push(event.seq)
     if (typeof message.id === 'string' && message.id !== '') messageIds.push(message.id)

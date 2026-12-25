@@ -78,18 +78,33 @@ export class LastCutRegister {
   }
 
   /** Marks a matched cut as used: pasting the same text a second time is a copy, not another move. */
-  consume(text: string, now: number): PasteBirth {
-    const b = this.peek(text, now);
+  consume(text: string, now: number): PasteBirth;
+  /** Removes a single matched cut entry by its origin node id (preserving other blocks of a multi-block cut). */
+  consume(nodeId: NodeId): boolean;
+  consume(textOrNodeId: string | NodeId, now?: number): PasteBirth | boolean {
+    if (now === undefined) {
+      return this.consumeNodeId(textOrNodeId as NodeId);
+    }
+    const b = this.peek(textOrNodeId, now);
     if (b.born === "move") {
-      if (this.multiRecs.length > 0) {
-        const idx = this.multiRecs.findIndex((r) => r.nodeId === b.parent);
-        if (idx >= 0) this.multiRecs.splice(idx, 1);
-        this.rec = this.multiRecs[0] ?? null;
-      } else {
-        this.rec = null;
-      }
+      this.consumeNodeId(b.parent);
     }
     return b;
+  }
+
+  private consumeNodeId(nodeId: NodeId): boolean {
+    if (this.multiRecs.length > 0) {
+      const idx = this.multiRecs.findIndex((r) => r.nodeId === nodeId);
+      if (idx < 0) return false;
+      this.multiRecs.splice(idx, 1);
+      this.rec = this.multiRecs[0] ?? null;
+      return true;
+    }
+    if (this.rec && this.rec.nodeId === nodeId) {
+      this.rec = null;
+      return true;
+    }
+    return false;
   }
 
   /** Drop the record (the editor calls this once a `move` has been minted from it). */

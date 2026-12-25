@@ -85,9 +85,42 @@ const HOST_METHOD_ALIASES = Object.freeze({
 })
 
 const METHOD_SET = new Set(STET_V8_METHODS)
+const VALID_ENV_VAR_RE = /^[A-Z_][A-Z0-9_]*$/
+const BLOCKED_STET_ENV_VARS = new Set([
+  'STET_VAULT_KEY_HEX',
+  'STET_VAULT_KEY_FILE',
+  'STET_VAULT_DB',
+  'STET_IPC_SOCKET',
+])
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function validateModelRoutingParams(params) {
+  if (!isRecord(params)) return
+  for (const [slotName, slot] of Object.entries(params)) {
+    if (!isRecord(slot)) continue
+    if (!Object.prototype.hasOwnProperty.call(slot, 'api_key_env')) continue
+    const raw = slot.api_key_env
+    if (raw === undefined || raw === null) continue
+    if (typeof raw !== 'string') {
+      throw Object.assign(
+        new Error(`${slotName}.api_key_env must be a valid uppercase POSIX environment variable identifier.`),
+        { code: 'invalid_params' },
+      )
+    }
+    const trimmed = raw.trim()
+    if (trimmed.length === 0) continue
+    if (trimmed.length > 128 || !VALID_ENV_VAR_RE.test(trimmed) || BLOCKED_STET_ENV_VARS.has(trimmed)) {
+      throw Object.assign(
+        new Error(
+          `${slotName}.api_key_env must be a valid uppercase POSIX environment variable identifier and cannot reference Stet internal variables.`,
+        ),
+        { code: 'invalid_params' },
+      )
+    }
+  }
 }
 
 function errorEnvelope(code, message) {
@@ -175,6 +208,11 @@ class V8SocketClient {
         if (settled) return
         settled = true
         this.connecting = null
+        if (this.disposed) {
+          try { socket.destroy() } catch { /* ignore */ }
+          rejectPromise(Object.assign(new Error('The v8 Field client is disposed.'), { code: 'vault_unavailable' }))
+          return
+        }
         this.socket = socket
         socket.setEncoding('utf8')
         socket.on('data', (chunk) => this.#onData(chunk))
@@ -213,6 +251,7 @@ class V8SocketClient {
 
   #onClose() {
     this.socket = null
+    this.buffer = ''
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer)
       pending.reject(Object.assign(new Error('stet-vaultd closed the connection'), { code: 'vault_unavailable' }))
@@ -225,9 +264,11 @@ class V8SocketClient {
     try {
       return await this.#requestOnce(method, params)
     } catch (error) {
+      if (this.disposed) throw Object.assign(new Error('The v8 Field client is disposed.'), { code: 'vault_unavailable' })
       if (!['ENOENT', 'ECONNREFUSED', 'ECONNRESET', 'vault_unavailable'].includes(error.code)) throw error
       if (typeof this.spawnDaemon === 'function') {
         await this.spawnDaemon()
+        if (this.disposed) throw Object.assign(new Error('The v8 Field client is disposed.'), { code: 'vault_unavailable' })
         return this.#requestOnce(method, params)
       }
       throw Object.assign(new Error('stet-vaultd is not running'), { code: 'vault_unavailable' })
@@ -235,13 +276,16 @@ class V8SocketClient {
   }
 
   async #requestOnce(method, params) {
+    if (this.disposed) throw Object.assign(new Error('The v8 Field client is disposed.'), { code: 'vault_unavailable' })
     const socket = await this.#connect()
+    if (this.disposed) throw Object.assign(new Error('The v8 Field client is disposed.'), { code: 'vault_unavailable' })
     const id = this.nextId++
     return await new Promise((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
         rejectPromise(Object.assign(new Error('stet-vaultd request timed out'), { code: 'vault_timeout' }))
       }, this.timeoutMs)
+      if (typeof timer.unref === 'function') timer.unref()
       this.pending.set(id, { resolve: resolvePromise, reject: rejectPromise, timer })
       socket.write(`${JSON.stringify({ id, method, params })}\n`, (error) => {
         if (error) {
@@ -258,9 +302,17 @@ class V8SocketClient {
 
   dispose() {
     this.disposed = true
+    this.buffer = ''
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer)
+      pending.reject(Object.assign(new Error('The v8 Field client is disposed.'), { code: 'vault_unavailable' }))
+    }
+    this.pending.clear()
     if (this.socket !== null) {
-      try { this.socket.end() } catch { /* ignore */ }
-      try { this.socket.destroy() } catch { /* ignore */ }
+      const sock = this.socket
+      this.socket = null
+      try { sock.end() } catch { /* ignore */ }
+      try { sock.destroy() } catch { /* ignore */ }
     }
   }
 }
@@ -316,19 +368,31 @@ export function createStetV8Route({
   const socketPath = config.ipcSocket ? resolve(String(config.ipcSocket)) : defaultSocketPath(settings, env)
   let spawned = null
   let spawnPromise = null
+  let disposed = false
 
   const spawnDaemon = async () => {
+    if (disposed) throw Object.assign(new Error('The v8 Field route is disposed.'), { code: 'vault_unavailable' })
     if (spawnPromise !== null) return spawnPromise
     const resolved = resolveDaemonCommand({ config, env })
     if (resolved === null) throw Object.assign(new Error('stet-vaultd binary was not found'), { code: 'vault_unavailable' })
     spawnPromise = (async () => {
+      if (disposed) throw Object.assign(new Error('The v8 Field route is disposed.'), { code: 'vault_unavailable' })
+      const childEnv = {
+        ...env,
+        STET_VAULT_DB: settings.vaultPath,
+        STET_IPC_SOCKET: socketPath,
+      }
+      if (settings.keyPath) {
+        childEnv.STET_VAULT_KEY_FILE = settings.keyPath
+        delete childEnv.STET_VAULT_KEY_HEX
+      } else {
+        delete childEnv.STET_VAULT_KEY_FILE
+        if (settings.keyHex) {
+          childEnv.STET_VAULT_KEY_HEX = settings.keyHex
+        }
+      }
       spawned = spawn(resolved.command, resolved.args, {
-        env: {
-          ...env,
-          STET_VAULT_DB: settings.vaultPath,
-          STET_VAULT_KEY_HEX: settings.keyHex,
-          STET_IPC_SOCKET: socketPath,
-        },
+        env: childEnv,
         stdio: 'ignore',
         detached: false,
       })
@@ -384,6 +448,10 @@ export function createStetV8Route({
       return compositionBridge
         ? compositionBridge.syncSnapshot()
         : { active_doc_id: docId || null, pinned_chat_doc_id: null, agent_revision: 0 }
+    }
+
+    if (method === 'set_model_routing') {
+      validateModelRoutingParams(params)
     }
 
     const isTraceIngest = method === 'ingest_trace' || method === 'ingest_v8_pulse'
@@ -478,7 +546,6 @@ export function createStetV8Route({
     handler,
   })
 
-  let disposed = false
   async function dispose() {
     if (disposed) return
     disposed = true

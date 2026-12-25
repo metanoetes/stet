@@ -317,11 +317,13 @@ pub(crate) fn ensure_meme_in_tx(
 ) -> Result<(String, bool), StoreError> {
     let existing: Option<String> = tx
         .query_row(
-            "SELECT id FROM nodes \
-             WHERE kind = 'meme' AND LOWER(TRIM(content)) = ?1 \
-               AND COALESCE(json_extract(meta_json, '$.ui_state'), '') <> 'pruned' \
-               AND COALESCE(json_extract(local_meta_json, '$.ui_state'), '') <> 'pruned' \
-             ORDER BY created_at, id LIMIT 1",
+            "SELECT m.id FROM nodes m \
+             JOIN node_effective_visibility ev ON ev.node_id = m.id \
+             WHERE m.kind = 'meme' AND LOWER(TRIM(m.content)) = ?1 \
+               AND ev.effective_visibility <> 'vault_only' \
+               AND COALESCE(json_extract(m.meta_json, '$.ui_state'), '') <> 'pruned' \
+               AND COALESCE(json_extract(m.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+             ORDER BY m.created_at, m.id LIMIT 1",
             params![normalized_label],
             |r| r.get(0),
         )
@@ -516,6 +518,34 @@ fn autowire_node_with_cache_in_tx(
         return Ok(report);
     }
 
+    // Fail-closed privacy guard: never mint `Visibility::Public` `#meme` hubs or bot stem-match
+    // arrows for nodes that are already `vault_only` (own or inherited) or `off_the_record`.
+    let self_eff_vis: Option<String> = tx
+        .query_row(
+            "SELECT effective_visibility FROM node_effective_visibility WHERE node_id = ?1",
+            params![node.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let parent_off_the_record = match &node.parent_id {
+        Some(pid) => tx
+            .query_row(
+                "SELECT local_meta_json FROM nodes WHERE id = ?1",
+                params![pid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some_and(|lm| super::privacy::is_off_the_record_local_meta(&lm)),
+        None => false,
+    };
+    if node.visibility == Visibility::VaultOnly
+        || self_eff_vis.as_deref() == Some("vault_only")
+        || super::privacy::is_off_the_record_local_meta(&node.local_meta_json)
+        || parent_off_the_record
+    {
+        return Ok(report);
+    }
+
     let signals = extract_autowire_signals(&node.content);
     let by_human = node.author_role == AuthorRole::Human;
     let witness_ts = if node.created_at > 0 {
@@ -524,9 +554,90 @@ fn autowire_node_with_cache_in_tx(
         now
     };
 
+    // 1. Explicit `[stet_ref ...]` and `stet://<64-hex>` citations FIRST (fail-closed `vault_only`
+    //    elevation before minting any `#meme` hubs or wiring bot stem matches).
+    let mut ref_targets: Vec<(String, &'static str)> = Vec::new();
+    for r in &signals.stet_refs {
+        if !r.doc_id.trim().is_empty() && r.doc_id != node.id {
+            ref_targets.push((r.doc_id.clone(), PRED_PROMPTS_ON));
+        }
+        if let Some(bid) = &r.block_id {
+            if !bid.trim().is_empty() && bid != &node.id {
+                ref_targets.push((bid.clone(), PRED_QUOTES));
+            }
+        }
+    }
+    for uri_id in &signals.stet_uris {
+        if uri_id != &node.id {
+            ref_targets.push((uri_id.clone(), PRED_QUOTES));
+        }
+    }
+
+    let mut touches_vault_only = false;
+    for (target_id, pred) in ref_targets {
+        if !by_human {
+            // Bot-authored nodes (`propose_node`) must silently ignore non-readable (`vault_only`,
+            // pruned, or nonexistent) targets so embedded `stet://` URIs cannot act as an
+            // existence oracle or wire arrows onto pruned/private nodes.
+            if !is_readable_target_in_tx(tx, &target_id)? {
+                continue;
+            }
+        } else {
+            let target_vis: Option<String> = tx
+                .query_row(
+                    "SELECT effective_visibility FROM node_effective_visibility WHERE node_id = ?1",
+                    params![target_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(eff_vis) = target_vis else {
+                continue;
+            };
+            if eff_vis == "vault_only" {
+                touches_vault_only = true;
+            }
+        }
+        let arrow_type = ArrowType::parse(pred)
+            .ok_or_else(|| StoreError::Internal(format!("bad pred {pred}")))?;
+        let (_, created) = ensure_associative_arrow_in_tx(
+            tx,
+            &node.id,
+            &target_id,
+            arrow_type,
+            by_human,
+            "stet:autowire",
+            "L2.5 explicit stet citation",
+            witness_ts,
+        )?;
+        if created {
+            report.created_arrows += 1;
+        }
+    }
+
+    if touches_vault_only {
+        if node.visibility != Visibility::VaultOnly {
+            tx.execute(
+                "UPDATE nodes SET visibility = 'vault_only', publish_after = NULL WHERE id = ?1",
+                params![node.id],
+            )?;
+            tx.execute(
+                "DELETE FROM nodes_semantic_vec WHERE node_id = ?1",
+                params![node.id],
+            )?;
+            tx.execute(
+                "DELETE FROM v8_embedding_meta WHERE node_id = ?1",
+                params![node.id],
+            )?;
+            report.elevated_to_vault_only = true;
+        }
+        // Skip `#meme` minting and bot stem matching so `#tag`s on a node citing a `vault_only`
+        // target never mint public `#meme` hubs or trigger `StoreError::VaultOnly`.
+        return Ok(report);
+    }
+
     let mut wired_meme_ids = BTreeSet::new();
 
-    // 1. Explicit `#tag` and `[[Wikilink]]` anchors.
+    // 2. Explicit `#tag` and `[[Wikilink]]` anchors.
     for label in signals
         .explicit_memes
         .iter()
@@ -573,7 +684,7 @@ fn autowire_node_with_cache_in_tx(
         }
     }
 
-    // 2. Known canon `#meme` stem hits (`canon_hits >= 2` or `>= 2` canon `tagged_with` arrows).
+    // 3. Known canon `#meme` stem hits (`canon_hits >= 2` or `>= 2` canon `tagged_with` arrows).
     if !signals.prose_stems.is_empty() {
         let mut stem_matches = 0usize;
         for (meme_id, meme_stems) in canon_memes.iter() {
@@ -602,72 +713,6 @@ fn autowire_node_with_cache_in_tx(
                 }
             }
         }
-    }
-
-    // 3. Explicit `[stet_ref ...]` and `stet://<64-hex>` citations (with fail-closed `vault_only` elevation).
-    let mut ref_targets: Vec<(String, &'static str)> = Vec::new();
-    for r in &signals.stet_refs {
-        if !r.doc_id.trim().is_empty() && r.doc_id != node.id {
-            ref_targets.push((r.doc_id.clone(), PRED_PROMPTS_ON));
-        }
-        if let Some(bid) = &r.block_id {
-            if !bid.trim().is_empty() && bid != &node.id {
-                ref_targets.push((bid.clone(), PRED_QUOTES));
-            }
-        }
-    }
-    for uri_id in &signals.stet_uris {
-        if uri_id != &node.id {
-            ref_targets.push((uri_id.clone(), PRED_QUOTES));
-        }
-    }
-
-    let mut touches_vault_only = false;
-    for (target_id, pred) in ref_targets {
-        let target_vis: Option<String> = tx
-            .query_row(
-                "SELECT effective_visibility FROM node_effective_visibility WHERE node_id = ?1",
-                params![target_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(eff_vis) = target_vis else {
-            continue;
-        };
-        if eff_vis == "vault_only" {
-            touches_vault_only = true;
-        }
-        let arrow_type = ArrowType::parse(pred)
-            .ok_or_else(|| StoreError::Internal(format!("bad pred {pred}")))?;
-        let (_, created) = ensure_associative_arrow_in_tx(
-            tx,
-            &node.id,
-            &target_id,
-            arrow_type,
-            by_human,
-            "stet:autowire",
-            "L2.5 explicit stet citation",
-            witness_ts,
-        )?;
-        if created {
-            report.created_arrows += 1;
-        }
-    }
-
-    if touches_vault_only && node.visibility != Visibility::VaultOnly {
-        tx.execute(
-            "UPDATE nodes SET visibility = 'vault_only', publish_after = NULL WHERE id = ?1",
-            params![node.id],
-        )?;
-        tx.execute(
-            "DELETE FROM nodes_semantic_vec WHERE node_id = ?1",
-            params![node.id],
-        )?;
-        tx.execute(
-            "DELETE FROM v8_embedding_meta WHERE node_id = ?1",
-            params![node.id],
-        )?;
-        report.elevated_to_vault_only = true;
     }
 
     Ok(report)
@@ -1544,32 +1589,53 @@ impl Vault {
                     }
                 }
 
-                // 2. Enforce per-model posture policy & trailing-hour bot node cap (`20/hr`).
+                // 2. Enforce per-model posture policy AND global trailing-hour MCP bot node cap (`20/hr`).
                 let bot = ensure_derived_actor_in_tx(tx, AuthorRole::Bot, &bot_label)?;
+                let cap_for_eff = |eff: &super::posture::EffectiveModelPolicy| -> usize {
+                    if eff.auto_adapted {
+                        if eff.effective_profile == "summoned" {
+                            0usize
+                        } else {
+                            5usize
+                        }
+                    } else if eff.effective_profile == "summoned" {
+                        5usize
+                    } else {
+                        MAX_PROPOSED_BOT_NODES_PER_HOUR
+                    }
+                };
                 let hourly_cap = if let Some(ref m_id) = clean_model {
                     let eff = super::posture::resolve_effective_model_policy_in(
                         tx,
                         ActiveProfile::Revising,
                         m_id,
                     )?;
-                    if eff.effective_profile == "summoned" {
-                        if eff.auto_adapted {
-                            0usize
-                        } else {
-                            5usize
-                        }
-                    } else {
-                        MAX_PROPOSED_BOT_NODES_PER_HOUR
-                    }
+                    cap_for_eff(&eff)
                 } else {
-                    MAX_PROPOSED_BOT_NODES_PER_HOUR
+                    // Unlabelled `model: None` callers must not bypass restrictive `model_posture_policies`
+                    // (e.g. `max_profile = 'summoned'` or auto-adapted skeptical models).
+                    let policies = super::posture::load_model_policies_in(tx)?;
+                    let mut cap = MAX_PROPOSED_BOT_NODES_PER_HOUR;
+                    for policy in policies.values() {
+                        let eff = super::posture::resolve_effective_model_policy_in(
+                            tx,
+                            ActiveProfile::Revising,
+                            &policy.model,
+                        )?;
+                        cap = cap.min(cap_for_eff(&eff));
+                        if policy.max_profile.as_deref() == Some("summoned") {
+                            cap = cap.min(5usize);
+                        }
+                    }
+                    cap
                 };
+                let since = now.saturating_sub(ONE_HOUR_MS);
                 let recent_count: i64 = tx.query_row(
                     "SELECT count(*) FROM nodes \
-                 WHERE author_pubkey = ?1 AND created_at >= ?2 \
-                   AND COALESCE(json_extract(meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(local_meta_json, '$.ui_state'), '') <> 'pruned'",
-                    params![bot.pubkey, now.saturating_sub(ONE_HOUR_MS)],
+                     WHERE author_pubkey = ?1 AND created_at >= ?2 \
+                       AND COALESCE(json_extract(meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(local_meta_json, '$.ui_state'), '') <> 'pruned'",
+                    params![bot.pubkey, since],
                     |r| r.get(0),
                 )?;
                 if recent_count.max(0) as usize >= hourly_cap {
@@ -1577,6 +1643,26 @@ impl Vault {
                         node_id: bot_label.clone(),
                         open: recent_count.max(0) as usize,
                         max: hourly_cap,
+                    }));
+                }
+
+                // Global trailing-hour cap across ALL MCP bot actors so rotating arbitrary `model`
+                // strings cannot bypass the `20/hr` ceiling.
+                let global_recent_count: i64 = tx.query_row(
+                    "SELECT count(*) FROM nodes \
+                     WHERE author_pubkey IN (SELECT pubkey FROM actors WHERE author_role = 'bot') \
+                       AND COALESCE(json_extract(meta_json, '$.origin'), '') = 'stet-mcp' \
+                       AND created_at >= ?1 \
+                       AND COALESCE(json_extract(meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(local_meta_json, '$.ui_state'), '') <> 'pruned'",
+                    params![since],
+                    |r| r.get(0),
+                )?;
+                if global_recent_count.max(0) as usize >= MAX_PROPOSED_BOT_NODES_PER_HOUR {
+                    return Ok(Err(McpToolError::OverBudget {
+                        node_id: "stet-mcp".to_owned(),
+                        open: global_recent_count.max(0) as usize,
+                        max: MAX_PROPOSED_BOT_NODES_PER_HOUR,
                     }));
                 }
 

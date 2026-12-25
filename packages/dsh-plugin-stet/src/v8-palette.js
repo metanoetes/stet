@@ -767,6 +767,9 @@ export function createV8Palette(React, options = {}) {
     const autosaveTimerRef = useRef(null)
     const saveNowRef = useRef(null)
     const dirtyRef = useRef(false)
+    const editEpochRef = useRef(0)
+    const saveInFlightRef = useRef(null)
+    const shreddingDocIdRef = useRef(null)
     const projectionsMapRef = useRef(new Map())
     const lastAgentRevRef = useRef(null)
     const syncInFlightRef = useRef(false)
@@ -854,6 +857,10 @@ export function createV8Palette(React, options = {}) {
       clearAutosaveTimer()
       const handle = mountedEditorRef.current
       if (!handle || !activeDoc) return null
+      const docId = activeDoc.id
+      if (shreddingDocIdRef.current === docId) return null
+
+      const startEpoch = editEpochRef.current
       const blocks = handle.getBlocks()
       const fullText = handle.getText()
       const amSnap = typeof handle.getAutomergeSnapshot === 'function'
@@ -864,40 +871,52 @@ export function createV8Palette(React, options = {}) {
         : null
       const title = deriveEssayTitle(fullText, activeLocalMeta.title || 'Untitled essay')
       const localMetaPatch = {
-        ...activeLocalMeta,
         essay: true,
         pinned: true,
         title,
         ...(blockMoves && Object.keys(blockMoves).length > 0 ? { block_moves: blockMoves } : {}),
       }
 
-      setSaving(true)
-      try {
-        const res = await callV8('save_essay_draft', {
-          doc_id: activeDoc.id,
-          blocks,
-          ...(amSnap?.headHash ? { head_hash: amSnap.headHash } : {}),
-          ...(amSnap?.automergeDocBase64 ? { automerge_doc_base64: amSnap.automergeDocBase64 } : {}),
-          local_meta: localMetaPatch,
-        })
-        if (res && Array.isArray(res.blocks)) {
-          const nextMap = new Map()
-          for (const b of res.blocks) {
-            if (b && typeof b.block_id === 'string') nextMap.set(b.block_id, b)
+      const runSave = async () => {
+        setSaving(true)
+        try {
+          const res = await callV8('save_essay_draft', {
+            doc_id: docId,
+            blocks,
+            ...(amSnap?.headHash ? { head_hash: amSnap.headHash } : {}),
+            ...(amSnap?.automergeDocBase64 ? { automerge_doc_base64: amSnap.automergeDocBase64 } : {}),
+            local_meta: localMetaPatch,
+          })
+          if (res && Array.isArray(res.blocks)) {
+            const nextMap = new Map()
+            for (const b of res.blocks) {
+              if (b && typeof b.block_id === 'string') nextMap.set(b.block_id, b)
+            }
+            projectionsMapRef.current = nextMap
           }
-          projectionsMapRef.current = nextMap
-        }
-        dirtyRef.current = false
-        setDirty(false)
+          if (editEpochRef.current === startEpoch) {
+            dirtyRef.current = false
+            setDirty(false)
+          }
 
-        await refreshField()
-        return res
-      } catch (err) {
-        setError(err && err.message ? err.message : String(err))
-        return null
-      } finally {
-        setSaving(false)
+          await refreshField()
+          return res
+        } catch (err) {
+          setError(err && err.message ? err.message : String(err))
+          return null
+        } finally {
+          setSaving(false)
+        }
       }
+
+      const savePromise = runSave()
+      saveInFlightRef.current = savePromise
+      savePromise.finally(() => {
+        if (saveInFlightRef.current === savePromise) {
+          saveInFlightRef.current = null
+        }
+      })
+      return savePromise
     }, [activeDoc, activeLocalMeta, refreshField])
 
     saveNowRef.current = saveDraftForActive
@@ -1195,6 +1214,7 @@ export function createV8Palette(React, options = {}) {
           onSaveShortcut: () => { void saveNowRef.current?.() },
           onDocChange: (nextText) => {
             if (cancelled) return
+            editEpochRef.current += 1
             setLiveText(nextText)
             dirtyRef.current = true
             setDirty(true)
@@ -1271,7 +1291,8 @@ export function createV8Palette(React, options = {}) {
         const handle = mountedEditorRef.current
         if (handle) await handle.flushPulse()
         if (dirtyRef.current || activeProjections.length === 0) {
-          await saveNowRef.current?.()
+          const saved = await saveNowRef.current?.()
+          if (!saved) return
         }
         const outcome = await callV8('settle_edition', { doc_id: activeDoc.id })
         const edition = outcome?.edition ?? 1
@@ -1374,6 +1395,7 @@ export function createV8Palette(React, options = {}) {
           const handle = mountedEditorRef.current
           if (handle) {
             handle.replaceBlock(card.target_block_id, replacement)
+            setLiveText(handle.getText())
             // Persist updated live blocks immediately
             await saveNowRef.current?.()
           }
@@ -1492,15 +1514,27 @@ export function createV8Palette(React, options = {}) {
         title: 'Permanently wipe and shred this Off-the-Record scratchpad and its Automerge buffer',
         onClick: async () => {
           if (!activeDoc || busyAction) return
+          const shreddedId = activeDoc.id
+          shreddingDocIdRef.current = shreddedId
+          clearAutosaveTimer()
+          dirtyRef.current = false
+          setDirty(false)
           setBusyAction('shred')
           setError(null)
           try {
-            const shreddedId = activeDoc.id
+            while (saveInFlightRef.current) {
+              const inflight = saveInFlightRef.current
+              try { await inflight } catch { /* ignore */ }
+              if (saveInFlightRef.current === inflight) break
+            }
             await callV8('shred_scratchpad', { doc_id: shreddedId })
             paletteStore.unpinTab(shreddedId)
             setNotice('Shredded Off-the-Record scratchpad and wiped local buffers.')
             await refreshField()
           } catch (err) {
+            if (shreddingDocIdRef.current === shreddedId) {
+              shreddingDocIdRef.current = null
+            }
             setError(err?.message || String(err))
           } finally {
             setBusyAction(null)
@@ -1772,6 +1806,7 @@ export function createV8Palette(React, options = {}) {
             ref: cmHostRef,
             'data-stet-v8-editor-host': activeDoc.id,
             onBlur: () => {
+              if (shreddingDocIdRef.current === activeDoc?.id) return
               if (dirtyRef.current) void saveNowRef.current?.()
             },
           })),

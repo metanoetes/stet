@@ -113,6 +113,18 @@ test('textBlocks keeps non-blank text blocks only; joinParagraphs separates part
   assert.equal(joinParagraphs([]), '')
 })
 
+test('extractPrompt ignores user/message events with null or non-object data without throwing', () => {
+  const out = extractPrompt([
+    { type: 'user/message', seq: 1, data: null },
+    { type: 'user/message', seq: 2, data: undefined },
+    { type: 'user/message', seq: 3, data: 'corrupted' },
+    { type: 'user/message', seq: 4, data: { role: 'user', id: 'u4', content: text('Valid prompt'), source: { kind: 'user' } } },
+  ])
+  assert.equal(out.text, 'Valid prompt')
+  assert.deepEqual(out.eventSeqs, [4])
+  assert.deepEqual(out.messageIds, ['u4'])
+})
+
 test('extractPrompt concatenates human text across blocks and mid-turn messages and excludes injected user messages', () => {
   const b = logBuilder()
   b.turnStart(3)

@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 
 import * as plugin from '../index.js'
+import { isKeychainSentinel, readOrCreateKey, resolveVaultSettings } from '../host/vault.js'
 import {
   createStetV8Route,
   createV8ApiHandler,
@@ -202,4 +207,206 @@ test('index.js apply in v8 mode wires registerDshImportHook onto v8Route.hostCal
     if (savedDb === undefined) delete process.env.STET_VAULT_DB
     else process.env.STET_VAULT_DB = savedDb
   }
+})
+
+test('vault.js recognizes Keychain sentinel vault.key cleanly without throwing', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'stet-keychain-sentinel-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  assert.equal(isKeychainSentinel('keychain:com.stet.vault:default\n'), true)
+  assert.equal(isKeychainSentinel('keychain:svc:acct:with:colon'), true)
+  assert.equal(isKeychainSentinel('keychain::acct'), false)
+  assert.equal(isKeychainSentinel('keychain:svc:'), false)
+  assert.equal(isKeychainSentinel('keychain:svc:a\nb'), false)
+  assert.equal(isKeychainSentinel('ab'.repeat(32)), false)
+
+  const keyFile = join(dir, 'vault.key')
+  writeFileSync(keyFile, 'keychain:com.stet.vault:primary\n', { mode: 0o644 })
+
+  assert.equal(readOrCreateKey(keyFile), null)
+  assert.equal(statSync(keyFile).mode & 0o777, 0o600)
+
+  const resolved = resolveVaultSettings({
+    config: { vaultPath: join(dir, 'vault.db'), keyPath: keyFile },
+    env: {},
+    profileDir: dir,
+  })
+  assert.equal(resolved.keyPath, keyFile)
+  assert.equal(resolved.keyHex, null)
+  assert.equal(resolved.keychainWrapped, true)
+
+  const badKeyFile = join(dir, 'bad.key')
+  writeFileSync(badKeyFile, 'keychain:missing-account:\n', { mode: 0o600 })
+  assert.throws(
+    () => resolveVaultSettings({ config: { vaultPath: join(dir, 'vault.db'), keyPath: badKeyFile }, env: {} }),
+    /64-character hex/,
+  )
+})
+
+test('v8-route spawnDaemon passes STET_VAULT_KEY_FILE for vault.key (including Keychain) and only passes STET_VAULT_KEY_HEX when explicitly provided', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'stet-v8-spawn-env-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const fakeVaultd = join(dir, 'fake-vaultd')
+  const envOutPath = join(dir, 'spawned-env.json')
+  writeFileSync(
+    fakeVaultd,
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const net = require('node:net');
+const sock = process.env.STET_IPC_SOCKET;
+fs.writeFileSync(${JSON.stringify(envOutPath)}, JSON.stringify({
+  STET_VAULT_KEY_FILE: process.env.STET_VAULT_KEY_FILE ?? null,
+  STET_VAULT_KEY_HEX: process.env.STET_VAULT_KEY_HEX ?? null,
+  STET_VAULT_DB: process.env.STET_VAULT_DB ?? null,
+}));
+const srv = net.createServer((c) => {
+  c.setEncoding('utf8');
+  let buf = '';
+  c.on('data', (chunk) => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf('\\n')) !== -1) {
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      if (!line.trim()) continue;
+      const req = JSON.parse(line);
+      c.write(JSON.stringify({ id: req.id, ok: true, value: { schema_version: 8 } }) + '\\n');
+    }
+  });
+});
+srv.listen(sock);
+setTimeout(() => process.exit(0), 5000).unref();
+`,
+    { mode: 0o755 },
+  )
+  chmodSync(fakeVaultd, 0o755)
+
+  // Case 1: Keychain-wrapped vault.key (even if parent env has STET_VAULT_KEY_HEX, config.keyPath wins and strips KEY_HEX)
+  const keyFile = join(dir, 'vault.key')
+  writeFileSync(keyFile, 'keychain:com.stet.vault:test\n', { mode: 0o600 })
+  const sock1 = join(dir, 'vault1.sock')
+  const route1 = createStetV8Route({
+    webServer: fakeWebServer(),
+    config: { vaultPath: join(dir, 'v1.db'), keyPath: keyFile, ipcSocket: sock1, vaultdPath: fakeVaultd },
+    env: { ...process.env, STET_VAULT_KEY_HEX: '11'.repeat(32) },
+    logger: { error() {}, warn() {} },
+  })
+  t.after(async () => {
+    await route1.dispose()
+    if (route1.daemonPid) { try { process.kill(route1.daemonPid, 'SIGTERM') } catch { /* ignore */ } }
+  })
+  const h1 = await route1.call('health', {})
+  assert.equal(h1.ok, true)
+  assert.equal(existsSync(envOutPath), true)
+  const env1 = JSON.parse(readFileSync(envOutPath, 'utf8'))
+  assert.equal(env1.STET_VAULT_KEY_FILE, keyFile)
+  assert.equal(env1.STET_VAULT_KEY_HEX, null, 'vault.key-backed daemons never receive STET_VAULT_KEY_HEX')
+
+  // Case 2: Explicit config.vaultKeyHex passes STET_VAULT_KEY_HEX and omits STET_VAULT_KEY_FILE
+  const sock2 = join(dir, 'vault2.sock')
+  const route2 = createStetV8Route({
+    webServer: fakeWebServer(),
+    config: { vaultPath: join(dir, 'v2.db'), vaultKeyHex: '22'.repeat(32), ipcSocket: sock2, vaultdPath: fakeVaultd },
+    env: { ...process.env, STET_VAULT_KEY_FILE: '/should/not/pass' },
+    logger: { error() {}, warn() {} },
+  })
+  t.after(async () => {
+    await route2.dispose()
+    if (route2.daemonPid) { try { process.kill(route2.daemonPid, 'SIGTERM') } catch { /* ignore */ } }
+  })
+  const h2 = await route2.call('health', {})
+  assert.equal(h2.ok, true)
+  const env2 = JSON.parse(readFileSync(envOutPath, 'utf8'))
+  assert.equal(env2.STET_VAULT_KEY_HEX, '22'.repeat(32))
+  assert.equal(env2.STET_VAULT_KEY_FILE, null)
+})
+
+test('set_model_routing rejects invalid or blocked api_key_env identifiers without echoing rejected values', async () => {
+  const forwarded = []
+  const route = createStetV8Route({
+    ...settings(),
+    request: async (method, params) => {
+      forwarded.push({ method, params })
+      return { ok: true }
+    },
+  })
+
+  // Valid uppercase POSIX env identifier passes through
+  const valid = await route.call('set_model_routing', {
+    compile: { route: 'deepseek/deepseek-chat', api_key_env: 'DEEPSEEK_API_KEY' },
+  })
+  assert.equal(valid.ok, true)
+  assert.equal(forwarded.length, 1)
+
+  const rejectedValues = [
+    'sk-super-secret-value-999',
+    'lowercase_key',
+    'BAD-DASH',
+    'STET_VAULT_KEY_HEX',
+    'STET_VAULT_KEY_FILE',
+    'STET_VAULT_DB',
+    'STET_IPC_SOCKET',
+  ]
+  for (const bad of rejectedValues) {
+    const res = await route.call('set_model_routing', {
+      compile: { route: 'deepseek/deepseek-chat', api_key_env: bad },
+    })
+    assert.equal(res.ok, false, `expected ${bad} to be rejected`)
+    assert.equal(res.error.code, 'invalid_params')
+    assert.equal(res.error.message.includes(bad), false, `error must never echo rejected api_key_env: ${bad}`)
+  }
+  assert.equal(forwarded.length, 1, 'none of the rejected set_model_routing payloads reached baseRequest')
+})
+
+test('V8SocketClient clears partial JSON buffer on socket close so reconnect parses cleanly', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'stet-v8-sock-reset-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'vault.sock')
+  const noopVaultd = join(dir, 'noop-vaultd')
+  writeFileSync(noopVaultd, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  chmodSync(noopVaultd, 0o755)
+
+  let reqCount = 0
+  const sockets = new Set()
+  const server = createServer((socket) => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+    socket.setEncoding('utf8')
+    let buf = ''
+    socket.on('data', (chunk) => {
+      buf += chunk
+      const nl = buf.indexOf('\n')
+      if (nl === -1) return
+      const req = JSON.parse(buf.slice(0, nl))
+      buf = buf.slice(nl + 1)
+      reqCount += 1
+      if (reqCount === 1) {
+        // Write a partial JSON line with no newline and drop the connection (simulating daemon crash)
+        socket.write('{"id":1,"ok":true,"value":{"partial":')
+        socket.destroy()
+      } else {
+        socket.write(`${JSON.stringify({ id: req.id, ok: true, value: { recovered: true } })}\n`)
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  const route = createStetV8Route({
+    webServer: fakeWebServer(),
+    config: { vaultPath: join(dir, 'vault.db'), vaultKeyHex: 'ab'.repeat(32), ipcSocket: sockPath, vaultdPath: noopVaultd },
+    env: {},
+    logger: { error() {}, warn() {} },
+  })
+  t.after(() => route.dispose())
+
+  // First request hits conn #1 (partial JSON + abrupt close), clears buffer on close, reconnects, and parses cleanly!
+  const res = await route.call('health', {})
+  assert.equal(reqCount, 2, 'client reconnected and retried after abrupt close')
+  assert.equal(res.ok, true, JSON.stringify(res))
+  assert.deepEqual(res.value, { recovered: true })
 })

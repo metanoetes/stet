@@ -293,11 +293,11 @@ pub fn evaluate_sensor_burst(
         ((flight_sum_us / u128::from(flight_count)) / 1_000).min(u128::from(u32::MAX)) as u32
     };
 
-    let qualifies = (typed_chars >= MIN_SENSOR_TYPED_CHARS
-        && paste_ratio <= MAX_SENSOR_PASTE_RATIO)
-        || deleted_chars >= MIN_SENSOR_DELETED_CHARS
-        || undo_count >= 1
-        || high_friction_bursts >= 1;
+    let qualifies = paste_ratio <= MAX_SENSOR_PASTE_RATIO
+        && (typed_chars >= MIN_SENSOR_TYPED_CHARS
+            || deleted_chars >= MIN_SENSOR_DELETED_CHARS
+            || undo_count >= 1
+            || high_friction_bursts >= 1);
 
     if !qualifies {
         return Ok(StageSensorBurstOutcome {
@@ -323,22 +323,55 @@ pub fn evaluate_sensor_burst(
     let base_ms = submitted_at_ms.saturating_sub(span_ms).max(1);
 
     let mut leaves = Vec::with_capacity(buckets.len());
+    let mut next_seq: u64 = 0;
     for (idx, b) in buckets.iter().enumerate() {
         let offset_ms = ((b.t_end_us.saturating_sub(min_us)) / 1_000) as i64;
-        let inserted = b.typed_chars.saturating_add(b.paste_chars);
-        let pasted = b.paste_chars > 0 && b.typed_chars == 0;
-        let seed = format!(
-            "sensor:{}:{idx}:{}:{}:{}:{}",
-            normalized_host, b.t_end_us, b.typed_chars, b.paste_chars, b.deleted_chars
-        );
-        leaves.push(TraceLeaf {
-            seq: idx as u64,
-            timestamp_ms: base_ms + offset_ms,
-            chars_inserted: inserted,
-            chars_deleted: b.deleted_chars,
-            pasted,
-            head_hash: sha256_hex(seed.as_bytes()),
-        });
+        let ts_ms = base_ms + offset_ms;
+        if b.typed_chars > 0 && b.paste_chars > 0 {
+            let typed_seed = format!(
+                "sensor:{}:{idx}:typed:{}:{}:{}",
+                normalized_host, b.t_end_us, b.typed_chars, b.deleted_chars
+            );
+            leaves.push(TraceLeaf {
+                seq: next_seq,
+                timestamp_ms: ts_ms,
+                chars_inserted: b.typed_chars,
+                chars_deleted: b.deleted_chars,
+                pasted: false,
+                head_hash: sha256_hex(typed_seed.as_bytes()),
+            });
+            next_seq += 1;
+
+            let pasted_seed = format!(
+                "sensor:{}:{idx}:pasted:{}:{}:0",
+                normalized_host, b.t_end_us, b.paste_chars
+            );
+            leaves.push(TraceLeaf {
+                seq: next_seq,
+                timestamp_ms: ts_ms,
+                chars_inserted: b.paste_chars,
+                chars_deleted: 0,
+                pasted: true,
+                head_hash: sha256_hex(pasted_seed.as_bytes()),
+            });
+            next_seq += 1;
+        } else {
+            let inserted = b.typed_chars.saturating_add(b.paste_chars);
+            let pasted = b.paste_chars > 0 && b.typed_chars == 0;
+            let seed = format!(
+                "sensor:{}:{idx}:{}:{}:{}:{}",
+                normalized_host, b.t_end_us, b.typed_chars, b.paste_chars, b.deleted_chars
+            );
+            leaves.push(TraceLeaf {
+                seq: next_seq,
+                timestamp_ms: ts_ms,
+                chars_inserted: inserted,
+                chars_deleted: b.deleted_chars,
+                pasted,
+                head_hash: sha256_hex(seed.as_bytes()),
+            });
+            next_seq += 1;
+        }
     }
     let commitment = TraceCommitment::from_leaves(&leaves, revision_bursts)?;
 

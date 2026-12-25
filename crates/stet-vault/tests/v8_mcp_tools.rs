@@ -851,13 +851,13 @@ fn migrated_archives_feed_lineage_friction_taste_and_tx_anchors_without_leaking(
     assert!(global.profile.is_object());
     assert_eq!(taste.rules.len(), 1);
     assert_eq!(taste.rules[0].rule_id, "rule-1");
-    // Counts are aggregates over both rows; citations drop the hidden one.
+    // Both aggregate counts and citations fail-closed on vault_only rows.
     assert_eq!(
         taste.evidence_counts,
         vec![stet_vault::v8::mcp_tools::TasteEvidenceCount {
             kind: "diction".into(),
             polarity: "positive".into(),
-            count: 2
+            count: 1
         }]
     );
     let cited: Vec<&str> = taste

@@ -755,12 +755,14 @@ export function createV8TraceBridge(callFieldHost, docId, options = {}) {
   }
 
   function enqueueBatch(normalized, sealOpenBurst = false) {
+    if (disposed) return false
     queue.push({ batch: normalized, sealOpenBurst })
     stats.batches += 1
     stats.events += normalized.events.length
     stats.pending = queue.length
     notify()
     Promise.resolve().then(() => { void drain() })
+    return true
   }
 
   function flushPendingEdits(closeReason = 'interval', forceSeal = false, batchModality = undefined) {
@@ -859,7 +861,6 @@ export function createV8TraceBridge(callFieldHost, docId, options = {}) {
     draining = (async () => {
       try {
         while (queue.length > 0) {
-          if (disposed) return false
           const item = queue[0]
           try {
             const payload = item.sealOpenBurst
@@ -991,6 +992,47 @@ export function extractV8BlockMoves(editor) {
     }
   }
   return out
+}
+
+/**
+ * Compute a minimal single-range UTF-16 change `{ from, to, insert, deleted }` between `before`
+ * and `after` without ever splitting a UTF-16 surrogate pair across the boundary.
+ */
+export function computeSurrogateSafeRange(before, after) {
+  const a = String(before ?? '')
+  const b = String(after ?? '')
+  if (a === b) {
+    return { from: a.length, to: a.length, insert: '', deleted: '' }
+  }
+  const minLen = Math.min(a.length, b.length)
+  let prefix = 0
+  while (prefix < minLen && a.charCodeAt(prefix) === b.charCodeAt(prefix)) {
+    prefix += 1
+  }
+  let suffix = 0
+  while (
+    suffix < (minLen - prefix)
+    && a.charCodeAt(a.length - 1 - suffix) === b.charCodeAt(b.length - 1 - suffix)
+  ) {
+    suffix += 1
+  }
+  const isHighSurrogate = (code) => code >= 0xd800 && code <= 0xdbff
+  const isLowSurrogate = (code) => code >= 0xdc00 && code <= 0xdfff
+  if (prefix > 0 && (isHighSurrogate(a.charCodeAt(prefix - 1)) || isHighSurrogate(b.charCodeAt(prefix - 1)))) {
+    prefix -= 1
+  }
+  if (
+    suffix > 0
+    && (isLowSurrogate(a.charCodeAt(a.length - suffix)) || isLowSurrogate(b.charCodeAt(b.length - suffix)))
+  ) {
+    suffix -= 1
+  }
+  return {
+    from: prefix,
+    to: a.length - suffix,
+    insert: b.slice(prefix, b.length - suffix),
+    deleted: a.slice(prefix, a.length - suffix),
+  }
 }
 
 export function isMarkdownBlockquoteText(text) {
@@ -1358,23 +1400,12 @@ export async function mountV8EssayEditor({
     // Reconcile any out-of-band text changes made while the editor was closed without discarding CRDT history.
     if (typeof initialText === 'string' && editor.view.state.doc.toString() !== initialText) {
       const curText = editor.view.state.doc.toString()
-      let prefix = 0
-      const minLen = Math.min(curText.length, initialText.length)
-      while (prefix < minLen && curText.charCodeAt(prefix) === initialText.charCodeAt(prefix)) {
-        prefix += 1
-      }
-      let suffix = 0
-      while (
-        suffix < (minLen - prefix)
-        && curText.charCodeAt(curText.length - 1 - suffix) === initialText.charCodeAt(initialText.length - 1 - suffix)
-      ) {
-        suffix += 1
-      }
+      const diff = computeSurrogateSafeRange(curText, initialText)
       editor.view.dispatch({
         changes: {
-          from: prefix,
-          to: curText.length - suffix,
-          insert: initialText.slice(prefix, initialText.length - suffix),
+          from: diff.from,
+          to: diff.to,
+          insert: diff.insert,
         },
       })
     }
@@ -1531,10 +1562,14 @@ export async function mountV8EssayEditor({
       const match = paras.find((entry) => String(entry.id) === targetKey)
         || (paras.length === 1 ? paras[0] : null)
       if (!match) return false
-      editor.view.dispatch({
-        changes: { from: match.start, to: match.end, insert: String(nextText ?? '') },
-        userEvent: 'input.type',
-      })
+      applyingExternal = true
+      try {
+        editor.view.dispatch({
+          changes: { from: match.start, to: match.end, insert: String(nextText ?? '') },
+        })
+      } finally {
+        applyingExternal = false
+      }
       return true
     },
     replaceAll(nextText) {
@@ -1585,24 +1620,12 @@ export async function mountV8EssayEditor({
               }
             }
           }
-          let prefix = 0
-          const minLen = Math.min(afterBlockSync.length, normalized.length)
-          while (prefix < minLen && afterBlockSync.charCodeAt(prefix) === normalized.charCodeAt(prefix)) {
-            prefix += 1
-          }
-          let suffix = 0
-          while (
-            suffix < (minLen - prefix)
-            && afterBlockSync.charCodeAt(afterBlockSync.length - 1 - suffix)
-              === normalized.charCodeAt(normalized.length - 1 - suffix)
-          ) {
-            suffix += 1
-          }
+          const diff = computeSurrogateSafeRange(afterBlockSync, normalized)
           editor.view.dispatch({
             changes: {
-              from: prefix,
-              to: afterBlockSync.length - suffix,
-              insert: normalized.slice(prefix, normalized.length - suffix),
+              from: diff.from,
+              to: diff.to,
+              insert: diff.insert,
             },
           })
         }
@@ -1616,24 +1639,13 @@ export async function mountV8EssayEditor({
       const normalized = String(nextText ?? '')
       const before = editor.view.state.doc.toString()
       if (before === normalized) return false
-      let prefix = 0
-      const minLen = Math.min(before.length, normalized.length)
-      while (prefix < minLen && before.charCodeAt(prefix) === normalized.charCodeAt(prefix)) {
-        prefix += 1
-      }
-      let suffix = 0
-      while (
-        suffix < (minLen - prefix)
-        && before.charCodeAt(before.length - 1 - suffix) === normalized.charCodeAt(normalized.length - 1 - suffix)
-      ) {
-        suffix += 1
-      }
-      const deleted = before.slice(prefix, before.length - suffix)
-      const inserted = normalized.slice(prefix, normalized.length - suffix)
+      const diff = computeSurrogateSafeRange(before, normalized)
+      const deleted = diff.deleted
+      const inserted = diff.insert
       const changed = this.applyExternalText(normalized, nextBlocks)
       if (!changed) return false
       const paras = editor.paragraphs() || []
-      const pt = editor.anchorPointAt(prefix) || editor.anchorPointAt(Math.max(0, prefix - 1))
+      const pt = editor.anchorPointAt(diff.from) || editor.anchorPointAt(Math.max(0, diff.from - 1))
       const blockId = String(pt?.node_id || paras[0]?.id || firstSeedId)
       const para = paras.find((entry) => String(entry.id) === blockId) || paras[0] || null
       const blockText = para ? normalized.slice(para.start, para.end) : normalized
@@ -1665,6 +1677,7 @@ export async function mountV8EssayEditor({
     dispose() {
       if (disposed) return
       disposed = true
+      try { bridge.flushPendingEdits('detach', true) } catch { /* ignore */ }
       try { attachment.detach() } catch { /* ignore */ }
       try { editor.dispose() } catch { /* ignore */ }
       try { void bridge.drain() } catch { /* ignore */ }

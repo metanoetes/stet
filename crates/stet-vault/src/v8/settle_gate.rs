@@ -254,7 +254,7 @@ pub(crate) fn detect_vault_only_collisions_in_conn(
     direct_ids.extend(signals.stet_uris.iter().cloned());
 
     for tid in direct_ids {
-        if !seen.insert(format!("ref:{tid}")) {
+        if tid == block_id || !seen.insert(format!("ref:{tid}")) {
             continue;
         }
         let vis: Option<String> = conn
@@ -273,33 +273,85 @@ pub(crate) fn detect_vault_only_collisions_in_conn(
         }
     }
 
+    let mut vault_only_text_memes: Option<BTreeSet<String>> = None;
+
     for label in &signals.explicit_memes {
         if !seen.insert(format!("meme:{label}")) {
             continue;
         }
-        let meme_id: Option<String> = conn
+        let meme_row: Option<(String, String)> = conn
             .query_row(
-                "SELECT id FROM nodes \
-                 WHERE kind = 'meme' AND LOWER(TRIM(content)) = ?1 \
-                 ORDER BY created_at, id LIMIT 1",
+                "SELECT m.id, ev.effective_visibility \
+                 FROM nodes m \
+                 JOIN node_effective_visibility ev ON ev.node_id = m.id \
+                 WHERE m.kind = 'meme' AND LOWER(TRIM(m.content)) = ?1 \
+                   AND COALESCE(json_extract(m.meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(m.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                 ORDER BY m.created_at, m.id LIMIT 1",
                 params![label],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(mid) = meme_id else {
-            continue;
+
+        let (mut private_cnt, public_cnt): (i64, i64) = match meme_row {
+            Some((mid, meme_vis)) => {
+                // Exclude the candidate node itself (`a.source_id <> ?2`) and require a genuine
+                // `public` witness (`ev.effective_visibility = 'public'`) so an autowired `staged`
+                // node can never count as its own public witness and bypass `vault_only_collision_hold`.
+                let (mut p_cnt, pub_cnt): (i64, i64) = conn.query_row(
+                    "SELECT \
+                       COALESCE(SUM(CASE WHEN ev.effective_visibility = 'vault_only' THEN 1 ELSE 0 END), 0), \
+                       COALESCE(SUM(CASE WHEN ev.effective_visibility = 'public' THEN 1 ELSE 0 END), 0) \
+                     FROM arrows a \
+                     JOIN node_effective_visibility ev ON ev.node_id = a.source_id \
+                     WHERE a.target_id = ?1 AND a.source_id <> ?2 \
+                       AND a.role = 'associative' AND a.type = 'tagged_with' \
+                       AND a.status <> 'pruned' AND a.valid_until IS NULL",
+                    params![mid, block_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if meme_vis == "vault_only" {
+                    p_cnt += 1;
+                }
+                (p_cnt, pub_cnt)
+            }
+            None => (0, 0),
         };
-        let (private_cnt, public_cnt): (i64, i64) = conn.query_row(
-            "SELECT \
-               COALESCE(SUM(CASE WHEN ev.effective_visibility = 'vault_only' THEN 1 ELSE 0 END), 0), \
-               COALESCE(SUM(CASE WHEN ev.effective_visibility <> 'vault_only' THEN 1 ELSE 0 END), 0) \
-             FROM arrows a \
-             JOIN node_effective_visibility ev ON ev.node_id = a.source_id \
-             WHERE a.target_id = ?1 AND a.role = 'associative' AND a.type = 'tagged_with' \
-               AND a.status <> 'pruned'",
-            params![mid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+
+        // Because `vault_only` nodes do not mint public `#meme` hubs during L2.5 autowire, also
+        // check explicit `#tag` / `[[wikilink]]` anchors directly in unpruned `vault_only` content
+        // nodes whenever no `public` witness exists.
+        if public_cnt == 0 && private_cnt == 0 {
+            if vault_only_text_memes.is_none() {
+                let mut extracted = BTreeSet::new();
+                let mut stmt = conn.prepare(
+                    "SELECT n.content \
+                     FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.id <> ?1 \
+                       AND ev.effective_visibility = 'vault_only' \
+                       AND n.kind IN ('turn_user','turn_assistant','block','span','trace_gloss') \
+                       AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND (instr(n.content, '#') > 0 OR instr(n.content, '[[') > 0)",
+                )?;
+                let rows = stmt.query_map(params![block_id], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    let priv_content = row?;
+                    for tag in extract_autowire_signals(&priv_content).explicit_memes {
+                        extracted.insert(tag);
+                    }
+                }
+                vault_only_text_memes = Some(extracted);
+            }
+            if vault_only_text_memes
+                .as_ref()
+                .is_some_and(|set| set.contains(label))
+            {
+                private_cnt = 1;
+            }
+        }
+
         if private_cnt > 0 && public_cnt == 0 {
             collisions.push(VaultOnlyCollision {
                 block_id: block_id.to_owned(),

@@ -530,7 +530,7 @@ export function createActiveOrchestrator({
           inFlight.delete(postId)
         }
         pendingEntries.delete(entry)
-        if (armStallRecheck) scheduleStallRecheck(postId, validBursts)
+        if (armStallRecheck && !controller.signal.aborted) scheduleStallRecheck(postId, validBursts)
       }
     })()
 

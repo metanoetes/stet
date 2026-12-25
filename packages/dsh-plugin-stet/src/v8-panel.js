@@ -70,6 +70,17 @@ export function settledNodeIds(outcome) {
   return Array.isArray(outcome?.settled) ? outcome.settled.map((block) => block.node_id) : []
 }
 
+/**
+ * Resolve default visibility for a Genesis Census prompt: Tier 3 Inner Chamber responses are
+ * always locked `vault_only`, while Tier 1 & 2 responses default to `public`.
+ */
+export function censusPromptVisibility(prompt) {
+  if (prompt?.defaultVisibility === 'vault_only' || Number(prompt?.tier) === 3) {
+    return 'vault_only'
+  }
+  return 'public'
+}
+
 const FIELD_CSS = `
  .stet-v8-shell {
    box-sizing: border-box;
@@ -336,7 +347,7 @@ const FIELD_CSS = `
 export function createV8FieldPanel(React, panelOptions = {}) {
   const h = React.createElement
   const BurstSemanticMap = createV8BurstMap(React)
-  const { useCallback, useEffect, useMemo, useState } = React
+  const { useCallback, useEffect, useMemo, useRef, useState } = React
   const paletteStore = panelOptions.paletteStore || null
 
   function errorMessage(err) {
@@ -690,7 +701,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         ` · manifest ${GENESIS_CENSUS_MANIFEST.id.slice(0, 14)}… · `,
         `${censusIndex.answeredCount} / ${censusIndex.totalCount} prompts engaged. `,
         'Every prompt ID is RFC 8785 JCS content-addressed so independent vaults snap together on contact. ',
-        'All responses are authored as public records.'),
+        'Tier 1 & 2 responses default to public; Tier 3 Inner Chamber responses default to vault_only.'),
 
       h('div', { className: 'stet-v8-toolbar' },
         h('button', {
@@ -1403,6 +1414,15 @@ export function createV8FieldPanel(React, panelOptions = {}) {
       }
     }, [props.initialTab])
 
+    const mountedRef = useRef(true)
+    const requestSeqRef = useRef(0)
+    const actionLockRef = useRef(false)
+
+    useEffect(() => {
+      mountedRef.current = true
+      return () => { mountedRef.current = false }
+    }, [])
+
     const fetchImpl = panelOptions.fetchImpl
     const callV8 = useCallback(
       (method, params = {}) => callFieldHost(method, params, fetchImpl === undefined ? globalThis.fetch : fetchImpl),
@@ -1410,16 +1430,21 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     )
 
     const refresh = useCallback(async () => {
-      setLoading(true)
+      const reqSeq = ++requestSeqRef.current
+      if (mountedRef.current) setLoading(true)
       try {
         const raw = await callV8('field_state', {})
+        if (!mountedRef.current || reqSeq !== requestSeqRef.current) return
         setRawState(raw)
         paletteStore?.setFieldState(raw)
         setError(null)
       } catch (err) {
+        if (!mountedRef.current || reqSeq !== requestSeqRef.current) return
         setError(errorMessage(err))
       } finally {
-        setLoading(false)
+        if (mountedRef.current && reqSeq === requestSeqRef.current) {
+          setLoading(false)
+        }
       }
     }, [callV8])
 
@@ -1448,17 +1473,22 @@ export function createV8FieldPanel(React, panelOptions = {}) {
 
     /** Run one host mutation, then refresh; failures surface in the error box, never throw. */
     const run = useCallback(async (label, work) => {
-      setPending(label)
-      setNotice(null)
+      if (actionLockRef.current) return false
+      actionLockRef.current = true
+      if (mountedRef.current) {
+        setPending(label)
+        setNotice(null)
+      }
       try {
         const result = await work()
         await refresh()
         return result === undefined ? true : result
       } catch (err) {
-        setError(errorMessage(err))
+        if (mountedRef.current) setError(errorMessage(err))
         return false
       } finally {
-        setPending(null)
+        actionLockRef.current = false
+        if (mountedRef.current) setPending(null)
       }
     }, [refresh])
 
@@ -1493,7 +1523,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
       return callV8('create_document', {
         text: prompt.prompt,
         kind: 'block',
-        visibility: 'public',
+        visibility: censusPromptVisibility(prompt),
         meta: censusMeta,
         local_meta: censusMeta,
       })
@@ -1576,7 +1606,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
             optNode = await callV8('create_document', {
               text: option.text,
               kind: 'block',
-              visibility: 'public',
+              visibility: censusPromptVisibility(prompt),
               meta: optMeta,
               local_meta: optMeta,
             })
@@ -1607,7 +1637,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
           const created = await callV8('create_document', {
             text: trimmed,
             kind: 'block',
-            visibility: 'public',
+            visibility: censusPromptVisibility(prompt),
             meta: ansMeta,
             local_meta: ansMeta,
           })
@@ -1648,7 +1678,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
           const created = await callV8('create_document', {
             text: trimmed,
             kind: 'block',
-            visibility: 'public',
+            visibility: censusPromptVisibility(prompt),
             meta: forkMeta,
             local_meta: forkMeta,
           })
@@ -1687,7 +1717,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
           const doc = await callV8('create_document', {
             text: `${heading}\n\n${quote}`,
             kind: 'motif',
-            visibility: 'public',
+            visibility: censusPromptVisibility(prompt),
             meta: {
               census_id: GENESIS_CENSUS_ID,
               census_code: prompt.code,
@@ -1721,9 +1751,21 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         return true
       },
       async settleDraft(nodeId, text) {
-        const saved = await actions.saveDraft(nodeId, text)
-        if (!saved) return false
-        return actions.settle(nodeId, [COMPOSER_DRAFT_BLOCK], { closeComposer: true })
+        const outcome = await run('settle_live_projections', async () => {
+          await callV8('upsert_live_projection', {
+            doc_id: nodeId, block_id: COMPOSER_DRAFT_BLOCK, kind: 'paragraph', content: text,
+          })
+          return callV8('settle_live_projections', {
+            doc_id: nodeId, block_ids: [COMPOSER_DRAFT_BLOCK],
+          })
+        })
+        if (!outcome) return false
+        composer.close()
+        const minted = settledNodeIds(outcome)
+        setNotice(minted.length === 0
+          ? 'Nothing to settle: that node has no live draft.'
+          : `Settled ${minted.length} block${minted.length === 1 ? '' : 's'} into immutable node${minted.length === 1 ? '' : 's'} ${minted.map((id) => id.slice(0, 14) + '…').join(', ')}.`)
+        return true
       },
       async settle(nodeId, blockIds, options = {}) {
         const outcome = await run('settle_live_projections', () => callV8('settle_live_projections', {

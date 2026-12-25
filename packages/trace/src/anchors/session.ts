@@ -70,7 +70,11 @@ export function createSession(deps: SessionDeps): Session {
     const now = cfg.now();
     if (plan.cutRecord) cfg.register.record(plan.cutRecord.text, plan.cutRecord.nodeId, now);
     else if (plan.cutBlocks && plan.cutBlocks.length > 0) cfg.register.recordBlocks(plan.cutBlocks, now);
-    if (plan.ops.some((o) => o.op === "born" && o.born === "move")) cfg.register.clear();
+    for (const o of plan.ops) {
+      if (o.op === "born" && o.born === "move" && o.parent !== null) {
+        cfg.register.consume(o.parent);
+      }
+    }
   };
 
   const bound = deps.bind({

@@ -24,6 +24,22 @@ pub const ACTIVE_EMBEDDING_SPACE_KEY: &str = "active_embedding_space";
 /// Default model name when `STET_EMBEDDING_URL` is set without `STET_EMBEDDING_MODEL`.
 pub const DEFAULT_SEMANTIC_EMBEDDING_MODEL: &str = "text-embedding-3-small";
 
+/// Canonicalize an embedding model identifier by trimming whitespace and stripping a leading
+/// `ollama/` or `local/` provider prefix (case-insensitive) so Rust and Node record identical
+/// canonical model IDs in `active_embedding_space` and `v8_embedding_meta`.
+pub fn normalize_embedding_model_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((prov, rest)) = trimmed.split_once('/') {
+        if matches!(
+            prov.trim().to_ascii_lowercase().as_str(),
+            "ollama" | "local"
+        ) {
+            return rest.trim().to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
 /// Default query-time embedding timeout in milliseconds.
 pub const DEFAULT_QUERY_EMBED_TIMEOUT_MS: u64 = 1_500;
 
@@ -277,7 +293,7 @@ impl EmbedderConfig {
             .filter(|s| !s.is_empty());
         let model = std::env::var("STET_EMBEDDING_MODEL")
             .ok()
-            .map(|s| s.trim().to_owned())
+            .map(|s| normalize_embedding_model_id(&s))
             .filter(|s| !s.is_empty());
         let query_timeout_ms = std::env::var("STET_EMBEDDING_TIMEOUT_MS")
             .ok()
@@ -307,18 +323,10 @@ impl EmbedderConfig {
             return None;
         }
         let endpoint = eff.endpoint?;
-        let model = eff.route.map(|raw| {
-            let trimmed = raw.trim();
-            if let Some((prov, rest)) = trimmed.split_once('/') {
-                if matches!(
-                    prov.trim().to_ascii_lowercase().as_str(),
-                    "ollama" | "local"
-                ) {
-                    return rest.trim().to_owned();
-                }
-            }
-            trimmed.to_owned()
-        });
+        let model = eff
+            .route
+            .map(|raw| normalize_embedding_model_id(&raw))
+            .filter(|s| !s.is_empty());
         let api_key = eff
             .api_key_env
             .as_deref()
@@ -363,6 +371,16 @@ pub struct HttpQueryEmbedder {
 
 impl HttpQueryEmbedder {
     pub fn from_config(cfg: &EmbedderConfig) -> Result<Self, String> {
+        if super::routing::contains_header_control_chars(&cfg.endpoint) {
+            return Err("embedding endpoint URL must not contain CR, LF, or NUL bytes".into());
+        }
+        if cfg
+            .api_key
+            .as_deref()
+            .is_some_and(super::routing::contains_header_control_chars)
+        {
+            return Err("embedding API key must not contain CR, LF, or NUL bytes".into());
+        }
         let raw = cfg.endpoint.trim();
         if let Some(rest) = raw.strip_prefix("unix://") {
             let (sock_path, req_path) = match rest.split_once('#') {
@@ -372,13 +390,19 @@ impl HttpQueryEmbedder {
             if sock_path.is_empty() {
                 return Err("unix:// embedding socket path must not be empty".into());
             }
+            if super::routing::contains_header_control_chars(sock_path)
+                || super::routing::contains_header_control_chars(req_path)
+            {
+                return Err(
+                    "unix:// embedding socket/path must not contain CR, LF, or NUL bytes".into(),
+                );
+            }
             let model = cfg
                 .model
                 .as_deref()
-                .map(str::trim)
+                .map(normalize_embedding_model_id)
                 .filter(|m| !m.is_empty())
-                .unwrap_or(DEFAULT_SEMANTIC_EMBEDDING_MODEL)
-                .to_owned();
+                .unwrap_or_else(|| DEFAULT_SEMANTIC_EMBEDDING_MODEL.to_owned());
             let timeout = Duration::from_millis(
                 cfg.query_timeout_ms
                     .unwrap_or(DEFAULT_QUERY_EMBED_TIMEOUT_MS)
@@ -410,14 +434,23 @@ impl HttpQueryEmbedder {
             return Err("embedding URL host must not be empty".into());
         }
         let (host, port) = parse_host_port(authority, if scheme == "https" { 443 } else { 80 })?;
+        if host.trim().is_empty() {
+            return Err("embedding URL host must not be empty".into());
+        }
+        if super::routing::contains_header_control_chars(&host)
+            || super::routing::contains_header_control_chars(path)
+        {
+            return Err(
+                "embedding endpoint host/path must not contain CR, LF, or NUL bytes".into(),
+            );
+        }
         let remote = scheme == "https" || !is_loopback_host(&host);
         let model = cfg
             .model
             .as_deref()
-            .map(str::trim)
+            .map(normalize_embedding_model_id)
             .filter(|m| !m.is_empty())
-            .unwrap_or(DEFAULT_SEMANTIC_EMBEDDING_MODEL)
-            .to_owned();
+            .unwrap_or_else(|| DEFAULT_SEMANTIC_EMBEDDING_MODEL.to_owned());
         let timeout = Duration::from_millis(
             cfg.query_timeout_ms
                 .unwrap_or(DEFAULT_QUERY_EMBED_TIMEOUT_MS)
@@ -483,16 +516,37 @@ impl HttpQueryEmbedder {
             return decode_http_response(&raw_resp);
         }
 
-        if self.scheme != "http" {
-            return Err(
-                "stet-vaultd native HTTP embedder only opens plaintext sockets to http:// or unix:// endpoints (use loopback proxy or host backfill for TLS)".into(),
+        if self.scheme == "https" {
+            let host_part = if self.host.contains(':') && !self.host.starts_with('[') {
+                format!("[{}]", self.host)
+            } else {
+                self.host.clone()
+            };
+            let url = if self.port == 443 {
+                format!("https://{host_part}{}", self.path)
+            } else {
+                format!("https://{host_part}:{}{}", self.port, self.path)
+            };
+            return super::routing::post_https_via_curl_stdin(
+                &url,
+                self.api_key.as_deref(),
+                &payload,
+                io_timeout,
             );
         }
-        let addr_str = if self.host.contains(':') && !self.host.starts_with('[') {
-            format!("[{}]:{}", self.host, self.port)
+
+        if self.scheme != "http" {
+            return Err(format!(
+                "unsupported embedding endpoint scheme `{}`",
+                self.scheme
+            ));
+        }
+        let host_header = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
         } else {
-            format!("{}:{}", self.host, self.port)
+            self.host.clone()
         };
+        let addr_str = format!("{host_header}:{}", self.port);
         let addrs: Vec<SocketAddr> = addr_str
             .to_socket_addrs()
             .map_err(|e| format!("resolve `{addr_str}` failed: {e}"))?
@@ -508,9 +562,8 @@ impl HttpQueryEmbedder {
         let _ = stream.set_write_timeout(Some(io_timeout));
 
         let mut req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            "POST {} HTTP/1.1\r\nHost: {host_header}:{}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
             self.path,
-            self.host,
             self.port,
             payload.len()
         );

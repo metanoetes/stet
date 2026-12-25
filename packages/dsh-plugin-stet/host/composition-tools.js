@@ -47,11 +47,79 @@ function parseLocalMeta(node) {
   return { ...meta, ...local }
 }
 
-function isCompositionNode(node) {
+/**
+ * Collect every node ID that is `vault_only`, `off_the_record`, or `shredded`, plus its
+ * cycle-safe closure across `parent_id` descendants and `causal`/`structural` arrow links
+ * (matching `stet-vaultd`'s `node_effective_visibility` boundary).
+ */
+export function buildVaultOnlyIdSet(state) {
+  const vaultOnlyIds = new Set()
+  const nodes = Array.isArray(state?.nodes) ? state.nodes : []
+  const arrows = Array.isArray(state?.arrows) ? state.arrows : []
+  if (nodes.length === 0) return vaultOnlyIds
+
+  const adj = new Map()
+  const addEdge = (u, v) => {
+    if (!u || !v || u === v) return
+    let list = adj.get(u)
+    if (!list) {
+      list = []
+      adj.set(u, list)
+    }
+    list.push(v)
+  }
+
+  const queue = []
+  for (const node of nodes) {
+    if (!node || typeof node.id !== 'string') continue
+    if (typeof node.parent_id === 'string' && node.parent_id) {
+      addEdge(node.parent_id, node.id)
+    }
+    const local = parseLocalMeta(node)
+    if (
+      node.visibility === 'vault_only'
+      || local.off_the_record === true
+      || local.shredded === true
+    ) {
+      if (!vaultOnlyIds.has(node.id)) {
+        vaultOnlyIds.add(node.id)
+        queue.push(node.id)
+      }
+    }
+  }
+
+  for (const arrow of arrows) {
+    if (!arrow || (arrow.role !== 'causal' && arrow.role !== 'structural')) continue
+    if (typeof arrow.source_id === 'string' && typeof arrow.target_id === 'string') {
+      addEdge(arrow.source_id, arrow.target_id)
+      addEdge(arrow.target_id, arrow.source_id)
+    }
+  }
+
+  let head = 0
+  while (head < queue.length) {
+    const cur = queue[head]
+    head += 1
+    const neighbors = adj.get(cur)
+    if (!neighbors) continue
+    for (const nextId of neighbors) {
+      if (!vaultOnlyIds.has(nextId)) {
+        vaultOnlyIds.add(nextId)
+        queue.push(nextId)
+      }
+    }
+  }
+
+  return vaultOnlyIds
+}
+
+function isCompositionNode(node, vaultOnlyIds = null) {
   if (!node || typeof node !== 'object' || typeof node.id !== 'string') return false
   if (node.parent_id) return false
+  if (node.visibility === 'vault_only') return false
+  if (vaultOnlyIds && vaultOnlyIds.has(node.id)) return false
   const local = parseLocalMeta(node)
-  if (local.ui_state === 'pruned') return false
+  if (local.ui_state === 'pruned' || local.off_the_record === true || local.shredded === true) return false
   return local.essay === true
 }
 
@@ -172,7 +240,10 @@ export function splitMarkdownIntoBlocks(markdownText, existingBlocks = []) {
 }
 
 function summarizeEssays(state, preferredActiveId) {
-  const nodes = Array.isArray(state?.nodes) ? state.nodes.filter(isCompositionNode) : []
+  const vaultOnlyIds = buildVaultOnlyIdSet(state)
+  const nodes = Array.isArray(state?.nodes)
+    ? state.nodes.filter((node) => isCompositionNode(node, vaultOnlyIds))
+    : []
   const items = nodes.map((node) => {
     const local = parseLocalMeta(node)
     const projections = orderedProjectionsForDoc(state, node.id)
@@ -197,7 +268,7 @@ function summarizeEssays(state, preferredActiveId) {
     || a.docId.localeCompare(b.docId))
 
   let active = null
-  if (preferredActiveId) {
+  if (preferredActiveId && !vaultOnlyIds.has(preferredActiveId)) {
     active = items.find((item) => item.docId === preferredActiveId) || null
   }
   if (!active && items.length > 0) {
@@ -205,7 +276,7 @@ function summarizeEssays(state, preferredActiveId) {
       .slice()
       .sort((a, b) => b.lastActiveAt - a.lastActiveAt || b.updatedAt - a.updatedAt)[0]
   }
-  return { items, active }
+  return { items, active, vaultOnlyIds }
 }
 
 function formatPromptContextSnapshot({ items, active }) {
@@ -384,6 +455,9 @@ export function createCompositionBridge({ getHostCall, logger = console } = {}) 
       try {
         const state = unwrapHostCall(await hostCall('field_state', {}))
         const summary = summarizeEssays(state, activeDocId)
+        if (pinnedChatDocId && summary.vaultOnlyIds.has(pinnedChatDocId)) {
+          pinnedChatDocId = null
+        }
         if (summary.active && !activeDocId) {
           activeDocId = summary.active.docId
         } else if (activeDocId && !summary.items.some((item) => item.docId === activeDocId)) {
@@ -648,10 +722,16 @@ export function createStetCompositionTool(bridge) {
 
       const resolveTarget = () => {
         const requested = typeof args.doc_id === 'string' ? args.doc_id.trim() : ''
-        if (!requested) return snapshot.active
+        const vaultOnlyIds = snapshot.vaultOnlyIds
+        if (!requested) {
+          return snapshot.active && !vaultOnlyIds?.has(snapshot.active.docId)
+            ? snapshot.active
+            : null
+        }
+        if (vaultOnlyIds?.has(requested)) return null
         return (
-          snapshot.items.find((item) => item.docId === requested)
-          || snapshot.items.find((item) => item.title.toLowerCase() === requested.toLowerCase())
+          snapshot.items.find((item) => !vaultOnlyIds?.has(item.docId) && item.docId === requested)
+          || snapshot.items.find((item) => !vaultOnlyIds?.has(item.docId) && item.title.toLowerCase() === requested.toLowerCase())
           || null
         )
       }

@@ -700,3 +700,36 @@ test('a post-ingest pause gets one delayed stall recheck and never a polling loo
   assert.equal(modelCalls, 0)
   await orchestrator.dispose()
 })
+
+test('cancelPost aborts an in-flight run without arming a stall recheck timer', async () => {
+  let prepares = 0
+  const gateEntered = deferred()
+  const route = { provider: 'test', model: 'test-model' }
+  const orchestrator = createActiveOrchestrator({
+    hostCall: async (method) => {
+      if (method === 'activePrepare') {
+        prepares += 1
+        return { ok: true, value: { claimed: true, claim_token: 'ac_cancel_stall', claim: sampleClaim() } }
+      }
+      if (method === 'activeAbort') return { ok: true, value: { aborted: true } }
+      throw new Error('unexpected host method: ' + method)
+    },
+    llm: {},
+    agentDefaultModel: {},
+    resolveRoute: () => route,
+    callModel: async ({ signal }) => {
+      gateEntered.resolve()
+      return await new Promise((resolve) => {
+        signal.addEventListener('abort', () => resolve({ ok: false, error: 'user_edited', aborted: true }), { once: true })
+      })
+    },
+    stallRecheckMs: 15,
+  })
+  assert.equal(orchestrator.enqueueBursts('p_1', [17]), true)
+  await gateEntered.promise
+  assert.equal(orchestrator.cancelPost('p_1', 'user_edited'), true)
+  await orchestrator.drain()
+  await new Promise((resolve) => setTimeout(resolve, 45))
+  assert.equal(prepares, 1, 'aborted run must not schedule a delayed stall recheck')
+  await orchestrator.dispose()
+})

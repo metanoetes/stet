@@ -10,6 +10,7 @@ import {
   STET_COMPOSITION_PROMPT_NAME,
   STET_COMPOSITION_SECTION_TEXT,
   STET_COMPOSITION_TOOL_NAME,
+  buildVaultOnlyIdSet,
   createCompositionBridge,
   createStetCompositionTool,
   registerCompositionAgentIntegration,
@@ -451,4 +452,85 @@ test('stet_composition tool schema passes real @deepseek-ai/dsh-tools registrati
   const compCtx = assembled.contexts.find((c) => c.name === STET_COMPOSITION_PROMPT_NAME)
   assert.match(compCtx.text, /# Susan at the Harbor/)
   assert.match(compCtx.text, /Susan watched the boats\./)
+})
+
+test('buildVaultOnlyIdSet and stet_composition strictly exclude vault_only, off_the_record, shredded, and causally/structurally linked essays', async () => {
+  const { state, hostCall, draftSaves } = createInMemoryHostVault()
+  const bridge = createCompositionBridge({ getHostCall: () => hostCall })
+  const tool = createStetCompositionTool(bridge)
+
+  // Public essay
+  const pub = (await hostCall('create_document', {
+    text: '# Public Essay\n\nSafe to discuss.',
+    kind: 'motif',
+    visibility: 'public',
+    local_meta: { essay: true, pinned: true, title: 'Public Essay' },
+  })).value
+
+  // Directly vault_only essay
+  const secretVis = (await hostCall('create_document', {
+    text: '# Secret Vault Only\n\nTOP_SECRET_VISIBILITY_TOKEN',
+    kind: 'motif',
+    visibility: 'vault_only',
+    local_meta: { essay: true, pinned: true, title: 'Secret Vault Only' },
+  })).value
+
+  // Off-the-record essay (even if visibility field were stale/public)
+  const otr = (await hostCall('create_document', {
+    text: '# Off The Record\n\nTOP_SECRET_OTR_TOKEN',
+    kind: 'motif',
+    visibility: 'public',
+    local_meta: { essay: true, pinned: true, title: 'Off The Record', off_the_record: true },
+  })).value
+
+  // Shredded essay
+  const shredded = (await hostCall('create_document', {
+    text: '# Shredded Scratch\n\nTOP_SECRET_SHREDDED_TOKEN',
+    kind: 'motif',
+    visibility: 'public',
+    local_meta: { essay: true, pinned: true, title: 'Shredded Scratch', shredded: true },
+  })).value
+
+  // Public essay causally linked (in a cycle!) to a vault_only node
+  const linked = (await hostCall('create_document', {
+    text: '# Linked Essay\n\nTOP_SECRET_LINKED_TOKEN',
+    kind: 'motif',
+    visibility: 'public',
+    local_meta: { essay: true, pinned: true, title: 'Linked Essay' },
+  })).value
+  state.arrows.push(
+    { id: 'a1', source_id: linked.id, target_id: secretVis.id, role: 'causal', type: 'forks_from', status: 'canon' },
+    { id: 'a2', source_id: secretVis.id, target_id: linked.id, role: 'causal', type: 'replies_to', status: 'canon' },
+  )
+
+  const vaultOnlyIds = buildVaultOnlyIdSet(state)
+  assert.equal(vaultOnlyIds.has(pub.id), false)
+  assert.equal(vaultOnlyIds.has(secretVis.id), true)
+  assert.equal(vaultOnlyIds.has(otr.id), true)
+  assert.equal(vaultOnlyIds.has(shredded.id), true)
+  assert.equal(vaultOnlyIds.has(linked.id), true)
+
+  // Even if browser marks a vault_only essay active, refreshFromVault never leaks it into <stet_composition>
+  bridge.setActiveFromBrowser(secretVis.id)
+  await bridge.refreshFromVault()
+  const ctxText = bridge.getPromptContextText()
+  assert.match(ctxText, /Public Essay/)
+  assert.equal(ctxText.includes('TOP_SECRET_'), false)
+
+  // list shows ONLY the public essay
+  const listed = await tool.execute({ action: 'list' })
+  assert.equal(listed.ok, true)
+  assert.deepEqual(listed.compositions.map((c) => c.doc_id), [pub.id])
+
+  // read / replace / write / replace_block cannot access or mutate any hidden essay by id or title
+  const savesBefore = draftSaves.length
+  for (const hidden of [secretVis, otr, shredded, linked]) {
+    const title = JSON.parse(hidden.local_meta_json).title
+    assert.equal((await tool.execute({ action: 'read', doc_id: hidden.id })).ok, false)
+    assert.equal((await tool.execute({ action: 'read', doc_id: title })).ok, false)
+    assert.equal((await tool.execute({ action: 'write', doc_id: hidden.id, markdown: 'pwned' })).ok, false)
+    assert.equal((await tool.execute({ action: 'replace', doc_id: hidden.id, find: 'TOP', replace: 'BOT' })).ok, false)
+    assert.equal((await tool.execute({ action: 'replace_block', doc_id: hidden.id, block_id: 'b_0', markdown: 'pwned' })).ok, false)
+  }
+  assert.equal(draftSaves.length, savesBefore, 'no vault_only essay was mutated')
 })

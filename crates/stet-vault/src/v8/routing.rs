@@ -36,8 +36,8 @@ use super::model::{ArrowRole, ArrowStatus, ArrowType, AuthorRole, NewArrow, Node
 use super::posture::{derived_bot_label, normalize_optional_model_id};
 use super::protocol::{
     ensure_meme_with_formula_in_tx, extract_meme_formula, extract_meme_synthesis,
-    merge_meme_quote_glosses_in_tx, sanitize_meme_formula, update_meme_synthesis_in_tx,
-    upsert_witness_if_source_node_in_tx, MemeQuoteGloss,
+    merge_meme_quote_glosses_in_tx, sanitize_meme_formula, upsert_witness_if_source_node_in_tx,
+    MemeQuoteGloss,
 };
 use super::schema::sha256_hex;
 use super::{
@@ -206,11 +206,34 @@ impl ModelRoleSlot {
     }
 }
 
+const FORBIDDEN_INTERNAL_ENV_VARS: &[&str] = &[
+    "STET_VAULT_KEY_HEX",
+    "STET_VAULT_KEY_FILE",
+    "STET_VAULT_DB",
+    "STET_IPC_SOCKET",
+];
+
 fn validate_env_var_name(name: &str, role: ModelRole) -> Result<(), StoreError> {
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with("sk-") || lower.starts_with("bearer ") {
+    if lower.starts_with("sk-")
+        || lower.starts_with("bearer ")
+        || lower.starts_with("hf_")
+        || lower.starts_with("gsk_")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("github_pat_")
+        || lower.starts_with("aiza")
+        || lower.starts_with("xoxb-")
+        || lower.starts_with("xoxp-")
+    {
         return Err(StoreError::InvalidInput(format!(
             "{}.api_key_env must be an environment variable name (e.g. OPENROUTER_API_KEY), never a raw API key",
+            role.as_str()
+        )));
+    }
+    let upper = name.to_ascii_uppercase();
+    if FORBIDDEN_INTERNAL_ENV_VARS.contains(&upper.as_str()) {
+        return Err(StoreError::InvalidInput(format!(
+            "{}.api_key_env must not reference internal Stet vault/IPC secret environment variables",
             role.as_str()
         )));
     }
@@ -221,11 +244,11 @@ fn validate_env_var_name(name: &str, role: ModelRole) -> Result<(), StoreError> 
             role.as_str()
         )));
     };
-    let valid_first = first.is_ascii_alphabetic() || first == '_';
-    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let valid_first = first.is_ascii_uppercase() || first == '_';
+    let valid_rest = chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
     if !valid_first || !valid_rest || name.len() > 128 {
         return Err(StoreError::InvalidInput(format!(
-            "{}.api_key_env `{name}` must be a valid environment variable identifier (A-Z, 0-9, _) and never a raw secret",
+            "{}.api_key_env must be a valid uppercase POSIX environment variable identifier (A-Z, 0-9, _, <= 128 chars) and never a raw secret",
             role.as_str()
         )));
     }
@@ -661,15 +684,43 @@ impl HttpChatEndpoint {
             )
         })?;
         let model = normalize_http_model_name(&endpoint, &raw_route);
-        let api_key = eff
-            .api_key_env
-            .as_deref()
-            .and_then(env_non_empty)
-            .or_else(|| env_non_empty("STET_AUDIT_API_KEY"))
-            .or_else(|| env_non_empty("STET_COMPILE_API_KEY"));
+        let is_remote = endpoint_is_remote(&endpoint);
+        let audit_inherited_compile_endpoint = eff.source == "fallback:compile"
+            || (cfg.audit.endpoint.is_none() && env_non_empty("STET_AUDIT_URL").is_none());
+        let is_local_http = !is_remote && endpoint.trim().starts_with("http://");
+        let api_key = if audit_inherited_compile_endpoint {
+            if is_local_http
+                && cfg.audit.api_key_env.is_none()
+                && cfg.compile.api_key_env.is_none()
+                && cfg.compile.endpoint.is_some()
+            {
+                None
+            } else {
+                eff.api_key_env
+                    .as_deref()
+                    .and_then(env_non_empty)
+                    .or_else(|| {
+                        if is_local_http {
+                            None
+                        } else {
+                            env_non_empty("STET_AUDIT_API_KEY")
+                        }
+                    })
+                    .or_else(|| env_non_empty("STET_COMPILE_API_KEY"))
+            }
+        } else if let Some(explicit_env) = cfg.audit.api_key_env.as_deref() {
+            env_non_empty(explicit_env)
+        } else if is_local_http {
+            None
+        } else {
+            eff.api_key_env
+                .as_deref()
+                .and_then(env_non_empty)
+                .or_else(|| env_non_empty("STET_AUDIT_API_KEY"))
+        };
 
         Ok(Some(Self {
-            is_remote: endpoint_is_remote(&endpoint),
+            is_remote,
             endpoint,
             model,
             api_key,
@@ -706,12 +757,26 @@ fn is_ollama_chat_path(path: &str) -> bool {
         .ends_with("/api/chat")
 }
 
+pub(crate) fn contains_header_control_chars(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+}
+
 pub fn call_chat_completion(
     client: &HttpChatEndpoint,
     system_prompt: &str,
     user_prompt: &str,
     max_tokens: u32,
 ) -> Result<String, String> {
+    if contains_header_control_chars(&client.endpoint) {
+        return Err("chat endpoint URL must not contain CR, LF, or NUL bytes".into());
+    }
+    if client
+        .api_key
+        .as_deref()
+        .is_some_and(contains_header_control_chars)
+    {
+        return Err("chat API key must not contain CR, LF, or NUL bytes".into());
+    }
     let raw = client.endpoint.trim();
     let is_ollama = is_ollama_chat_path(raw);
     let body_json = if is_ollama {
@@ -741,6 +806,9 @@ pub fn call_chat_completion(
             Some((s, p)) if !p.trim().is_empty() => (s.trim(), p.trim()),
             _ => (rest.trim(), "/v1/chat/completions"),
         };
+        if contains_header_control_chars(sock_path) || contains_header_control_chars(req_path) {
+            return Err("unix chat socket/path must not contain CR, LF, or NUL bytes".into());
+        }
         let mut stream = UnixStream::connect(sock_path)
             .map_err(|e| format!("connect unix `{sock_path}` failed: {e}"))?;
         let _ = stream.set_read_timeout(Some(client.timeout));
@@ -771,11 +839,15 @@ pub fn call_chat_completion(
             None => (rest, "/v1/chat/completions"),
         };
         let (host, port) = parse_host_port(authority, 80)?;
-        let addr_str = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]:{port}")
+        if contains_header_control_chars(&host) || contains_header_control_chars(path) {
+            return Err("chat endpoint host/path must not contain CR, LF, or NUL bytes".into());
+        }
+        let host_header = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
         } else {
-            format!("{host}:{port}")
+            host.clone()
         };
+        let addr_str = format!("{host_header}:{port}");
         let addrs: Vec<SocketAddr> = addr_str
             .to_socket_addrs()
             .map_err(|e| format!("resolve `{addr_str}` failed: {e}"))?
@@ -789,7 +861,7 @@ pub fn call_chat_completion(
         let _ = stream.set_read_timeout(Some(client.timeout));
         let _ = stream.set_write_timeout(Some(client.timeout));
         let mut req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            "POST {path} HTTP/1.1\r\nHost: {host_header}:{port}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
             payload.len()
         );
         if let Some(key) = &client.api_key {
@@ -837,14 +909,23 @@ fn escape_curl_config_value(val: &str) -> String {
 }
 
 /// Execute an HTTPS POST using OS `curl --config -` so neither headers nor API keys ever appear
-/// in `argv` / process listings.
-fn post_https_via_curl_stdin(
+/// in `argv` / process listings, and redirects can never downgrade away from `https://`.
+pub(crate) fn post_https_via_curl_stdin(
     url: &str,
     api_key: Option<&str>,
     payload: &[u8],
     timeout: Duration,
 ) -> Result<(u16, String), String> {
-    let max_secs = timeout.as_secs().max(5);
+    if !url.starts_with("https://") {
+        return Err("HTTPS transport requires an https:// URL".into());
+    }
+    if contains_header_control_chars(url) {
+        return Err("HTTPS URL must not contain CR, LF, or NUL bytes".into());
+    }
+    if api_key.is_some_and(contains_header_control_chars) {
+        return Err("HTTPS API key must not contain CR, LF, or NUL bytes".into());
+    }
+    let max_secs = timeout.as_millis().div_ceil(1_000).max(1);
     let body_str = std::str::from_utf8(payload).map_err(|e| e.to_string())?;
     let mut curl_cfg = String::new();
     curl_cfg.push_str(&format!("url = \"{}\"\n", escape_curl_config_value(url)));
@@ -867,6 +948,10 @@ fn post_https_via_curl_stdin(
             "--silent",
             "--show-error",
             "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--max-time",
             &max_secs.to_string(),
             "--write-out",
@@ -878,12 +963,15 @@ fn post_https_via_curl_stdin(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed spawning curl for HTTPS chat request: {e}"))?;
+        .map_err(|e| format!("failed spawning curl for HTTPS request: {e}"))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(curl_cfg.as_bytes())
-            .map_err(|e| format!("failed piping config to curl stdin: {e}"))?;
+        if let Err(e) = stdin.write_all(curl_cfg.as_bytes()) {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed piping config to curl stdin: {e}"));
+        }
     }
     let output = child
         .wait_with_output()
@@ -1427,6 +1515,14 @@ impl Vault {
                        AND length(trim(n.content)) >= 32 \
                        AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
                        AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
+                       AND (n.parent_id IS NULL OR NOT EXISTS ( \
+                            SELECT 1 FROM nodes p \
+                            WHERE p.id = n.parent_id \
+                              AND (COALESCE(json_extract(p.meta_json, '$.ui_state'), '') = 'pruned' \
+                                OR COALESCE(json_extract(p.local_meta_json, '$.ui_state'), '') = 'pruned' \
+                                OR COALESCE(json_extract(p.local_meta_json, '$.off_the_record'), 0) = 1) \
+                       )) \
                      ORDER BY n.created_at ASC, n.id ASC"
                 );
                 let mut stmt = conn.prepare(&sql)?;
@@ -1535,6 +1631,7 @@ impl Vault {
                      WHERE n.kind = 'meme' AND {vis_clause} \
                        AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
                        AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
                      ORDER BY COALESCE(ac.cnt, 0) DESC, n.created_at ASC, n.id ASC LIMIT 96"
                 );
                 let mut m_stmt = conn.prepare(&meme_sql)?;
@@ -1779,7 +1876,13 @@ impl Vault {
                                             bot_pubkey: &str,
                                             arrow_count: &mut usize|
                      -> Result<(), StoreError> {
+                        if node_is_vault_only_in_tx(tx, block_id)? {
+                            return Ok(());
+                        }
                         let canon_mid = resolve_canonical_meme_id(tx, meme_id)?;
+                        if node_is_vault_only_in_tx(tx, &canon_mid)? {
+                            return Ok(());
+                        }
                         let existing_tag: Option<String> = tx
                             .query_row(
                                 "SELECT id FROM arrows \
@@ -1821,15 +1924,28 @@ impl Vault {
                     };
 
                     for block in &compiled_blocks {
+                        if node_is_vault_only_in_tx(tx, &block.node_id)? {
+                            continue;
+                        }
                         compiled_set.insert(block.node_id.clone());
                         for meme_spec in &block.memes {
-                            let outcome = ensure_meme_with_formula_in_tx(
+                            if meme_label_collides_with_vault_only_in_tx(tx, &meme_spec.label)? {
+                                continue;
+                            }
+                            let outcome = match ensure_meme_with_formula_in_tx(
                                 tx,
                                 &meme_spec.label,
                                 false,
                                 meme_spec.formula.as_deref(),
                                 now,
-                            )?;
+                            ) {
+                                Ok(o) => o,
+                                Err(StoreError::VaultOnly(_)) => continue,
+                                Err(e) => return Err(e),
+                            };
+                            if node_is_vault_only_in_tx(tx, &outcome.node.id)? {
+                                continue;
+                            }
                             if !outcome.reused {
                                 minted_count += 1;
                             }
@@ -1845,23 +1961,42 @@ impl Vault {
 
                         // First-class `#meme_X --[epistemic]--> #meme_Y` concept arrows witnessed by `block.node_id`!
                         for mrel in &block.meme_relations {
-                            let src_out = ensure_meme_with_formula_in_tx(
+                            if meme_label_collides_with_vault_only_in_tx(tx, &mrel.source_meme)?
+                                || meme_label_collides_with_vault_only_in_tx(tx, &mrel.target_meme)?
+                            {
+                                continue;
+                            }
+                            let src_out = match ensure_meme_with_formula_in_tx(
                                 tx,
                                 &mrel.source_meme,
                                 false,
                                 None,
                                 now,
-                            )?;
-                            if !src_out.reused {
-                                minted_count += 1;
+                            ) {
+                                Ok(o) => o,
+                                Err(StoreError::VaultOnly(_)) => continue,
+                                Err(e) => return Err(e),
+                            };
+                            if node_is_vault_only_in_tx(tx, &src_out.node.id)? {
+                                continue;
                             }
-                            let dst_out = ensure_meme_with_formula_in_tx(
+                            let dst_out = match ensure_meme_with_formula_in_tx(
                                 tx,
                                 &mrel.target_meme,
                                 false,
                                 None,
                                 now,
-                            )?;
+                            ) {
+                                Ok(o) => o,
+                                Err(StoreError::VaultOnly(_)) => continue,
+                                Err(e) => return Err(e),
+                            };
+                            if node_is_vault_only_in_tx(tx, &dst_out.node.id)? {
+                                continue;
+                            }
+                            if !src_out.reused {
+                                minted_count += 1;
+                            }
                             if !dst_out.reused {
                                 minted_count += 1;
                             }
@@ -1884,7 +2019,10 @@ impl Vault {
 
                             let src_id = resolve_canonical_meme_id(tx, &src_out.node.id)?;
                             let dst_id = resolve_canonical_meme_id(tx, &dst_out.node.id)?;
-                            if src_id == dst_id {
+                            if src_id == dst_id
+                                || node_is_vault_only_in_tx(tx, &src_id)?
+                                || node_is_vault_only_in_tx(tx, &dst_id)?
+                            {
                                 continue;
                             }
                             let existing_mrel: Option<String> = tx
@@ -1939,7 +2077,9 @@ impl Vault {
                         }
 
                         for rel in &block.relations {
-                            if rel.target_id == block.node_id {
+                            if rel.target_id == block.node_id
+                                || node_is_vault_only_in_tx(tx, &rel.target_id)?
+                            {
                                 continue;
                             }
                             let existing_rel: Option<String> = tx
@@ -2075,6 +2215,7 @@ impl Vault {
                  WHERE n.kind = 'meme' AND {vis_clause} \
                    AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
                    AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
                  ORDER BY n.created_at ASC, n.id ASC"
             );
             let mut m_stmt = conn.prepare(&meme_sql)?;
@@ -2101,6 +2242,14 @@ impl Vault {
                    AND n.kind IN ('block','turn_user') \
                    AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
                    AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
+                   AND (n.parent_id IS NULL OR NOT EXISTS ( \
+                        SELECT 1 FROM nodes p \
+                        WHERE p.id = n.parent_id \
+                          AND (COALESCE(json_extract(p.meta_json, '$.ui_state'), '') = 'pruned' \
+                            OR COALESCE(json_extract(p.local_meta_json, '$.ui_state'), '') = 'pruned' \
+                            OR COALESCE(json_extract(p.local_meta_json, '$.off_the_record'), 0) = 1) \
+                   )) \
                  ORDER BY n.created_at ASC, n.id ASC"
             );
             let mut b_stmt = conn.prepare(&blk_sql)?;
@@ -2565,6 +2714,9 @@ impl Vault {
                     let mut done_ids = BTreeSet::new();
 
                     for item in &parsed_memes {
+                        if node_is_vault_only_in_tx(tx, &item.meme_id)? {
+                            continue;
+                        }
                         let Some(raw_quotes) = quotes_by_meme.get(&item.meme_id) else {
                             continue;
                         };
@@ -2600,7 +2752,7 @@ impl Vault {
                             }
                         }
 
-                        if update_meme_synthesis_in_tx(
+                        if merge_meme_quote_glosses_in_tx(
                             tx,
                             &item.meme_id,
                             item.definition.as_deref(),
@@ -2620,7 +2772,9 @@ impl Vault {
                             let Some(target_id) = lbl_map.get(&eq.target_label) else {
                                 continue;
                             };
-                            if target_id == &item.meme_id {
+                            if target_id == &item.meme_id
+                                || node_is_vault_only_in_tx(tx, target_id)?
+                            {
                                 continue;
                             }
                             let existing_sym: Option<String> = tx
@@ -2736,7 +2890,7 @@ impl Vault {
             ordered_blocks,
             glossary_labels,
         ) = self.read_only(move |conn| {
-                // Fail-closed: never analyze or transmit `vault_only` essays over HTTP.
+                // Fail-closed: never analyze or transmit `vault_only` or off-the-record essays over HTTP.
                 let root_sql = format!(
                     "SELECT {NODE_COLUMNS} FROM nodes n \
                      JOIN node_effective_visibility ev ON ev.node_id = n.id \
@@ -2744,6 +2898,7 @@ impl Vault {
                        AND ev.effective_visibility <> 'vault_only' \
                        AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
                        AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
                      ORDER BY n.created_at ASC, n.id ASC"
                 );
                 let mut r_stmt = conn.prepare(&root_sql)?;
@@ -2815,6 +2970,7 @@ impl Vault {
                     )));
                 };
 
+                let readable_titles: BTreeSet<String> = roots.iter().map(&title_of).collect();
                 let (essay_authored_at, essay_date_source) =
                     resolve_essay_authored_at_in_conn(conn, &root);
                 let essay_provenance = resolve_essay_provenance_in_conn(conn, &root);
@@ -2843,10 +2999,14 @@ impl Vault {
                                             serde_json::from_value::<ChronologyAuditReport>(ca).ok()
                                         });
                             }
+                            if let Some(ref mut audit) = map.chronology_audit {
+                                filter_chronology_audit_in_conn(conn, audit, &readable_titles);
+                            }
                             map
                         });
 
-                // Load ordered readable child blocks under `root.id` (excluding any `vault_only` block).
+                // Load ordered readable child blocks under `root.id` (excluding any `vault_only`,
+                // pruned, or off-the-record block).
                 let blk_sql = format!(
                     "SELECT {NODE_COLUMNS} FROM nodes n \
                      JOIN node_effective_visibility ev ON ev.node_id = n.id \
@@ -2855,6 +3015,7 @@ impl Vault {
                        AND ev.effective_visibility <> 'vault_only' \
                        AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
                        AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
                      ORDER BY CASE WHEN n.id = ?1 THEN 0 ELSE 1 END, n.created_at ASC, n.id ASC"
                 );
                 let mut b_stmt = conn.prepare(&blk_sql)?;
@@ -3046,8 +3207,8 @@ impl Vault {
             block_alias_map.insert(ptag.clone(), blk.id.clone());
             block_alias_map.insert(ptag.to_lowercase(), blk.id.clone());
             block_alias_map.insert(blk.id.clone(), blk.id.clone());
-            if blk.id.len() >= 8 {
-                block_alias_map.insert(blk.id[..8].to_owned(), blk.id.clone());
+            if blk.id.chars().count() >= 8 {
+                block_alias_map.insert(blk.id.chars().take(8).collect::<String>(), blk.id.clone());
             }
             let sec_tag = sec
                 .as_deref()
@@ -3188,16 +3349,29 @@ impl Vault {
             // 1. Ensure/reuse every raw `#meme` node, merge its verbatim quote + AI translation
             //    (preserving quotes from all other essays!), and link `block --[tagged_with]--> meme`.
             for occ in &verified_occs {
+                if node_is_vault_only_in_tx(tx, &occ.block_id)? {
+                    continue;
+                }
                 let (meme_id, reused) = if let Some(mid) = label_to_id.get(&occ.label) {
                     (mid.clone(), *label_reused.get(&occ.label).unwrap_or(&true))
                 } else {
-                    let outcome = ensure_meme_with_formula_in_tx(
+                    if meme_label_collides_with_vault_only_in_tx(tx, &occ.label)? {
+                        continue;
+                    }
+                    let outcome = match ensure_meme_with_formula_in_tx(
                         tx,
                         &occ.label,
                         false,
                         occ.formula.as_deref(),
                         now,
-                    )?;
+                    ) {
+                        Ok(o) => o,
+                        Err(StoreError::VaultOnly(_)) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    if node_is_vault_only_in_tx(tx, &outcome.node.id)? {
+                        continue;
+                    }
                     if outcome.reused {
                         reused_memes += 1;
                     } else {
@@ -3546,6 +3720,7 @@ impl Vault {
                        AND ev.effective_visibility <> 'vault_only' \
                        AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
                        AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
                      ORDER BY n.created_at ASC, n.id ASC"
             );
             let mut r_stmt = conn.prepare(&root_sql)?;
@@ -4175,6 +4350,7 @@ impl Vault {
                    AND ev.effective_visibility <> 'vault_only' \
                    AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
                    AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
                  ORDER BY n.created_at ASC, n.id ASC"
             );
             let mut r_stmt = conn.prepare(&root_sql)?;
@@ -4207,6 +4383,7 @@ impl Vault {
             let mut root_nodes_by_id: BTreeMap<String, Node> = BTreeMap::new();
             let mut root_provenance: BTreeMap<String, QuoteProvenance> = BTreeMap::new();
             let mut root_prov_by_title: BTreeMap<String, QuoteProvenance> = BTreeMap::new();
+            let mut all_root_cached_meme_blocks: Vec<(String, String)> = Vec::new();
             let mut selected_roots: Vec<(Node, String, i64, String, Option<EssayArgumentMap>)> =
                 Vec::new();
             for r in all_roots {
@@ -4223,6 +4400,11 @@ impl Vault {
                     .and_then(|v| v.get("argument_map").cloned())
                     .and_then(|am| serde_json::from_value::<EssayArgumentMap>(am).ok())
                     .filter(|m| !m.memes.is_empty());
+                if let Some(ref am) = cached {
+                    for m in &am.memes {
+                        all_root_cached_meme_blocks.push((m.meme_id.clone(), m.block_id.clone()));
+                    }
+                }
 
                 let matches = if filters.is_empty() {
                     cached.is_some()
@@ -4267,7 +4449,10 @@ impl Vault {
                 "SELECT n.id, n.parent_id FROM nodes n \
                  JOIN node_effective_visibility ev ON ev.node_id = n.id \
                  WHERE n.kind = 'block' AND n.parent_id IS NOT NULL \
-                   AND ev.effective_visibility <> 'vault_only'",
+                   AND ev.effective_visibility <> 'vault_only' \
+                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1",
             )?;
             let b_rows =
                 b_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -4282,6 +4467,16 @@ impl Vault {
                 }
             }
 
+            // Track `#meme` IDs backed by at least one currently readable essay in `all_roots`
+            // (never exposing a `#meme`'s definition/formula whose sole witnessing essay was
+            // demoted to `vault_only`, `off_the_record`, or `pruned`).
+            let mut meme_backed_by_all_roots: BTreeSet<String> = BTreeSet::new();
+            for (mid, bid) in all_root_cached_meme_blocks {
+                if block_to_essay.contains_key(&bid) {
+                    meme_backed_by_all_roots.insert(mid);
+                }
+            }
+
             // Collect participating `#meme` IDs, per-meme essay memberships, and `stet:thesis_of`.
             let mut meme_essays: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
             let mut meme_thesis_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -4291,11 +4486,13 @@ impl Vault {
             for (root, title, _, _, cached) in &selected_roots {
                 if let Some(am) = cached {
                     for m in &am.memes {
-                        active_meme_ids.insert(m.meme_id.clone());
-                        meme_essays
-                            .entry(m.meme_id.clone())
-                            .or_default()
-                            .insert(title.clone());
+                        if block_to_essay.contains_key(&m.block_id) {
+                            active_meme_ids.insert(m.meme_id.clone());
+                            meme_essays
+                                .entry(m.meme_id.clone())
+                                .or_default()
+                                .insert(title.clone());
+                        }
                     }
                     for tid in &am.thesis_meme_ids {
                         active_meme_ids.insert(tid.clone());
@@ -4321,7 +4518,7 @@ impl Vault {
                 }
             }
 
-            // Also honor persisted `stet:thesis_of` arrows in SQLCipher for selected docs.
+            // Also honor persisted `stet:thesis_of` arrows in SQLCipher for readable docs.
             let mut th_stmt = conn.prepare(
                 "SELECT source_id, target_id FROM arrows \
                  WHERE role = 'associative' AND type = 'stet:thesis_of' \
@@ -4331,6 +4528,9 @@ impl Vault {
                 th_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in th_rows {
                 let (mid, did) = row?;
+                if root_titles.contains_key(&did) {
+                    meme_backed_by_all_roots.insert(mid.clone());
+                }
                 if selected_doc_ids.contains(&did) {
                     if let Some(title) = root_titles.get(&did) {
                         active_meme_ids.insert(mid.clone());
@@ -4350,7 +4550,7 @@ impl Vault {
                 }
             }
 
-            // Enrich `meme_essays` from `tagged_with` arrows whose source block belongs to any selected essay.
+            // Enrich `meme_essays` and `meme_backed_by_all_roots` from active `tagged_with` arrows.
             let mut tg_stmt = conn.prepare(
                 "SELECT source_id, target_id FROM arrows \
                  WHERE role = 'associative' AND type = 'tagged_with' \
@@ -4360,11 +4560,10 @@ impl Vault {
                 tg_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in tg_rows {
                 let (bid, mid) = row?;
-                if active_meme_ids.contains(&mid) {
-                    if let Some(title) = block_to_essay.get(&bid) {
-                        if selected_titles.contains(title) {
-                            meme_essays.entry(mid).or_default().insert(title.clone());
-                        }
+                if let Some(title) = block_to_essay.get(&bid) {
+                    meme_backed_by_all_roots.insert(mid.clone());
+                    if active_meme_ids.contains(&mid) && selected_titles.contains(title) {
+                        meme_essays.entry(mid).or_default().insert(title.clone());
                     }
                 }
             }
@@ -4375,7 +4574,8 @@ impl Vault {
                  JOIN node_effective_visibility ev ON ev.node_id = n.id \
                  WHERE n.kind = 'meme' AND ev.effective_visibility <> 'vault_only' \
                    AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned'"
+                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1"
             );
             let mut m_stmt = conn.prepare(&m_sql)?;
             let all_meme_nodes: Vec<Node> = m_stmt
@@ -4386,13 +4586,23 @@ impl Vault {
             let mut id_to_label: BTreeMap<String, String> = BTreeMap::new();
             let mut web_memes: Vec<WebMemeNode> = Vec::new();
             for mn in all_meme_nodes {
-                if !is_opaque_filename_meme(&mn.content) {
-                    readable_meme_ids.insert(mn.id.clone());
-                }
-                if !active_meme_ids.contains(&mn.id) || is_opaque_filename_meme(&mn.content) {
+                if is_opaque_filename_meme(&mn.content) {
                     continue;
                 }
                 let synth = extract_meme_synthesis(&mn);
+                let has_readable_quote_in_all_roots = synth
+                    .quote_glosses
+                    .iter()
+                    .any(|g| block_to_essay.contains_key(&g.block_id));
+                let is_backed =
+                    meme_backed_by_all_roots.contains(&mn.id) || has_readable_quote_in_all_roots;
+                if !is_backed {
+                    continue;
+                }
+                readable_meme_ids.insert(mn.id.clone());
+                if !active_meme_ids.contains(&mn.id) {
+                    continue;
+                }
                 let mut essays_set = meme_essays.remove(&mn.id).unwrap_or_default();
                 let mut quotes: Vec<MemeQuoteGloss> = Vec::new();
                 for mut g in synth.quote_glosses {
@@ -4587,6 +4797,14 @@ impl Vault {
                         {
                             continue;
                         }
+                        let Some(op) = root_prov_by_title.get(&f.older_essay) else {
+                            continue;
+                        };
+                        if let Some(ref aid) = f.arrow_id {
+                            if is_arrow_pruned_in_conn(conn, aid)? {
+                                continue;
+                            }
+                        }
                         if f.newer_author_role.is_none() {
                             if let Some(np) = root_prov_by_title.get(&f.newer_essay) {
                                 f.newer_author_role = Some(np.author_role.clone());
@@ -4594,10 +4812,8 @@ impl Vault {
                             }
                         }
                         if f.older_author_role.is_none() {
-                            if let Some(op) = root_prov_by_title.get(&f.older_essay) {
-                                f.older_author_role = Some(op.author_role.clone());
-                                f.older_author_label = Some(op.author_label.clone());
-                            }
+                            f.older_author_role = Some(op.author_role.clone());
+                            f.older_author_label = Some(op.author_label.clone());
                         }
                         if f.provenance_pair.is_none() {
                             let nr = f.newer_author_role.as_deref().unwrap_or("unverified");
@@ -4629,7 +4845,8 @@ impl Vault {
                         .iter()
                         .filter(|m| m.essays.contains(&title))
                         .count();
-                    let thesis_ids = essay_theses.remove(&r.id).unwrap_or_default();
+                    let mut thesis_ids = essay_theses.remove(&r.id).unwrap_or_default();
+                    thesis_ids.retain(|id| valid_meme_ids.contains(id));
                     let prov = root_provenance.remove(&r.id).unwrap_or_else(|| QuoteProvenance {
                         author_role: "unverified".to_owned(),
                         author_label: "unverified import".to_owned(),
@@ -5731,7 +5948,7 @@ pub(crate) fn resolve_essay_provenance_in_conn(conn: &Connection, root: &Node) -
     }
 
     // 5. Native vault documents (not bulk-imported from disk) signed by the human root actor.
-    if !is_ingested_file {
+    if !is_ingested_file && root.author_role == AuthorRole::Human {
         let lbl = actor_display_label_in_conn(conn, &root.author_pubkey)
             .unwrap_or_else(|| "human".to_owned());
         return QuoteProvenance {
@@ -5755,21 +5972,68 @@ pub(crate) fn resolve_block_provenance_in_conn(
     let local_val = serde_json::from_str::<Value>(&block.local_meta_json).ok();
     let traced = node_has_verified_trace(meta_val.as_ref());
 
-    // 1. External citation block minted by `cite_external_source`.
-    if let Some(ext) = meta_val.as_ref().and_then(|v| {
-        v.get("cited_author")
-            .or_else(|| v.get("external_author"))
-            .or_else(|| v.get("external_source"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    }) {
-        return QuoteProvenance {
-            author_role: "external".to_owned(),
-            author_label: ext.to_owned(),
-            traced: false,
-            provenance_source: "actor_signature".to_owned(),
-        };
+    // 1. External citation block minted by `cite_external_source` or quoted block settled via `settle_edition`.
+    if let Some(meta) = meta_val.as_ref() {
+        if let Some(ext) = ["cited_author", "external_author"].iter().find_map(|k| {
+            meta.get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        }) {
+            return QuoteProvenance {
+                author_role: "external".to_owned(),
+                author_label: ext.to_owned(),
+                traced: false,
+                provenance_source: "actor_signature".to_owned(),
+            };
+        }
+        if let Some(ext_src) = meta.get("external_source") {
+            let ext_label = match ext_src {
+                Value::String(s) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_owned())
+                    }
+                }
+                Value::Object(obj) => {
+                    let pick = ["author", "title", "url"].iter().find_map(|k| {
+                        obj.get(*k)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                    Some(pick.unwrap_or("external source").to_owned())
+                }
+                Value::Bool(true) => Some("external source".to_owned()),
+                _ => None,
+            };
+            if let Some(label) = ext_label {
+                return QuoteProvenance {
+                    author_role: "external".to_owned(),
+                    author_label: label,
+                    traced: false,
+                    provenance_source: "actor_signature".to_owned(),
+                };
+            }
+        }
+        if meta
+            .get("settled_from")
+            .and_then(|sf| sf.get("quoted"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            let label = extract_inline_quote_attribution(&block.content)
+                .map(|(_, l)| l)
+                .unwrap_or_else(|| "external source".to_owned());
+            return QuoteProvenance {
+                author_role: "external".to_owned(),
+                author_label: label,
+                traced: false,
+                provenance_source: "inline_attribution".to_owned(),
+            };
+        }
     }
 
     // 2. Biometric keystroke-traced human block (`stet.trace.v1`).
@@ -5857,7 +6121,34 @@ pub(crate) fn resolve_block_provenance_in_conn(
         }
     }
 
-    // 7. Standalone native vault block signed by human root actor.
+    // 7. Standalone native vault block: never return `"human"` when cryptographic `block.author_role`
+    //    is non-human (including `ProxySim` / `import:unverified`).
+    if block.author_role != AuthorRole::Human {
+        let lbl = actor_display_label_in_conn(conn, &block.author_pubkey)
+            .unwrap_or_else(|| block.author_role.as_str().to_owned());
+        let is_unverified_actor = block.author_role == AuthorRole::ProxySim
+            && (lbl == "import:unverified"
+                || meta_val
+                    .as_ref()
+                    .and_then(|v| v.get("provenance_role"))
+                    .and_then(Value::as_str)
+                    == Some("unverified"));
+        if is_unverified_actor {
+            return QuoteProvenance {
+                author_role: "unverified".to_owned(),
+                author_label: "unverified import".to_owned(),
+                traced: false,
+                provenance_source: "unverified_import".to_owned(),
+            };
+        }
+        return QuoteProvenance {
+            author_role: block.author_role.as_str().to_owned(),
+            author_label: lbl,
+            traced: false,
+            provenance_source: "actor_signature".to_owned(),
+        };
+    }
+
     let lbl = actor_display_label_in_conn(conn, &block.author_pubkey)
         .unwrap_or_else(|| "human".to_owned());
     QuoteProvenance {
@@ -5936,12 +6227,144 @@ fn short_role_bucket(role: &str) -> &'static str {
     }
 }
 
-fn format_provenance_pair(newer_role: &str, older_role: &str) -> String {
+pub(crate) fn format_provenance_pair(newer_role: &str, older_role: &str) -> String {
     format!(
         "{} vs {}",
         short_role_bucket(newer_role),
         short_role_bucket(older_role)
     )
+}
+
+fn node_is_vault_only_in_tx(tx: &Transaction<'_>, node_id: &str) -> Result<bool, StoreError> {
+    let hidden: Option<String> = tx
+        .query_row(
+            "SELECT effective_visibility FROM node_effective_visibility \
+             WHERE node_id = ?1 AND effective_visibility = 'vault_only'",
+            params![node_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(hidden.is_some())
+}
+
+fn meme_label_collides_with_vault_only_in_tx(
+    tx: &Transaction<'_>,
+    raw_label: &str,
+) -> Result<bool, StoreError> {
+    let collapsed = raw_label
+        .trim()
+        .trim_start_matches('#')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let normalized = collapsed
+        .trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '"' | '\''))
+        .trim()
+        .to_lowercase();
+    if normalized.is_empty() {
+        return Ok(false);
+    }
+    let first_vis: Option<String> = tx
+        .query_row(
+            "SELECT ev.effective_visibility \
+             FROM nodes n \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.kind = 'meme' AND LOWER(TRIM(n.content)) = ?1 \
+               AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+               AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+             ORDER BY n.created_at, n.id LIMIT 1",
+            params![normalized],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(first_vis.as_deref() == Some("vault_only"))
+}
+
+pub(crate) fn is_arrow_pruned_in_conn(
+    conn: &Connection,
+    arrow_id: &str,
+) -> Result<bool, StoreError> {
+    let row: Option<(String, Option<i64>)> = conn
+        .query_row(
+            "SELECT status, valid_until FROM arrows WHERE id = ?1",
+            params![arrow_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((status, valid_until)) => status == "pruned" || valid_until.is_some(),
+        None => false,
+    })
+}
+
+pub(crate) fn is_node_hidden_or_pruned_in_conn(
+    conn: &Connection,
+    node_id: &str,
+) -> Result<bool, StoreError> {
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT ev.effective_visibility, n.meta_json, n.local_meta_json \
+             FROM nodes n \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.id = ?1",
+            params![node_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((vis, meta_json, local_meta_json)) = row else {
+        return Ok(false);
+    };
+    if vis == "vault_only" {
+        return Ok(true);
+    }
+    let meta_pruned = serde_json::from_str::<Value>(&meta_json)
+        .ok()
+        .and_then(|v| {
+            v.get("ui_state")
+                .and_then(Value::as_str)
+                .map(|s| s == "pruned")
+        })
+        .unwrap_or(false);
+    let local_val = serde_json::from_str::<Value>(&local_meta_json).ok();
+    let local_pruned = local_val
+        .as_ref()
+        .and_then(|v| {
+            v.get("ui_state")
+                .and_then(Value::as_str)
+                .map(|s| s == "pruned")
+        })
+        .unwrap_or(false);
+    let otr = local_val
+        .as_ref()
+        .and_then(|v| v.get("off_the_record").and_then(Value::as_bool))
+        .unwrap_or(false);
+    Ok(meta_pruned || local_pruned || otr)
+}
+
+fn filter_chronology_audit_in_conn(
+    conn: &Connection,
+    audit: &mut ChronologyAuditReport,
+    readable_titles: &BTreeSet<String>,
+) {
+    let keep = |f: &ChronologyFinding| -> bool {
+        if !readable_titles.contains(&f.older_essay) {
+            return false;
+        }
+        if is_node_hidden_or_pruned_in_conn(conn, &f.newer_meme_id).unwrap_or(false)
+            || is_node_hidden_or_pruned_in_conn(conn, &f.older_meme_id).unwrap_or(false)
+        {
+            return false;
+        }
+        if let Some(ref aid) = f.arrow_id {
+            if is_arrow_pruned_in_conn(conn, aid).unwrap_or(false) {
+                return false;
+            }
+        }
+        true
+    };
+    audit.contradictions.retain(&keep);
+    audit.supersessions.retain(&keep);
+    audit.refinements.retain(&keep);
 }
 
 #[derive(Clone, Debug)]

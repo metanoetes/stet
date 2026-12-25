@@ -409,7 +409,12 @@ impl Vault {
                 time_window: None,
             })?;
             if let Ok(sup_val) = serde_json::to_value(&sup) {
-                if let Some(fl) = sup_val.get("fault_lines").and_then(Value::as_array) {
+                if let Some(fl) = sup_val
+                    .get("cross_slice_diff")
+                    .and_then(|d| d.get("fault_lines"))
+                    .or_else(|| sup_val.get("fault_lines"))
+                    .and_then(Value::as_array)
+                {
                     peer_fault_lines = fl.iter().take(8).cloned().collect();
                 }
             }
@@ -723,6 +728,8 @@ impl Vault {
         }
         raw_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+        let candidate_pool_limit = (max_canon * 4).max(32);
+
         for (cand_id, score) in raw_ranked {
             // Never promote nodes reached *only* by bleeding through a generic super-hub `#meme`.
             if !topic_core_ids.contains(&cand_id) {
@@ -779,7 +786,7 @@ impl Vault {
                     }
                 }
                 ranked_candidates.push((terminal_id, score, prior_ids));
-                if ranked_candidates.len() >= max_canon {
+                if ranked_candidates.len() >= candidate_pool_limit {
                     break;
                 }
             }
@@ -870,9 +877,44 @@ impl Vault {
             let voice = load_voice_and_posture_in_conn(conn, clean_model.as_deref())?;
             let hydrated = hydrate_nodes_map(conn, &ids_to_hydrate)?;
 
+            let mut live_canon: Vec<BriefCanonItem> = Vec::with_capacity(max_canon);
+            for (nid, score, ancestors) in ranked_candidates {
+                let Some(node) = hydrated.get(&nid) else {
+                    continue;
+                };
+                let Some(meta) = snapshot.readable_node_at(&nid, as_of) else {
+                    continue;
+                };
+                let prov = super::routing::resolve_block_provenance_in_conn(conn, node, None);
+                // Exclude unverified historical imports, external citations, and bot/proxy prose
+                // from verified `human` / `human_accepted_ai` `live_canon`.
+                if matches!(
+                    prov.author_role.as_str(),
+                    "unverified" | "external" | "bot" | "proxy_sim"
+                ) {
+                    continue;
+                }
+                live_canon.push(BriefCanonItem {
+                    node_id: node.id.clone(),
+                    kind: meta.kind,
+                    author_role: meta.author_role,
+                    provenance_role: Some(prov.author_role),
+                    provenance_label: Some(prov.author_label),
+                    traced: prov.traced,
+                    parent_id: meta.parent_id.clone(),
+                    content: node.content.clone(),
+                    score,
+                    superseded_ancestors: ancestors,
+                    created_at: meta.created_at,
+                });
+                if live_canon.len() >= max_canon {
+                    break;
+                }
+            }
+
             let mut watermark_nodes: BTreeSet<String> = BTreeSet::new();
-            for (tid, _, _) in &ranked_candidates {
-                watermark_nodes.insert(tid.clone());
+            for item in &live_canon {
+                watermark_nodes.insert(item.node_id.clone());
             }
             watermark_nodes.extend(relevant_memes.iter().cloned());
             for (_, src, dst, _) in &tension_arrows {
@@ -886,8 +928,8 @@ impl Vault {
             );
 
             let mut anchor_ids = relevant_memes.clone();
-            for (tid, _, _) in &ranked_candidates {
-                anchor_ids.insert(tid.clone());
+            for item in &live_canon {
+                anchor_ids.insert(item.node_id.clone());
             }
             let cached_distillation = find_valid_cached_distillation(
                 conn,
@@ -896,32 +938,6 @@ impl Vault {
                 as_of,
                 &snapshot,
             )?;
-
-            let live_canon: Vec<BriefCanonItem> = ranked_candidates
-                .into_iter()
-                .filter_map(|(nid, score, ancestors)| {
-                    let node = hydrated.get(&nid)?;
-                    let meta = snapshot.readable_node_at(&nid, as_of)?;
-                    let prov = super::routing::resolve_block_provenance_in_conn(conn, node, None);
-                    // Exclude unverified historical imports from verified human `live_canon`.
-                    if prov.author_role == "unverified" {
-                        return None;
-                    }
-                    Some(BriefCanonItem {
-                        node_id: node.id.clone(),
-                        kind: meta.kind,
-                        author_role: meta.author_role,
-                        provenance_role: Some(prov.author_role),
-                        provenance_label: Some(prov.author_label),
-                        traced: prov.traced,
-                        parent_id: meta.parent_id.clone(),
-                        content: node.content.clone(),
-                        score,
-                        superseded_ancestors: ancestors,
-                        created_at: meta.created_at,
-                    })
-                })
-                .collect();
 
             let mut open_tensions = Vec::new();
             for (aid, src, dst, status) in tension_arrows.into_iter().take(12) {
@@ -1214,20 +1230,76 @@ impl Vault {
                 });
             }
 
-            // Collect stored chronological audit findings touching any active `#meme` in this brief.
+            // Collect stored chronological audit findings touching any active `#meme` in this brief,
+            // strictly filtering out findings referencing `vault_only`, `off_the_record`, or pruned
+            // essays, memes, or arrows.
             let mut chronology_findings: Vec<super::routing::ChronologyFinding> = Vec::new();
             if !relevant_memes.is_empty() {
+                let mut readable_essay_titles: BTreeSet<String> = BTreeSet::new();
+                let mut audit_local_metas: Vec<String> = Vec::new();
+                {
+                    let mut ca_stmt = conn.prepare(
+                        "SELECT n.id, n.content, n.local_meta_json FROM nodes n \
+                         JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                         WHERE n.kind = 'block' AND n.parent_id IS NULL \
+                           AND ev.effective_visibility <> 'vault_only' \
+                           AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                           AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                           AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1",
+                    )?;
+                    let ca_rows = ca_stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?;
+                    for row in ca_rows {
+                        let (nid, content, local_meta_json) = row?;
+                        if snapshot.readable_node_at(&nid, as_of).is_none()
+                            || super::privacy::is_off_the_record_local_meta(&local_meta_json)
+                        {
+                            continue;
+                        }
+                        let parsed_lm = serde_json::from_str::<Value>(&local_meta_json).ok();
+                        let title = parsed_lm
+                            .as_ref()
+                            .and_then(|v| {
+                                v.get("title")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                            })
+                            .unwrap_or_else(|| {
+                                content
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("Untitled Essay")
+                                    .trim_start_matches('#')
+                                    .trim()
+                                    .to_owned()
+                            });
+                        readable_essay_titles.insert(title);
+                        if parsed_lm
+                            .as_ref()
+                            .and_then(|v| v.get("chronology_audit"))
+                            .is_some_and(|v| !v.is_null())
+                        {
+                            audit_local_metas.push(local_meta_json);
+                        }
+                    }
+                }
+
+                let non_pruned_arrows: BTreeSet<&str> = snapshot
+                    .arrows
+                    .iter()
+                    .filter(|a| a.status != ArrowStatus::Pruned)
+                    .map(|a| a.id.as_str())
+                    .collect();
+
                 let mut f_seen: BTreeSet<(String, String, String)> = BTreeSet::new();
-                let mut ca_stmt = conn.prepare(
-                    "SELECT n.local_meta_json FROM nodes n \
-                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
-                     WHERE n.kind = 'block' AND n.parent_id IS NULL \
-                       AND ev.effective_visibility <> 'vault_only' \
-                       AND json_extract(n.local_meta_json, '$.chronology_audit') IS NOT NULL",
-                )?;
-                let ca_rows = ca_stmt.query_map([], |r| r.get::<_, String>(0))?;
-                for row in ca_rows {
-                    let raw = row?;
+                for raw in audit_local_metas {
                     let Some(audit) = serde_json::from_str::<Value>(&raw)
                         .ok()
                         .and_then(|v| v.get("chronology_audit").cloned())
@@ -1243,6 +1315,17 @@ impl Vault {
                         .chain(audit.supersessions)
                         .chain(audit.refinements)
                     {
+                        let arrow_ok = f
+                            .arrow_id
+                            .as_deref()
+                            .is_none_or(|aid| non_pruned_arrows.contains(aid));
+                        if !readable_essay_titles.contains(&f.older_essay)
+                            || snapshot.readable_node_at(&f.newer_meme_id, as_of).is_none()
+                            || snapshot.readable_node_at(&f.older_meme_id, as_of).is_none()
+                            || !arrow_ok
+                        {
+                            continue;
+                        }
                         if (relevant_memes.contains(&f.newer_meme_id)
                             || relevant_memes.contains(&f.older_meme_id))
                             && f_seen.insert((

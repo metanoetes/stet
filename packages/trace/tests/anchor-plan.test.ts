@@ -322,6 +322,13 @@ describe("last cut register: move vs paste", () => {
       { op: "born", id: T0, born: "move", parent: A0, at: 10 },
       { op: "born", id: U0, born: "move", parent: B0, at: 21 },
     ]);
+
+    // Consuming by nodeId removes only the matched block, leaving other multi-cut entries intact
+    expect(reg.consume(A0)).toBe(true);
+    expect(reg.peek("# Section", 2_600)).toEqual({ born: "paste" });
+    expect(reg.peek("First body", 2_600)).toEqual({ born: "move", parent: B0 });
+    expect(reg.consume(B0)).toBe(true);
+    expect(reg.peek("First body", 2_600)).toEqual({ born: "paste" });
   });
 
   it("readDocHistoryFrames and readDeletedAnchorPassages recover CRDT checkpoints and deleted cuts", () => {

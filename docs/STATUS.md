@@ -1,5 +1,22 @@
 # STATUS — DSH-first disk handoff
 
+## Security & Correctness Audit Closure (`stet-vault`, `stet-cli`, `dsh-plugin-stet`, `@stet/trace`, 2026-12-25)
+
+- **Key Isolation, Secret Hygiene & Transport Hardening (`v8/routing.rs`, `v8/daemon.rs`, `v8/privacy.rs`, `v8/embedding.rs`, `host/vault.js`, `host/v8-route.js`):**
+  - Enforced strict uppercase `[A-Z_][A-Z0-9_]*` env-var validation blocking `STET_VAULT_KEY_*`, `STET_VAULT_DB`, `STET_IPC_SOCKET`, and raw secret prefixes without echoing rejected values; removed cross-provider `STET_COMPILE_API_KEY` fallback on custom audit endpoints.
+  - Cleared `STET_VAULT_KEY_HEX` from `stet-vaultd` process env after vault open; switched macOS Keychain wrapping to `/usr/bin/security -i` over stdin (zero `argv` secret exposure); added `keychain:` sentinel and `STET_VAULT_KEY_FILE` daemon spawning in DSH host.
+  - Hardened HTTP/HTTPS clients with CR/LF/NUL rejection, IPv6 `Host:` bracketing, `curl --proto =https --proto-redir =https`, child reaping on stdin error, and HTTPS embedding support.
+- **Fail-Closed `vault_only`, `off_the_record` & Visibility Propagation (`v8/schema.rs`, `v8/protocol.rs`, `v8/mod.rs`, `v8/autowire.rs`, `v8/mcp_tools.rs`, `v8/posture.rs`, `v8/settle_gate.rs`, `v8/sleep.rs`, `v8/brief.rs`, `v8/credo_prompts.rs`, `v8/prompt_essay.rs`):**
+  - Scoped `staged`/`obfuscated` propagation in `node_effective_visibility` strictly to `parent_id` and `status = 'canon'` `causal`/`structural` arrows while keeping `vault_only` fail-closed across pruned links; guarded `promote_due_staged_nodes_in_tx`, OTR settlement/quote/visibility widening, `dpo_pairs`, `burst_graph`, `export_jsonl`, and semantic vectors on visibility/OTR transitions.
+  - Closed bot-proposal oracle leaks with cycle-guarded transitive arrow visibility checks, uniform `PostNotFound` pre-checks, pre-mint citation elevation, and global + policy-aware hourly/open-proposal caps across model rotation.
+- **Web UI, CLI, Backup & Editor Safety (`stet-cli/src/{serve,setup,ingest,wrap}.rs`, `web_ui.html`, `packages/dsh-plugin-stet`, `packages/trace`):**
+  - Added loopback `Host` (anti-DNS-rebinding), `Origin`/`Sec-Fetch-Site`, and JSON `Content-Type` checks in `stet serve`; eliminated inline `onclick` XSS and fixed multi-turn `create_arrow` threading in `web_ui.html`.
+  - Made `stet backup`/`restore` atomic and live-socket-guarded; eliminated Mermaid recursion & UTF-8 panics (`DEFAULT_PROMPTS_ONLY_MIN_CHARS = 10` preserved); refused JSONC overwrite and quoted hook paths in `stet setup`.
+  - Hardened Automerge/CM6 surrogate-pair diffs, shredded-doc saves, `onBlur` vs Shred serialization, and async locking across `v8-palette.js`, `v8-panel.js`, `v8-burst-map.js`, `dsh-import.js`, and `active-orchestrator.js`; rebuilt `client.js`.
+- **Verification Gates (59 verified findings fixed, 2026-12-25):**
+  - `python3 .agents/skills/verify-stet/scripts/verify_stet.py`: **ALL GATES PASSED** (`contract` **6/6**, adversarial JCS **6/6**, `pnpm build` clean, Vitest **107/107**, DSH plugin **198/198**, secret-log scan **0 matches**, `cargo test --workspace` **308/308** including new `v8_security_regressions.rs` & `security_regressions.rs`).
+  - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`: **exit 0 (0 warnings)**.
+
 ## Milestone 1A: Truthful Agent-MCP Loop, Deterministic Mermaid Credo, Prompt-Quote Capture & Tiered Audit Routing (2026-12-24)
 
 - **Layer 2 MCP/Daemon Exposure & Enriched `get_topic_brief` (`v8/credo_prompts.rs`, `v8/daemon.rs`, `v8/brief.rs`, `crates/stet-mcp/src/lib.rs`):**

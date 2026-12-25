@@ -4,29 +4,32 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rusqlite::{params, Connection, OpenFlags, Transaction};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::store::StoreError;
 
 use super::model::{
-    canonical_heads, ArrowRole, ArrowStatus, ArrowType, AttestationStanding, NewArrow, NewNode,
-    Node, NodeKind, Visibility,
+    canonical_heads, ArrowRole, ArrowStatus, ArrowType, AttestationStanding, AuthorRole, NewArrow,
+    NewNode, Node, NodeKind, Visibility,
 };
 use super::protocol::{
     insert_root_attestation_in_tx, merge_meme_quote_glosses_in_tx,
     upsert_witness_if_source_node_in_tx, MemeQuoteGloss,
 };
 use super::routing::{
-    format_epoch_ms_iso_date, resolve_block_provenance_in_conn, resolve_essay_authored_at_in_conn,
-    resolve_essay_provenance_in_conn, ChronologyAuditReport, ChronologyFinding, EssayArgumentMap,
-    EssayMemeItem, MemeArgumentWeb, MemeRelationItem, QuoteProvenance, WebMemeEdge, WebMemeNode,
+    format_epoch_ms_iso_date, format_provenance_pair, is_arrow_pruned_in_conn,
+    is_node_hidden_or_pruned_in_conn, resolve_block_provenance_in_conn,
+    resolve_essay_authored_at_in_conn, resolve_essay_provenance_in_conn, ChronologyAuditReport,
+    ChronologyFinding, EssayArgumentMap, EssayMemeItem, MemeArgumentWeb, MemeRelationItem,
+    QuoteProvenance, WebMemeEdge, WebMemeNode,
 };
 use super::signing;
 use super::{
-    arrow_in_tx, insert_arrow_returning_id_in_tx, insert_node_with_local_meta_in_tx, node_in_tx,
-    now_ms, root_seed, row_to_node, Vault, NODE_COLUMNS,
+    arrow_in_tx, ensure_derived_actor_in_tx, insert_arrow_returning_id_in_tx,
+    insert_node_with_local_meta_in_tx, node_in_tx, now_ms, root_seed, row_to_node, Vault,
+    NODE_COLUMNS,
 };
 
 // ---- Deterministic Mermaid Flowchart Credo Parser -------------------------------------------
@@ -120,25 +123,19 @@ pub fn is_credo_frontmatter(markdown: &str) -> bool {
 /// Split a single Mermaid line on the first top-level arrow operator (`-->`, `-.->`, `==>`, `---`)
 /// outside quoted node labels, returning `(left, optional_edge_label, right)`.
 fn split_mermaid_arrow(line: &str) -> Option<(String, Option<String>, String)> {
-    let bytes = line.as_bytes();
     let mut in_quote = false;
     let mut escaped = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
+    for (i, ch) in line.char_indices() {
         if escaped {
             escaped = false;
-            i += 1;
             continue;
         }
-        if b == b'\\' && in_quote {
+        if ch == '\\' && in_quote {
             escaped = true;
-            i += 1;
             continue;
         }
-        if b == b'"' {
+        if ch == '"' {
             in_quote = !in_quote;
-            i += 1;
             continue;
         }
         if !in_quote {
@@ -169,7 +166,6 @@ fn split_mermaid_arrow(line: &str) -> Option<(String, Option<String>, String)> {
                 }
             }
         }
-        i += 1;
     }
     None
 }
@@ -579,18 +575,115 @@ fn insert_arrow_idem_in_tx(
     Ok((inserted_id, true))
 }
 
+fn ensure_credo_meme_in_tx(
+    tx: &Transaction<'_>,
+    normalized_label: &str,
+    visibility: Visibility,
+    by_human: bool,
+    root_pubkey: &str,
+    now: i64,
+) -> Result<(String, bool), StoreError> {
+    if visibility == Visibility::VaultOnly {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT n.id FROM nodes n \
+                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                 WHERE n.kind = 'meme' AND LOWER(TRIM(n.content)) = ?1 \
+                   AND n.visibility = 'vault_only' \
+                   AND ev.effective_visibility = 'vault_only' \
+                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                 ORDER BY n.created_at, n.id LIMIT 1",
+                params![normalized_label],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok((id, false));
+        }
+        return insert_node_idem_in_tx(
+            tx,
+            NewNode {
+                id: String::new(),
+                kind: NodeKind::Meme,
+                author_pubkey: root_pubkey.to_owned(),
+                parent_id: None,
+                span: None,
+                content: normalized_label.to_owned(),
+                visibility: Visibility::VaultOnly,
+                publish_after: None,
+                heads: Vec::new(),
+                meta_json: Some(
+                    json!({
+                        "meme_slug": normalized_label,
+                        "credo_scope": "vault_only",
+                    })
+                    .to_string(),
+                ),
+                created_at: now,
+            },
+            "{}",
+        );
+    }
+
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT n.id FROM nodes n \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.kind = 'meme' AND LOWER(TRIM(n.content)) = ?1 \
+               AND ev.effective_visibility <> 'vault_only' \
+               AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+               AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+             ORDER BY n.created_at, n.id LIMIT 1",
+            params![normalized_label],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing {
+        return Ok((id, false));
+    }
+    let author_pubkey = if by_human {
+        root_pubkey.to_owned()
+    } else {
+        ensure_derived_actor_in_tx(tx, AuthorRole::Bot, "stet:autowire")?.pubkey
+    };
+    insert_node_idem_in_tx(
+        tx,
+        NewNode {
+            id: String::new(),
+            kind: NodeKind::Meme,
+            author_pubkey,
+            parent_id: None,
+            span: None,
+            content: normalized_label.to_owned(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: Some(json!({"meme_slug": normalized_label}).to_string()),
+            created_at: now,
+        },
+        "{}",
+    )
+}
+
 pub(crate) fn query_matching_prompt_quotes_in_conn(
     conn: &Connection,
     query: Option<&str>,
     limit: usize,
 ) -> Result<Vec<PromptQuoteHit>, StoreError> {
     let cap = limit.clamp(1, 40);
-    let terms: Vec<String> = query
+    let query_trimmed = query.map(str::trim).filter(|s| !s.is_empty());
+    let mut terms: Vec<String> = query_trimmed
         .unwrap_or("")
         .split(|c: char| !c.is_alphanumeric())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.len() >= 3)
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| s.chars().count() >= 2)
         .collect();
+    if terms.is_empty() {
+        if let Some(q) = query_trimmed {
+            terms.push(q.to_lowercase());
+        }
+    }
 
     let sql = format!(
         "SELECT {NODE_COLUMNS} FROM nodes n \
@@ -600,6 +693,7 @@ pub(crate) fn query_matching_prompt_quotes_in_conn(
            AND ev.effective_visibility <> 'vault_only' \
            AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
            AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+           AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
          ORDER BY n.created_at DESC, n.id DESC LIMIT 400"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -609,8 +703,8 @@ pub(crate) fn query_matching_prompt_quotes_in_conn(
 
     let mut scored: Vec<(usize, i64, PromptQuoteHit)> = Vec::new();
     for node in rows {
-        let low = node.content.to_ascii_lowercase();
-        let hits = if terms.is_empty() {
+        let low = node.content.to_lowercase();
+        let hits = if query_trimmed.is_none() {
             1
         } else {
             terms.iter().filter(|t| low.contains(t.as_str())).count()
@@ -807,10 +901,17 @@ impl Vault {
                     skipped_duplicates += 1;
                 }
 
-                // Standalone `#meme` node for the Credo proposition
+                // Standalone `#meme` node for the Credo proposition (strictly visibility-scoped so
+                // `vault_only` Credos never mint or mutate `public` `#meme` hubs).
                 let meme_label = mnode.proposition.trim().to_lowercase();
-                let (meme_id, newly_minted) =
-                    super::autowire::ensure_meme_in_tx(tx, &meme_label, by_human, ts)?;
+                let (meme_id, newly_minted) = ensure_credo_meme_in_tx(
+                    tx,
+                    &meme_label,
+                    visibility,
+                    by_human,
+                    &root_pubkey,
+                    ts,
+                )?;
                 if newly_minted {
                     minted_memes += 1;
                 } else {
@@ -1126,13 +1227,25 @@ impl Vault {
                         }
                     }
                 }
+                let item_vis = item.node.visibility;
                 let (nid, inserted) = insert_node_idem_in_tx(tx, item.node, &item.local_meta_json)?;
                 if root_ids.is_empty() {
                     root_ids.push(nid.clone());
                 }
                 if inserted {
                     ingested_nodes += 1;
-                    inserted_ids.push(nid.clone());
+                    if item_vis != Visibility::VaultOnly {
+                        let eff_vis: Option<String> = tx
+                            .query_row(
+                                "SELECT effective_visibility FROM node_effective_visibility WHERE node_id = ?1",
+                                params![nid],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        if eff_vis.as_deref() != Some("vault_only") {
+                            inserted_ids.push(nid.clone());
+                        }
+                    }
                 } else {
                     skipped_duplicates += 1;
                 }
@@ -1347,6 +1460,7 @@ impl Vault {
                    AND ev.effective_visibility <> 'vault_only' \
                    AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
                    AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
                  ORDER BY n.created_at ASC, n.id ASC"
             );
             let mut stmt = conn.prepare(&root_sql)?;
@@ -1398,6 +1512,19 @@ impl Vault {
                     .chain(audit.supersessions)
                     .chain(audit.refinements)
                 {
+                    let Some(older_p) = prov_by_title.get(&f.older_essay) else {
+                        continue;
+                    };
+                    if let Some(ref aid) = f.arrow_id {
+                        if is_arrow_pruned_in_conn(conn, aid)? {
+                            continue;
+                        }
+                    }
+                    if is_node_hidden_or_pruned_in_conn(conn, &f.newer_meme_id)?
+                        || is_node_hidden_or_pruned_in_conn(conn, &f.older_meme_id)?
+                    {
+                        continue;
+                    }
                     if !seen.insert((
                         f.newer_meme_id.clone(),
                         f.older_meme_id.clone(),
@@ -1406,26 +1533,11 @@ impl Vault {
                         continue;
                     }
                     // Refresh provenance live so historical findings reflect updated tags.
-                    let n_role = f
-                        .newer_author_role
-                        .clone()
-                        .unwrap_or_else(|| newer_prov.author_role.clone());
-                    let n_lbl = f
-                        .newer_author_label
-                        .clone()
-                        .unwrap_or_else(|| newer_prov.author_label.clone());
-                    let older_p = prov_by_title.get(&f.older_essay);
-                    let o_role = f.older_author_role.clone().unwrap_or_else(|| {
-                        older_p
-                            .map(|p| p.author_role.clone())
-                            .unwrap_or_else(|| "unverified".to_owned())
-                    });
-                    let o_lbl = f.older_author_label.clone().unwrap_or_else(|| {
-                        older_p
-                            .map(|p| p.author_label.clone())
-                            .unwrap_or_else(|| "unverified import".to_owned())
-                    });
-                    let pair = format!("{n_role} vs {o_role}");
+                    let n_role = newer_prov.author_role.clone();
+                    let n_lbl = newer_prov.author_label.clone();
+                    let o_role = older_p.author_role.clone();
+                    let o_lbl = older_p.author_label.clone();
+                    let pair = format_provenance_pair(&n_role, &o_role);
                     f.newer_author_role = Some(n_role);
                     f.newer_author_label = Some(n_lbl);
                     f.older_author_role = Some(o_role);

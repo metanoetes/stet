@@ -20,8 +20,9 @@ use crate::field::rrf::{fuse, FuseOptions, Route, RouteCandidate, RouteList, Rou
 use crate::store::{DurableAck, StoreError};
 
 use super::embedding::{
-    cosine_similarity, hash_embedding_384, is_zero_vector, vector_blob, vector_from_blob,
-    ACTIVE_EMBEDDING_SPACE_KEY, DEFAULT_EMBEDDING_SPACE, EMBEDDING_DIM,
+    cosine_similarity, hash_embedding_384, is_zero_vector, normalize_embedding_model_id,
+    vector_blob, vector_from_blob, ACTIVE_EMBEDDING_SPACE_KEY, DEFAULT_EMBEDDING_SPACE,
+    EMBEDDING_DIM,
 };
 use super::model::{
     Arrow, ArrowRole, ArrowStatus, ArrowType, ArrowWitness, AuthorRole, Node, NodeKind,
@@ -357,12 +358,53 @@ pub(crate) struct TopologySnapshot {
     pub active_embedding_space: Option<String>,
 }
 
+struct ReadTxGuard<'a> {
+    conn: &'a Connection,
+    active: bool,
+}
+
+impl<'a> ReadTxGuard<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self, StoreError> {
+        if conn.is_autocommit() {
+            conn.execute_batch("BEGIN DEFERRED;")?;
+            Ok(Self { conn, active: true })
+        } else {
+            Ok(Self {
+                conn,
+                active: false,
+            })
+        }
+    }
+
+    fn finish(mut self) -> Result<(), StoreError> {
+        if self.active {
+            let res = self.conn.execute_batch("COMMIT;");
+            if res.is_ok() {
+                self.active = false;
+            }
+            res?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ReadTxGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+            self.active = false;
+        }
+    }
+}
+
 impl TopologySnapshot {
     pub(crate) fn load(
         conn: &Connection,
         epoch: u64,
         external_epoch: u64,
     ) -> Result<Self, StoreError> {
+        let read_tx = ReadTxGuard::begin(conn)?;
+
         let pruned_reply_sources: BTreeSet<String> = {
             let mut stmt = conn.prepare(
                 "SELECT source_id FROM arrows \
@@ -470,6 +512,7 @@ impl TopologySnapshot {
 
         let semantic_meta = semantic_embedding_models(conn)?;
         let active_embedding_space = read_active_embedding_space(conn)?;
+        read_tx.finish()?;
 
         Ok(Self {
             epoch,
@@ -510,7 +553,9 @@ pub(crate) fn read_active_embedding_space(conn: &Connection) -> Result<Option<St
         return Ok(None);
     };
     let parsed: Option<String> = serde_json::from_str(&raw).ok();
-    Ok(parsed.filter(|s| !s.trim().is_empty()))
+    Ok(parsed
+        .map(|s| normalize_embedding_model_id(&s))
+        .filter(|s| !s.is_empty()))
 }
 
 /// True when `(kind, meta_json)` is eligible for vector indexing (`SPEC.md` §5.1).
@@ -832,7 +877,7 @@ pub(crate) fn semantic_embedding_models(
     let mut out = BTreeMap::new();
     for row in rows {
         let (nid, model) = row?;
-        out.insert(nid, model);
+        out.insert(nid, normalize_embedding_model_id(&model));
     }
     Ok(out)
 }
@@ -856,7 +901,14 @@ impl Vault {
         let arc = Arc::new(built);
         if let Ok(mut guard) = self.topology_cache.lock() {
             let live_epoch = self.writer.epoch();
-            if live_epoch == target_epoch {
+            let live_ext_epoch = self.readers.current_external_epoch();
+            let cached_is_strictly_newer = guard.as_ref().is_some_and(|existing| {
+                (existing.epoch, existing.external_epoch) > (target_epoch, target_ext_epoch)
+            });
+            if live_epoch == target_epoch
+                && live_ext_epoch == target_ext_epoch
+                && !cached_is_strictly_newer
+            {
                 *guard = Some(Arc::clone(&arc));
             }
         }
@@ -924,7 +976,7 @@ impl Vault {
         vector: &[f32],
         model: &str,
     ) -> Result<DurableAck, StoreError> {
-        let clean_model = model.trim().to_owned();
+        let clean_model = normalize_embedding_model_id(model);
         if clean_model.is_empty() {
             return Err(StoreError::InvalidInput(
                 "semantic embedding model must not be empty".into(),
@@ -1030,7 +1082,7 @@ impl Vault {
         &self,
         request: ListUnembeddedNodesRequest,
     ) -> Result<ListUnembeddedNodesOutcome, StoreError> {
-        let model = request.model.trim().to_owned();
+        let model = normalize_embedding_model_id(&request.model);
         if model.is_empty() {
             return Err(StoreError::InvalidInput("model must not be empty".into()));
         }
@@ -1060,7 +1112,10 @@ impl Vault {
             for row in rows {
                 let (node_id, kind, content, existing_model, existing_hash) = row?;
                 let c_hash = super::schema::sha256_hex(content.as_bytes());
-                if existing_model.as_deref() == Some(model.as_str())
+                let normalized_existing_model = existing_model
+                    .as_deref()
+                    .map(normalize_embedding_model_id);
+                if normalized_existing_model.as_deref() == Some(model.as_str())
                     && existing_hash.as_deref() == Some(c_hash.as_str())
                 {
                     continue;
@@ -1116,27 +1171,29 @@ impl Vault {
 
         // Select the single homogeneous vector table (`nodes_semantic_vec` vs `nodes_vec`) and
         // query vector before entering the read pool (`WP-U1`).
-        let (vec_table, query_vector): (&'static str, Vec<f32>) =
-            if let Some(explicit_vec) = request.query_embedding.clone() {
-                let table = if !snapshot.semantic_meta.is_empty() {
-                    "nodes_semantic_vec"
-                } else {
-                    "nodes_vec"
-                };
-                (table, explicit_vec)
-            } else if !snapshot.semantic_meta.is_empty() {
-                if let Some((gate_model, gate_vec)) = self.embedder.embed_query(&request.query) {
-                    if snapshot.active_embedding_space.as_deref() == Some(gate_model.as_str()) {
-                        ("nodes_semantic_vec", gate_vec.to_vec())
-                    } else {
-                        ("nodes_vec", hash_embedding_384(&request.query).to_vec())
-                    }
+        let (vec_table, query_vector): (&'static str, Vec<f32>) = if let Some(explicit_vec) =
+            request.query_embedding.clone()
+        {
+            let table = if !snapshot.semantic_meta.is_empty() {
+                "nodes_semantic_vec"
+            } else {
+                "nodes_vec"
+            };
+            (table, explicit_vec)
+        } else if !snapshot.semantic_meta.is_empty() {
+            if let Some((gate_model, gate_vec)) = self.embedder.embed_query(&request.query) {
+                let norm_gate_model = normalize_embedding_model_id(&gate_model);
+                if snapshot.active_embedding_space.as_deref() == Some(norm_gate_model.as_str()) {
+                    ("nodes_semantic_vec", gate_vec.to_vec())
                 } else {
                     ("nodes_vec", hash_embedding_384(&request.query).to_vec())
                 }
             } else {
                 ("nodes_vec", hash_embedding_384(&request.query).to_vec())
-            };
+            }
+        } else {
+            ("nodes_vec", hash_embedding_384(&request.query).to_vec())
+        };
 
         let limit_for_query = limit.max(1);
         let terms_count = terms.len();

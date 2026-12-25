@@ -1115,14 +1115,12 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                     "standing (`canon`, `pruned`, or `revoked`) is required",
                 )
             })?;
-            if let Some(arrow_id) = input
-                .arrow_id
-                .or(input.target_id.clone())
-                .filter(|s| !s.trim().is_empty())
-            {
-                if vault.arrow(&arrow_id)?.is_some() || input.node_id.is_none() {
+            let explicit_arrow_id = input.arrow_id.filter(|s| !s.trim().is_empty());
+            let target_id = input.target_id.filter(|s| !s.trim().is_empty());
+            if let Some(candidate_id) = explicit_arrow_id.as_ref().or(target_id.as_ref()) {
+                if explicit_arrow_id.is_some() || vault.arrow(candidate_id)?.is_some() {
                     let outcome = vault.attest_arrow(AttestArrowRequest {
-                        arrow_id,
+                        arrow_id: candidate_id.clone(),
                         standing,
                         valid_until: input.valid_until,
                     })?;
@@ -1131,7 +1129,7 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             }
             let node_id = input
                 .node_id
-                .or(input.target_id)
+                .or(target_id)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| RpcError::new("invalid_params", "arrow_id or target_id required"))?;
             let restore = standing == AttestationStanding::Canon;
@@ -1498,6 +1496,9 @@ pub fn serve_daemon(config: VaultRuntimeConfig, create_key_on_missing: bool) -> 
             return 1;
         }
     };
+    // Scrub key material from the daemon environment now that SQLCipher has unlocked the vault,
+    // before spawning any client threads or child processes.
+    env::remove_var("STET_VAULT_KEY_HEX");
 
     let listener = match UnixListener::bind(&config.socket_path) {
         Ok(listener) => listener,

@@ -200,7 +200,12 @@ function setErr(msg) {
 }
 
 function esc(s) {
-  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function parseMeta(n, field) {
@@ -232,13 +237,21 @@ async function shootPrompt() {
     setErr('');
     const turns = currentThreads().get(activeThreadId) || [];
     const parent = replyParentId || (turns.length ? turns[turns.length - 1].id : null);
-    await rpc('create_node', {
+    const created = await rpc('create_node', {
       content,
       kind: 'turn_user',
       visibility: 'public',
-      local_meta: { board: 'thread', thread_id: activeThreadId },
-      ...(parent ? { parent_id: parent, relation_type: 'replies_to' } : {})
+      local_meta: { board: 'thread', thread_id: activeThreadId }
     });
+    if (parent && created?.id) {
+      await rpc('create_arrow', {
+        source_id: created.id,
+        target_id: parent,
+        role: 'causal',
+        type: 'replies_to',
+        rationale: 'thread reply'
+      });
+    }
     box.value = '';
     replyParentId = null;
     await refreshAll();
@@ -362,9 +375,22 @@ async function refreshAll() {
 }
 
 async function vote(prompt_id, target_option_id, preference) {
-  try { await rpc('answer_census', { prompt_id, mode: 'vote', target_option_id, preference, visibility: 'public' }); await refreshAll(); }
+  try { await rpc('answer_census', { prompt_id, mode: 'vote', target_option_id, preference }); await refreshAll(); }
   catch (e) { setErr(e.message); }
 }
+
+document.getElementById('thread-list')?.addEventListener('click', (ev) => {
+  const btn = ev.target?.closest?.('button[data-thread-id]');
+  if (!btn) return;
+  activeThreadId = btn.dataset.threadId;
+  showView('thread');
+});
+
+document.getElementById('other-stream')?.addEventListener('click', (ev) => {
+  const btn = ev.target?.closest?.('button[data-vote-prompt]');
+  if (!btn) return;
+  vote(btn.dataset.votePrompt, btn.dataset.voteOption, btn.dataset.votePref);
+});
 
 async function loadCredo(format) {
   try { const res = await rpc('render_credo', { format, include_staged: false }); document.getElementById('credo-out').textContent = res.content; }
@@ -378,7 +404,7 @@ function render() {
   const entries = [...map.entries()];
   listEl.innerHTML = entries.map(([tid, nodes]) => {
     const title = (nodes[0]?.content || 'Thread').split('\n')[0].slice(0, 34);
-    return `<button class="th-btn ${tid===activeThreadId && activeView==='thread'?'active':''}" onclick="activeThreadId='${esc(tid)}';showView('thread')">${esc(title)} <span style="opacity:.6;font-size:11px">(${nodes.length})</span></button>`;
+    return `<button class="th-btn ${tid===activeThreadId && activeView==='thread'?'active':''}" data-thread-id="${esc(tid)}">${esc(title)} <span style="opacity:.6;font-size:11px">(${nodes.length})</span></button>`;
   }).join('') || '<div style="padding:8px 10px;opacity:.6;font-size:12px">Shoot a prompt to start</div>';
 
   if (activeView === 'thread') {
@@ -403,13 +429,13 @@ function render() {
 
   const other = document.getElementById('other-stream');
   if (activeView === 'census' && censusState) {
-    other.innerHTML = `<div class="card"><strong>Genesis Census v1</strong> — ${censusState.answered_count} / ${censusState.total_prompts} answered</div>` +
+    other.innerHTML = `<div class="card"><strong>Genesis Census v1</strong> — ${esc(censusState.answered_count)} / ${esc(censusState.total_prompts)} answered</div>` +
       (censusState.prompts || []).map(p => `<div class="card">
-        <div><span class="pill">#${p.index} · Tier ${p.tier}</span></div>
+        <div><span class="pill">#${esc(p.index)} · Tier ${esc(p.tier)}</span></div>
         <p style="font-weight:600;margin:8px 0">${esc(p.question)}</p>
         ${(p.options||[]).map(o => `<div class="opt"><span><strong>${esc(o.label)}.</strong> ${esc(o.text)}</span>
-          <span><button class="btn" onclick="vote('${p.prompt_id}','${o.option_id}','prefers')">Prefer</button>
-          <button class="btn" onclick="vote('${p.prompt_id}','${o.option_id}','rejects')">Reject</button></span></div>`).join('')}
+          <span><button class="btn" data-vote-prompt="${esc(p.prompt_id)}" data-vote-option="${esc(o.option_id)}" data-vote-pref="prefers">Prefer</button>
+          <button class="btn" data-vote-prompt="${esc(p.prompt_id)}" data-vote-option="${esc(o.option_id)}" data-vote-pref="rejects">Reject</button></span></div>`).join('')}
       </div>`).join('');
   } else if (activeView === 'field') {
     other.innerHTML = (fieldState.nodes || []).slice().reverse().map(n => `<div class="card">

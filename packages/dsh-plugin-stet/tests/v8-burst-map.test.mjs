@@ -293,3 +293,55 @@ test('BurstSemanticMap renders interactive 2D SVG nodes/edges and inspects burst
     globalThis.document = prevDoc
   }
 })
+
+test('BurstSemanticMap discards stale out-of-order burst_graph RPC responses', async () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+
+  try {
+    const state = sampleBurstFieldState()
+    const BurstSemanticMap = createV8BurstMap(React)
+    const host = dom.window.document.getElementById('root')
+    const root = createRoot(host)
+
+    const resolvers = []
+    const callV8 = (_method, params) => new Promise((resolve) => {
+      resolvers.push({ params, resolve })
+    })
+
+    await act(async () => {
+      root.render(React.createElement(BurstSemanticMap, { state, activeDocId: 'doc_1', callV8 }))
+    })
+    assert.equal(resolvers.length, 1)
+
+    // Switch to another doc_id before the first RPC resolves
+    await act(async () => {
+      root.render(React.createElement(BurstSemanticMap, { state, activeDocId: 'doc_2', callV8 }))
+    })
+    assert.equal(resolvers.length, 2)
+
+    // Resolve newer request (#2) first with 0 bursts, then stale request (#1) with an open_burst
+    await act(async () => {
+      resolvers[1].resolve({ doc_id: 'doc_2', burst_nodes: [], meme_nodes: [], block_nodes: [], arrows: [], open_burst: null })
+      await Promise.resolve()
+      resolvers[0].resolve({
+        doc_id: 'doc_1',
+        burst_nodes: [],
+        meme_nodes: [],
+        block_nodes: [],
+        arrows: [],
+        open_burst: { post_id: 'doc_2', node_id: 'b_stale', text: { inserted: 'STALE_GHOST', deleted: '' } },
+      })
+      await Promise.resolve()
+    })
+    assert.equal(host.textContent.includes('STALE_GHOST'), false, 'stale out-of-order RPC must not overwrite newer burst map state')
+
+    await act(async () => { root.unmount() })
+  } finally {
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+  }
+})

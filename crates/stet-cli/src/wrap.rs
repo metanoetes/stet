@@ -181,19 +181,36 @@ impl PtyKeyParser {
         }
 
         // Fast-path unbracketed bulk-paste detector: when stdin is an interactive TTY in `Normal`
-        // state and a single `read()` delivers >= BULK_PASTE_THRESHOLD_CHARS pure printable chars
-        // with no escape/control/submit bytes, classify it as an unbracketed paste rather than
-        // superhuman single-microsecond typing.
+        // state and a single `read()` delivers >= BULK_PASTE_THRESHOLD_CHARS printable/whitespace
+        // chars (excluding one optional trailing CR/LF/CRLF) with no escape or edit/cancel control
+        // bytes, classify the pasted body as Paste rather than single-microsecond typing, and emit
+        // Submit afterwards only when terminated by a trailing CR (or LF on non-TTY).
         if self.stdin_is_tty
             && self.state == ParserState::Normal
             && self.utf8_remaining == 0
-            && !bytes.iter().any(|&b| b < 0x20 || b == 0x7F)
+            && !bytes
+                .iter()
+                .any(|&b| b == 0x7F || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
         {
             if let Ok(s) = std::str::from_utf8(bytes) {
-                let char_count = s.chars().count() as u32;
+                let (body, trailing_submit, ends_with_bare_cr) =
+                    if let Some(stripped) = s.strip_suffix("\r\n") {
+                        (stripped, true, false)
+                    } else if let Some(stripped) = s.strip_suffix('\r') {
+                        (stripped, true, true)
+                    } else if let Some(stripped) = s.strip_suffix('\n') {
+                        (stripped, !self.stdin_is_tty, false)
+                    } else {
+                        (s, false, false)
+                    };
+                let char_count = u32::try_from(body.chars().count()).unwrap_or(u32::MAX);
                 if char_count >= BULK_PASTE_THRESHOLD_CHARS {
-                    self.last_was_cr = false;
-                    return vec![self.make_event(t_us, SensorKeyKind::Paste, char_count)];
+                    self.last_was_cr = ends_with_bare_cr;
+                    let mut out = vec![self.make_event(t_us, SensorKeyKind::Paste, char_count)];
+                    if trailing_submit {
+                        out.push(self.make_event(t_us, SensorKeyKind::Submit, 1));
+                    }
+                    return out;
                 }
             }
         }
@@ -763,9 +780,11 @@ mod unix_pty {
                     }
                     Ok(n) => {
                         let chunk = &in_buf[..n];
+                        let pw_before = is_pty_password_mode(master_raw);
                         let write_res = write_all_fd(master_raw, chunk);
+                        let pw_after = is_pty_password_mode(master_raw);
 
-                        if is_pty_password_mode(master_raw) {
+                        if pw_before || pw_after {
                             parser.reset();
                             acc.clear();
                         } else {
@@ -985,6 +1004,18 @@ mod tests {
         // Unbracketed rapid bulk paste (>= 8 printable chars in one read) -> Paste.
         let bulk = p.feed_chunk(b"pasted whole paragraph at once", 700_000);
         assert_eq!(kinds(&bulk), vec![("paste", 30)]);
+
+        // Unbracketed multi-line paste with trailing CR -> Paste + Submit (never Insert burst).
+        let multi_cr = p.feed_chunk(b"line 1\nline 2\r", 800_000);
+        assert_eq!(kinds(&multi_cr), vec![("paste", 13), ("submit", 1)]);
+
+        // Unbracketed multi-line paste with trailing CRLF -> Paste + Submit.
+        let multi_crlf = p.feed_chunk(b"line 1\nline 2\r\n", 850_000);
+        assert_eq!(kinds(&multi_crlf), vec![("paste", 13), ("submit", 1)]);
+
+        // Unbracketed multi-line paste with trailing LF on interactive TTY -> Paste only (no Submit).
+        let multi_lf = p.feed_chunk(b"line 1\nline 2\n", 900_000);
+        assert_eq!(kinds(&multi_lf), vec![("paste", 13)]);
     }
 
     #[test]

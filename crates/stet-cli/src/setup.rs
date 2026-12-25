@@ -136,13 +136,55 @@ fn build_stet_server_entry(stet_exe: &Path, runtime: &VaultRuntimeConfig) -> Val
     })
 }
 
-fn merge_mcp_config(existing: Option<&str>, server_entry: &Value) -> Value {
-    let mut root = existing
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
+fn read_existing_config(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!(
+            "failed to read existing config file {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+fn parse_existing_json_object(existing: Option<&str>, path: &Path) -> Result<Value, String> {
+    let Some(raw) = existing else {
+        return Ok(json!({}));
+    };
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let val = serde_json::from_str::<Value>(raw).map_err(|e| {
+        format!(
+            "refusing to overwrite non-JSON or malformed config file {}: {e}",
+            path.display()
+        )
+    })?;
+    if !val.is_object() {
+        return Err(format!(
+            "refusing to overwrite non-JSON or malformed config file {}: root value is not a JSON object",
+            path.display()
+        ));
+    }
+    Ok(val)
+}
+
+fn merge_mcp_config(
+    existing: Option<&str>,
+    path: &Path,
+    server_entry: &Value,
+) -> Result<Value, String> {
+    let mut root = parse_existing_json_object(existing, path)?;
     let root_obj = root.as_object_mut().expect("object");
     if !root_obj.get("mcpServers").is_some_and(Value::is_object) {
+        if let Some(prev) = root_obj.get("mcpServers") {
+            if !prev.is_null() {
+                return Err(format!(
+                    "refusing to overwrite non-JSON or malformed config file {}: `mcpServers` is not a JSON object",
+                    path.display()
+                ));
+            }
+        }
         root_obj.insert("mcpServers".to_owned(), json!({}));
     }
     let servers = root_obj
@@ -150,7 +192,11 @@ fn merge_mcp_config(existing: Option<&str>, server_entry: &Value) -> Value {
         .and_then(Value::as_object_mut)
         .expect("mcpServers object");
     servers.insert("stet".to_owned(), server_entry.clone());
-    root
+    Ok(root)
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn build_hook_ingest_cmd(
@@ -159,28 +205,27 @@ fn build_hook_ingest_cmd(
     host_name: &str,
     prompt_hook_mode: bool,
 ) -> String {
+    let key_file = shell_single_quote(&runtime.key_file.display().to_string());
+    let exe = shell_single_quote(&stet_exe.display().to_string());
+    let db_path = shell_single_quote(&runtime.db_path.display().to_string());
+    let source_ref = shell_single_quote(host_name);
     if prompt_hook_mode {
         format!(
-            "STET_VAULT_KEY_FILE=\"{}\" \"{}\" --vault \"{}\" ingest --format turns --prompts-only --hook --source-ref \"{host_name}\" -",
-            runtime.key_file.display(),
-            stet_exe.display(),
-            runtime.db_path.display()
+            "STET_VAULT_KEY_FILE={key_file} {exe} --vault {db_path} ingest --format turns --prompts-only --hook --source-ref {source_ref} -"
         )
     } else {
         format!(
-            "STET_VAULT_KEY_FILE=\"{}\" \"{}\" --vault \"{}\" ingest --format turns --source-ref \"{host_name}\" -",
-            runtime.key_file.display(),
-            stet_exe.display(),
-            runtime.db_path.display()
+            "STET_VAULT_KEY_FILE={key_file} {exe} --vault {db_path} ingest --format turns --source-ref {source_ref} -"
         )
     }
 }
 
-fn merge_antigravity_hook_config(existing: Option<&str>, hook_cmd: &str) -> Value {
-    let mut root = existing
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
+fn merge_antigravity_hook_config(
+    existing: Option<&str>,
+    path: &Path,
+    hook_cmd: &str,
+) -> Result<Value, String> {
+    let mut root = parse_existing_json_object(existing, path)?;
     let root_obj = root.as_object_mut().expect("object");
     root_obj.insert(
         "stet-prompt-capture".to_owned(),
@@ -192,31 +237,73 @@ fn merge_antigravity_hook_config(existing: Option<&str>, hook_cmd: &str) -> Valu
             }]
         }),
     );
-    root
+    Ok(root)
 }
 
-fn merge_hook_config(existing: Option<&str>, hook_cmd: &str) -> Value {
-    let mut root = existing
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
+fn is_stet_ingest_command(cmd: &str) -> bool {
+    cmd.to_ascii_lowercase().contains("stet") && cmd.contains("ingest")
+}
+
+fn retain_non_stet_stop_entry(entry: &mut Value) -> bool {
+    if entry
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(is_stet_ingest_command)
+    {
+        return false;
+    }
+    if let Some(nested) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+        let before = nested.len();
+        nested.retain(|h| {
+            !h.get("command")
+                .and_then(Value::as_str)
+                .is_some_and(is_stet_ingest_command)
+        });
+        if nested.len() < before && nested.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+fn merge_hook_config(existing: Option<&str>, path: &Path, hook_cmd: &str) -> Result<Value, String> {
+    let mut root = parse_existing_json_object(existing, path)?;
     let root_obj = root.as_object_mut().expect("object");
     if !root_obj.get("hooks").is_some_and(Value::is_object) {
+        if let Some(prev) = root_obj.get("hooks") {
+            if !prev.is_null() {
+                return Err(format!(
+                    "refusing to overwrite non-JSON or malformed config file {}: `hooks` is not a JSON object",
+                    path.display()
+                ));
+            }
+        }
         root_obj.insert("hooks".to_owned(), json!({}));
     }
     let hooks = root_obj
         .get_mut("hooks")
         .and_then(Value::as_object_mut)
         .expect("hooks object");
-    let stop_entry = json!([{
+    let mut stop_entries: Vec<Value> = match hooks.get("Stop") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(_) => {
+            return Err(format!(
+                "refusing to overwrite non-JSON or malformed config file {}: `hooks.Stop` is not a JSON array",
+                path.display()
+            ));
+        }
+    };
+    stop_entries.retain_mut(retain_non_stet_stop_entry);
+    stop_entries.push(json!({
         "matcher": "*",
         "hooks": [{
             "type": "command",
             "command": hook_cmd,
         }]
-    }]);
-    hooks.insert("Stop".to_owned(), stop_entry);
-    root
+    }));
+    hooks.insert("Stop".to_owned(), Value::Array(stop_entries));
+    Ok(root)
 }
 
 pub fn execute_setup(
@@ -232,8 +319,8 @@ pub fn execute_setup(
     let mut entries = Vec::with_capacity(hosts.len());
     for &host in hosts {
         let path = host.target_path(target_dir);
-        let existing = fs::read_to_string(&path).ok();
-        let merged = merge_mcp_config(existing.as_deref(), &server_entry);
+        let existing = read_existing_config(&path)?;
+        let merged = merge_mcp_config(existing.as_deref(), &path, &server_entry)?;
 
         let written = if dry_run {
             false
@@ -263,11 +350,11 @@ pub fn execute_setup(
             if let Some(hpath) = host.hook_target_path(target_dir) {
                 let is_agy = host == McpHost::Antigravity;
                 let hook_cmd = build_hook_ingest_cmd(&stet_exe, runtime, host.as_str(), is_agy);
-                let prev = fs::read_to_string(&hpath).ok();
+                let prev = read_existing_config(&hpath)?;
                 let merged_hook = if is_agy {
-                    merge_antigravity_hook_config(prev.as_deref(), &hook_cmd)
+                    merge_antigravity_hook_config(prev.as_deref(), &hpath, &hook_cmd)?
                 } else {
-                    merge_hook_config(prev.as_deref(), &hook_cmd)
+                    merge_hook_config(prev.as_deref(), &hpath, &hook_cmd)?
                 };
                 if !dry_run {
                     if let Some(parent) = hpath.parent() {
@@ -308,4 +395,60 @@ pub fn execute_setup(
         ipc_socket: runtime.socket_path.display().to_string(),
         hosts: entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        merge_antigravity_hook_config, merge_hook_config, merge_mcp_config, shell_single_quote,
+    };
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn shell_single_quote_neutralizes_metacharacters_and_single_quotes() {
+        assert_eq!(shell_single_quote("/tmp/a b"), "'/tmp/a b'");
+        assert_eq!(
+            shell_single_quote("/tmp/$HOME/`id`/o'neil"),
+            "'/tmp/$HOME/`id`/o'\\''neil'"
+        );
+    }
+
+    #[test]
+    fn merge_helpers_refuse_malformed_or_non_object_json_and_accept_blank() {
+        let p = Path::new("/tmp/settings.json");
+        let srv = json!({"command": "stet", "args": ["mcp"]});
+        assert!(merge_mcp_config(Some("// jsonc comment\n{}"), p, &srv).is_err());
+        assert!(merge_mcp_config(Some("[]"), p, &srv).is_err());
+        assert!(merge_mcp_config(Some("   \n"), p, &srv).is_ok());
+
+        assert!(merge_antigravity_hook_config(Some("{bad"), p, "stet ingest -").is_err());
+        assert!(merge_hook_config(Some("{bad"), p, "stet ingest -").is_err());
+    }
+
+    #[test]
+    fn merge_hook_config_preserves_existing_stop_hooks_and_dedups_stet() {
+        let p = Path::new("/tmp/settings.json");
+        let existing = r#"{
+            "hooks": {
+                "Stop": [
+                    {"matcher": "*", "hooks": [{"type": "command", "command": "notify-done"}]},
+                    {"matcher": "*", "hooks": [{"type": "command", "command": "STET_VAULT_KEY_FILE='/old' '/old/stet' ingest --format turns -"}]}
+                ]
+            }
+        }"#;
+        let merged = merge_hook_config(
+            Some(existing),
+            p,
+            "STET_VAULT_KEY_FILE='/new' '/new/stet' ingest --format turns -",
+        )
+        .unwrap();
+        let stop = merged["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 2);
+        assert_eq!(stop[0]["hooks"][0]["command"], "notify-done");
+        assert!(stop[1]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("/new/stet"));
+    }
 }

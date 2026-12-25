@@ -646,7 +646,7 @@ const BURST_MAP_CSS = `
  */
 export function createV8BurstMap(React) {
   const h = React.createElement
-  const { useCallback, useEffect, useMemo, useState } = React
+  const { useCallback, useEffect, useMemo, useRef, useState } = React
 
   return function BurstSemanticMap({
     state,
@@ -663,17 +663,28 @@ export function createV8BurstMap(React) {
     const [showBlocks, setShowBlocks] = useState(!compact)
     const [zoom, setZoom] = useState(compact ? 0.88 : 1.0)
 
+    const mountedRef = useRef(true)
+    const requestSeqRef = useRef(0)
+
+    useEffect(() => {
+      mountedRef.current = true
+      return () => { mountedRef.current = false }
+    }, [])
+
     useEffect(() => {
       if (activeDocId) setSelectedDocId(activeDocId)
     }, [activeDocId])
 
     const loadBurstRpc = useCallback(async () => {
       if (typeof callV8 !== 'function') return
+      const reqSeq = ++requestSeqRef.current
       try {
         const params = selectedDocId && selectedDocId !== 'all' ? { doc_id: selectedDocId } : {}
         const res = await callV8('burst_graph', params)
+        if (!mountedRef.current || reqSeq !== requestSeqRef.current) return
         if (res && typeof res === 'object') setBurstGraphData(res)
       } catch {
+        if (!mountedRef.current || reqSeq !== requestSeqRef.current) return
         // Fallback gracefully to `field_state` when `burst_graph` is unimplemented on a mock host.
         setBurstGraphData(null)
       }

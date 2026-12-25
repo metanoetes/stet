@@ -147,10 +147,10 @@ describe('v8 Field composer', () => {
       await act(async () => { setValue(textarea, 'A drafted paragraph.') })
       expect(buttonByText(container, 'Save draft').disabled).toBe(false)
 
-      // Save & settle -> upsert then settle; the draft becomes a child node and leaves the scratchpad
+      // Save & settle -> atomic upsert then settle under one lock; the draft becomes a child node and leaves the scratchpad
       await act(async () => { buttonByText(container, 'Save & settle').click() })
       const methods = vault.calls.map((call) => call.method)
-      expect(methods.slice(-4)).toEqual(['upsert_live_projection', 'field_state', 'settle_live_projections', 'field_state'])
+      expect(methods.slice(-3)).toEqual(['upsert_live_projection', 'settle_live_projections', 'field_state'])
       const upsert = vault.calls.find((call) => call.method === 'upsert_live_projection').params
       expect(upsert).toEqual({ doc_id: docId, block_id: 'draft', kind: 'paragraph', content: 'A drafted paragraph.' })
       const settle = vault.calls.find((call) => call.method === 'settle_live_projections').params

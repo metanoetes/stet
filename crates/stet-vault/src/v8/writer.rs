@@ -8,7 +8,7 @@
 
 use std::any::Any;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -213,6 +213,7 @@ enum ReaderBackend {
         conns: Mutex<Vec<(Connection, i64)>>,
         ready: Condvar,
         closed: AtomicBool,
+        last_seen_dv: AtomicI64,
         external_epoch: AtomicU64,
     },
     InMemoryFallback,
@@ -235,7 +236,8 @@ impl ReaderPool {
     ) -> Result<Self, StoreError> {
         let cap = pool_size.clamp(1, 8);
         let mut conns = Vec::with_capacity(cap);
-        for _ in 0..cap {
+        let mut initial_dv = 0i64;
+        for idx in 0..cap {
             let conn = Connection::open_with_flags(
                 path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -251,6 +253,9 @@ impl ReaderPool {
             let init_dv: i64 = conn
                 .query_row("PRAGMA data_version", [], |r| r.get(0))
                 .unwrap_or(0);
+            if idx == 0 {
+                initial_dv = init_dv;
+            }
             conns.push((conn, init_dv));
         }
         Ok(Self {
@@ -258,6 +263,7 @@ impl ReaderPool {
                 conns: Mutex::new(conns),
                 ready: Condvar::new(),
                 closed: AtomicBool::new(false),
+                last_seen_dv: AtomicI64::new(initial_dv),
                 external_epoch: AtomicU64::new(0),
             }),
         })
@@ -269,8 +275,17 @@ impl ReaderPool {
         }
     }
 
+    /// Return the latest observed external epoch without acquiring a pooled connection.
+    pub(crate) fn current_external_epoch(&self) -> u64 {
+        match &*self.backend {
+            ReaderBackend::InMemoryFallback => 0,
+            ReaderBackend::Pooled { external_epoch, .. } => external_epoch.load(Ordering::Acquire),
+        }
+    }
+
     /// Observe SQLite's `PRAGMA data_version` on a pooled reader connection so external writers
-    /// (such as `stet-cli` writing while `stet-vaultd` is live) immediately bump the cache epoch.
+    /// (such as `stet-cli` writing while `stet-vaultd` is live) immediately bump the cache epoch
+    /// without per-connection cache thrashing across the pooled handles.
     pub(crate) fn external_epoch(&self) -> Result<u64, StoreError> {
         match &*self.backend {
             ReaderBackend::InMemoryFallback => Ok(0),
@@ -278,6 +293,7 @@ impl ReaderPool {
                 conns,
                 ready,
                 closed,
+                last_seen_dv,
                 external_epoch,
             } => {
                 let (conn, mut last_dv) = {
@@ -301,6 +317,24 @@ impl ReaderPool {
                     Ok(dv) => {
                         if dv != last_dv {
                             last_dv = dv;
+                        }
+                        let mut seen = last_seen_dv.load(Ordering::Acquire);
+                        let mut bumped = false;
+                        while dv > seen {
+                            match last_seen_dv.compare_exchange_weak(
+                                seen,
+                                dv,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    bumped = true;
+                                    break;
+                                }
+                                Err(actual) => seen = actual,
+                            }
+                        }
+                        if bumped {
                             external_epoch.fetch_add(1, Ordering::AcqRel) + 1
                         } else {
                             external_epoch.load(Ordering::Acquire)

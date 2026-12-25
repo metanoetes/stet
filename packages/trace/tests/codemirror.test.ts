@@ -407,4 +407,33 @@ describe("attachStetEditor on an existing EditorView", () => {
     expect(ids).toHaveLength(2);
     for (const id of ids) expect(id.startsWith("n_y")).toBe(true);
   });
+
+  it("multi-paragraph cut followed by separate pastes consumes only each matched parent id", () => {
+    const ref: DocRef = { doc: docWith("First para\n\nSecond para\n\nKeep") };
+    const ed = mount(ref);
+    const [a, b, c] = ed.paragraphs().map((p) => p.id) as [NodeId, NodeId, NodeId];
+
+    // Cut "First para\n\nSecond para\n\n"
+    ed.view.dispatch({ changes: { from: 0, to: 25, insert: "" }, userEvent: "delete.cut" });
+    expect(ed.paragraphs().map((p) => p.id)).toEqual([c]);
+
+    // Paste only "First para" first -> born=move with parent=a; b must remain in the cut register
+    ed.view.dispatch({ changes: { from: 4, insert: "\n\nFirst para" }, userEvent: "input.paste" });
+    const movedA = ed.paragraphs()[1]!.id;
+    expect(ref.doc.anchors[movedA]!.born.toString()).toBe("move");
+    expect(ref.doc.anchors[movedA]!.parent!.toString()).toBe(a);
+
+    // Paste "Second para" next -> born=move with parent=b (not cleared by the first paste!)
+    const endPos = ed.view.state.doc.length;
+    ed.view.dispatch({ changes: { from: endPos, insert: "\n\nSecond para" }, userEvent: "input.paste" });
+    const movedB = ed.paragraphs()[2]!.id;
+    expect(ref.doc.anchors[movedB]!.born.toString()).toBe("move");
+    expect(ref.doc.anchors[movedB]!.parent!.toString()).toBe(b);
+
+    // Pasting "First para" a second time is now a copy (born=paste), never a second move
+    const endPos2 = ed.view.state.doc.length;
+    ed.view.dispatch({ changes: { from: endPos2, insert: "\n\nFirst para" }, userEvent: "input.paste" });
+    const copiedA = ed.paragraphs()[3]!.id;
+    expect(ref.doc.anchors[copiedA]!.born.toString()).toBe("paste");
+  });
 });

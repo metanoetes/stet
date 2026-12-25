@@ -617,21 +617,31 @@ pub(crate) fn compute_ai_posture_by_model_in(
         }
     }
 
-    // 5. `arrows` authored by model-attributed child actors whose endpoints are visible.
+    // 5. `arrows` authored by model-attributed child actors whose transitive endpoints are visible.
     {
         let mut stmt = conn.prepare(&format!(
             "SELECT {ARROW_COLUMNS} FROM arrows ORDER BY created_at, id"
         ))?;
         let rows = stmt.query_map([], super::row_to_arrow)?;
-        for row in rows {
-            let arrow: Arrow = row?;
+        let all_arrows: Vec<Arrow> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let arrow_endpoints: BTreeMap<String, (String, String)> = all_arrows
+            .iter()
+            .map(|a| (a.id.clone(), (a.source_id.clone(), a.target_id.clone())))
+            .collect();
+        let mut arrow_vis_memo: BTreeMap<&str, bool> = BTreeMap::new();
+        for arrow in all_arrows {
             let Some(model) = actor_to_model.get(&arrow.author_pubkey).cloned() else {
                 continue;
             };
-            let endpoints_visible = [&arrow.source_id, &arrow.target_id]
-                .into_iter()
-                .all(|endpoint| !all_node_ids.contains(endpoint) || visible.contains_key(endpoint));
-            if !endpoints_visible {
+            if !super::mcp_tools::arrow_endpoints_visible(
+                &arrow.id,
+                &arrow.source_id,
+                &arrow.target_id,
+                visible,
+                all_node_ids,
+                &arrow_endpoints,
+                &mut arrow_vis_memo,
+            ) {
                 continue;
             }
             let bucket = buckets.entry(model).or_default();
@@ -749,7 +759,7 @@ pub(crate) fn load_model_policies_in(
     Ok(map)
 }
 
-fn find_matching_policy<'a>(
+fn find_direct_matching_policy<'a>(
     policies: &'a BTreeMap<String, ModelPosturePolicy>,
     model: &str,
 ) -> Option<&'a ModelPosturePolicy> {
@@ -758,13 +768,22 @@ fn find_matching_policy<'a>(
     }
     let matches: Vec<&ModelPosturePolicy> = policies
         .values()
-        .filter(|p| model_matches(&p.model, model))
+        .filter(|p| p.model != "*" && p.model != "default" && model_matches(&p.model, model))
         .collect();
     if matches.len() == 1 {
         Some(matches[0])
     } else {
         None
     }
+}
+
+fn find_matching_policy<'a>(
+    policies: &'a BTreeMap<String, ModelPosturePolicy>,
+    model: &str,
+) -> Option<&'a ModelPosturePolicy> {
+    find_direct_matching_policy(policies, model)
+        .or_else(|| policies.get("*"))
+        .or_else(|| policies.get("default"))
 }
 
 fn find_matching_posture<'a>(
@@ -995,7 +1014,7 @@ impl Vault {
                 all_models.insert(m.clone());
             }
             for m in postures.keys() {
-                if find_matching_policy(&policies, m).is_none() {
+                if find_direct_matching_policy(&policies, m).is_none() {
                     all_models.insert(m.clone());
                 }
             }

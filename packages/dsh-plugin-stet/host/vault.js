@@ -9,6 +9,11 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
 const KEY_PATTERN = /^[0-9a-fA-F]{64}$/
+const KEYCHAIN_SENTINEL_PATTERN = /^keychain:[^:\r\n]+:[^\r\n]+$/
+
+export function isKeychainSentinel(value) {
+  return typeof value === 'string' && KEYCHAIN_SENTINEL_PATTERN.test(value.trim())
+}
 
 function normalizeKeyHex(value, source) {
   if (typeof value !== 'string') {
@@ -21,11 +26,7 @@ function normalizeKeyHex(value, source) {
   return key.toLowerCase()
 }
 
-/**
- * Read a 32-byte hex key from `keyPath`, or create one with mode 0600 when the file is absent.
- * Existing files are tightened back to 0600. The returned value is for the Host process only.
- */
-export function readOrCreateKey(keyPath) {
+function readOrCreateKeyEntry(keyPath) {
   mkdirSync(dirname(keyPath), { recursive: true, mode: 0o700 })
 
   let raw
@@ -35,13 +36,18 @@ export function readOrCreateKey(keyPath) {
     if (error.code !== 'ENOENT') throw error
   }
   if (raw !== undefined) {
-    const key = normalizeKeyHex(raw, `vault key file ${keyPath}`)
     try {
       chmodSync(keyPath, 0o600)
     } catch {
       // Best effort on filesystems without POSIX modes.
     }
-    return key
+    if (isKeychainSentinel(raw)) {
+      return { keyHex: null, keychainWrapped: true }
+    }
+    return {
+      keyHex: normalizeKeyHex(raw, `vault key file ${keyPath}`),
+      keychainWrapped: false,
+    }
   }
 
   const key = randomBytes(32).toString('hex')
@@ -49,7 +55,19 @@ export function readOrCreateKey(keyPath) {
     writeFileSync(keyPath, `${key}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
   } catch (error) {
     if (error.code === 'EEXIST') {
-      return normalizeKeyHex(readFileSync(keyPath, 'utf8'), `vault key file ${keyPath}`)
+      const existing = readFileSync(keyPath, 'utf8')
+      try {
+        chmodSync(keyPath, 0o600)
+      } catch {
+        // Best effort on filesystems without POSIX modes.
+      }
+      if (isKeychainSentinel(existing)) {
+        return { keyHex: null, keychainWrapped: true }
+      }
+      return {
+        keyHex: normalizeKeyHex(existing, `vault key file ${keyPath}`),
+        keychainWrapped: false,
+      }
     }
     throw error
   }
@@ -58,7 +76,17 @@ export function readOrCreateKey(keyPath) {
   } catch {
     // Best effort on filesystems without POSIX modes.
   }
-  return key
+  return { keyHex: key, keychainWrapped: false }
+}
+
+/**
+ * Read a 32-byte hex key from `keyPath`, or create one with mode 0600 when the file is absent.
+ * Existing files are tightened back to 0600. Keychain sentinel files return `null` so callers
+ * can pass `STET_VAULT_KEY_FILE` directly to `stet-vaultd`. The returned value is for the Host
+ * process only.
+ */
+export function readOrCreateKey(keyPath) {
+  return readOrCreateKeyEntry(keyPath).keyHex
 }
 
 /**
@@ -88,18 +116,23 @@ export function resolveVaultSettings({ config = {}, env = process.env, profileDi
 
   const vaultPath = resolve(String(cfg.vaultPath ?? variables.STET_VAULT_DB ?? join(dataDir, 'vault.db')))
 
-  let keyHex
+  let keyHex = null
   let keyPath
+  let keychainWrapped = false
   if (cfg.vaultKeyHex !== undefined) {
     keyHex = normalizeKeyHex(String(cfg.vaultKeyHex), 'config.vaultKeyHex')
   } else if (cfg.keyPath !== undefined || cfg.keyFile !== undefined) {
     keyPath = resolve(String(cfg.keyPath ?? cfg.keyFile))
-    keyHex = readOrCreateKey(keyPath)
+    const entry = readOrCreateKeyEntry(keyPath)
+    keyHex = entry.keyHex
+    keychainWrapped = entry.keychainWrapped
   } else if (variables.STET_VAULT_KEY_HEX !== undefined) {
     keyHex = normalizeKeyHex(variables.STET_VAULT_KEY_HEX, 'STET_VAULT_KEY_HEX')
   } else {
     keyPath = resolve(String(variables.STET_VAULT_KEY_FILE ?? join(dirname(vaultPath), 'vault.key')))
-    keyHex = readOrCreateKey(keyPath)
+    const entry = readOrCreateKeyEntry(keyPath)
+    keyHex = entry.keyHex
+    keychainWrapped = entry.keychainWrapped
   }
 
   const sidecar = cfg.sidecarPath ?? cfg.hostBin ?? cfg.vaultHostBin ?? variables.STET_VAULT_HOST_BIN
@@ -107,6 +140,7 @@ export function resolveVaultSettings({ config = {}, env = process.env, profileDi
     vaultPath,
     keyHex,
     keyPath,
+    keychainWrapped,
     sidecarPath: typeof sidecar === 'string' && sidecar.length > 0 ? resolve(sidecar) : undefined,
   }
 }

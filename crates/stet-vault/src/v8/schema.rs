@@ -202,10 +202,13 @@ BEGIN SELECT RAISE(ABORT, 'arrows are retained as tombstones, never deleted'); E
 ///   `Vault::export_recovery_phrase`.
 /// - `actor_derivations`: the smallest-unused-index ledger behind deterministic child keys.
 /// - `vault_meta`: small key/value facts (the migration report, the schema tag).
-/// - `node_effective_visibility`: the recursive privacy-inheritance gate base. It walks
-///   `parent_id` plus causal/structural arrows in **both** directions and ignores arrow
-///   status/validity on purpose: pruning or superseding can never make a `vault_only`
-///   descendant readable. Rank: `vault_only > obfuscated > staged > public`.
+/// - `node_effective_visibility`: the recursive privacy-inheritance gate base. `vault_only` (rank
+///   4) propagates fail-closed across `parent_id` and all `causal`/`structural` arrows in both
+///   directions regardless of arrow status/validity, so pruning or superseding can never make a
+///   `vault_only` descendant readable. `staged` (rank 2) and `obfuscated` (rank 3) propagate across
+///   `parent_id` and `status = 'canon'` `causal`/`structural` arrows only, so a bot-proposed
+///   `staged` node or pruned arrow can never suppress a `public` document. Rank:
+///   `vault_only > obfuscated > staged > public`.
 pub const INTERNAL_DDL: &str = r#"
 CREATE TABLE vault_identity (
   id          INTEGER PRIMARY KEY CHECK (id = 1),
@@ -301,12 +304,14 @@ CREATE INDEX idx_v8_bursts_doc ON v8_bursts(doc_id, created_at DESC, burst_id DE
 
 CREATE VIEW node_effective_visibility AS
 WITH RECURSIVE
-structural_links(u, v) AS (
-  SELECT parent_id, id FROM nodes WHERE parent_id IS NOT NULL
+structural_links(u, v, is_canon) AS (
+  SELECT parent_id, id, 1 FROM nodes WHERE parent_id IS NOT NULL
   UNION ALL
-  SELECT source_id, target_id FROM arrows WHERE role IN ('causal','structural')
+  SELECT source_id, target_id, CASE WHEN status = 'canon' THEN 1 ELSE 0 END
+  FROM arrows WHERE role IN ('causal','structural')
   UNION ALL
-  SELECT target_id, source_id FROM arrows WHERE role IN ('causal','structural')
+  SELECT target_id, source_id, CASE WHEN status = 'canon' THEN 1 ELSE 0 END
+  FROM arrows WHERE role IN ('causal','structural')
 ),
 elevated(node_id, rank) AS (
   SELECT id,
@@ -319,6 +324,7 @@ elevated(node_id, rank) AS (
   SELECT l.v, e.rank
   FROM elevated e
   JOIN structural_links l ON l.u = e.node_id
+  WHERE e.rank = 4 OR l.is_canon = 1
 )
 SELECT n.id AS node_id,
        CASE COALESCE(e.max_rank, 1)
@@ -690,7 +696,6 @@ pub fn ensure_signature_columns(conn: &Connection) -> Result<(), StoreError> {
         }
     }
     ensure_parity_columns(conn)?;
-    refresh_effective_visibility_view(conn)?;
     Ok(())
 }
 
@@ -705,17 +710,20 @@ fn refresh_effective_visibility_view(conn: &Connection) -> Result<(), StoreError
     if view_sql.as_deref().is_none_or(|s| {
         s.contains("ancestors(start_id")
             || !s.contains("visibility IN ('staged','obfuscated','vault_only')")
+            || !s.contains("is_canon")
     }) {
         conn.execute_batch(
             "DROP VIEW IF EXISTS node_effective_visibility;
              CREATE VIEW node_effective_visibility AS
              WITH RECURSIVE
-             structural_links(u, v) AS (
-               SELECT parent_id, id FROM nodes WHERE parent_id IS NOT NULL
+             structural_links(u, v, is_canon) AS (
+               SELECT parent_id, id, 1 FROM nodes WHERE parent_id IS NOT NULL
                UNION ALL
-               SELECT source_id, target_id FROM arrows WHERE role IN ('causal','structural')
+               SELECT source_id, target_id, CASE WHEN status = 'canon' THEN 1 ELSE 0 END
+               FROM arrows WHERE role IN ('causal','structural')
                UNION ALL
-               SELECT target_id, source_id FROM arrows WHERE role IN ('causal','structural')
+               SELECT target_id, source_id, CASE WHEN status = 'canon' THEN 1 ELSE 0 END
+               FROM arrows WHERE role IN ('causal','structural')
              ),
              elevated(node_id, rank) AS (
                SELECT id,
@@ -728,6 +736,7 @@ fn refresh_effective_visibility_view(conn: &Connection) -> Result<(), StoreError
                SELECT l.v, e.rank
                FROM elevated e
                JOIN structural_links l ON l.u = e.node_id
+               WHERE e.rank = 4 OR l.is_canon = 1
              )
              SELECT n.id AS node_id,
                     CASE COALESCE(e.max_rank, 1)
@@ -901,6 +910,7 @@ pub fn ensure_parity_columns(conn: &Connection) -> Result<(), StoreError> {
     if !actors_sql.unwrap_or_default().contains("'ephemeral_ghost'") {
         rebuild_actors_for_ephemeral_ghost(conn)?;
     }
+    refresh_effective_visibility_view(conn)?;
     Ok(())
 }
 

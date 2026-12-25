@@ -101,6 +101,62 @@ fn is_loopback_host(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+fn is_loopback_host_header(raw_host: &str) -> bool {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host_part = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        inside
+    } else if trimmed == "::1" {
+        "::1"
+    } else if let Some((h, port_str)) = trimmed.rsplit_once(':') {
+        if h.contains(':') || port_str.is_empty() || port_str.parse::<u16>().is_err() {
+            return false;
+        }
+        h
+    } else {
+        trimmed
+    };
+
+    is_loopback_host(host_part)
+}
+
+fn is_allowed_loopback_origin(origin: &str, bound_port: u16) -> bool {
+    let o = origin.trim();
+    if o.eq_ignore_ascii_case(&format!("http://127.0.0.1:{bound_port}"))
+        || o.eq_ignore_ascii_case(&format!("http://localhost:{bound_port}"))
+        || o.eq_ignore_ascii_case(&format!("http://[::1]:{bound_port}"))
+    {
+        return true;
+    }
+    if bound_port == 80 {
+        return o.eq_ignore_ascii_case("http://127.0.0.1")
+            || o.eq_ignore_ascii_case("http://localhost")
+            || o.eq_ignore_ascii_case("http://[::1]");
+    }
+    false
+}
+
+fn is_json_content_type(req: &HttpRequest) -> bool {
+    let Some(ct) = req.headers.get("content-type") else {
+        return false;
+    };
+    let media_type = ct.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
 fn generate_ephemeral_token() -> Result<String, String> {
     let mut bytes = [0u8; 24];
     getrandom::fill(&mut bytes)
@@ -285,7 +341,13 @@ fn write_json_response(
     );
 }
 
-fn handle_http_connection(mut stream: TcpStream, vault: &Vault, expected_token: Option<&str>) {
+fn handle_http_connection(
+    mut stream: TcpStream,
+    vault: &Vault,
+    expected_token: Option<&str>,
+    bound_port: u16,
+    allow_remote: bool,
+) {
     let req = match read_http_request(&mut stream) {
         Ok(Some(r)) => r,
         Ok(None) => return,
@@ -299,6 +361,20 @@ fn handle_http_connection(mut stream: TcpStream, vault: &Vault, expected_token: 
             return;
         }
     };
+
+    if !allow_remote {
+        if let Some(host_hdr) = req.headers.get("host") {
+            if !is_loopback_host_header(host_hdr) {
+                write_json_response(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &json!({"ok": false, "error": {"code": "forbidden_host", "message": "non-loopback Host header rejected"}}),
+                );
+                return;
+            }
+        }
+    }
 
     if !request_authorized(&req, expected_token) {
         write_json_response(
@@ -336,6 +412,42 @@ fn handle_http_connection(mut stream: TcpStream, vault: &Vault, expected_token: 
             ),
         },
         ("POST", "/api/stet-v8") => {
+            if let Some(sfs) = req.headers.get("sec-fetch-site") {
+                let sfs_val = sfs.trim();
+                if !sfs_val.eq_ignore_ascii_case("same-origin")
+                    && !sfs_val.eq_ignore_ascii_case("none")
+                {
+                    write_json_response(
+                        &mut stream,
+                        403,
+                        "Forbidden",
+                        &json!({"ok": false, "error": {"code": "forbidden_origin", "message": "cross-site request rejected"}}),
+                    );
+                    return;
+                }
+            }
+            if !allow_remote {
+                if let Some(origin) = req.headers.get("origin") {
+                    if !is_allowed_loopback_origin(origin, bound_port) {
+                        write_json_response(
+                            &mut stream,
+                            403,
+                            "Forbidden",
+                            &json!({"ok": false, "error": {"code": "forbidden_origin", "message": "cross-origin request rejected"}}),
+                        );
+                        return;
+                    }
+                }
+            }
+            if !is_json_content_type(&req) {
+                write_json_response(
+                    &mut stream,
+                    415,
+                    "Unsupported Media Type",
+                    &json!({"ok": false, "error": {"code": "unsupported_media_type", "message": "Content-Type must be application/json"}}),
+                );
+                return;
+            }
             let parsed: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(err) => {
@@ -449,7 +561,13 @@ pub fn run_serve(vault: &Vault, opts: ServeOptions) -> Result<(), String> {
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
-                handle_http_connection(stream, vault, token.as_deref());
+                handle_http_connection(
+                    stream,
+                    vault,
+                    token.as_deref(),
+                    bound.port(),
+                    opts.allow_remote,
+                );
                 served += 1;
                 if opts.max_requests.is_some_and(|max| served >= max) {
                     break;
@@ -459,4 +577,60 @@ pub fn run_serve(vault: &Vault, opts: ServeOptions) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_allowed_loopback_origin, is_json_content_type, is_loopback_host_header, HttpRequest,
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn loopback_host_header_blocks_dns_rebinding() {
+        assert!(is_loopback_host_header("127.0.0.1:8787"));
+        assert!(is_loopback_host_header("127.0.0.1"));
+        assert!(is_loopback_host_header("localhost:8787"));
+        assert!(is_loopback_host_header("LOCALHOST"));
+        assert!(is_loopback_host_header("[::1]:8787"));
+        assert!(is_loopback_host_header("[::1]"));
+        assert!(is_loopback_host_header("::1"));
+        assert!(!is_loopback_host_header("evil.com:8787"));
+        assert!(!is_loopback_host_header("localhost.evil.com:8787"));
+        assert!(!is_loopback_host_header("127.0.0.1:notaport"));
+        assert!(!is_loopback_host_header("[::1]evil"));
+    }
+
+    #[test]
+    fn origin_and_content_type_checks_block_cross_port_csrf() {
+        assert!(is_allowed_loopback_origin("http://127.0.0.1:8787", 8787));
+        assert!(is_allowed_loopback_origin("http://localhost:8787", 8787));
+        assert!(is_allowed_loopback_origin("http://[::1]:8787", 8787));
+        assert!(!is_allowed_loopback_origin("http://127.0.0.1:9999", 8787));
+        assert!(!is_allowed_loopback_origin("http://evil.example", 8787));
+        assert!(!is_allowed_loopback_origin("null", 8787));
+
+        let make_req = |ct: Option<&str>| {
+            let mut headers = BTreeMap::new();
+            if let Some(v) = ct {
+                headers.insert("content-type".to_owned(), v.to_owned());
+            }
+            HttpRequest {
+                method: "POST".to_owned(),
+                path: "/api/stet-v8".to_owned(),
+                query: String::new(),
+                headers,
+                body: Vec::new(),
+            }
+        };
+        assert!(is_json_content_type(&make_req(Some("application/json"))));
+        assert!(is_json_content_type(&make_req(Some(
+            "application/json; charset=utf-8"
+        ))));
+        assert!(!is_json_content_type(&make_req(Some("text/plain"))));
+        assert!(!is_json_content_type(&make_req(Some(
+            "application/x-www-form-urlencoded"
+        ))));
+        assert!(!is_json_content_type(&make_req(None)));
+    }
 }

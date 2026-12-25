@@ -657,7 +657,24 @@ fn v8_writes_are_typed_gated_and_durable() {
         Some(Visibility::VaultOnly),
         "a pruned link still hides"
     );
-    // Inheritance follows causal links both ways: the public root is staged through its staged reply.
+    // Proposed causal links from staged bot replies must NOT suppress a public root.
+    assert_eq!(
+        vault.effective_visibility("n-root").unwrap(),
+        Some(Visibility::Public)
+    );
+    // Canon causal links DO propagate staged visibility both ways.
+    vault
+        .insert_arrow(NewArrow {
+            id: "a-canon-staged".into(),
+            source_id: "n-reply".into(),
+            target_id: "n-root".into(),
+            role: ArrowRole::Causal,
+            arrow_type: ArrowType::RepliesTo,
+            author_pubkey: root.pubkey.clone(),
+            status: ArrowStatus::Canon,
+            ..arrow.clone()
+        })
+        .unwrap();
     assert_eq!(
         vault.effective_visibility("n-root").unwrap(),
         Some(Visibility::Staged)

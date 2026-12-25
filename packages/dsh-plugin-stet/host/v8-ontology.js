@@ -341,6 +341,208 @@ function unwrapOk(envelope) {
   return envelope && envelope.ok === true ? envelope.value : null
 }
 
+function isNodeDirectlyConfidential(node) {
+  if (!node || typeof node !== 'object') return false
+  if (node.visibility === 'vault_only') return true
+  const local = parseJsonObject(node.local_meta_json)
+  const meta = parseJsonObject(node.meta_json)
+  if (local.off_the_record === true || meta.off_the_record === true) return true
+  if (local.shredded === true || meta.shredded === true) return true
+  return false
+}
+
+function isNodeDirectlyPruned(node) {
+  if (!node || typeof node !== 'object') return false
+  const local = parseJsonObject(node.local_meta_json)
+  const meta = parseJsonObject(node.meta_json)
+  return local.ui_state === 'pruned' || meta.ui_state === 'pruned'
+}
+
+/**
+ * Determine whether `node` must be withheld from remote models & public/agent surfaces:
+ * - direct `vault_only`, `off_the_record`, `shredded`, or `ui_state === 'pruned'`
+ * - full multi-hop `parent_id` ancestor chain (cycle-safe)
+ * - cycle-safe traversal across `causal` and `structural` arrow neighbors (and their ancestors)
+ */
+export function isNodeVaultOnly(node, nodesById = null, arrows = null) {
+  if (!node || typeof node !== 'object') return false
+  if (isNodeDirectlyConfidential(node) || isNodeDirectlyPruned(node)) return true
+
+  // Multi-hop `parent_id` ancestor check (cycle-safe) for both confidentiality and pruned state.
+  if (nodesById && typeof nodesById.get === 'function') {
+    const seenParents = new Set(typeof node.id === 'string' ? [node.id] : [])
+    let curParentId = node.parent_id
+    while (typeof curParentId === 'string' && curParentId && !seenParents.has(curParentId)) {
+      seenParents.add(curParentId)
+      const parent = nodesById.get(curParentId)
+      if (!parent) break
+      if (isNodeDirectlyConfidential(parent) || isNodeDirectlyPruned(parent)) return true
+      curParentId = parent.parent_id
+    }
+  }
+
+  // Cycle-safe BFS across `causal`/`structural` arrow neighbors + upward `parent_id` edges.
+  if (typeof node.id === 'string' && Array.isArray(arrows) && arrows.length > 0 && nodesById && typeof nodesById.get === 'function') {
+    const adj = new Map()
+    const addNeighbor = (u, v) => {
+      if (!u || !v || u === v) return
+      let list = adj.get(u)
+      if (!list) {
+        list = []
+        adj.set(u, list)
+      }
+      list.push(v)
+    }
+    for (const arrow of arrows) {
+      if (!arrow || (arrow.role !== 'causal' && arrow.role !== 'structural')) continue
+      if (typeof arrow.source_id === 'string' && typeof arrow.target_id === 'string') {
+        addNeighbor(arrow.source_id, arrow.target_id)
+        addNeighbor(arrow.target_id, arrow.source_id)
+      }
+    }
+
+    const visited = new Set([node.id])
+    const queue = [node.id]
+    let head = 0
+    while (head < queue.length) {
+      const curId = queue[head]
+      head += 1
+      const curNode = curId === node.id ? node : nodesById.get(curId)
+      if (curNode) {
+        if (curId !== node.id && isNodeDirectlyConfidential(curNode)) return true
+        if (typeof curNode.parent_id === 'string' && curNode.parent_id && !visited.has(curNode.parent_id)) {
+          visited.add(curNode.parent_id)
+          queue.push(curNode.parent_id)
+        }
+      }
+      const neighbors = adj.get(curId)
+      if (neighbors) {
+        for (const nextId of neighbors) {
+          if (!visited.has(nextId)) {
+            visited.add(nextId)
+            queue.push(nextId)
+          }
+        }
+      }
+    }
+  }
+
+  return false
+}
+
+function buildOntologyVaultOnlySet(state) {
+  const excludedIds = new Set()
+  const nodes = Array.isArray(state?.nodes) ? state.nodes : []
+  const arrows = Array.isArray(state?.arrows) ? state.arrows : []
+  if (nodes.length === 0) return excludedIds
+
+  const childAdj = new Map()
+  const linkAdj = new Map()
+  const pushEdge = (map, u, v) => {
+    if (!u || !v || u === v) return
+    let list = map.get(u)
+    if (!list) {
+      list = []
+      map.set(u, list)
+    }
+    list.push(v)
+  }
+
+  const confidentialQueue = []
+  const prunedQueue = []
+  for (const node of nodes) {
+    if (!node || typeof node.id !== 'string') continue
+    if (typeof node.parent_id === 'string' && node.parent_id) {
+      pushEdge(childAdj, node.parent_id, node.id)
+      pushEdge(linkAdj, node.parent_id, node.id)
+    }
+    if (isNodeDirectlyConfidential(node)) {
+      if (!excludedIds.has(node.id)) {
+        excludedIds.add(node.id)
+        confidentialQueue.push(node.id)
+      }
+    } else if (isNodeDirectlyPruned(node)) {
+      prunedQueue.push(node.id)
+    }
+  }
+
+  for (const arrow of arrows) {
+    if (!arrow || (arrow.role !== 'causal' && arrow.role !== 'structural')) continue
+    if (typeof arrow.source_id === 'string' && typeof arrow.target_id === 'string') {
+      pushEdge(linkAdj, arrow.source_id, arrow.target_id)
+      pushEdge(linkAdj, arrow.target_id, arrow.source_id)
+    }
+  }
+
+  let head = 0
+  while (head < confidentialQueue.length) {
+    const cur = confidentialQueue[head]
+    head += 1
+    const neighbors = linkAdj.get(cur)
+    if (!neighbors) continue
+    for (const nextId of neighbors) {
+      if (!excludedIds.has(nextId)) {
+        excludedIds.add(nextId)
+        confidentialQueue.push(nextId)
+      }
+    }
+  }
+
+  const prunedSeen = new Set()
+  for (const id of prunedQueue) {
+    if (!prunedSeen.has(id)) {
+      prunedSeen.add(id)
+      excludedIds.add(id)
+    }
+  }
+  let pHead = 0
+  while (pHead < prunedQueue.length) {
+    const cur = prunedQueue[pHead]
+    pHead += 1
+    const children = childAdj.get(cur)
+    if (!children) continue
+    for (const childId of children) {
+      if (!prunedSeen.has(childId)) {
+        prunedSeen.add(childId)
+        excludedIds.add(childId)
+        prunedQueue.push(childId)
+      }
+    }
+  }
+
+  return excludedIds
+}
+
+function buildMemeVisibilityStats(state, vaultOnlyIds) {
+  const visibleCounts = new Map()
+  const visibleCanonCounts = new Map()
+  const vaultOnlySourceCounts = new Map()
+  for (const a of state?.arrows || []) {
+    if (!a || a.status === 'pruned' || a.valid_until) continue
+    if (a.role !== 'associative' || a.type !== 'tagged_with') continue
+    if (vaultOnlyIds.has(a.target_id)) continue
+    if (vaultOnlyIds.has(a.source_id)) {
+      vaultOnlySourceCounts.set(a.target_id, (vaultOnlySourceCounts.get(a.target_id) || 0) + 1)
+      continue
+    }
+    visibleCounts.set(a.target_id, (visibleCounts.get(a.target_id) || 0) + 1)
+    if (a.status === 'canon') {
+      visibleCanonCounts.set(a.target_id, (visibleCanonCounts.get(a.target_id) || 0) + 1)
+    }
+  }
+
+  const excludedMemeIds = new Set()
+  for (const n of state?.nodes || []) {
+    if (!n || n.kind !== 'meme' || typeof n.id !== 'string') continue
+    const visibleDeg = visibleCounts.get(n.id) || 0
+    const secretDeg = vaultOnlySourceCounts.get(n.id) || 0
+    if (vaultOnlyIds.has(n.id) || (secretDeg > 0 && visibleDeg === 0)) {
+      excludedMemeIds.add(n.id)
+    }
+  }
+  return { visibleCounts, visibleCanonCounts, excludedMemeIds }
+}
+
 /**
  * Pure local 3-way RRF (`search_field`) -> Personalized PageRank (`walk_arrows`) collision pass.
  * Costs zero LLM calls and surfaces genuinely disparate nodes across other chats, essays, & glosses.
@@ -365,17 +567,22 @@ export async function computeFieldCollisions(
   for (const n of state.nodes) {
     if (n && typeof n.id === 'string') nodesById.set(n.id, n)
   }
+  const vaultOnlyIds = buildOntologyVaultOnlySet(state)
+  const { excludedMemeIds } = buildMemeVisibilityStats(state, vaultOnlyIds)
 
   const seedSet = new Set(
-    (Array.isArray(extraSeedIds) ? extraSeedIds : []).filter((id) => nodesById.has(id)),
+    (Array.isArray(extraSeedIds) ? extraSeedIds : []).filter(
+      (id) => nodesById.has(id) && !vaultOnlyIds.has(id) && !excludedMemeIds.has(id),
+    ),
   )
-  if (activeDocId && nodesById.has(activeDocId)) {
+  if (activeDocId && nodesById.has(activeDocId) && !vaultOnlyIds.has(activeDocId)) {
     seedSet.add(activeDocId)
     // Include latest settled blocks AND sealed L2 bursts of activeDocId as PPR seeds so mass flows
     // out from the open essay's memes even before an edition is formally committed!
     for (const n of state.nodes) {
       if (
         n.parent_id === activeDocId
+        && !vaultOnlyIds.has(n.id)
         && (n.kind === 'block' || (n.kind === 'snapshot' && parseJsonObject(n.meta_json).snapshot_role === 'l2_burst'))
         && seedSet.size < 10
       ) {
@@ -396,8 +603,15 @@ export async function computeFieldCollisions(
     }))
     if (searchRes && Array.isArray(searchRes.items)) {
       for (const hit of searchRes.items) {
-        if (hit?.node?.id && seedSet.size < 14) {
-          seedSet.add(hit.node.id)
+        const hitNode = hit?.node
+        if (
+          hitNode?.id
+          && !vaultOnlyIds.has(hitNode.id)
+          && !excludedMemeIds.has(hitNode.id)
+          && !isNodeVaultOnly(hitNode, nodesById, state.arrows)
+          && seedSet.size < 14
+        ) {
+          seedSet.add(hitNode.id)
         }
       }
     }
@@ -413,7 +627,14 @@ export async function computeFieldCollisions(
   if (!walkRes || !Array.isArray(walkRes.nodes)) return []
 
   const activeArrows = Array.isArray(state.arrows)
-    ? state.arrows.filter((a) => a && a.status !== 'pruned' && !a.valid_until)
+    ? state.arrows.filter(
+      (a) =>
+        a
+        && a.status !== 'pruned'
+        && !a.valid_until
+        && !vaultOnlyIds.has(a.source_id)
+        && !vaultOnlyIds.has(a.target_id),
+    )
     : []
 
   // Map each node -> its attached meme labels so collisions can cite the exact shared `#meme` bridge!
@@ -421,7 +642,7 @@ export async function computeFieldCollisions(
   for (const arrow of activeArrows) {
     if (arrow.role === 'associative' && arrow.type === 'tagged_with') {
       const memeNode = nodesById.get(arrow.target_id)
-      if (memeNode && memeNode.kind === 'meme') {
+      if (memeNode && memeNode.kind === 'meme' && !excludedMemeIds.has(memeNode.id)) {
         const list = memesByNodeId.get(arrow.source_id) || []
         if (!list.includes(memeNode.content)) list.push(memeNode.content)
         memesByNodeId.set(arrow.source_id, list)
@@ -437,6 +658,7 @@ export async function computeFieldCollisions(
     const node = item?.node
     if (!node || typeof node.id !== 'string') continue
     if (node.kind === 'meme' || node.kind === 'snapshot' || node.kind === 'tool_run') continue
+    if (vaultOnlyIds.has(node.id) || isNodeVaultOnly(node, nodesById, state.arrows)) continue
     // Exclude active composition and its own child blocks (already in <stet_composition>)
     if (activeDocId && (node.id === activeDocId || node.parent_id === activeDocId)) continue
     // Exclude turns from the current DSH session (already in the chat transcript)
@@ -455,7 +677,7 @@ export async function computeFieldCollisions(
     const bridgeMemes = new Set(memesByNodeId.get(node.id) || [])
     for (const pid of pathNodes) {
       const pn = nodesById.get(pid)
-      if (pn && pn.kind === 'meme') bridgeMemes.add(pn.content)
+      if (pn && pn.kind === 'meme' && !excludedMemeIds.has(pn.id)) bridgeMemes.add(pn.content)
     }
     const relationLabels = []
     for (const aid of pathArrows) {
@@ -553,30 +775,17 @@ export function createV8OntologyCompiler({
     })
   }
 
-  function isNodeVaultOnly(node, nodesById = null) {
-    if (!node || typeof node !== 'object') return false
-    if (node.visibility === 'vault_only') return true
-    if (node.parent_id && nodesById && nodesById.has(node.parent_id)) {
-      const parent = nodesById.get(node.parent_id)
-      if (parent?.visibility === 'vault_only') return true
-    }
-    return false
-  }
-
   async function gatherExistingOntology(hostCall, queryText, excludeNodeIds = new Set(), excludeSessionId = null) {
     const state = unwrapOk(await hostCall('field_state', {}))
     const existingMemes = []
     const candidatePrior = []
     if (!state || !Array.isArray(state.nodes)) return { existingMemes, candidatePrior }
 
-    const degreeByMemeId = new Map()
-    for (const a of state.arrows || []) {
-      if (a && a.status !== 'pruned' && !a.valid_until && a.role === 'associative' && a.type === 'tagged_with') {
-        degreeByMemeId.set(a.target_id, (degreeByMemeId.get(a.target_id) || 0) + 1)
-      }
-    }
+    const nodesById = new Map(state.nodes.map((n) => [n.id, n]))
+    const vaultOnlyIds = buildOntologyVaultOnlySet(state)
+    const { visibleCounts: degreeByMemeId, excludedMemeIds } = buildMemeVisibilityStats(state, vaultOnlyIds)
     const memeNodes = state.nodes
-      .filter((n) => n && n.kind === 'meme' && parseJsonObject(n.local_meta_json).ui_state !== 'pruned')
+      .filter((n) => n && n.kind === 'meme' && !excludedMemeIds.has(n.id))
       .sort((a, b) => (degreeByMemeId.get(b.id) || 0) - (degreeByMemeId.get(a.id) || 0))
       .slice(0, 40)
 
@@ -599,6 +808,7 @@ export function createV8OntologyCompiler({
         for (const hit of searchRes.items) {
           const n = hit?.node
           if (!n || n.kind === 'meme' || n.kind === 'snapshot' || excludeNodeIds.has(n.id)) continue
+          if (vaultOnlyIds.has(n.id) || isNodeVaultOnly(n, nodesById, state.arrows)) continue
           if (excludeSessionId && nodeSessionId(n) === excludeSessionId) continue
           candidatePrior.push({
             id: n.id,
@@ -742,8 +952,8 @@ export function createV8OntologyCompiler({
     if (preState && Array.isArray(preState.nodes)) {
       const byId = new Map(preState.nodes.map((n) => [n.id, n]))
       if (
-        (promptNodeId && isNodeVaultOnly(byId.get(promptNodeId), byId))
-        || (responseNodeId && isNodeVaultOnly(byId.get(responseNodeId), byId))
+        (promptNodeId && isNodeVaultOnly(byId.get(promptNodeId), byId, preState.arrows))
+        || (responseNodeId && isNodeVaultOnly(byId.get(responseNodeId), byId, preState.arrows))
       ) {
         return { skipped: 'vault_only' }
       }
@@ -763,10 +973,14 @@ export function createV8OntologyCompiler({
     if (refDocs.length > 0) {
       const state = unwrapOk(await hostCall('field_state', {}))
       const allNodes = Array.isArray(state?.nodes) ? state.nodes : []
+      const byId = new Map(allNodes.map((n) => [n.id, n]))
       const seenPrior = new Set(candidatePrior.map((c) => c.id))
       for (const docId of refDocs) {
         const essayNodes = allNodes.filter(
-          (n) => n && (n.id === docId || (n.parent_id === docId && n.kind === 'block')),
+          (n) =>
+            n
+            && (n.id === docId || (n.parent_id === docId && n.kind === 'block'))
+            && !isNodeVaultOnly(n, byId, state?.arrows),
         )
         for (const en of essayNodes.slice(-4)) {
           if (!excludeIds.has(en.id) && !seenPrior.has(en.id) && String(en.content || '').trim()) {
@@ -842,12 +1056,12 @@ export function createV8OntologyCompiler({
     const state = unwrapOk(await hostCall('field_state', {}))
     if (!state || !Array.isArray(state.nodes)) return { skipped: 'no_state' }
     const nodesById = new Map(state.nodes.map((n) => [n.id, n]))
-    if (isNodeVaultOnly(nodesById.get(docId), nodesById)) return { skipped: 'vault_only' }
+    if (isNodeVaultOnly(nodesById.get(docId), nodesById, state.arrows)) return { skipped: 'vault_only' }
 
     const substantiveBlocks = mintedBlocks
       .map((mb) => {
         const node = nodesById.get(mb.node_id)
-        if (!node || isNodeVaultOnly(node, nodesById)) return null
+        if (!node || isNodeVaultOnly(node, nodesById, state.arrows)) return null
         return { node_id: node.id, block_id: mb.block_id, content: String(node.content ?? '').trim() }
       })
       .filter((b) => b && b.content.length >= 24)
@@ -958,16 +1172,17 @@ export function createV8OntologyCompiler({
     const burstId = candidate.burst_id ?? candidate.id
     glossedBursts.add(`${docId}:${burstId}`)
 
-    const { existingMemes } = await gatherExistingOntology(hostCall, '', new Set([docId]), null)
     const state = unwrapOk(await hostCall('field_state', {}))
     const nodesById = new Map((state?.nodes || []).map((n) => [n.id, n]))
-    if (isNodeVaultOnly(nodesById.get(docId), nodesById)) return { skipped: 'vault_only' }
+    const docNode = nodesById.get(docId)
+    if (!docNode || isNodeVaultOnly(docNode, nodesById, state?.arrows)) return { skipped: 'vault_only' }
     const blockProj = (state?.live_projections || []).find(
       (p) => p.doc_id === docId && (!candidate.block_id || p.block_id === candidate.block_id),
     )
-    if (blockProj?.visibility === 'vault_only') return { skipped: 'vault_only' }
     const blockText = blockProj?.content || ''
     if (blockText.trim().length < 20) return { skipped: 'block_too_short' }
+
+    const { existingMemes } = await gatherExistingOntology(hostCall, '', new Set([docId]), null)
 
     // Detect if a recent engaged chat turn (`<= 120s` old) catalyzed this high-friction burst (`WP-C`).
     const nowWall = Date.now()
@@ -984,6 +1199,7 @@ export function createV8OntologyCompiler({
     }
     const recentCatalystTurn = (state?.nodes || [])
       .filter((n) => n && (n.kind === 'turn_assistant' || n.kind === 'turn_user') &&
+        !isNodeVaultOnly(n, nodesById, state?.arrows) &&
         (engagedTurnIds.has(n.id) || (n.parent_id && engagedTurnIds.has(n.parent_id))) &&
         Math.abs(nowWall - (Number(n.created_at) || 0)) <= 120_000)
       .sort((a, b) => (Number(b.created_at) || 0) - (Number(a.created_at) || 0))[0] || null
@@ -1050,7 +1266,7 @@ export function createV8OntologyCompiler({
     const state = unwrapOk(await hostCall('field_state', {}))
     if (!state || !Array.isArray(state.nodes)) return { skipped: 'no_state' }
     const nodesById = new Map(state.nodes.map((n) => [n.id, n]))
-    if (isNodeVaultOnly(nodesById.get(docId), nodesById)) return { skipped: 'vault_only' }
+    if (isNodeVaultOnly(nodesById.get(docId), nodesById, state.arrows)) return { skipped: 'vault_only' }
 
     const targetIds = (Array.isArray(burstNodeIds) && burstNodeIds.length > 0
       ? burstNodeIds
@@ -1062,7 +1278,7 @@ export function createV8OntologyCompiler({
     const candidates = []
     for (const id of targetIds) {
       const node = nodesById.get(id)
-      if (!node || isNodeVaultOnly(node, nodesById)) continue
+      if (!node || isNodeVaultOnly(node, nodesById, state.arrows)) continue
       compiledBurstNodeIds.add(id)
       const meta = parseJsonObject(node.meta_json)
       const burst = meta.burst || {}
@@ -1323,16 +1539,14 @@ export function createStetFieldTool({ getHostCall, getActiveDocId }) {
       if (action === 'memes') {
         const state = unwrapOk(await hostCall('field_state', {}))
         if (!state) return { ok: false, action, message: 'Could not read Stet Field state.' }
-        const counts = new Map()
-        const canonCounts = new Map()
-        for (const a of state.arrows || []) {
-          if (a && a.status !== 'pruned' && !a.valid_until && a.role === 'associative' && a.type === 'tagged_with') {
-            counts.set(a.target_id, (counts.get(a.target_id) || 0) + 1)
-            if (a.status === 'canon') canonCounts.set(a.target_id, (canonCounts.get(a.target_id) || 0) + 1)
-          }
-        }
+        const vaultOnlyIds = buildOntologyVaultOnlySet(state)
+        const {
+          visibleCounts: counts,
+          visibleCanonCounts: canonCounts,
+          excludedMemeIds,
+        } = buildMemeVisibilityStats(state, vaultOnlyIds)
         const memes = (state.nodes || [])
-          .filter((n) => n && n.kind === 'meme' && parseJsonObject(n.local_meta_json).ui_state !== 'pruned')
+          .filter((n) => n && n.kind === 'meme' && !excludedMemeIds.has(n.id))
           .map((n) => ({
             meme_id: n.id,
             label: n.content,

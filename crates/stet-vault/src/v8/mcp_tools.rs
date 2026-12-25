@@ -155,6 +155,81 @@ fn require_readable(conn: &Connection, node_id: &str) -> Result<Node, StoreError
     readable_node(conn, node_id)?.ok_or_else(|| StoreError::PostNotFound(node_id.to_owned()))
 }
 
+fn endpoint_visible<'a>(
+    endpoint: &str,
+    visible: &BTreeMap<String, Node>,
+    all_node_ids: &BTreeSet<String>,
+    arrow_endpoints: &'a BTreeMap<String, (String, String)>,
+    visiting: &mut BTreeSet<&'a str>,
+    memo: &mut BTreeMap<&'a str, bool>,
+) -> bool {
+    if visible.contains_key(endpoint) {
+        return true;
+    }
+    if all_node_ids.contains(endpoint) {
+        return false;
+    }
+    if let Some(&cached) = memo.get(endpoint) {
+        return cached;
+    }
+    let Some((key, (src, dst))) = arrow_endpoints.get_key_value(endpoint) else {
+        return false;
+    };
+    let canonical_key: &'a str = key.as_str();
+    if !visiting.insert(canonical_key) {
+        return false;
+    }
+    let ok = endpoint_visible(src, visible, all_node_ids, arrow_endpoints, visiting, memo)
+        && endpoint_visible(dst, visible, all_node_ids, arrow_endpoints, visiting, memo);
+    visiting.remove(canonical_key);
+    memo.insert(canonical_key, ok);
+    ok
+}
+
+/// Transitively verify that an arrow's endpoints (including meta-arrows targeting other arrows)
+/// resolve strictly to visible nodes without cycles or `vault_only`/pruned/dangling endpoints.
+pub(crate) fn arrow_endpoints_visible<'a>(
+    arrow_id: &str,
+    source_id: &str,
+    target_id: &str,
+    visible: &BTreeMap<String, Node>,
+    all_node_ids: &BTreeSet<String>,
+    arrow_endpoints: &'a BTreeMap<String, (String, String)>,
+    memo: &mut BTreeMap<&'a str, bool>,
+) -> bool {
+    if let Some(&cached) = memo.get(arrow_id) {
+        return cached;
+    }
+    let mut visiting: BTreeSet<&'a str> = BTreeSet::new();
+    let canonical_self = arrow_endpoints
+        .get_key_value(arrow_id)
+        .map(|(k, _)| k.as_str());
+    if let Some(k) = canonical_self {
+        visiting.insert(k);
+    }
+    let ok = (source_id != arrow_id && target_id != arrow_id)
+        && endpoint_visible(
+            source_id,
+            visible,
+            all_node_ids,
+            arrow_endpoints,
+            &mut visiting,
+            memo,
+        )
+        && endpoint_visible(
+            target_id,
+            visible,
+            all_node_ids,
+            arrow_endpoints,
+            &mut visiting,
+            memo,
+        );
+    if let Some(k) = canonical_self {
+        memo.insert(k, ok);
+    }
+    ok
+}
+
 fn table_exists(conn: &Connection, name: &str) -> Result<bool, StoreError> {
     let kind: Option<String> = conn
         .query_row(
@@ -943,8 +1018,14 @@ fn taste_in(conn: &Connection) -> Result<TasteProfile, StoreError> {
     let mut evidence_cited: Vec<TasteEvidenceCited> = Vec::new();
     if has_evidence {
         let mut stmt = conn.prepare(
-            "SELECT kind, polarity, count(*) FROM taste_evidence \
-             GROUP BY kind, polarity ORDER BY kind, polarity",
+            "SELECT te.kind, te.polarity, count(*) \
+             FROM taste_evidence te \
+             LEFT JOIN node_effective_visibility ev ON ev.node_id = te.post_id \
+             LEFT JOIN node_effective_visibility ev_scope \
+               ON te.scope = 'document' AND ev_scope.node_id = te.scope_ref \
+             WHERE COALESCE(ev.effective_visibility, 'public') <> 'vault_only' \
+               AND COALESCE(ev_scope.effective_visibility, 'public') <> 'vault_only' \
+             GROUP BY te.kind, te.polarity ORDER BY te.kind, te.polarity",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(TasteEvidenceCount {
@@ -1448,10 +1529,20 @@ fn cognitive_in(
         );
     }
 
-    // Arrows authored by the actor. Counts cover every authored arrow (no content there); only
-    // arrows whose node endpoints are all visible are citable.
+    // Arrows authored by the actor whose transitive endpoints are all visible.
+    let arrow_endpoints: BTreeMap<String, (String, String)> = {
+        let mut stmt = conn.prepare("SELECT id, source_id, target_id FROM arrows")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get::<_, String>(1)?, row.get::<_, String>(2)?),
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
     let mut citable_arrows: Vec<Arrow> = Vec::new();
     {
+        let mut arrow_vis_memo: BTreeMap<&str, bool> = BTreeMap::new();
         let mut stmt = conn.prepare(&format!(
             "SELECT {} FROM arrows WHERE author_pubkey = ?1 ORDER BY created_at, id",
             super::ARROW_COLUMNS
@@ -1459,6 +1550,17 @@ fn cognitive_in(
         let rows = stmt.query_map(params![pubkey], super::row_to_arrow)?;
         for row in rows {
             let arrow = row?;
+            if !arrow_endpoints_visible(
+                &arrow.id,
+                &arrow.source_id,
+                &arrow.target_id,
+                &visible,
+                &all_node_ids,
+                &arrow_endpoints,
+                &mut arrow_vis_memo,
+            ) {
+                continue;
+            }
             metrics.arrows_authored += 1;
             *metrics
                 .arrows_by_status
@@ -1472,12 +1574,7 @@ fn cognitive_in(
                 .arrows_by_type
                 .entry(arrow.arrow_type.as_str().to_owned())
                 .or_default() += 1;
-            let endpoints_visible = [&arrow.source_id, &arrow.target_id]
-                .into_iter()
-                .all(|endpoint| !all_node_ids.contains(endpoint) || visible.contains_key(endpoint));
-            if endpoints_visible {
-                citable_arrows.push(arrow);
-            }
+            citable_arrows.push(arrow);
         }
     }
 
@@ -1770,11 +1867,24 @@ struct LoadedSliceGraph {
     truncated: bool,
 }
 
+struct PeerSliceRow {
+    record_id: String,
+    signer_pubkey: String,
+    jcs_json: String,
+    imported_at: i64,
+}
+
+struct PeerStanding {
+    standing: String,
+    valid_until: Option<i64>,
+}
+
 fn load_peer_slice_graph(
     conn: &Connection,
     slice_id: &str,
     since: i64,
     until: i64,
+    window_until: Option<i64>,
 ) -> Result<LoadedSliceGraph, McpToolError> {
     if !table_exists(conn, "peer_slice_records")? {
         return Err(McpToolError::SliceUnavailable);
@@ -1788,54 +1898,204 @@ fn load_peer_slice_graph(
         return Err(McpToolError::SliceUnavailable);
     }
 
-    let mut pruned_targets: BTreeSet<String> = BTreeSet::new();
+    let mut delegation_rows: Vec<PeerSliceRow> = Vec::new();
+    let mut node_rows: Vec<PeerSliceRow> = Vec::new();
+    let mut arrow_rows: Vec<PeerSliceRow> = Vec::new();
+    let mut attestation_rows: Vec<PeerSliceRow> = Vec::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT jcs_json FROM peer_slice_records \
-             WHERE slice_id = ?1 AND record_kind = 'attestation'",
+            "SELECT record_id, record_kind, signer_pubkey, jcs_json, imported_at \
+             FROM peer_slice_records WHERE slice_id = ?1 ORDER BY record_id",
         )?;
-        let rows = stmt.query_map(params![slice_id], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![slice_id], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                PeerSliceRow {
+                    record_id: row.get(0)?,
+                    signer_pubkey: row.get(2)?,
+                    jcs_json: row.get(3)?,
+                    imported_at: row.get(4)?,
+                },
+            ))
+        })?;
         for row in rows {
-            let raw = row?;
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                let standing = val.get("standing").and_then(Value::as_str).unwrap_or("");
-                if matches!(standing, "pruned" | "revoked") {
-                    if let Some(tid) = val.get("target_id").and_then(Value::as_str) {
-                        pruned_targets.insert(tid.to_owned());
-                    }
-                }
+            let (kind, rec) = row?;
+            match kind.as_str() {
+                "delegation" => delegation_rows.push(rec),
+                "node" => node_rows.push(rec),
+                "arrow" => arrow_rows.push(rec),
+                "attestation" => attestation_rows.push(rec),
+                _ => {}
             }
         }
     }
 
-    let mut all_nodes: BTreeMap<String, Node> = BTreeMap::new();
-    let mut memes_by_label: BTreeMap<String, String> = BTreeMap::new();
-    let mut census_stances: BTreeMap<String, String> = BTreeMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT jcs_json FROM peer_slice_records \
-             WHERE slice_id = ?1 AND record_kind = 'node' ORDER BY record_id",
-        )?;
-        let rows = stmt.query_map(params![slice_id], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            let raw = row?;
-            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-                continue;
-            };
-            let Some(id) = val.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            if pruned_targets.contains(id) {
+    // 1. Determine the slice's `peer_root_pubkey` from human nodes and `Delegation.operator_pubkey`.
+    //    Earliest `imported_at` wins first so a later append cannot hijack an existing slice root.
+    let mut root_candidates: BTreeMap<String, (i64, usize)> = BTreeMap::new();
+    for rec in &delegation_rows {
+        let Ok(val) = serde_json::from_str::<Value>(&rec.jcs_json) else {
+            continue;
+        };
+        if val.get("id").and_then(Value::as_str) != Some(rec.record_id.as_str()) {
+            continue;
+        }
+        let Some(operator) = val.get("operator_pubkey").and_then(Value::as_str) else {
+            continue;
+        };
+        if operator != rec.signer_pubkey || !is_hex64(operator) {
+            continue;
+        }
+        let Some(role) = val
+            .get("author_role")
+            .and_then(Value::as_str)
+            .and_then(AuthorRole::parse)
+        else {
+            continue;
+        };
+        if role == AuthorRole::Human {
+            continue;
+        }
+        let entry = root_candidates
+            .entry(operator.to_owned())
+            .or_insert((rec.imported_at, 0));
+        entry.0 = entry.0.min(rec.imported_at);
+        entry.1 += 1;
+    }
+    for rec in &node_rows {
+        let Ok(val) = serde_json::from_str::<Value>(&rec.jcs_json) else {
+            continue;
+        };
+        if val.get("id").and_then(Value::as_str) != Some(rec.record_id.as_str()) {
+            continue;
+        }
+        let Some(author) = val.get("author_pubkey").and_then(Value::as_str) else {
+            continue;
+        };
+        if author != rec.signer_pubkey || !is_hex64(author) {
+            continue;
+        }
+        let Some(role) = val
+            .get("author_role")
+            .and_then(Value::as_str)
+            .and_then(AuthorRole::parse)
+        else {
+            continue;
+        };
+        if role != AuthorRole::Human {
+            continue;
+        }
+        let entry = root_candidates
+            .entry(author.to_owned())
+            .or_insert((rec.imported_at, 0));
+        entry.0 = entry.0.min(rec.imported_at);
+        entry.1 += 1;
+    }
+    let peer_root_pubkey: Option<String> = root_candidates
+        .into_iter()
+        .min_by(|(pk_a, (imp_a, cnt_a)), (pk_b, (imp_b, cnt_b))| {
+            imp_a
+                .cmp(imp_b)
+                .then_with(|| cnt_b.cmp(cnt_a))
+                .then_with(|| pk_a.cmp(pk_b))
+        })
+        .map(|(pk, _)| pk);
+
+    // 2. Process root-signed `Attestation` records in chronological `(created_at, record_id)` order,
+    //    respecting `time_window.until` when set. Later `canon` restores earlier `pruned`.
+    let mut latest_standing: BTreeMap<String, PeerStanding> = BTreeMap::new();
+    if let Some(ref root_pk) = peer_root_pubkey {
+        let mut ordered_attestations: Vec<(i64, String, String, String, Option<i64>)> = Vec::new();
+        for rec in &attestation_rows {
+            if rec.signer_pubkey != *root_pk {
                 continue;
             }
-            let created_at = val.get("created_at").and_then(Value::as_i64).unwrap_or(0);
-            if created_at < since || created_at > until {
+            let Ok(val) = serde_json::from_str::<Value>(&rec.jcs_json) else {
+                continue;
+            };
+            if val.get("id").and_then(Value::as_str) != Some(rec.record_id.as_str()) {
                 continue;
             }
-            let Some(kind) = val
-                .get("kind")
+            if val.get("author_pubkey").and_then(Value::as_str) != Some(root_pk.as_str()) {
+                continue;
+            }
+            let Some(created_at) = val.get("created_at").and_then(Value::as_i64) else {
+                continue;
+            };
+            if created_at < 0 {
+                continue;
+            }
+            if let Some(w_until) = window_until {
+                if created_at > w_until {
+                    continue;
+                }
+            }
+            let Some(target_id) = val
+                .get("target_id")
                 .and_then(Value::as_str)
-                .and_then(NodeKind::parse)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            let Some(standing) = val.get("standing").and_then(Value::as_str) else {
+                continue;
+            };
+            if !matches!(standing, "canon" | "pruned" | "revoked") {
+                continue;
+            }
+            let valid_until = match val.get("valid_until") {
+                Some(Value::Null) | None => None,
+                Some(v) => match v.as_i64() {
+                    Some(ts) => Some(ts),
+                    None => continue,
+                },
+            };
+            ordered_attestations.push((
+                created_at,
+                rec.record_id.clone(),
+                target_id.to_owned(),
+                standing.to_owned(),
+                valid_until,
+            ));
+        }
+        ordered_attestations.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, _, target_id, standing, valid_until) in ordered_attestations {
+            latest_standing.insert(
+                target_id,
+                PeerStanding {
+                    standing,
+                    valid_until,
+                },
+            );
+        }
+    }
+
+    // 3. Load valid non-revoked `Delegation` records signed by `peer_root_pubkey`.
+    let mut valid_delegations: BTreeMap<String, Vec<(AuthorRole, Option<i64>)>> = BTreeMap::new();
+    if let Some(ref root_pk) = peer_root_pubkey {
+        for rec in &delegation_rows {
+            if rec.signer_pubkey != *root_pk {
+                continue;
+            }
+            if latest_standing
+                .get(&rec.record_id)
+                .is_some_and(|s| matches!(s.standing.as_str(), "pruned" | "revoked"))
+            {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(&rec.jcs_json) else {
+                continue;
+            };
+            if val.get("id").and_then(Value::as_str) != Some(rec.record_id.as_str()) {
+                continue;
+            }
+            if val.get("operator_pubkey").and_then(Value::as_str) != Some(root_pk.as_str()) {
+                continue;
+            }
+            let Some(child_pk) = val
+                .get("child_pubkey")
+                .and_then(Value::as_str)
+                .filter(|s| is_hex64(s) && *s != root_pk.as_str())
             else {
                 continue;
             };
@@ -1846,141 +2106,213 @@ fn load_peer_slice_graph(
             else {
                 continue;
             };
-            let author_pubkey = val
-                .get("author_pubkey")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let content = val
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let parent_id = val
-                .get("parent_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let meta_val = val.get("meta").cloned().unwrap_or_else(|| json!({}));
-            if let Some(prompt_id) = meta_val
-                .get("census_prompt_jcs_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                let target_opt = meta_val
-                    .get("census_target_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or(content.as_str());
-                let pref = meta_val
-                    .get("census_preference")
-                    .and_then(Value::as_str)
-                    .unwrap_or("state");
-                census_stances.insert(prompt_id.to_owned(), format!("{pref}:{target_opt}"));
+            if author_role == AuthorRole::Human {
+                continue;
             }
-            let meta_json = serde_json::to_string(&meta_val).unwrap_or_else(|_| "{}".to_owned());
-            if kind == NodeKind::Meme {
-                let norm = content.trim().trim_start_matches('#').to_lowercase();
-                if !norm.is_empty() {
-                    memes_by_label.entry(norm).or_insert_with(|| id.to_owned());
-                }
-            }
-            let node = Node {
-                id: id.to_owned(),
-                kind,
-                author_pubkey,
-                author_role,
-                parent_id,
-                span_start: None,
-                span_end: None,
-                content,
-                visibility: Visibility::Public,
-                publish_after: None,
-                meta_json,
-                created_at,
-                author_sig: val.get("sig").and_then(Value::as_str).map(str::to_owned),
-                local_meta_json: "{}".to_owned(),
+            let expires_at = match val.get("expires_at") {
+                Some(Value::Null) | None => None,
+                Some(v) => match v.as_i64() {
+                    Some(ts) => Some(ts),
+                    None => continue,
+                },
             };
-            all_nodes.insert(id.to_owned(), node);
+            valid_delegations
+                .entry(child_pk.to_owned())
+                .or_default()
+                .push((author_role, expires_at));
         }
     }
 
-    let mut all_arrows: BTreeMap<String, Arrow> = BTreeMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT jcs_json FROM peer_slice_records \
-             WHERE slice_id = ?1 AND record_kind = 'arrow' ORDER BY record_id",
-        )?;
-        let rows = stmt.query_map(params![slice_id], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            let raw = row?;
-            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-                continue;
-            };
-            let Some(id) = val.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            if pruned_targets.contains(id) {
-                continue;
-            }
-            let created_at = val.get("created_at").and_then(Value::as_i64).unwrap_or(0);
-            let valid_from = val.get("valid_from").and_then(Value::as_i64).unwrap_or(0);
-            if created_at < since || valid_from > until {
-                continue;
-            }
-            let source_id = val
-                .get("source_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let target_id = val
-                .get("target_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            if !all_nodes.contains_key(&source_id) || !all_nodes.contains_key(&target_id) {
-                continue;
-            }
-            let Some(role) = val
-                .get("role")
-                .and_then(Value::as_str)
-                .and_then(ArrowRole::parse)
-            else {
-                continue;
-            };
-            let Some(arrow_type) = val
-                .get("type")
-                .and_then(Value::as_str)
-                .and_then(ArrowType::parse)
-            else {
-                continue;
-            };
-            let meta_val = val.get("meta").cloned().unwrap_or_else(|| json!({}));
-            let meta_json = serde_json::to_string(&meta_val).unwrap_or_else(|_| "{}".to_owned());
-            all_arrows.insert(
-                id.to_owned(),
-                Arrow {
-                    id: id.to_owned(),
-                    source_id,
-                    target_id,
-                    role,
-                    arrow_type,
-                    votes: 0,
-                    weight: 1.0,
-                    canon_hits: 1,
-                    ghost_hits: 0,
-                    author_pubkey: val
-                        .get("author_pubkey")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    status: ArrowStatus::Canon,
-                    valid_from,
-                    valid_until: None,
-                    meta_json,
-                    created_at,
-                    author_sig: val.get("sig").and_then(Value::as_str).map(str::to_owned),
-                },
-            );
+    let mut all_nodes: BTreeMap<String, Node> = BTreeMap::new();
+    let mut memes_by_label: BTreeMap<String, String> = BTreeMap::new();
+    let mut census_stances: BTreeMap<String, String> = BTreeMap::new();
+    for rec in &node_rows {
+        let Ok(val) = serde_json::from_str::<Value>(&rec.jcs_json) else {
+            continue;
+        };
+        let Some(id) = val.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if id != rec.record_id {
+            continue;
         }
+        if latest_standing
+            .get(id)
+            .is_some_and(|s| matches!(s.standing.as_str(), "pruned" | "revoked"))
+        {
+            continue;
+        }
+        let created_at = val.get("created_at").and_then(Value::as_i64).unwrap_or(0);
+        if created_at < since || created_at > until {
+            continue;
+        }
+        let Some(kind) = val
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(NodeKind::parse)
+        else {
+            continue;
+        };
+        let Some(author_role) = val
+            .get("author_role")
+            .and_then(Value::as_str)
+            .and_then(AuthorRole::parse)
+        else {
+            continue;
+        };
+        let Some(author_pubkey) = val.get("author_pubkey").and_then(Value::as_str) else {
+            continue;
+        };
+        if author_pubkey != rec.signer_pubkey {
+            continue;
+        }
+        let content = val
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let parent_id = val
+            .get("parent_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let meta_val = val.get("meta").cloned().unwrap_or_else(|| json!({}));
+        if let Some(prompt_id) = meta_val
+            .get("census_prompt_jcs_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let target_opt = meta_val
+                .get("census_target_id")
+                .and_then(Value::as_str)
+                .unwrap_or(content.as_str());
+            let pref = meta_val
+                .get("census_preference")
+                .and_then(Value::as_str)
+                .unwrap_or("state");
+            census_stances.insert(prompt_id.to_owned(), format!("{pref}:{target_opt}"));
+        }
+        let meta_json = serde_json::to_string(&meta_val).unwrap_or_else(|_| "{}".to_owned());
+        if kind == NodeKind::Meme {
+            let norm = content.trim().trim_start_matches('#').to_lowercase();
+            if !norm.is_empty() {
+                memes_by_label.entry(norm).or_insert_with(|| id.to_owned());
+            }
+        }
+        let node = Node {
+            id: id.to_owned(),
+            kind,
+            author_pubkey: author_pubkey.to_owned(),
+            author_role,
+            parent_id,
+            span_start: None,
+            span_end: None,
+            content,
+            visibility: Visibility::Public,
+            publish_after: None,
+            meta_json,
+            created_at,
+            author_sig: val.get("sig").and_then(Value::as_str).map(str::to_owned),
+            local_meta_json: "{}".to_owned(),
+        };
+        all_nodes.insert(id.to_owned(), node);
+    }
+
+    let mut all_arrows: BTreeMap<String, Arrow> = BTreeMap::new();
+    for rec in &arrow_rows {
+        let Ok(val) = serde_json::from_str::<Value>(&rec.jcs_json) else {
+            continue;
+        };
+        let Some(id) = val.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if id != rec.record_id {
+            continue;
+        }
+        let Some(author_pubkey) = val.get("author_pubkey").and_then(Value::as_str) else {
+            continue;
+        };
+        if author_pubkey != rec.signer_pubkey {
+            continue;
+        }
+        let standing = latest_standing.get(id);
+        if standing.is_some_and(|s| matches!(s.standing.as_str(), "pruned" | "revoked")) {
+            continue;
+        }
+        let created_at = val.get("created_at").and_then(Value::as_i64).unwrap_or(0);
+        let valid_from = val.get("valid_from").and_then(Value::as_i64).unwrap_or(0);
+        let valid_until = standing.and_then(|s| s.valid_until);
+        if created_at < since || valid_from > until {
+            continue;
+        }
+        if valid_until.is_some_and(|vu| vu <= until) {
+            continue;
+        }
+        let is_root_authored = peer_root_pubkey.as_deref() == Some(author_pubkey);
+        let is_valid_delegated = !is_root_authored
+            && valid_delegations.get(author_pubkey).is_some_and(|entries| {
+                entries.iter().any(|(_, expires_at)| {
+                    expires_at.is_none_or(|exp| exp > created_at && exp > until)
+                })
+            });
+        if !is_root_authored && !is_valid_delegated {
+            continue;
+        }
+        let source_id = val
+            .get("source_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let target_id = val
+            .get("target_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !all_nodes.contains_key(&source_id) || !all_nodes.contains_key(&target_id) {
+            continue;
+        }
+        let Some(role) = val
+            .get("role")
+            .and_then(Value::as_str)
+            .and_then(ArrowRole::parse)
+        else {
+            continue;
+        };
+        let Some(arrow_type) = val
+            .get("type")
+            .and_then(Value::as_str)
+            .and_then(ArrowType::parse)
+        else {
+            continue;
+        };
+        let attested_canon = standing.is_some_and(|s| s.standing == "canon");
+        let status = if is_root_authored || attested_canon {
+            ArrowStatus::Canon
+        } else {
+            ArrowStatus::Proposed
+        };
+        let meta_val = val.get("meta").cloned().unwrap_or_else(|| json!({}));
+        let meta_json = serde_json::to_string(&meta_val).unwrap_or_else(|_| "{}".to_owned());
+        all_arrows.insert(
+            id.to_owned(),
+            Arrow {
+                id: id.to_owned(),
+                source_id,
+                target_id,
+                role,
+                arrow_type,
+                votes: 0,
+                weight: 1.0,
+                canon_hits: if status == ArrowStatus::Canon { 1 } else { 0 },
+                ghost_hits: 0,
+                author_pubkey: author_pubkey.to_owned(),
+                status,
+                valid_from,
+                valid_until,
+                meta_json,
+                created_at,
+                author_sig: val.get("sig").and_then(Value::as_str).map(str::to_owned),
+            },
+        );
     }
 
     let truncated = all_nodes.len() > MAX_SLICE_NODES || all_arrows.len() > MAX_SLICE_ARROWS;
@@ -2094,12 +2426,12 @@ fn cross_slice_superposition_in(
     let graph_a = if request.slice_a == "solo" {
         load_solo_slice_graph(conn, &visible, since, until)?
     } else {
-        load_peer_slice_graph(conn, &request.slice_a, since, until)?
+        load_peer_slice_graph(conn, &request.slice_a, since, until, window.until)?
     };
     let graph_b = if slice_b_name == "solo" {
         load_solo_slice_graph(conn, &visible, since, until)?
     } else {
-        load_peer_slice_graph(conn, slice_b_name, since, until)?
+        load_peer_slice_graph(conn, slice_b_name, since, until, window.until)?
     };
 
     let seed = match request.seed_meme.as_deref() {
@@ -2715,6 +3047,7 @@ fn propose_card_in(
     tx: &rusqlite::Transaction<'_>,
     input: &NewMarginCardProposal,
     author_pubkey: &str,
+    normalized_model: Option<&str>,
     max_open_for_author: usize,
 ) -> Result<MarginCardOutcome, McpToolError> {
     require_readable(tx, &input.node_id)?;
@@ -2772,16 +3105,32 @@ fn propose_card_in(
         });
     }
     if max_open_for_author < MAX_OPEN_PROPOSALS_PER_NODE {
-        let author_open: i64 = tx.query_row(
-            "SELECT count(*) FROM margin_card_proposals \
-             WHERE node_id = ?1 AND author_pubkey = ?2 AND status = 'proposed'",
-            params![input.node_id, author_pubkey],
-            |row| row.get(0),
-        )?;
-        if author_open.max(0) as usize >= max_open_for_author {
+        let author_open: usize = match normalized_model {
+            Some(target_model) => {
+                let mut stmt = tx.prepare(
+                    "SELECT author_pubkey FROM margin_card_proposals \
+                     WHERE node_id = ?1 AND status = 'proposed'",
+                )?;
+                let rows = stmt.query_map(params![input.node_id], |row| row.get::<_, String>(0))?;
+                let mut count = 0usize;
+                for row in rows {
+                    let pk = row?;
+                    if pk == author_pubkey
+                        || super::posture::model_for_actor_in(tx, &pk)?
+                            .as_deref()
+                            .is_some_and(|m| super::posture::model_matches(m, target_model))
+                    {
+                        count += 1;
+                    }
+                }
+                count
+            }
+            None => open.max(0) as usize,
+        };
+        if author_open >= max_open_for_author {
             return Err(McpToolError::OverBudget {
                 node_id: input.node_id.clone(),
-                open: author_open.max(0) as usize,
+                open: author_open,
                 max: max_open_for_author,
             });
         }
@@ -2897,6 +3246,43 @@ fn load_live_projection_row(
         .optional()?)
 }
 
+fn mark_agent_block_in_local_meta(
+    tx: &rusqlite::Transaction<'_>,
+    doc_id: &str,
+    block_id: &str,
+) -> Result<(), StoreError> {
+    let current_local_meta: Option<String> = tx
+        .query_row(
+            "SELECT local_meta_json FROM nodes WHERE id = ?1",
+            params![doc_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(current_local_meta) = current_local_meta else {
+        return Ok(());
+    };
+    let mut agent_blocks = super::protocol::read_agent_blocks_from_local_meta(&current_local_meta);
+    if !agent_blocks.insert(block_id.to_owned()) {
+        return Ok(());
+    }
+    let mut map = match serde_json::from_str::<Value>(&current_local_meta) {
+        Ok(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    map.remove("agent_blocks_patch");
+    map.insert(
+        "agent_blocks".into(),
+        Value::Array(agent_blocks.into_iter().map(Value::String).collect()),
+    );
+    let updated_local_meta = serde_json::to_string(&Value::Object(map))
+        .map_err(|err| StoreError::Internal(err.to_string()))?;
+    tx.execute(
+        "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+        params![updated_local_meta, doc_id],
+    )?;
+    Ok(())
+}
+
 fn resolve_card_in(
     tx: &rusqlite::Transaction<'_>,
     request: &ResolveMarginCardRequest,
@@ -2922,8 +3308,16 @@ fn resolve_card_in(
             card.status
         )));
     }
-    let now = now_ms().max(card.created_at).max(1);
     let current_projection = load_live_projection_row(tx, &card.node_id, &card.target_block_id)?;
+    let now = now_ms()
+        .max(card.created_at)
+        .max(
+            current_projection
+                .as_ref()
+                .map(|p| p.updated_at.saturating_add(1))
+                .unwrap_or(1),
+        )
+        .max(1);
     let mut dpo_pair_id: Option<String> = None;
 
     match request.decision {
@@ -2946,6 +3340,7 @@ fn resolve_card_in(
                         card.target_block_id
                     ],
                 )?;
+                mark_agent_block_in_local_meta(tx, &card.node_id, &card.target_block_id)?;
             }
         }
         MarginCardDecision::Modify => {
@@ -3246,7 +3641,7 @@ impl Vault {
         if input.anchor_tx_id < 1 {
             return Err(StoreError::InvalidInput("anchor_tx_id must be >= 1".into()).into());
         }
-        let max_open_for_author = if let Some(raw_model) = model {
+        let (normalized_model, max_open_for_author) = if let Some(raw_model) = model {
             let eff = self.effective_model_policy(raw_model)?;
             if eff.comment_only && input.action == MarginCardAction::InlineEdit {
                 return Err(StoreError::InvalidInput(format!(
@@ -3255,9 +3650,41 @@ impl Vault {
                 ))
                 .into());
             }
-            eff.max_open_cards
+            (Some(eff.model), eff.max_open_cards)
         } else {
-            MAX_OPEN_PROPOSALS_PER_NODE
+            let overview = self.get_model_posture_policies()?;
+            let wildcard_policy = overview
+                .policies
+                .iter()
+                .find(|p| p.model == "*" || p.model == "default");
+            let restricted_comment_only = wildcard_policy.is_some_and(|p| p.comment_only)
+                || overview.models.iter().any(|m| m.comment_only);
+            if restricted_comment_only && input.action == MarginCardAction::InlineEdit {
+                return Err(StoreError::InvalidInput(
+                    "unattributed margin card proposals are restricted to COMMENT while a model posture restriction is active; specify an authorized `model`".into(),
+                )
+                .into());
+            }
+            let wildcard_max = wildcard_policy.and_then(|p| p.max_open_cards);
+            let restricted_model_max = overview
+                .models
+                .iter()
+                .filter(|m| {
+                    m.auto_adapted
+                        || m.explicit_policy
+                            .as_ref()
+                            .and_then(|p| p.max_open_cards)
+                            .is_some()
+                })
+                .map(|m| m.max_open_cards)
+                .min();
+            let effective_cap = match (wildcard_max, restricted_model_max) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => MAX_OPEN_PROPOSALS_PER_NODE,
+            };
+            (None, effective_cap)
         };
         let label = super::posture::derived_bot_label(actor_prefix, model)?;
         // Derived outside the proposal transaction: the writer is single-threaded, so the actor
@@ -3268,6 +3695,7 @@ impl Vault {
                 tx,
                 &input,
                 &author.pubkey,
+                normalized_model.as_deref(),
                 max_open_for_author,
             ))
         }))

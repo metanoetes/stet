@@ -21,7 +21,7 @@ import {
   computeJcsRecordId,
 } from '../src/v8-census.js'
 import { createPaletteStore } from '../src/v8-palette.js'
-import { FIELD_API, createV8FieldPanel } from '../src/v8-panel.js'
+import { FIELD_API, censusPromptVisibility, createV8FieldPanel } from '../src/v8-panel.js'
 
 const require = createRequire(import.meta.url)
 const { JSDOM } = require('jsdom')
@@ -503,4 +503,80 @@ test('V8FieldPage 3-tab Console: Field & Arrows curation, Genesis Census v1 resp
     /fallback:compile/,
     'UI displays gate inheriting cheap compile model when gate is unset',
   )
+})
+
+test('Tier 3 Inner Chamber Census responses always default to vault_only, and V8FieldPage guards stale refresh & concurrent runs', async (t) => {
+  // Direct helper check
+  const t1 = GENESIS_CENSUS_PROMPTS.find((p) => p.code === 'T1.01')
+  const t2 = GENESIS_CENSUS_PROMPTS.find((p) => p.code === 'T2.01')
+  const t3 = GENESIS_CENSUS_PROMPTS.find((p) => p.code === 'T3.01')
+  assert.equal(censusPromptVisibility(t1), 'public')
+  assert.equal(censusPromptVisibility(t2), 'public')
+  assert.equal(censusPromptVisibility(t3), 'vault_only')
+
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', {
+    url: 'http://127.0.0.1:3080/',
+    pretendToBeVisual: true,
+  })
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true })
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const { createRoot } = require('react-dom/client')
+
+  const vault = createConsoleVault()
+  const paletteStore = createPaletteStore({ storage: null })
+  const V8FieldPage = createV8FieldPanel(React, {
+    paletteStore,
+    fetchImpl: vault.fetchImpl,
+  })
+
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    dom.window.close()
+  })
+
+  const click = (el) => {
+    assert.ok(el, 'expected element to click')
+    el.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+  }
+  const setVal = (el, val) => {
+    const proto = el.tagName === 'TEXTAREA'
+      ? dom.window.HTMLTextAreaElement.prototype
+      : dom.window.HTMLInputElement.prototype
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, val)
+    el.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+  }
+
+  await act(async () => {
+    root.render(React.createElement(V8FieldPage, { initialTab: 'census' }))
+    await sleep(30)
+  })
+
+  // UI note reflects Tier 3 vault_only default
+  assert.match(container.querySelector('[data-stet-v8-census]').textContent, /Tier 3 Inner Chamber responses default to vault_only/)
+
+  // Tier 3 Vote -> prompt anchor + option node are vault_only
+  await act(async () => { click(container.querySelector('[data-stet-census-vote="T3.01:a:prefers"]')); await sleep(25) })
+  // Tier 3 State -> answer node is vault_only
+  await act(async () => { click(container.querySelector('[data-stet-census-state-open="T3.01"]')); await sleep(15) })
+  await act(async () => { setVal(container.querySelector('[data-stet-census-input="T3.01:state"]'), 'Private five-year vow.'); await sleep(10) })
+  await act(async () => { click(container.querySelector('[data-stet-census-submit="T3.01:state"]')); await sleep(25) })
+  // Tier 3 Fork -> fork node is vault_only
+  await act(async () => { click(container.querySelector('[data-stet-census-fork-open="T3.01"]')); await sleep(15) })
+  await act(async () => { setVal(container.querySelector('[data-stet-census-input="T3.01:fork"]'), 'Private fork of T3.01.'); await sleep(10) })
+  await act(async () => { click(container.querySelector('[data-stet-census-submit="T3.01:fork"]')); await sleep(25) })
+  // Tier 3 Essay -> motif doc is vault_only
+  await act(async () => { click(container.querySelector('[data-stet-census-open-essay="T3.01"]')); await sleep(25) })
+
+  const t3Creates = vault.calls.filter(
+    (c) => c.method === 'create_document' && (c.params.local_meta?.census_code === 'T3.01' || c.params.meta?.census_code === 'T3.01'),
+  )
+  assert.equal(t3Creates.length, 5, 'prompt, option, answer, fork, and essay all created for T3.01')
+  for (const call of t3Creates) {
+    assert.equal(call.params.visibility, 'vault_only', `every T3.01 node must be vault_only (${JSON.stringify(call.params)})`)
+  }
 })

@@ -777,6 +777,11 @@ impl Vault {
             let Some(doc_node) = node_in_tx(tx, &doc_id)? else {
                 return Err(StoreError::PostNotFound(doc_id));
             };
+            if super::privacy::is_off_the_record_local_meta(&doc_node.local_meta_json) {
+                return Err(StoreError::InvalidInput(
+                    "cannot mint persistent quote span from an Off-the-Record scratchpad".into(),
+                ));
+            }
             let eff_vis = effective_visibility_in(tx, &doc_id)?.unwrap_or(doc_node.visibility);
             let (root_pubkey, _) = root_seed(tx)?;
             let now = now_ms().max(doc_node.created_at + 1);
@@ -1041,8 +1046,8 @@ impl Vault {
             .count();
 
         let qualifies = !drafts.is_empty()
-            && ((parsed.typed_bytes >= MIN_TRACED_PROMPT_TYPED_BYTES
-                && paste_ratio <= MAX_TRACED_PROMPT_PASTE_RATIO)
+            && paste_ratio <= MAX_TRACED_PROMPT_PASTE_RATIO
+            && (parsed.typed_bytes >= MIN_TRACED_PROMPT_TYPED_BYTES
                 || deleted_chars >= MIN_TRACED_PROMPT_DELETED_CHARS
                 || undo_count >= 1
                 || high_friction_bursts >= 1);
@@ -1064,21 +1069,110 @@ impl Vault {
 
         let now = now_ms();
         let base_ts_ms = now.saturating_sub((max_hw / 1_000) as i64).max(1);
+        let exact_paste_ratio = if total_input <= 0 {
+            0.0
+        } else {
+            (parsed.paste_bytes as f64 / total_input as f64).clamp(0.0, 1.0)
+        };
+        let total_draft_chars: u64 = drafts.iter().map(|d| d.chars_inserted).sum();
         let mut leaves = Vec::with_capacity(drafts.len());
+        let mut cum_chars: u64 = 0;
+        let mut assigned_pasted: u64 = 0;
+        let mut next_seq: u64 = 0;
+
         for (idx, draft) in drafts.iter().enumerate() {
-            let head_seed = format!(
-                "prompt:{idx}:{}:{}:{}",
-                draft.t_end_hw_us, draft.chars_inserted, draft.chars_deleted
-            );
-            let pasted = parsed.paste_bytes > 0 && parsed.typed_bytes == 0;
-            leaves.push(TraceLeaf {
-                seq: idx as u64,
-                timestamp_ms: base_ts_ms + (draft.t_end_hw_us / 1_000) as i64,
-                chars_inserted: u32::try_from(draft.chars_inserted).unwrap_or(u32::MAX),
-                chars_deleted: u32::try_from(draft.chars_deleted).unwrap_or(u32::MAX),
-                pasted,
-                head_hash: schema::sha256_hex(head_seed.as_bytes()),
-            });
+            let ts_ms = base_ts_ms + (draft.t_end_hw_us / 1_000) as i64;
+            let del_u32 = u32::try_from(draft.chars_deleted).unwrap_or(u32::MAX);
+
+            if parsed.paste_bytes == 0 {
+                let head_seed = format!(
+                    "prompt:{idx}:{}:{}:{}",
+                    draft.t_end_hw_us, draft.chars_inserted, draft.chars_deleted
+                );
+                leaves.push(TraceLeaf {
+                    seq: next_seq,
+                    timestamp_ms: ts_ms,
+                    chars_inserted: u32::try_from(draft.chars_inserted).unwrap_or(u32::MAX),
+                    chars_deleted: del_u32,
+                    pasted: false,
+                    head_hash: schema::sha256_hex(head_seed.as_bytes()),
+                });
+                next_seq += 1;
+            } else if total_draft_chars == 0 && idx + 1 == drafts.len() {
+                let typed_u32 = u32::try_from(parsed.typed_bytes.max(0)).unwrap_or(u32::MAX);
+                let pasted_u32 = u32::try_from(parsed.paste_bytes.max(0)).unwrap_or(u32::MAX);
+                if typed_u32 > 0 || del_u32 > 0 {
+                    let typed_seed = format!(
+                        "prompt:{idx}:typed:{}:{typed_u32}:{del_u32}",
+                        draft.t_end_hw_us
+                    );
+                    leaves.push(TraceLeaf {
+                        seq: next_seq,
+                        timestamp_ms: ts_ms,
+                        chars_inserted: typed_u32,
+                        chars_deleted: del_u32,
+                        pasted: false,
+                        head_hash: schema::sha256_hex(typed_seed.as_bytes()),
+                    });
+                    next_seq += 1;
+                }
+                if pasted_u32 > 0 {
+                    let pasted_seed =
+                        format!("prompt:{idx}:pasted:{}:{pasted_u32}:0", draft.t_end_hw_us);
+                    leaves.push(TraceLeaf {
+                        seq: next_seq,
+                        timestamp_ms: ts_ms,
+                        chars_inserted: pasted_u32,
+                        chars_deleted: 0,
+                        pasted: true,
+                        head_hash: schema::sha256_hex(pasted_seed.as_bytes()),
+                    });
+                    next_seq += 1;
+                }
+            } else {
+                cum_chars = cum_chars.saturating_add(draft.chars_inserted);
+                let next_pasted_cum = ((cum_chars as f64) * exact_paste_ratio).round() as u64;
+                let pasted_u64 = next_pasted_cum
+                    .saturating_sub(assigned_pasted)
+                    .min(draft.chars_inserted);
+                let typed_u64 = draft.chars_inserted.saturating_sub(pasted_u64);
+                assigned_pasted = assigned_pasted.saturating_add(pasted_u64);
+
+                let typed_u32 = u32::try_from(typed_u64).unwrap_or(u32::MAX);
+                let pasted_u32 = u32::try_from(pasted_u64).unwrap_or(u32::MAX);
+
+                if typed_u32 > 0 || pasted_u32 == 0 {
+                    let typed_seed = format!(
+                        "prompt:{idx}:typed:{}:{typed_u32}:{del_u32}",
+                        draft.t_end_hw_us
+                    );
+                    leaves.push(TraceLeaf {
+                        seq: next_seq,
+                        timestamp_ms: ts_ms,
+                        chars_inserted: typed_u32,
+                        chars_deleted: del_u32,
+                        pasted: false,
+                        head_hash: schema::sha256_hex(typed_seed.as_bytes()),
+                    });
+                    next_seq += 1;
+                }
+                if pasted_u32 > 0 {
+                    let pasted_del = if typed_u32 == 0 { del_u32 } else { 0 };
+                    let pasted_seed = format!(
+                        "prompt:{idx}:pasted:{}:{pasted_u32}:{pasted_del}",
+                        draft.t_end_hw_us
+                    );
+                    leaves.push(TraceLeaf {
+                        seq: next_seq,
+                        timestamp_ms: ts_ms,
+                        chars_inserted: pasted_u32,
+                        chars_deleted: pasted_del,
+                        pasted: true,
+                        head_hash: schema::sha256_hex(pasted_seed.as_bytes()),
+                    });
+                    next_seq += 1;
+                }
+            }
         }
         let commitment = TraceCommitment::from_leaves(&leaves, revision_bursts as u32)?;
 

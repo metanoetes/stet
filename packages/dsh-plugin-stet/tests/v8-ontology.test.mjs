@@ -12,6 +12,7 @@ import {
   createStetFieldTool,
   createStetMemeBridge,
   createV8OntologyCompiler,
+  isNodeVaultOnly,
   isTrivialMechanicalTurn,
   normalizeMemeLabel,
   parseOntologyCompileJson,
@@ -713,5 +714,110 @@ test('role-based model routing prevents frontier chat-model hijack, routes gloss
   assert.equal(okGloss.model, 'google/gemini-2.5-flash-lite')
   assert.deepEqual(invokedRoutes, ['deepseek/deepseek-chat', 'google/gemini-2.5-flash-lite'])
 
+  await compiler.dispose()
+})
+
+test('isNodeVaultOnly, meme visibility filtering, refDocs filtering, friction gloss check, and embedder model normalization hold under cycles & secret hubs', async () => {
+  const { normalizeEmbeddingModelId, createV8SemanticEmbedder } = await import('../host/v8-embedder.js')
+  assert.equal(normalizeEmbeddingModelId('ollama/nomic-embed-text'), 'nomic-embed-text')
+  assert.equal(normalizeEmbeddingModelId('OLLAMA/bge-m3'), 'bge-m3')
+  assert.equal(normalizeEmbeddingModelId('local/all-MiniLM-L6-v2'), 'all-MiniLM-L6-v2')
+  assert.equal(normalizeEmbeddingModelId('text-embedding-3-small'), 'text-embedding-3-small')
+  const emb = createV8SemanticEmbedder({ config: { embedding: { model: 'Ollama/nomic-embed-text' } } })
+  assert.equal(emb.model, 'nomic-embed-text')
+  emb.dispose()
+
+  const { state, hostCall } = createOntologyMockVault()
+  state.nodes.push(
+    { id: 'pub_doc', kind: 'motif', parent_id: null, content: 'Public manifesto on sovereign tools.', visibility: 'public', meta_json: '{}', local_meta_json: '{"essay":true}', created_at: 100 },
+    { id: 'sec_root', kind: 'motif', parent_id: null, content: 'SECRET_ROOT_TEXT', visibility: 'vault_only', meta_json: '{}', local_meta_json: '{"essay":true}', created_at: 101 },
+    { id: 'sec_mid', kind: 'block', parent_id: 'sec_root', content: 'SECRET_MID_TEXT', visibility: 'public', meta_json: '{}', local_meta_json: '{}', created_at: 102 },
+    { id: 'sec_leaf', kind: 'block', parent_id: 'sec_mid', content: 'SECRET_LEAF_TEXT', visibility: 'public', meta_json: '{}', local_meta_json: '{}', created_at: 103 },
+    { id: 'otr_doc', kind: 'motif', parent_id: null, content: 'SECRET_OTR_TEXT', visibility: 'public', meta_json: '{}', local_meta_json: '{"essay":true,"off_the_record":true}', created_at: 104 },
+    { id: 'shred_doc', kind: 'motif', parent_id: null, content: 'SECRET_SHRED_TEXT', visibility: 'public', meta_json: '{}', local_meta_json: '{"shredded":true}', created_at: 105 },
+    { id: 'pruned_doc', kind: 'motif', parent_id: null, content: 'PRUNED_TEXT', visibility: 'public', meta_json: '{}', local_meta_json: '{"ui_state":"pruned"}', created_at: 106 },
+    { id: 'causal_tainted', kind: 'block', parent_id: null, content: 'SECRET_CAUSAL_TEXT', visibility: 'public', meta_json: '{}', local_meta_json: '{}', created_at: 107 },
+    { id: 'meme_secret_only', kind: 'meme', parent_id: null, content: 'secret diary topic', visibility: 'public', meta_json: '{}', local_meta_json: '{}', created_at: 108 },
+    { id: 'meme_vault_only', kind: 'meme', parent_id: null, content: 'vault only meme', visibility: 'vault_only', meta_json: '{}', local_meta_json: '{}', created_at: 109 },
+    { id: 'meme_shared', kind: 'meme', parent_id: null, content: 'sovereign tools', visibility: 'public', meta_json: '{}', local_meta_json: '{}', created_at: 110 },
+    { id: 'turn_pub', kind: 'turn_user', parent_id: null, content: 'Question referencing sovereign tools and essays.', visibility: 'public', meta_json: '{"dsh":{"session_id":"s_pub","turn":1}}', local_meta_json: '{}', created_at: 111 },
+  )
+  state.arrows.push(
+    { id: 'a_causal_1', source_id: 'causal_tainted', target_id: 'sec_root', role: 'causal', type: 'replies_to', status: 'canon', weight: 1.0, valid_until: null },
+    { id: 'a_causal_cycle', source_id: 'sec_root', target_id: 'causal_tainted', role: 'causal', type: 'forks_from', status: 'canon', weight: 1.0, valid_until: null },
+    { id: 'a_tag_sec_only', source_id: 'sec_root', target_id: 'meme_secret_only', role: 'associative', type: 'tagged_with', status: 'canon', weight: 1.0, valid_until: null },
+    { id: 'a_tag_shared_sec', source_id: 'sec_root', target_id: 'meme_shared', role: 'associative', type: 'tagged_with', status: 'canon', weight: 1.0, valid_until: null },
+    { id: 'a_tag_shared_pub', source_id: 'pub_doc', target_id: 'meme_shared', role: 'associative', type: 'tagged_with', status: 'canon', weight: 1.0, valid_until: null },
+  )
+  state.live_projections.push({
+    doc_id: 'otr_doc',
+    block_id: 'b_0',
+    ordinal: 0,
+    kind: 'paragraph',
+    content: 'Private off-the-record burst content that must never be glossed remotely.',
+  })
+  state.friction.push({
+    doc_id: 'otr_doc',
+    burst_id: 99,
+    block_id: 'b_0',
+    high_friction: true,
+    is_revision: true,
+  })
+
+  const nodesById = new Map(state.nodes.map((n) => [n.id, n]))
+  assert.equal(isNodeVaultOnly(nodesById.get('pub_doc'), nodesById, state.arrows), false)
+  assert.equal(isNodeVaultOnly(nodesById.get('sec_leaf'), nodesById, state.arrows), true, 'multi-hop parent_id chain')
+  assert.equal(isNodeVaultOnly(nodesById.get('otr_doc'), nodesById, state.arrows), true, 'off_the_record')
+  assert.equal(isNodeVaultOnly(nodesById.get('shred_doc'), nodesById, state.arrows), true, 'shredded')
+  assert.equal(isNodeVaultOnly(nodesById.get('pruned_doc'), nodesById, state.arrows), true, 'pruned')
+  assert.equal(isNodeVaultOnly(nodesById.get('causal_tainted'), nodesById, state.arrows), true, 'cycle-safe causal neighbor')
+
+  // stet_field(action="memes") excludes vault_only meme & secret-only meme, and counts only visible degree on shared meme
+  const fieldTool = createStetFieldTool({ getHostCall: () => hostCall, getActiveDocId: () => 'pub_doc' })
+  const memesRes = await fieldTool.execute({ action: 'memes' })
+  assert.equal(memesRes.ok, true)
+  assert.deepEqual(
+    memesRes.memes.map((m) => ({ label: m.label, count: m.count })),
+    [{ label: 'sovereign tools', count: 1 }],
+  )
+
+  // computeFieldCollisions excludes secret nodes and secret-only meme bridges
+  const collisions = await computeFieldCollisions(hostCall, {
+    queryText: 'sovereign tools',
+    extraSeedIds: ['sec_root', 'pub_doc'],
+  })
+  assert.equal(collisions.some((c) => c.node_id === 'sec_root' || c.node_id === 'causal_tainted'), false)
+
+  // compileTurnNow excludes vault_only & off_the_record engagedDocIds from candidatePrior and never leaks secret memes!
+  const promptsSeen = []
+  const compiler = createV8OntologyCompiler({
+    getHostCall: () => hostCall,
+    getLlm: () => ({ prepareCall: () => ({}) }),
+    config: { models: { compile: 'deepseek/deepseek-chat', gate: 'deepseek/deepseek-chat' } },
+    callModel: async ({ prompt }) => {
+      promptsSeen.push(prompt.user)
+      return { ok: true, text: '{"action":"NO_OP"}' }
+    },
+  })
+  await compiler.enqueueTurn({
+    promptNodeId: 'turn_pub',
+    responseNodeId: 'turn_pub',
+    sessionId: 's_pub',
+    turn: 1,
+    promptText: 'Why do sovereign tools require explicit local boundaries? [stet_ref doc_id=sec_root]',
+    responseText: 'Because local custody guarantees private drafts stay private.',
+    engagedDocIds: ['sec_root', 'otr_doc'],
+  })
+  assert.equal(promptsSeen.length, 1)
+  assert.equal(promptsSeen[0].includes('SECRET_ROOT_TEXT'), false)
+  assert.equal(promptsSeen[0].includes('SECRET_OTR_TEXT'), false)
+  assert.equal(promptsSeen[0].includes('secret diary topic'), false)
+  assert.equal(promptsSeen[0].includes('vault only meme'), false)
+  assert.equal(promptsSeen[0].includes('sovereign tools'), true)
+
+  // compileFrictionBurstsNow skips off_the_record doc without calling LLM
+  const frictionRes = await compiler.enqueuePulseFriction({ docId: 'otr_doc' })
+  assert.equal(frictionRes.skipped, 'vault_only')
+  assert.equal(promptsSeen.length, 1)
   await compiler.dispose()
 })

@@ -443,10 +443,20 @@ fn collect_v8_taste_corpus(
              WHERE ev.effective_visibility <> 'vault_only' \
                AND n.author_role = 'human' \
                AND n.kind IN ('block', 'turn_user') \
-               AND COALESCE(json_extract(n.meta_json, '$.provenance_role'), '') <> 'unverified' \
-               AND COALESCE(json_extract(n.local_meta_json, '$.provenance_role'), '') <> 'unverified' \
+               AND lower(COALESCE(json_extract(n.meta_json, '$.provenance_role'), '')) \
+                   NOT IN ('unverified', 'bot', 'external', 'human_accepted_ai') \
+               AND lower(COALESCE(json_extract(n.local_meta_json, '$.provenance_role'), '')) \
+                   NOT IN ('unverified', 'bot', 'external', 'human_accepted_ai') \
+               AND json_extract(n.meta_json, '$.external_source') IS NULL \
+               AND COALESCE(json_extract(n.meta_json, '$.settled_from.quoted'), 0) <> 1 \
+               AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
                AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
                AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+               AND NOT EXISTS ( \
+                 SELECT 1 FROM arrows pa \
+                 WHERE pa.source_id = n.id AND pa.role = 'causal' \
+                   AND pa.type = 'replies_to' AND pa.status = 'pruned' \
+               ) \
              ORDER BY n.created_at, n.id",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -752,6 +762,49 @@ fn snapshot_to_out(snapshot: &TasteSnapshot) -> TasteSnapshotOut {
         created_at: snapshot.created_at,
         profile,
     }
+}
+
+fn v8_taste_corpus_watermark(
+    documents: &[TasteDocument],
+    rules: &[TasteRule],
+    evidence: &[TasteEvidence],
+) -> String {
+    let docs_watermark = corpus_watermark(documents);
+    let mut sorted_rules: Vec<(&str, &str, &str, bool, &str, &str)> = rules
+        .iter()
+        .map(|r| {
+            (
+                r.rule_id.as_str(),
+                r.scope.as_str(),
+                r.scope_ref.as_str(),
+                r.active,
+                r.polarity.as_str(),
+                r.instruction.as_str(),
+            )
+        })
+        .collect();
+    sorted_rules.sort_unstable();
+
+    let mut sorted_evidence: Vec<(&str, &str, &str, Option<&str>)> = evidence
+        .iter()
+        .map(|e| {
+            (
+                e.evidence_id.as_str(),
+                e.kind.as_str(),
+                e.polarity.as_str(),
+                e.post_id.as_deref(),
+            )
+        })
+        .collect();
+    sorted_evidence.sort_unstable();
+
+    let payload = json!({
+        "docs": docs_watermark,
+        "rules": sorted_rules,
+        "evidence": sorted_evidence,
+    });
+    let bytes = serde_json::to_vec(&payload).expect("taste watermark payload is serializable");
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
 fn reason_as_str(reason: ReanalysisReason) -> &'static str {
@@ -1361,7 +1414,7 @@ impl Vault {
                 });
             }
 
-            let watermark = corpus_watermark(&documents);
+            let watermark = v8_taste_corpus_watermark(&documents, &rules, &evidence);
             let decision = decide_taste_reanalysis(
                 now,
                 latest.as_ref(),
@@ -1395,7 +1448,8 @@ impl Vault {
                         }
                     }
 
-                    let built: RawTasteProfile = analyze_taste(&documents, &rules, &evidence);
+                    let mut built: RawTasteProfile = analyze_taste(&documents, &rules, &evidence);
+                    built.corpus.corpus_watermark = watermark.clone();
                     let profile_json = serde_json::to_string(&built)
                         .map_err(|err| StoreError::Internal(format!("serialize taste: {err}")))?;
                     let snapshot_id = mint_v8_id("ts", &watermark);
