@@ -5404,12 +5404,11 @@ impl Vault {
                 Ok((inserted_id, true))
             };
 
+            let mut inserted_for_autowire = Vec::with_capacity(blocks.len() + 1);
             let (doc_id, doc_inserted) = insert_idem(tx, doc_node, &doc_local_meta)?;
             if doc_inserted {
                 ingested_nodes += 1;
-                let auto = super::autowire::autowire_node_in_tx(tx, &doc_id, now)?;
-                autowired_memes += auto.minted_memes + auto.reused_memes;
-                autowired_arrows += auto.created_arrows;
+                inserted_for_autowire.push(doc_id.clone());
             } else {
                 skipped_duplicates += 1;
             }
@@ -5419,9 +5418,7 @@ impl Vault {
                 let (blk_id, blk_inserted) = insert_idem(tx, blk_node, &blk_local_meta)?;
                 if blk_inserted {
                     ingested_nodes += 1;
-                    let auto = super::autowire::autowire_node_in_tx(tx, &blk_id, now)?;
-                    autowired_memes += auto.minted_memes + auto.reused_memes;
-                    autowired_arrows += auto.created_arrows;
+                    inserted_for_autowire.push(blk_id.clone());
                 } else {
                     skipped_duplicates += 1;
                 }
@@ -5451,6 +5448,13 @@ impl Vault {
                     upsert_witness_if_source_node_in_tx(tx, &doc_id, &aid, true, ts)?;
                     ingested_arrows += 1;
                 }
+            }
+
+            for auto in
+                super::autowire::autowire_nodes_batch_in_tx(tx, &inserted_for_autowire, now)?
+            {
+                autowired_memes += auto.minted_memes + auto.reused_memes;
+                autowired_arrows += auto.created_arrows;
             }
 
             Ok((

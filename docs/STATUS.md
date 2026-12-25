@@ -11,6 +11,9 @@
   - `stet compile --llm [--limit <N>] [--align]` batches uncompiled readable macro nodes (`v8_compile_meta` content-hash idempotency) with fail-closed `vault_only` exclusion.
 - **Stet Console UI Controls (`packages/dsh-plugin-stet/src/v8-panel.js`, `src/v8-field.js`):**
   - Adds **Model Routing by Role** controls to the `Credo & Wire` Console tab (`gate`, `compile`, `draft`, `embed` route/endpoint/key-env inputs, enable/clear actions, and `Draft chat fallback` toggle), synced live into DSH's `ActiveOrchestrator` and `V8OntologyCompiler` without restart.
+- **Multi-Essay Corpus Scaling & Linear `node_effective_visibility` Propagation (`v8/schema.rs`, `v8/protocol.rs`, `v8/autowire.rs`, `stet-cli/src/ingest.rs`):**
+  - Replaces the $O(N^3)$ unindexed `OR` recursive CTE in `node_effective_visibility` with a linear $O(V + E)$ directional propagation view (`parent -> child` + bidirectional `causal`/`structural` arrows, auto-upgraded on existing v8 vaults), adds `idx_nodes_kind`, and raises SQLCipher `PRAGMA cache_size` to `32 MiB` (`-32768`).
+  - Adds `Vault::ingest_markdown_document_atomic` and `autowire_nodes_batch_in_tx` so Markdown ingestion commits in 1 SQLCipher transaction per file and caches `canon_memes` per transaction (benchmarked on a real 59-essay / ~190k-word Obsidian corpus: `4,248` nodes + `5,223` arrows ingested in `29.9s`, and `stet compile --align` wiring `727` cross-essay stem links, `194` recurring `motif`s, and `15` 3-signal `#meme` alignments in `53.9s`).
 
 ---
 

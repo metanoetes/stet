@@ -92,6 +92,7 @@ CREATE TABLE nodes (
 ) STRICT;
 CREATE INDEX idx_nodes_parent ON nodes(parent_id, created_at);
 CREATE INDEX idx_nodes_vis ON nodes(visibility, publish_after);
+CREATE INDEX idx_nodes_kind ON nodes(kind, created_at);
 
 CREATE TABLE arrows (
   id            TEXT PRIMARY KEY CHECK (length(id) > 0),
@@ -299,29 +300,39 @@ CREATE TABLE v8_bursts (
 CREATE INDEX idx_v8_bursts_doc ON v8_bursts(doc_id, created_at DESC, burst_id DESC);
 
 CREATE VIEW node_effective_visibility AS
-WITH RECURSIVE ancestors(start_id, node_id, vis, rank) AS (
-  SELECT id, id, visibility,
-         CASE visibility WHEN 'vault_only' THEN 4 WHEN 'obfuscated' THEN 3
-                         WHEN 'staged' THEN 2 ELSE 1 END
+WITH RECURSIVE
+structural_links(u, v) AS (
+  SELECT parent_id, id FROM nodes WHERE parent_id IS NOT NULL
+  UNION ALL
+  SELECT source_id, target_id FROM arrows WHERE role IN ('causal','structural')
+  UNION ALL
+  SELECT target_id, source_id FROM arrows WHERE role IN ('causal','structural')
+),
+elevated(node_id, rank) AS (
+  SELECT id,
+         CASE visibility WHEN 'vault_only' THEN 4
+                         WHEN 'obfuscated' THEN 3
+                         ELSE 2 END
   FROM nodes
+  WHERE visibility IN ('staged','obfuscated','vault_only')
   UNION
-  SELECT ancestors.start_id, n.id, n.visibility,
-         CASE n.visibility WHEN 'vault_only' THEN 4 WHEN 'obfuscated' THEN 3
-                           WHEN 'staged' THEN 2 ELSE 1 END
-  FROM ancestors
-  JOIN nodes n ON (
-       n.id = (SELECT p.parent_id FROM nodes p WHERE p.id = ancestors.node_id)
-    OR EXISTS (SELECT 1 FROM arrows a WHERE a.target_id = ancestors.node_id
-                 AND a.role IN ('causal','structural') AND a.source_id = n.id)
-    OR EXISTS (SELECT 1 FROM arrows a WHERE a.source_id = ancestors.node_id
-                 AND a.role IN ('causal','structural') AND a.target_id = n.id)
-  )
+  SELECT l.v, e.rank
+  FROM elevated e
+  JOIN structural_links l ON l.u = e.node_id
 )
-SELECT start_id AS node_id,
-       CASE max(rank) WHEN 4 THEN 'vault_only' WHEN 3 THEN 'obfuscated'
-                      WHEN 2 THEN 'staged' ELSE 'public' END AS effective_visibility
-FROM ancestors
-GROUP BY start_id;
+SELECT n.id AS node_id,
+       CASE COALESCE(e.max_rank, 1)
+         WHEN 4 THEN 'vault_only'
+         WHEN 3 THEN 'obfuscated'
+         WHEN 2 THEN 'staged'
+         ELSE 'public'
+       END AS effective_visibility
+FROM nodes n
+LEFT JOIN (
+  SELECT node_id, max(rank) AS max_rank
+  FROM elevated
+  GROUP BY node_id
+) e ON e.node_id = n.id;
 "#;
 
 /// The complete v8 DDL in creation order: the proposal's §2.1 objects, then the internal ones.
@@ -360,6 +371,7 @@ pub const REQUIRED_INDEXES_V8: &[&str] = &[
     "idx_actors_operator",
     "idx_nodes_parent",
     "idx_nodes_vis",
+    "idx_nodes_kind",
     "idx_arrows_source",
     "idx_arrows_target",
     "idx_arrows_type",
@@ -451,7 +463,12 @@ pub(crate) fn unlock(conn: &Connection, key: &crate::store::Key) -> Result<(), S
     match conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
         row.get::<_, i64>(0)
     }) {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            // Raise SQLCipher page cache from 2 MiB default to 32 MiB so multi-essay vaults
+            // keep hot B-tree pages decrypted in RAM instead of re-verifying HMAC-SHA512 per query.
+            conn.pragma_update(None, "cache_size", -32_768i64)?;
+            Ok(())
+        }
         Err(err) if err.sqlite_error_code() == Some(ErrorCode::NotADatabase) => {
             Err(StoreError::WrongKey)
         }
@@ -673,6 +690,60 @@ pub fn ensure_signature_columns(conn: &Connection) -> Result<(), StoreError> {
         }
     }
     ensure_parity_columns(conn)?;
+    refresh_effective_visibility_view(conn)?;
+    Ok(())
+}
+
+fn refresh_effective_visibility_view(conn: &Connection) -> Result<(), StoreError> {
+    let view_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'node_effective_visibility'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if view_sql.as_deref().is_none_or(|s| {
+        s.contains("ancestors(start_id")
+            || !s.contains("visibility IN ('staged','obfuscated','vault_only')")
+    }) {
+        conn.execute_batch(
+            "DROP VIEW IF EXISTS node_effective_visibility;
+             CREATE VIEW node_effective_visibility AS
+             WITH RECURSIVE
+             structural_links(u, v) AS (
+               SELECT parent_id, id FROM nodes WHERE parent_id IS NOT NULL
+               UNION ALL
+               SELECT source_id, target_id FROM arrows WHERE role IN ('causal','structural')
+               UNION ALL
+               SELECT target_id, source_id FROM arrows WHERE role IN ('causal','structural')
+             ),
+             elevated(node_id, rank) AS (
+               SELECT id,
+                      CASE visibility WHEN 'vault_only' THEN 4
+                                      WHEN 'obfuscated' THEN 3
+                                      ELSE 2 END
+               FROM nodes
+               WHERE visibility IN ('staged','obfuscated','vault_only')
+               UNION
+               SELECT l.v, e.rank
+               FROM elevated e
+               JOIN structural_links l ON l.u = e.node_id
+             )
+             SELECT n.id AS node_id,
+                    CASE COALESCE(e.max_rank, 1)
+                      WHEN 4 THEN 'vault_only'
+                      WHEN 3 THEN 'obfuscated'
+                      WHEN 2 THEN 'staged'
+                      ELSE 'public'
+                    END AS effective_visibility
+             FROM nodes n
+             LEFT JOIN (
+               SELECT node_id, max(rank) AS max_rank
+               FROM elevated
+               GROUP BY node_id
+             ) e ON e.node_id = n.id;",
+        )?;
+    }
     Ok(())
 }
 
@@ -708,6 +779,8 @@ const PARITY_COLUMNS: &[(&str, &str, &str)] = &[
 ];
 
 const PARITY_TABLES_DDL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind, created_at);
+
 CREATE TABLE IF NOT EXISTS delegations (
   id              TEXT PRIMARY KEY CHECK (length(id) > 0),
   operator_pubkey TEXT NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,

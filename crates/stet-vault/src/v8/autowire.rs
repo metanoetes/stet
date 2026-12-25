@@ -385,11 +385,74 @@ fn ensure_associative_arrow_in_tx(
     Ok((aid, true))
 }
 
+fn load_canon_memes_with_stems_in_tx(
+    tx: &Transaction<'_>,
+) -> Result<Vec<(String, BTreeSet<String>)>, StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT m.id, m.content \
+         FROM nodes m \
+         JOIN node_effective_visibility ev ON ev.node_id = m.id \
+         WHERE m.kind = 'meme' \
+           AND ev.effective_visibility <> 'vault_only' \
+           AND COALESCE(json_extract(m.meta_json, '$.ui_state'), '') <> 'pruned' \
+           AND COALESCE(json_extract(m.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+           AND (SELECT count(*) FROM arrows a \
+                WHERE a.target_id = m.id AND a.role = 'associative' \
+                  AND a.type = 'tagged_with' AND a.status = 'canon' \
+                  AND a.valid_until IS NULL) >= 2 \
+         ORDER BY m.created_at, m.id LIMIT 256",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = Vec::new();
+    for pair in rows {
+        let (meme_id, meme_label) = pair?;
+        let stems = prose_stems(&meme_label);
+        if !stems.is_empty() {
+            out.push((meme_id, stems));
+        }
+    }
+    Ok(out)
+}
+
+/// Execute synchronous L2.5 deterministic self-wiring on a batch of `node_ids` inside `tx`,
+/// loading the active canon `#meme` stem set once for the entire transaction instead of
+/// re-materializing `node_effective_visibility` per paragraph.
+pub(crate) fn autowire_nodes_batch_in_tx(
+    tx: &Transaction<'_>,
+    node_ids: &[String],
+    now: i64,
+) -> Result<Vec<AutowireReport>, StoreError> {
+    if node_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut canon_memes = load_canon_memes_with_stems_in_tx(tx)?;
+    let mut reports = Vec::with_capacity(node_ids.len());
+    for node_id in node_ids {
+        reports.push(autowire_node_with_cache_in_tx(
+            tx,
+            node_id,
+            now,
+            &mut canon_memes,
+        )?);
+    }
+    Ok(reports)
+}
+
 /// Execute synchronous L2.5 deterministic self-wiring on `node_id` inside `tx` (`WP-U3`).
 pub(crate) fn autowire_node_in_tx(
     tx: &Transaction<'_>,
     node_id: &str,
     now: i64,
+) -> Result<AutowireReport, StoreError> {
+    let mut canon_memes = load_canon_memes_with_stems_in_tx(tx)?;
+    autowire_node_with_cache_in_tx(tx, node_id, now, &mut canon_memes)
+}
+
+fn autowire_node_with_cache_in_tx(
+    tx: &Transaction<'_>,
+    node_id: &str,
+    now: i64,
+    canon_memes: &mut Vec<(String, BTreeSet<String>)>,
 ) -> Result<AutowireReport, StoreError> {
     let Some(node) = node_in_tx(tx, node_id)? else {
         return Err(StoreError::PostNotFound(node_id.to_owned()));
@@ -440,44 +503,40 @@ pub(crate) fn autowire_node_in_tx(
         )?;
         if created {
             report.created_arrows += 1;
+            if by_human
+                && canon_memes.len() < 256
+                && !canon_memes.iter().any(|(id, _)| id == &meme_id)
+            {
+                let canon_count: i64 = tx.query_row(
+                    "SELECT count(*) FROM arrows \
+                     WHERE target_id = ?1 AND role = 'associative' \
+                       AND type = 'tagged_with' AND status = 'canon' \
+                       AND valid_until IS NULL",
+                    params![meme_id],
+                    |r| r.get(0),
+                )?;
+                if canon_count >= 2 {
+                    let stems = prose_stems(label);
+                    if !stems.is_empty() {
+                        canon_memes.push((meme_id.clone(), stems));
+                    }
+                }
+            }
         }
     }
 
     // 2. Known canon `#meme` stem hits (`canon_hits >= 2` or `>= 2` canon `tagged_with` arrows).
     if !signals.prose_stems.is_empty() {
-        let canon_memes: Vec<(String, String)> = {
-            let mut stmt = tx.prepare(
-                "SELECT m.id, m.content \
-                 FROM nodes m \
-                 JOIN node_effective_visibility ev ON ev.node_id = m.id \
-                 WHERE m.kind = 'meme' \
-                   AND ev.effective_visibility <> 'vault_only' \
-                   AND COALESCE(json_extract(m.meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(m.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND (SELECT count(*) FROM arrows a \
-                        WHERE a.target_id = m.id AND a.role = 'associative' \
-                          AND a.type = 'tagged_with' AND a.status = 'canon' \
-                          AND a.valid_until IS NULL) >= 2 \
-                 ORDER BY m.created_at, m.id LIMIT 256",
-            )?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
         let mut stem_matches = 0usize;
-        for (meme_id, meme_label) in canon_memes {
-            if wired_meme_ids.contains(&meme_id) {
-                continue;
-            }
-            let meme_stems = prose_stems(&meme_label);
-            if meme_stems.is_empty() {
+        for (meme_id, meme_stems) in canon_memes.iter() {
+            if wired_meme_ids.contains(meme_id) {
                 continue;
             }
             if meme_stems.iter().all(|s| signals.prose_stems.contains(s)) {
                 let (_, created) = ensure_associative_arrow_in_tx(
                     tx,
                     &node.id,
-                    &meme_id,
+                    meme_id,
                     ArrowType::TaggedWith,
                     false,
                     "stet:autowire",
@@ -488,7 +547,7 @@ pub(crate) fn autowire_node_in_tx(
                     report.created_arrows += 1;
                     report.reused_memes += 1;
                 }
-                wired_meme_ids.insert(meme_id);
+                wired_meme_ids.insert(meme_id.clone());
                 stem_matches += 1;
                 if stem_matches >= MAX_STEM_MEMES_PER_NODE {
                     break;
@@ -713,8 +772,7 @@ impl Vault {
                 };
                 let mut minted = 0usize;
                 let mut arrows = 0usize;
-                for id in &ids {
-                    let rep = autowire_node_in_tx(tx, id, now)?;
+                for rep in autowire_nodes_batch_in_tx(tx, &ids, now)? {
                     minted += rep.minted_memes;
                     arrows += rep.created_arrows;
                 }
