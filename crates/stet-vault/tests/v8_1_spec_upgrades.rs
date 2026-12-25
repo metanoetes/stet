@@ -1726,3 +1726,436 @@ fn essay_argument_map_uses_pure_memes_relational_roles_and_overlaps_across_essay
         .unwrap();
     assert_eq!(cached.memes.len(), 2);
 }
+
+#[test]
+fn chronology_date_extraction_and_contradiction_supersession_audit() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use stet_vault::v8::{
+        extract_markdown_authored_at_ms, format_epoch_ms_iso_date, ModelRoleSlot,
+        SetModelRoutingRequest,
+    };
+
+    // 1. Verify pure-stdlib Markdown authoring date extraction across all provenance tiers.
+    let (ts_yaml, src_yaml) = extract_markdown_authored_at_ms(
+        "---\ntitle: Test\ndate: 2026-07-02\n---\nBody",
+        "x.md",
+        None,
+    )
+    .expect("yaml date");
+    assert_eq!(format_epoch_ms_iso_date(ts_yaml), "2026-07-02");
+    assert_eq!(src_yaml, "yaml_frontmatter");
+
+    // Month+Year YAML uses matching-month mtime for day precision (`2026-04-13`).
+    let apr13_ms = 1_776_096_545_000_i64; // 2026-04-13T16:09:05Z
+    let (ts_pub, src_pub) = extract_markdown_authored_at_ms(
+        "---\npublished: April 2026\n---\n# Boundary",
+        "Boundary.md",
+        Some(apr13_ms),
+    )
+    .expect("published month+year");
+    assert_eq!(format_epoch_ms_iso_date(ts_pub), "2026-04-13");
+    assert_eq!(src_pub, "yaml_frontmatter");
+
+    let (ts_inline, src_inline) = extract_markdown_authored_at_ms(
+        "# Crack\n\nẋ=(μ−r²)x−ωy+F(t)\n**Date:** 2026-06-30 (session 114)\n\nProse.",
+        "Crack.md",
+        None,
+    )
+    .expect("inline header date");
+    assert_eq!(format_epoch_ms_iso_date(ts_inline), "2026-06-30");
+    assert_eq!(src_inline, "inline_header");
+
+    let (ts_fname, src_fname) = extract_markdown_authored_at_ms(
+        "# Untimed Note\n\nProse without date header.",
+        "/notes/2026-05-19-note.md",
+        None,
+    )
+    .expect("filename date");
+    assert_eq!(format_epoch_ms_iso_date(ts_fname), "2026-05-19");
+    assert_eq!(src_fname, "filename");
+
+    let jul29_ms = 1_785_369_291_000_i64; // 2026-07-29T23:54:51Z
+    let (ts_mtime, src_mtime) = extract_markdown_authored_at_ms(
+        "# Undated Essay\n\nJust prose.",
+        "Constellation.md",
+        Some(jul29_ms),
+    )
+    .expect("mtime fallback");
+    assert_eq!(format_epoch_ms_iso_date(ts_mtime), "2026-07-29");
+    assert_eq!(src_mtime, "file_mtime");
+
+    // 2. End-to-end chronology audit: earlier essay (`2026-04-13`), newer essay (`2026-07-02`),
+    //    future essay (`2026-12-01` — must be excluded!), and `vault_only` essay (`2026-01-01` — fail-closed!).
+    let vault = mem_vault();
+    let root_pk = vault.root_actor().unwrap().pubkey;
+
+    let early_root = vault
+        .create_document(CreateDocumentRequest {
+            text: "---\ntitle: Early View\ndate: 2026-04-13\n---".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: Some(json!({ "title": "Early View", "authored_at": ts_pub, "date_source": "yaml_frontmatter" })),
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "early_b1".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk.clone(),
+            parent_id: Some(early_root.id.clone()),
+            span: None,
+            content: "Every conscious mind possesses a single indivisible atomic self that persists unchanged across time and contexts.".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: ts_pub + 1,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "early_b2".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk.clone(),
+            parent_id: Some(early_root.id.clone()),
+            span: None,
+            content: "Boundaries between an agent and its environment are fixed anatomical borders determined strictly by skin and skull.".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: ts_pub + 2,
+        })
+        .unwrap();
+
+    let later_root = vault
+        .create_document(CreateDocumentRequest {
+            text: "---\ntitle: Later Revision\ndate: 2026-07-02\n---".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: Some(json!({ "title": "Later Revision", "authored_at": ts_yaml, "date_source": "yaml_frontmatter" })),
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "later_b1".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk.clone(),
+            parent_id: Some(later_root.id.clone()),
+            span: None,
+            content: "There is no single atomic self; what we call a self is a shifting constellation of loosely coupled sub-processes without a central core.".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: ts_yaml + 1,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "later_b2".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk.clone(),
+            parent_id: Some(later_root.id.clone()),
+            span: None,
+            content: "Earlier I treated boundaries as fixed skin-and-skull borders, but I now replace that view: agent boundaries are dynamic functional interfaces.".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: ts_yaml + 2,
+        })
+        .unwrap();
+
+    let (ts_future, _) =
+        extract_markdown_authored_at_ms("---\ndate: 2026-12-01\n---\nFuture", "future.md", None)
+            .unwrap();
+    let future_root = vault
+        .create_document(CreateDocumentRequest {
+            text: "---\ntitle: Future Draft\ndate: 2026-12-01\n---".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: Some(json!({ "title": "Future Draft", "authored_at": ts_future, "date_source": "yaml_frontmatter" })),
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "future_b1".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk.clone(),
+            parent_id: Some(future_root.id.clone()),
+            span: None,
+            content:
+                "FUTURE_EXCLUSIVE_CLAIM that must never leak backward into a July chronology audit."
+                    .into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: ts_future + 1,
+        })
+        .unwrap();
+
+    let (ts_secret, _) =
+        extract_markdown_authored_at_ms("---\ndate: 2026-01-01\n---\nSecret", "secret.md", None)
+            .unwrap();
+    let secret_root = vault
+        .create_document(CreateDocumentRequest {
+            text: "---\ntitle: Secret Diary\ndate: 2026-01-01\n---".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::VaultOnly),
+            meta: None,
+            local_meta: Some(json!({ "title": "Secret Diary", "authored_at": ts_secret, "date_source": "yaml_frontmatter" })),
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "secret_b1".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk,
+            parent_id: Some(secret_root.id.clone()),
+            span: None,
+            content: "SECRET_VAULT_ONLY_PRIVATE_CLAIM that must fail closed from chronology audit."
+                .into(),
+            visibility: Visibility::VaultOnly,
+            publish_after: None,
+            heads: Vec::new(),
+            meta_json: None,
+            created_at: ts_secret + 1,
+        })
+        .unwrap();
+
+    assert!(vault.audit_essay_chronology("Secret Diary").is_err());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_audit_body = Arc::new(Mutex::new(String::new()));
+    let captured_ref = Arc::clone(&captured_audit_body);
+
+    let server_handle = thread::spawn(move || {
+        // 4 calls: analyze Early View, analyze Future Draft, analyze Later Revision, audit Later Revision.
+        for call_idx in 0..4 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&raw[..split]);
+                        let content_len = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= split + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let body_str = String::from_utf8_lossy(&raw).into_owned();
+                if call_idx == 3 {
+                    *captured_ref.lock().unwrap() = body_str;
+                }
+                let inner = match call_idx {
+                    0 => json!({
+                        "action": "MEME_ARGUMENT_GRAPH",
+                        "thesis_memes": ["indivisible atomic self"],
+                        "memes": [
+                            {
+                                "meme": "indivisible atomic self",
+                                "statement": "Every conscious mind contains a single indivisible atomic self that persists unchanged across time.",
+                                "block_id": "P1",
+                                "excerpt": "single indivisible atomic self that persists unchanged across time and contexts.",
+                                "translation": "Asserts an enduring unitary self."
+                            },
+                            {
+                                "meme": "fixed anatomical boundary",
+                                "statement": "Agent boundaries are fixed anatomical borders strictly defined by skin and skull.",
+                                "block_id": "P2",
+                                "excerpt": "fixed anatomical borders determined strictly by skin and skull.",
+                                "translation": "Treats boundaries as static anatomy."
+                            }
+                        ],
+                        "relations": [
+                            {
+                                "source": "fixed anatomical boundary",
+                                "target": "indivisible atomic self",
+                                "relation": "stet:premise_of",
+                                "rationale": "Static bodily borders reinforce a single enduring atomic self."
+                            }
+                        ]
+                    }),
+                    1 => json!({
+                        "action": "MEME_ARGUMENT_GRAPH",
+                        "thesis_memes": ["future exclusive claim"],
+                        "memes": [
+                            {
+                                "meme": "future exclusive claim",
+                                "statement": "A claim written in December 2026 that cannot appear in a July 2026 audit.",
+                                "block_id": "P1",
+                                "excerpt": "FUTURE_EXCLUSIVE_CLAIM that must never leak backward into a July chronology audit.",
+                                "translation": "Future-dated claim."
+                            }
+                        ],
+                        "relations": []
+                    }),
+                    2 => json!({
+                        "action": "MEME_ARGUMENT_GRAPH",
+                        "thesis_memes": ["constellation selfhood"],
+                        "memes": [
+                            {
+                                "meme": "constellation selfhood",
+                                "statement": "A self is a shifting constellation of loosely coupled sub-processes with no central indivisible core.",
+                                "block_id": "P1",
+                                "excerpt": "shifting constellation of loosely coupled sub-processes without a central core.",
+                                "translation": "Rejects an indivisible central self."
+                            },
+                            {
+                                "meme": "dynamic functional boundary",
+                                "statement": "Agent boundaries are dynamic functional interfaces rather than static skin-and-skull anatomical borders.",
+                                "block_id": "P2",
+                                "excerpt": "agent boundaries are dynamic functional interfaces.",
+                                "translation": "Replaces fixed anatomical borders with functional interfaces."
+                            }
+                        ],
+                        "relations": [
+                            {
+                                "source": "dynamic functional boundary",
+                                "target": "constellation selfhood",
+                                "relation": "stet:premise_of",
+                                "rationale": "Functional interfaces naturally yield a distributed constellation self."
+                            }
+                        ]
+                    }),
+                    _ => json!({
+                        "action": "CHRONOLOGY_AUDIT",
+                        "findings": [
+                            {
+                                "kind": "contradiction",
+                                "newer_meme": "N1",
+                                "older_meme": "O1",
+                                "rationale": "Later Revision's constellation selfhood directly contradicts Early View's indivisible atomic self without explicitly retiring it."
+                            },
+                            {
+                                "kind": "supersession",
+                                "newer_meme": "N2",
+                                "older_meme": "O2",
+                                "rationale": "Later Revision explicitly replaces Early View's fixed anatomical boundary with a dynamic functional interface."
+                            }
+                        ]
+                    }),
+                };
+                let envelope = json!({
+                    "choices": [{ "message": { "content": inner.to_string() } }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    envelope.len(),
+                    envelope
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        }
+    });
+
+    vault
+        .set_model_routing(SetModelRoutingRequest {
+            compile: Some(ModelRoleSlot {
+                route: Some("deepseek/deepseek-chat".into()),
+                endpoint: Some(format!("http://{addr}/v1/chat/completions")),
+                api_key_env: Some("STET_TEST_NONEXISTENT_KEY_ENV".into()),
+                enabled: Some(true),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let early_map = vault.analyze_essay_argument("Early View", false).unwrap();
+    let _future_map = vault.analyze_essay_argument("Future Draft", false).unwrap();
+    let later_map = vault
+        .analyze_essay_argument("Later Revision", false)
+        .unwrap();
+    assert_eq!(early_map.date_iso, "2026-04-13");
+    assert_eq!(later_map.date_iso, "2026-07-02");
+
+    // Auditing the oldest readable essay returns clean 0 findings with zero HTTP calls!
+    let oldest_audit = vault.audit_essay_chronology("Early View").unwrap();
+    assert_eq!(oldest_audit.compared_earlier_memes, 0);
+    assert!(oldest_audit.contradictions.is_empty());
+
+    // Auditing Later Revision (`2026-07-02`) compares strictly against Early View (`2026-04-13`),
+    // never Future Draft (`2026-12-01`) or Secret Diary (`vault_only`).
+    let audit = vault.audit_essay_chronology("Later Revision").unwrap();
+    server_handle.join().unwrap();
+
+    let audit_prompt = captured_audit_body.lock().unwrap().clone();
+    assert!(audit_prompt.contains("indivisible atomic self"));
+    assert!(audit_prompt.contains("2026-04-13"));
+    assert!(!audit_prompt.contains("future exclusive claim"));
+    assert!(!audit_prompt.contains("SECRET_VAULT_ONLY_PRIVATE_CLAIM"));
+
+    assert_eq!(audit.target_date_iso, "2026-07-02");
+    assert_eq!(audit.compared_earlier_memes, 2);
+    assert_eq!(audit.contradictions.len(), 1);
+    assert_eq!(audit.supersessions.len(), 1);
+    assert_eq!(audit.persisted_arrows, 2);
+
+    // Persisted SQLCipher arrows carry `valid_from = target_authored_at` (`2026-07-02`)!
+    let arrows = vault.list_arrows().unwrap();
+    let contra = arrows
+        .iter()
+        .find(|a| {
+            a.source_id == later_map.memes[0].meme_id
+                && a.target_id == early_map.memes[0].meme_id
+                && a.arrow_type.as_str() == "contradicts"
+        })
+        .expect("contradicts arrow persisted");
+    assert_eq!(contra.valid_from, ts_yaml);
+
+    let super_arrow = arrows
+        .iter()
+        .find(|a| {
+            a.source_id == later_map.memes[1].meme_id
+                && a.target_id == early_map.memes[1].meme_id
+                && a.arrow_type.as_str() == "supersedes"
+        })
+        .expect("supersedes arrow persisted");
+    assert_eq!(super_arrow.valid_from, ts_yaml);
+
+    // `export_meme_argument_web` orders essays chronologically and exposes `chronology_findings`!
+    let web = vault
+        .export_meme_argument_web(&["Early View".into(), "Later Revision".into()])
+        .unwrap();
+    assert_eq!(web.essays.len(), 2);
+    assert_eq!(web.essays[0].title, "Early View");
+    assert_eq!(web.essays[0].date_iso, "2026-04-13");
+    assert_eq!(web.essays[1].title, "Later Revision");
+    assert_eq!(web.essays[1].date_iso, "2026-07-02");
+    assert_eq!(web.chronology_findings.len(), 2);
+    assert!(web
+        .edges
+        .iter()
+        .any(|e| e.relation == "contradicts"
+            && e.chronology_kind.as_deref() == Some("contradiction")));
+    assert!(web.edges.iter().any(
+        |e| e.relation == "supersedes" && e.chronology_kind.as_deref() == Some("supersession")
+    ));
+}

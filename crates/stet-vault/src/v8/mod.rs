@@ -119,12 +119,13 @@ pub use retrieval::{
     UpsertEmbeddingRequest, WalkArrowsRequest, WalkArrowsResult, WalkNode, DEFAULT_RETRIEVAL_KINDS,
 };
 pub use routing::{
-    ensure_compile_meta_table, parse_compiler_json, parse_essay_argument_json,
-    parse_meme_synthesis_json, resolve_effective_routing, EffectiveRoleRoute,
-    EffectiveRoutingTable, EssayArgumentMap, EssayMemeItem, MemeArgumentWeb, MemeRelationItem,
-    ModelRole, ModelRoleSlot, ModelRoutingConfig, ModelRoutingOverview, ParsedEssayMeme,
-    ParsedMemeRelation, SetModelRoutingRequest, WebEssaySummary, WebMemeEdge, WebMemeNode,
-    MODEL_ROUTING_META_KEY,
+    ensure_compile_meta_table, extract_markdown_authored_at_ms, format_epoch_ms_iso_date,
+    parse_chronology_audit_json, parse_compiler_json, parse_essay_argument_json,
+    parse_meme_synthesis_json, resolve_effective_routing, ChronologyAuditReport, ChronologyFinding,
+    EffectiveRoleRoute, EffectiveRoutingTable, EssayArgumentMap, EssayMemeItem, MemeArgumentWeb,
+    MemeRelationItem, ModelRole, ModelRoleSlot, ModelRoutingConfig, ModelRoutingOverview,
+    ParsedEssayMeme, ParsedMemeRelation, SetModelRoutingRequest, WebEssaySummary, WebMemeEdge,
+    WebMemeNode, MODEL_ROUTING_META_KEY,
 };
 pub use schema::{MigrationReport, SCHEMA_VERSION_V7, SCHEMA_VERSION_V8};
 pub use settle_gate::{

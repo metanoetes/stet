@@ -16,11 +16,13 @@
 //!    `curl --config -` over `stdin` so Authorization headers never appear in process `argv`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -2489,6 +2491,7 @@ impl Vault {
                                 verified_glosses.push(MemeQuoteGloss {
                                     block_id: qt.block_id.clone(),
                                     essay: Some(essay_title.clone()),
+                                    authored_at: None,
                                     quote: exact_quote,
                                     translation: qt.translation.clone(),
                                 });
@@ -2621,8 +2624,15 @@ impl Vault {
         }
         let query_low = query_clean.to_lowercase();
 
-        let (root_node, root_title, cached_map, ordered_blocks, glossary_labels) =
-            self.read_only(move |conn| {
+        let (
+            root_node,
+            root_title,
+            essay_authored_at,
+            essay_date_source,
+            cached_map,
+            ordered_blocks,
+            glossary_labels,
+        ) = self.read_only(move |conn| {
                 // Fail-closed: never analyze or transmit `vault_only` essays over HTTP.
                 let root_sql = format!(
                     "SELECT {NODE_COLUMNS} FROM nodes n \
@@ -2702,11 +2712,29 @@ impl Vault {
                     )));
                 };
 
+                let (essay_authored_at, essay_date_source) =
+                    resolve_essay_authored_at_in_conn(conn, &root);
                 let cached: Option<EssayArgumentMap> =
                     serde_json::from_str::<Value>(&root.local_meta_json)
                         .ok()
                         .and_then(|v| v.get("argument_map").cloned())
-                        .and_then(|am| serde_json::from_value::<EssayArgumentMap>(am).ok());
+                        .and_then(|am| serde_json::from_value::<EssayArgumentMap>(am).ok())
+                        .map(|mut map| {
+                            if map.authored_at <= 0 || map.date_iso.trim().is_empty() {
+                                map.authored_at = essay_authored_at;
+                                map.date_iso = format_epoch_ms_iso_date(essay_authored_at);
+                            }
+                            if map.chronology_audit.is_none() {
+                                map.chronology_audit =
+                                    serde_json::from_str::<Value>(&root.local_meta_json)
+                                        .ok()
+                                        .and_then(|v| v.get("chronology_audit").cloned())
+                                        .and_then(|ca| {
+                                            serde_json::from_value::<ChronologyAuditReport>(ca).ok()
+                                        });
+                            }
+                            map
+                        });
 
                 // Load ordered readable child blocks under `root.id` (excluding any `vault_only` block).
                 let blk_sql = format!(
@@ -2849,7 +2877,15 @@ impl Vault {
                     }
                 }
 
-                Ok((root, title, cached, body_blocks, glossary))
+                Ok((
+                    root,
+                    title,
+                    essay_authored_at,
+                    essay_date_source,
+                    cached,
+                    body_blocks,
+                    glossary,
+                ))
             })?;
 
         if !force {
@@ -3021,6 +3057,9 @@ impl Vault {
         let title_clone = root_title.clone();
         let model_clone = clean_model.clone();
         let bot_lbl = bot_label.clone();
+        let authored_at = essay_authored_at;
+        let date_source = essay_date_source;
+        let date_iso = format_epoch_ms_iso_date(authored_at);
 
         let full_map = self.writer.write_value(move |tx| {
             let now = analyzed_at;
@@ -3059,6 +3098,7 @@ impl Vault {
                 let gloss = MemeQuoteGloss {
                     block_id: occ.block_id.clone(),
                     essay: Some(title_clone.clone()),
+                    authored_at: Some(authored_at),
                     quote: occ.quote.clone(),
                     translation: occ.translation.clone(),
                 };
@@ -3095,7 +3135,7 @@ impl Vault {
                             status: ArrowStatus::Proposed,
                             rationale: Some(occ.translation.clone()),
                             meta_json: Some(json!({ "essay": title_clone }).to_string()),
-                            valid_from: now,
+                            valid_from: authored_at,
                             valid_until: None,
                             created_at: now,
                         };
@@ -3182,7 +3222,7 @@ impl Vault {
                             status: ArrowStatus::Proposed,
                             rationale: Some(rationale.clone()),
                             meta_json: Some(json!({ "essay": title_clone, "rationale": rationale }).to_string()),
-                            valid_from: now,
+                            valid_from: authored_at,
                             valid_until: None,
                             created_at: now,
                         };
@@ -3260,7 +3300,7 @@ impl Vault {
                             status: ArrowStatus::Proposed,
                             rationale: Some(pe.rationale.clone()),
                             meta_json: Some(extra_meta.to_string()),
-                            valid_from: now,
+                            valid_from: authored_at,
                             valid_until: None,
                             created_at: now,
                         };
@@ -3291,10 +3331,12 @@ impl Vault {
                 });
             }
 
-            // 4. Cache `EssayArgumentMap` in the essay root's `local_meta_json`.
+            // 4. Cache `EssayArgumentMap` and resolved chronology in the essay root's `local_meta_json`.
             let full_map = EssayArgumentMap {
                 doc_id: doc_id.clone(),
                 title: title_clone,
+                authored_at,
+                date_iso,
                 model: model_clone,
                 analyzed_at: now,
                 thesis_meme_ids,
@@ -3303,12 +3345,15 @@ impl Vault {
                 reused_memes,
                 minted_memes,
                 persisted_arrows: arrow_count,
+                chronology_audit: None,
             };
             if let Some(rnode) = super::node_in_tx(tx, &doc_id)? {
                 let mut obj = serde_json::from_str::<Value>(&rnode.local_meta_json)
                     .ok()
                     .and_then(|v| v.as_object().cloned())
                     .unwrap_or_default();
+                obj.insert("authored_at".into(), json!(authored_at));
+                obj.insert("date_source".into(), json!(date_source));
                 obj.insert(
                     "argument_map".into(),
                     serde_json::to_value(&full_map).unwrap_or(Value::Null),
@@ -3324,6 +3369,636 @@ impl Vault {
         })?;
 
         Ok(full_map)
+    }
+
+    /// Run a chronological contradiction, supersession (mind-change), and scope-refinement audit
+    /// comparing `essay_query`'s standalone `#meme` claims against earlier (and same-day peer)
+    /// non-`vault_only` essays in the vault.
+    ///
+    /// Persists verified `contradicts`, `supersedes`, and `stet:concession_on` arrows stamped with
+    /// `valid_from = target_authored_at` and caches the resulting [`ChronologyAuditReport`] in the
+    /// essay root's `local_meta_json`. Fail-closed against `vault_only` documents and future essays.
+    pub fn audit_essay_chronology(
+        &self,
+        essay_query: &str,
+    ) -> Result<ChronologyAuditReport, StoreError> {
+        let query_clean = essay_query.trim().to_owned();
+        if query_clean.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "essay selector must be non-empty".into(),
+            ));
+        }
+        let query_low = query_clean.to_lowercase();
+
+        #[derive(Clone)]
+        struct CandidateMemeBrief {
+            meme_id: String,
+            label: String,
+            statement: String,
+            essay_title: String,
+            authored_at: i64,
+            witness_block_id: Option<String>,
+            is_thesis: bool,
+        }
+
+        let (
+            target_root,
+            target_title,
+            target_authored_at,
+            target_date_source,
+            target_memes,
+            prior_memes,
+        ) = self.read_only(move |conn| {
+            let root_sql = format!(
+                "SELECT {NODE_COLUMNS} FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.kind = 'block' AND n.parent_id IS NULL \
+                       AND ev.effective_visibility <> 'vault_only' \
+                       AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                     ORDER BY n.created_at ASC, n.id ASC"
+            );
+            let mut r_stmt = conn.prepare(&root_sql)?;
+            let roots: Vec<Node> = r_stmt
+                .query_map([], row_to_node)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            let title_of = |n: &Node| -> String {
+                if let Ok(Value::Object(lm)) = serde_json::from_str::<Value>(&n.local_meta_json) {
+                    if let Some(t) = lm
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return t.to_owned();
+                    }
+                }
+                n.content
+                    .lines()
+                    .next()
+                    .unwrap_or("Untitled Essay")
+                    .trim_start_matches('#')
+                    .trim()
+                    .to_owned()
+            };
+
+            let mut matched: Option<(Node, String)> = None;
+            for r in &roots {
+                let t = title_of(r);
+                if r.id == query_clean || t.to_lowercase() == query_low {
+                    matched = Some((r.clone(), t));
+                    break;
+                }
+            }
+            if matched.is_none() {
+                let hits: Vec<(Node, String)> = roots
+                    .iter()
+                    .filter_map(|r| {
+                        let t = title_of(r);
+                        if r.id.starts_with(&query_clean) || t.to_lowercase().contains(&query_low) {
+                            Some((r.clone(), t))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if hits.len() == 1 {
+                    matched = Some(hits[0].clone());
+                } else if hits.len() > 1 {
+                    let names = hits
+                        .iter()
+                        .take(6)
+                        .map(|(_, t)| t.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(StoreError::InvalidInput(format!(
+                        "ambiguous essay selector `{query_clean}` matched multiple essays: {names}"
+                    )));
+                }
+            }
+
+            let Some((target_root, target_title)) = matched else {
+                return Err(StoreError::PostNotFound(format!(
+                    "readable non-vault_only essay matching `{query_clean}` not found"
+                )));
+            };
+
+            let (target_authored_at, target_date_source) =
+                resolve_essay_authored_at_in_conn(conn, &target_root);
+
+            // Resolve dates and titles for all readable essays.
+            let mut root_meta: BTreeMap<String, (String, i64)> = BTreeMap::new();
+            for r in &roots {
+                let t = title_of(r);
+                let (dt, _) = resolve_essay_authored_at_in_conn(conn, r);
+                root_meta.insert(r.id.clone(), (t, dt));
+            }
+
+            // Map every non-`vault_only` block to its owning essay root id.
+            let mut block_to_root: BTreeMap<String, String> = BTreeMap::new();
+            for r in &roots {
+                block_to_root.insert(r.id.clone(), r.id.clone());
+            }
+            let mut b_stmt = conn.prepare(
+                "SELECT n.id, n.parent_id FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.kind = 'block' AND n.parent_id IS NOT NULL \
+                       AND ev.effective_visibility <> 'vault_only'",
+            )?;
+            for row in
+                b_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            {
+                let (bid, pid) = row?;
+                if root_meta.contains_key(&pid) {
+                    block_to_root.insert(bid, pid);
+                }
+            }
+
+            // Load active non-`vault_only` `#meme` nodes for standalone definitions.
+            let m_sql = format!(
+                "SELECT {NODE_COLUMNS} FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.kind = 'meme' AND ev.effective_visibility <> 'vault_only' \
+                       AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned'"
+            );
+            let mut m_stmt = conn.prepare(&m_sql)?;
+            let mut meme_by_id: BTreeMap<String, Node> = BTreeMap::new();
+            for mn in m_stmt
+                .query_map([], row_to_node)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            {
+                if !is_opaque_filename_meme(&mn.content) {
+                    meme_by_id.insert(mn.id.clone(), mn);
+                }
+            }
+
+            let collect_essay_memes = |r: &Node,
+                                       essay_title: &str,
+                                       authored_at: i64,
+                                       conn: &Connection|
+             -> Result<Vec<CandidateMemeBrief>, StoreError> {
+                let mut out: Vec<CandidateMemeBrief> = Vec::new();
+                let mut seen: BTreeSet<String> = BTreeSet::new();
+                if let Some(am) = serde_json::from_str::<Value>(&r.local_meta_json)
+                    .ok()
+                    .and_then(|v| v.get("argument_map").cloned())
+                    .and_then(|am| serde_json::from_value::<EssayArgumentMap>(am).ok())
+                {
+                    let thesis_set: BTreeSet<String> = am.thesis_meme_ids.iter().cloned().collect();
+                    for m in &am.memes {
+                        if !meme_by_id.contains_key(&m.meme_id) || !seen.insert(m.meme_id.clone()) {
+                            continue;
+                        }
+                        let synth_def = meme_by_id
+                            .get(&m.meme_id)
+                            .and_then(|n| extract_meme_synthesis(n).definition);
+                        let stmt = if !m.statement.trim().is_empty() {
+                            m.statement.trim().to_owned()
+                        } else if let Some(d) = synth_def {
+                            d
+                        } else if !m.translation.trim().is_empty() {
+                            m.translation.trim().to_owned()
+                        } else {
+                            m.quote.trim().to_owned()
+                        };
+                        out.push(CandidateMemeBrief {
+                            meme_id: m.meme_id.clone(),
+                            label: m.label.clone(),
+                            statement: stmt,
+                            essay_title: essay_title.to_owned(),
+                            authored_at,
+                            witness_block_id: Some(m.block_id.clone()),
+                            is_thesis: thesis_set.contains(&m.meme_id),
+                        });
+                    }
+                }
+
+                if out.is_empty() {
+                    // Fallback for essays tagged via `tagged_with` without a cached argument_map.
+                    let mut tg_stmt = conn.prepare(
+                        "SELECT a.source_id, a.target_id, a.meta_json FROM arrows a \
+                             WHERE a.role = 'associative' AND a.type = 'tagged_with' \
+                               AND a.status <> 'pruned' AND a.valid_until IS NULL",
+                    )?;
+                    let rows = tg_stmt.query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?;
+                    for row in rows {
+                        let (bid, mid, meta_raw) = row?;
+                        if block_to_root.get(&bid).map(String::as_str) != Some(r.id.as_str()) {
+                            continue;
+                        }
+                        let Some(mn) = meme_by_id.get(&mid) else {
+                            continue;
+                        };
+                        if !seen.insert(mid.clone()) {
+                            continue;
+                        }
+                        let synth = extract_meme_synthesis(mn);
+                        let stmt = synth
+                            .definition
+                            .or_else(|| {
+                                synth
+                                    .quote_glosses
+                                    .iter()
+                                    .find(|g| g.block_id == bid)
+                                    .map(|g| g.translation.clone())
+                            })
+                            .or_else(|| {
+                                serde_json::from_str::<Value>(&meta_raw).ok().and_then(|v| {
+                                    v.get("rationale")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                            })
+                            .unwrap_or_else(|| format!("#{}", mn.content));
+                        out.push(CandidateMemeBrief {
+                            meme_id: mid,
+                            label: mn.content.clone(),
+                            statement: stmt,
+                            essay_title: essay_title.to_owned(),
+                            authored_at,
+                            witness_block_id: Some(bid),
+                            is_thesis: false,
+                        });
+                    }
+                }
+                Ok(out)
+            };
+
+            let target_memes =
+                collect_essay_memes(&target_root, &target_title, target_authored_at, conn)?;
+            let target_ids: BTreeSet<String> =
+                target_memes.iter().map(|m| m.meme_id.clone()).collect();
+
+            // Collect earlier & same-day peer essays' `#meme`s (`other_authored_at <= target_authored_at`).
+            // Never inspect future essays or `vault_only` essays!
+            let mut prior_by_meme: BTreeMap<String, CandidateMemeBrief> = BTreeMap::new();
+            for r in &roots {
+                if r.id == target_root.id {
+                    continue;
+                }
+                let Some((other_title, other_authored_at)) = root_meta.get(&r.id) else {
+                    continue;
+                };
+                if *other_authored_at > target_authored_at {
+                    continue;
+                }
+                let memes = collect_essay_memes(r, other_title, *other_authored_at, conn)?;
+                for m in memes {
+                    if target_ids.contains(&m.meme_id) {
+                        continue;
+                    }
+                    // Keep earliest authored instance of each prior meme so chronology dates reflect
+                    // when the claim originally entered the vault.
+                    let replace = match prior_by_meme.get(&m.meme_id) {
+                        None => true,
+                        Some(prev) => {
+                            m.authored_at < prev.authored_at
+                                || (m.authored_at == prev.authored_at
+                                    && m.is_thesis
+                                    && !prev.is_thesis)
+                        }
+                    };
+                    if replace {
+                        prior_by_meme.insert(m.meme_id.clone(), m);
+                    }
+                }
+            }
+
+            let mut prior_list: Vec<CandidateMemeBrief> = prior_by_meme.into_values().collect();
+            prior_list.sort_by(|a, b| {
+                a.authored_at
+                    .cmp(&b.authored_at)
+                    .then_with(|| b.is_thesis.cmp(&a.is_thesis))
+                    .then_with(|| a.label.cmp(&b.label))
+            });
+
+            Ok((
+                target_root,
+                target_title,
+                target_authored_at,
+                target_date_source,
+                target_memes,
+                prior_list,
+            ))
+        })?;
+
+        let audited_at = now_ms();
+        let target_date_iso = format_epoch_ms_iso_date(target_authored_at);
+
+        // If the essay has no memes yet or there are no earlier/same-day peer memes (e.g. oldest
+        // essay in the vault), record an empty clean audit without wasting an LLM call.
+        if target_memes.is_empty() || prior_memes.is_empty() {
+            let empty_report = ChronologyAuditReport {
+                target_doc_id: target_root.id.clone(),
+                target_title,
+                target_authored_at,
+                target_date_iso,
+                audited_at,
+                compared_earlier_memes: 0,
+                contradictions: Vec::new(),
+                supersessions: Vec::new(),
+                refinements: Vec::new(),
+                persisted_arrows: 0,
+            };
+            let doc_id = target_root.id.clone();
+            let report_clone = empty_report.clone();
+            self.writer.write_value(move |tx| {
+                if let Some(rnode) = super::node_in_tx(tx, &doc_id)? {
+                    let mut obj = serde_json::from_str::<Value>(&rnode.local_meta_json)
+                        .ok()
+                        .and_then(|v| v.as_object().cloned())
+                        .unwrap_or_default();
+                    obj.insert("authored_at".into(), json!(target_authored_at));
+                    obj.insert("date_source".into(), json!(target_date_source));
+                    obj.insert(
+                        "chronology_audit".into(),
+                        serde_json::to_value(&report_clone).unwrap_or(Value::Null),
+                    );
+                    tx.execute(
+                        "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+                        params![Value::Object(obj).to_string(), doc_id],
+                    )?;
+                }
+                Ok(())
+            })?;
+            return Ok(empty_report);
+        }
+
+        let routing = self.read_only(load_model_routing_in_conn)?;
+        let Some(client) = HttpChatEndpoint::resolve_for_compile(&routing)? else {
+            return Err(StoreError::InvalidInput(
+                "no `compile` model endpoint configured (configure via `stet models set compile ...`)"
+                    .into(),
+            ));
+        };
+        let clean_model = normalize_optional_model_id(Some(&client.model))?
+            .unwrap_or_else(|| client.model.clone());
+        let bot_label = derived_bot_label("stet-mcp", Some(&clean_model))?;
+
+        // Rank & cap prior memes to 90 when the corpus grows large.
+        let target_stems: BTreeSet<String> = target_memes
+            .iter()
+            .flat_map(|m| {
+                format!("{} {}", m.label, m.statement)
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| w.len() >= 4)
+                    .map(|w| stem_word(&w.to_lowercase()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        let selected_prior: Vec<CandidateMemeBrief> = if prior_memes.len() <= 90 {
+            prior_memes
+        } else {
+            let mut scored: Vec<(i64, CandidateMemeBrief)> = prior_memes
+                .into_iter()
+                .map(|m| {
+                    let lex = format!("{} {}", m.label, m.statement)
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|w| w.len() >= 4)
+                        .filter(|w| target_stems.contains(&stem_word(&w.to_lowercase())))
+                        .count() as i64;
+                    let thesis_bonus = if m.is_thesis { 15 } else { 0 };
+                    (lex * 10 + thesis_bonus, m)
+                })
+                .collect();
+            scored.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.authored_at.cmp(&a.1.authored_at))
+                    .then_with(|| a.1.label.cmp(&b.1.label))
+            });
+            scored.into_iter().take(90).map(|(_, m)| m).collect()
+        };
+
+        let mut newer_alias_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut newer_by_id: BTreeMap<String, CandidateMemeBrief> = BTreeMap::new();
+        let mut newer_prompt = String::new();
+        for (idx, m) in target_memes.iter().enumerate() {
+            let tag = format!("N{}", idx + 1);
+            newer_alias_map.insert(tag.clone(), m.meme_id.clone());
+            newer_alias_map.insert(tag.to_lowercase(), m.meme_id.clone());
+            newer_alias_map.insert(m.label.to_lowercase(), m.meme_id.clone());
+            newer_alias_map.insert(m.meme_id.clone(), m.meme_id.clone());
+            newer_by_id.insert(m.meme_id.clone(), m.clone());
+            let th_mark = if m.is_thesis { " [THESIS]" } else { "" };
+            newer_prompt.push_str(&format!(
+                "- [{tag}{th_mark}] #{} — {}\n",
+                m.label,
+                compact_snippet(&m.statement, 360)
+            ));
+        }
+
+        let mut older_alias_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut older_by_id: BTreeMap<String, CandidateMemeBrief> = BTreeMap::new();
+        let mut older_prompt = String::new();
+        for (idx, m) in selected_prior.iter().enumerate() {
+            let tag = format!("O{}", idx + 1);
+            older_alias_map.insert(tag.clone(), m.meme_id.clone());
+            older_alias_map.insert(tag.to_lowercase(), m.meme_id.clone());
+            older_alias_map.insert(m.label.to_lowercase(), m.meme_id.clone());
+            older_alias_map.insert(m.meme_id.clone(), m.meme_id.clone());
+            older_by_id.insert(m.meme_id.clone(), m.clone());
+            let odate = format_epoch_ms_iso_date(m.authored_at);
+            let th_mark = if m.is_thesis { " [THESIS]" } else { "" };
+            older_prompt.push_str(&format!(
+                "- [{tag}{th_mark}] #{} (\"{}\" · {odate}) — {}\n",
+                m.label,
+                m.essay_title,
+                compact_snippet(&m.statement, 340)
+            ));
+        }
+
+        let system = concat!(
+            "You are Stet's chronological intellectual-evolution and contradiction auditor.\n",
+            "Given the standalone `#meme` claims of a NEWER essay (tagged N1, N2, ...) and the standalone `#meme` claims of EARLIER or SAME-DAY PEER essays (tagged O1, O2, ...), detect genuine diachronic tensions, mind-changes, or scope refinements.\n",
+            "STRICT PRECISION RULES:\n",
+            "- Be intellectually honest and selective! Only report substantive epistemic conflicts, explicit pivots/updates, or genuine scope-narrowing refinements. Do NOT invent false conflicts between unrelated topics or claims that simply agree.\n",
+            "- Classify each finding into exactly one `kind`:\n",
+            "  1. `contradiction`: The newer `#meme` asserts a claim in genuine unresolved tension or direct contradiction with the earlier/peer `#meme` without explicitly acknowledging or retiring it (a silent contradiction or live doctrinal clash).\n",
+            "  2. `supersession`: The newer `#meme` deliberately replaces, updates, reframes, or retires the earlier `#meme` (a mind-change or framework upgrade across time).\n",
+            "  3. `refinement`: The newer `#meme` narrows the scope, concedes a cost/boundary, or adds an important caveat qualifying the earlier `#meme` without rejecting its core claim.\n",
+            "- Return at most 8 highest-signal findings (or an empty `findings` array if none exist).\n",
+            "- In `rationale`, ALWAYS refer to claims by their plain-English `#meme` names or essay titles — NEVER write internal tag codes like `N1`, `N11`, `O4`, or `O13`.\n",
+            "Return STRICT JSON ONLY (no markdown fences):\n",
+            "{\"action\":\"CHRONOLOGY_AUDIT\",\"findings\":[{\"kind\":\"contradiction\"|\"supersession\"|\"refinement\",\"newer_meme\":\"N1\",\"older_meme\":\"O4\",\"rationale\":\"<1-2 concise sentences stating the exact conflict, pivot, or scope refinement across the two dated essays>\"}]}"
+        );
+
+        let user = format!(
+            "NEWER ESSAY: \"{target_title}\" [{target_date_iso}]\n\
+             Newer essay standalone #memes:\n{newer_prompt}\n\
+             EARLIER / SAME-DAY PEER ESSAYS' STANDALONE #MEMES:\n{older_prompt}\n\
+             Return the CHRONOLOGY_AUDIT JSON now."
+        );
+
+        let raw = call_chat_completion(&client, system, &user, DEFAULT_COMPILER_MAX_TOKENS)
+            .map_err(StoreError::InvalidInput)?;
+        let parsed_findings = parse_chronology_audit_json(&raw, &newer_alias_map, &older_alias_map)
+            .ok_or_else(|| {
+                StoreError::InvalidInput(format!(
+                    "compiler returned invalid CHRONOLOGY_AUDIT JSON: {}",
+                    compact_snippet(&raw, 280)
+                ))
+            })?;
+
+        let compared_earlier_memes = selected_prior.len();
+        let doc_id = target_root.id.clone();
+        let target_title_clone = target_title.clone();
+        let bot_lbl = bot_label.clone();
+
+        let report = self.writer.write_value(move |tx| {
+            let now = audited_at;
+            let bot = ensure_derived_actor_in_tx(tx, AuthorRole::Bot, &bot_lbl)?;
+
+            let mut contradictions: Vec<ChronologyFinding> = Vec::new();
+            let mut supersessions: Vec<ChronologyFinding> = Vec::new();
+            let mut refinements: Vec<ChronologyFinding> = Vec::new();
+            let mut persisted_arrows = 0usize;
+
+            for pf in &parsed_findings {
+                let Some(newer) = newer_by_id.get(&pf.newer_meme_id) else {
+                    continue;
+                };
+                let Some(older) = older_by_id.get(&pf.older_meme_id) else {
+                    continue;
+                };
+                if newer.meme_id == older.meme_id {
+                    continue;
+                }
+                let (relation_str, arrow_type) = match pf.kind.as_str() {
+                    "contradiction" => ("contradicts", ArrowType::Contradicts),
+                    "supersession" => ("supersedes", ArrowType::Supersedes),
+                    "refinement" => (
+                        "stet:concession_on",
+                        ArrowType::parse("stet:concession_on").expect("valid namespaced predicate"),
+                    ),
+                    _ => continue,
+                };
+
+                let existing: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM arrows \
+                         WHERE source_id = ?1 AND target_id = ?2 \
+                           AND role = 'associative' AND type = ?3 \
+                           AND status <> 'pruned' AND valid_until IS NULL \
+                         LIMIT 1",
+                        params![newer.meme_id, older.meme_id, arrow_type.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+
+                let aid = match existing {
+                    Some(id) => id,
+                    None => {
+                        let extra_meta = json!({
+                            "rationale": pf.rationale,
+                            "essay": target_title_clone,
+                            "chronology_kind": pf.kind,
+                            "newer_essay": target_title_clone,
+                            "newer_authored_at": target_authored_at,
+                            "older_essay": older.essay_title,
+                            "older_authored_at": older.authored_at,
+                        });
+                        let cand = NewArrow {
+                            id: String::new(),
+                            source_id: newer.meme_id.clone(),
+                            target_id: older.meme_id.clone(),
+                            role: ArrowRole::Associative,
+                            arrow_type,
+                            author_pubkey: bot.pubkey.clone(),
+                            status: ArrowStatus::Proposed,
+                            rationale: Some(pf.rationale.clone()),
+                            meta_json: Some(extra_meta.to_string()),
+                            valid_from: target_authored_at,
+                            valid_until: None,
+                            created_at: now,
+                        };
+                        let merged = super::merge_meta(
+                            json!({ "rationale": pf.rationale }),
+                            cand.meta_json.as_deref(),
+                        )?;
+                        let expected_id = super::signing::compute_arrow_id(&cand, &merged);
+                        if super::arrow_in_tx(tx, &expected_id)?.is_some() {
+                            expected_id
+                        } else {
+                            persisted_arrows += 1;
+                            insert_arrow_returning_id_in_tx(tx, &cand)?
+                        }
+                    }
+                };
+
+                if let Some(ref wbid) = newer.witness_block_id {
+                    upsert_witness_if_source_node_in_tx(tx, wbid, &aid, true, now)?;
+                }
+
+                let finding = ChronologyFinding {
+                    kind: pf.kind.clone(),
+                    relation: relation_str.to_owned(),
+                    newer_meme_id: newer.meme_id.clone(),
+                    newer_meme_label: newer.label.clone(),
+                    newer_essay: target_title_clone.clone(),
+                    newer_authored_at: target_authored_at,
+                    older_meme_id: older.meme_id.clone(),
+                    older_meme_label: older.label.clone(),
+                    older_essay: older.essay_title.clone(),
+                    older_authored_at: older.authored_at,
+                    rationale: pf.rationale.clone(),
+                    arrow_id: Some(aid),
+                };
+                match pf.kind.as_str() {
+                    "contradiction" => contradictions.push(finding),
+                    "supersession" => supersessions.push(finding),
+                    _ => refinements.push(finding),
+                }
+            }
+
+            let report = ChronologyAuditReport {
+                target_doc_id: doc_id.clone(),
+                target_title: target_title_clone,
+                target_authored_at,
+                target_date_iso,
+                audited_at: now,
+                compared_earlier_memes,
+                contradictions,
+                supersessions,
+                refinements,
+                persisted_arrows,
+            };
+
+            if let Some(rnode) = super::node_in_tx(tx, &doc_id)? {
+                let mut obj = serde_json::from_str::<Value>(&rnode.local_meta_json)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                obj.insert("authored_at".into(), json!(target_authored_at));
+                obj.insert("date_source".into(), json!(target_date_source));
+                let report_val = serde_json::to_value(&report).unwrap_or(Value::Null);
+                obj.insert("chronology_audit".into(), report_val.clone());
+                if let Some(am_obj) = obj.get_mut("argument_map").and_then(Value::as_object_mut) {
+                    am_obj.insert("authored_at".into(), json!(target_authored_at));
+                    am_obj.insert(
+                        "date_iso".into(),
+                        json!(format_epoch_ms_iso_date(target_authored_at)),
+                    );
+                    am_obj.insert("chronology_audit".into(), report_val);
+                }
+                tx.execute(
+                    "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+                    params![Value::Object(obj).to_string(), doc_id],
+                )?;
+            }
+
+            Ok(report)
+        })?;
+
+        Ok(report)
     }
 
     /// Export a unified overlapping pure-`#meme` argument web across one or more analyzed essays.
@@ -3380,10 +4055,14 @@ impl Vault {
             };
 
             let mut root_titles: BTreeMap<String, String> = BTreeMap::new();
-            let mut selected_roots: Vec<(Node, String, Option<EssayArgumentMap>)> = Vec::new();
+            let mut root_authored: BTreeMap<String, (i64, String)> = BTreeMap::new();
+            let mut selected_roots: Vec<(Node, String, i64, String, Option<EssayArgumentMap>)> =
+                Vec::new();
             for r in all_roots {
                 let title = title_of(&r);
+                let (authored_at, date_source) = resolve_essay_authored_at_in_conn(conn, &r);
                 root_titles.insert(r.id.clone(), title.clone());
+                root_authored.insert(r.id.clone(), (authored_at, date_source.clone()));
                 let cached = serde_json::from_str::<Value>(&r.local_meta_json)
                     .ok()
                     .and_then(|v| v.get("argument_map").cloned())
@@ -3399,21 +4078,33 @@ impl Vault {
                     })
                 };
                 if matches {
-                    selected_roots.push((r, title, cached));
+                    selected_roots.push((r, title, authored_at, date_source, cached));
                 }
             }
+            // Sort selected essays chronologically oldest -> newest.
+            selected_roots.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.1.cmp(&b.1)));
 
             let selected_doc_ids: BTreeSet<String> = selected_roots
                 .iter()
-                .map(|(r, _, _)| r.id.clone())
+                .map(|(r, _, _, _, _)| r.id.clone())
                 .collect();
-            let selected_titles: BTreeSet<String> =
-                selected_roots.iter().map(|(_, t, _)| t.clone()).collect();
+            let selected_titles: BTreeSet<String> = selected_roots
+                .iter()
+                .map(|(_, t, _, _, _)| t.clone())
+                .collect();
+            let essay_authored_by_title: BTreeMap<String, i64> = selected_roots
+                .iter()
+                .map(|(_, t, dt, _, _)| (t.clone(), *dt))
+                .collect();
 
-            // Map every readable block_id -> owning essay title for witness attribution.
+            // Map every readable block_id -> (owning essay title, authored_at) for witness attribution.
             let mut block_to_essay: BTreeMap<String, String> = BTreeMap::new();
+            let mut block_to_authored: BTreeMap<String, i64> = BTreeMap::new();
             for (rid, title) in &root_titles {
                 block_to_essay.insert(rid.clone(), title.clone());
+                if let Some((dt, _)) = root_authored.get(rid) {
+                    block_to_authored.insert(rid.clone(), *dt);
+                }
             }
             let mut b_stmt = conn.prepare(
                 "SELECT n.id, n.parent_id FROM nodes n \
@@ -3426,7 +4117,10 @@ impl Vault {
             for row in b_rows {
                 let (bid, pid) = row?;
                 if let Some(title) = root_titles.get(&pid) {
-                    block_to_essay.insert(bid, title.clone());
+                    block_to_essay.insert(bid.clone(), title.clone());
+                }
+                if let Some((dt, _)) = root_authored.get(&pid) {
+                    block_to_authored.insert(bid, *dt);
                 }
             }
 
@@ -3436,7 +4130,7 @@ impl Vault {
             let mut essay_theses: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut active_meme_ids: BTreeSet<String> = BTreeSet::new();
 
-            for (root, title, cached) in &selected_roots {
+            for (root, title, _, _, cached) in &selected_roots {
                 if let Some(am) = cached {
                     for m in &am.memes {
                         active_meme_ids.insert(m.meme_id.clone());
@@ -3530,9 +4224,13 @@ impl Vault {
                 .query_map([], row_to_node)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
+            let mut readable_meme_ids: BTreeSet<String> = BTreeSet::new();
             let mut id_to_label: BTreeMap<String, String> = BTreeMap::new();
             let mut web_memes: Vec<WebMemeNode> = Vec::new();
             for mn in all_meme_nodes {
+                if !is_opaque_filename_meme(&mn.content) {
+                    readable_meme_ids.insert(mn.id.clone());
+                }
                 if !active_meme_ids.contains(&mn.id) || is_opaque_filename_meme(&mn.content) {
                     continue;
                 }
@@ -3547,23 +4245,54 @@ impl Vault {
                     if g.essay.is_none() {
                         g.essay = Some(owner_essay.clone());
                     }
+                    if let Some(&bdt) = block_to_authored.get(&g.block_id) {
+                        g.authored_at = Some(bdt);
+                    }
                     if selected_titles.is_empty() || selected_titles.contains(owner_essay) {
                         essays_set.insert(owner_essay.clone());
                         quotes.push(g);
                     }
                 }
+                quotes.sort_by(|a, b| {
+                    a.authored_at
+                        .unwrap_or(i64::MAX)
+                        .cmp(&b.authored_at.unwrap_or(i64::MAX))
+                        .then_with(|| a.essay.cmp(&b.essay))
+                });
                 id_to_label.insert(mn.id.clone(), mn.content.clone());
-                let essays_vec: Vec<String> = essays_set.into_iter().collect();
+                let mut essays_vec: Vec<String> = essays_set.into_iter().collect();
+                essays_vec.sort_by(|a, b| {
+                    essay_authored_by_title
+                        .get(a)
+                        .copied()
+                        .unwrap_or(i64::MAX)
+                        .cmp(&essay_authored_by_title.get(b).copied().unwrap_or(i64::MAX))
+                        .then_with(|| a.cmp(b))
+                });
                 let thesis_vec: Vec<String> = meme_thesis_of
                     .remove(&mn.id)
                     .unwrap_or_default()
                     .into_iter()
                     .collect();
+                let mut seen_times: Vec<i64> = quotes
+                    .iter()
+                    .filter_map(|q| q.authored_at)
+                    .chain(
+                        essays_vec
+                            .iter()
+                            .filter_map(|t| essay_authored_by_title.get(t).copied()),
+                    )
+                    .collect();
+                seen_times.sort();
+                let first_seen_at = seen_times.first().copied();
+                let latest_seen_at = seen_times.last().copied();
                 web_memes.push(WebMemeNode {
                     id: mn.id,
                     label: mn.content,
                     definition: synth.definition,
                     formula: synth.formula,
+                    first_seen_at,
+                    latest_seen_at,
                     essays: essays_vec,
                     thesis_of_essays: thesis_vec,
                     quotes,
@@ -3596,7 +4325,7 @@ impl Vault {
 
             // Load all associative `#meme -> #meme` argumentative & equivalence edges between active memes.
             let mut e_stmt = conn.prepare(
-                "SELECT id, source_id, target_id, type, meta_json FROM arrows \
+                "SELECT id, source_id, target_id, type, meta_json, valid_from, valid_until FROM arrows \
                  WHERE role = 'associative' AND status <> 'pruned' AND valid_until IS NULL \
                    AND type IN ('stet:premise_of','stet:evidence_for','stet:objection_to',\
                                 'stet:rebuttal_to','stet:concession_on','stet:falsifier_of',\
@@ -3610,13 +4339,15 @@ impl Vault {
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
                 ))
             })?;
 
             let mut web_edges: Vec<WebMemeEdge> = Vec::new();
             let mut seen_edge_triples: BTreeSet<(String, String, String)> = BTreeSet::new();
             for row in e_rows {
-                let (aid, sid, tid, rtype, meta_raw) = row?;
+                let (aid, sid, tid, rtype, meta_raw, valid_from, valid_until) = row?;
                 if !valid_meme_ids.contains(&sid) || !valid_meme_ids.contains(&tid) || sid == tid {
                     continue;
                 }
@@ -3630,6 +4361,11 @@ impl Vault {
                     .unwrap_or("")
                     .trim()
                     .to_owned();
+                let chronology_kind = meta_val
+                    .as_ref()
+                    .and_then(|v| v.get("chronology_kind").and_then(Value::as_str))
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
                 let mut essays_set = arrow_essays.remove(&aid).unwrap_or_default();
                 if let Some(em) = meta_val
                     .as_ref()
@@ -3649,14 +4385,54 @@ impl Vault {
                     target_id: tid,
                     relation: rtype,
                     rationale,
+                    valid_from,
+                    valid_until,
+                    chronology_kind,
                     essays: essays_set.into_iter().collect(),
                 });
             }
 
+            // Collect deduplicated chronological findings cached across selected essays.
+            let mut chronology_findings: Vec<ChronologyFinding> = Vec::new();
+            let mut seen_findings: BTreeSet<(String, String, String)> = BTreeSet::new();
+            for (r, _, _, _, _) in &selected_roots {
+                let audit_opt = serde_json::from_str::<Value>(&r.local_meta_json)
+                    .ok()
+                    .and_then(|v| v.get("chronology_audit").cloned())
+                    .and_then(|ca| serde_json::from_value::<ChronologyAuditReport>(ca).ok());
+                if let Some(audit) = audit_opt {
+                    for f in audit
+                        .contradictions
+                        .into_iter()
+                        .chain(audit.supersessions.into_iter())
+                        .chain(audit.refinements.into_iter())
+                    {
+                        if !valid_meme_ids.contains(&f.newer_meme_id)
+                            || !readable_meme_ids.contains(&f.older_meme_id)
+                        {
+                            continue;
+                        }
+                        if seen_findings.insert((
+                            f.newer_meme_id.clone(),
+                            f.older_meme_id.clone(),
+                            f.relation.clone(),
+                        )) {
+                            chronology_findings.push(f);
+                        }
+                    }
+                }
+            }
+            chronology_findings.sort_by(|a, b| {
+                a.newer_authored_at
+                    .cmp(&b.newer_authored_at)
+                    .then_with(|| a.kind.cmp(&b.kind))
+                    .then_with(|| a.newer_meme_label.cmp(&b.newer_meme_label))
+            });
+
             let overlapping_meme_count = web_memes.iter().filter(|m| m.essays.len() >= 2).count();
             let essays_summary: Vec<WebEssaySummary> = selected_roots
                 .into_iter()
-                .map(|(r, title, _)| {
+                .map(|(r, title, authored_at, date_source, _)| {
                     let count = web_memes
                         .iter()
                         .filter(|m| m.essays.contains(&title))
@@ -3665,6 +4441,9 @@ impl Vault {
                     WebEssaySummary {
                         doc_id: r.id,
                         title,
+                        authored_at,
+                        date_iso: format_epoch_ms_iso_date(authored_at),
+                        date_source,
                         thesis_meme_ids: thesis_ids,
                         meme_count: count,
                     }
@@ -3676,6 +4455,7 @@ impl Vault {
                 memes: web_memes,
                 edges: web_edges,
                 overlapping_meme_count,
+                chronology_findings,
             })
         })
     }
@@ -3714,11 +4494,49 @@ pub struct MemeRelationItem {
     pub witness_block_id: Option<String>,
 }
 
+/// One chronological contradiction, supersession (mind-change), or scope refinement detected
+/// between a newer essay's `#meme` and an earlier (or same-day peer) essay's `#meme`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChronologyFinding {
+    pub kind: String,
+    pub relation: String,
+    pub newer_meme_id: String,
+    pub newer_meme_label: String,
+    pub newer_essay: String,
+    pub newer_authored_at: i64,
+    pub older_meme_id: String,
+    pub older_meme_label: String,
+    pub older_essay: String,
+    pub older_authored_at: i64,
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrow_id: Option<String>,
+}
+
+/// Result of auditing a newer essay's `#meme` claims against earlier/peer vault `#meme`s.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChronologyAuditReport {
+    pub target_doc_id: String,
+    pub target_title: String,
+    pub target_authored_at: i64,
+    pub target_date_iso: String,
+    pub audited_at: i64,
+    pub compared_earlier_memes: usize,
+    pub contradictions: Vec<ChronologyFinding>,
+    pub supersessions: Vec<ChronologyFinding>,
+    pub refinements: Vec<ChronologyFinding>,
+    pub persisted_arrows: usize,
+}
+
 /// Pure-meme decomposition of a single essay: raw `#meme` nodes + argumentative relations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EssayArgumentMap {
     pub doc_id: String,
     pub title: String,
+    #[serde(default)]
+    pub authored_at: i64,
+    #[serde(default)]
+    pub date_iso: String,
     pub model: String,
     pub analyzed_at: i64,
     pub thesis_meme_ids: Vec<String>,
@@ -3727,6 +4545,8 @@ pub struct EssayArgumentMap {
     pub reused_memes: usize,
     pub minted_memes: usize,
     pub persisted_arrows: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chronology_audit: Option<ChronologyAuditReport>,
 }
 
 /// Essay summary inside a multi-essay [`MemeArgumentWeb`].
@@ -3734,6 +4554,12 @@ pub struct EssayArgumentMap {
 pub struct WebEssaySummary {
     pub doc_id: String,
     pub title: String,
+    #[serde(default)]
+    pub authored_at: i64,
+    #[serde(default)]
+    pub date_iso: String,
+    #[serde(default)]
+    pub date_source: String,
     pub thesis_meme_ids: Vec<String>,
     pub meme_count: usize,
 }
@@ -3748,6 +4574,10 @@ pub struct WebMemeNode {
     pub definition: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formula: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seen_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_seen_at: Option<i64>,
     pub essays: Vec<String>,
     pub thesis_of_essays: Vec<String>,
     pub quotes: Vec<MemeQuoteGloss>,
@@ -3763,6 +4593,12 @@ pub struct WebMemeEdge {
     pub target_label: String,
     pub relation: String,
     pub rationale: String,
+    #[serde(default)]
+    pub valid_from: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chronology_kind: Option<String>,
     pub essays: Vec<String>,
 }
 
@@ -3773,6 +4609,470 @@ pub struct MemeArgumentWeb {
     pub memes: Vec<WebMemeNode>,
     pub edges: Vec<WebMemeEdge>,
     pub overlapping_meme_count: usize,
+    #[serde(default)]
+    pub chronology_findings: Vec<ChronologyFinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedChronologyFinding {
+    pub kind: String,
+    pub newer_meme_id: String,
+    pub older_meme_id: String,
+    pub rationale: String,
+}
+
+/// Strictly parse `CHRONOLOGY_AUDIT` JSON output from the compiler LLM.
+pub fn parse_chronology_audit_json(
+    raw: &str,
+    newer_alias_map: &BTreeMap<String, String>,
+    older_alias_map: &BTreeMap<String, String>,
+) -> Option<Vec<ParsedChronologyFinding>> {
+    let cleaned = strip_json_fence(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(cleaned)
+        .or_else(|_| {
+            let start = cleaned.find('{').ok_or(())?;
+            let end = cleaned.rfind('}').ok_or(())?;
+            if end <= start {
+                return Err(());
+            }
+            serde_json::from_str(&cleaned[start..=end]).map_err(|_| ())
+        })
+        .ok()?;
+    let obj = parsed.as_object()?;
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    if action != "CHRONOLOGY_AUDIT" {
+        return None;
+    }
+    let arr = obj.get("findings").and_then(Value::as_array)?;
+
+    let resolve_ref = |raw_ref: &str, map: &BTreeMap<String, String>| -> Option<String> {
+        let trimmed = raw_ref
+            .trim()
+            .trim_matches(|c: char| matches!(c, '[' | ']' | '#'))
+            .trim();
+        if let Some(id) = map.get(trimmed) {
+            return Some(id.clone());
+        }
+        let low = trimmed.to_lowercase();
+        if let Some(id) = map.get(&low) {
+            return Some(id.clone());
+        }
+        if let Some(tok) = trimmed.split_whitespace().next() {
+            let clean_tok = tok.trim_matches(|c: char| matches!(c, '[' | ']' | ':' | ','));
+            if let Some(id) = map
+                .get(clean_tok)
+                .or_else(|| map.get(&clean_tok.to_lowercase()))
+            {
+                return Some(id.clone());
+            }
+        }
+        None
+    };
+
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for entry in arr {
+        let Some(map) = entry.as_object() else {
+            continue;
+        };
+        let kind = match map
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("contradiction" | "contradicts" | "tension") => "contradiction",
+            Some("supersession" | "supersedes" | "pivot" | "mind_change") => "supersession",
+            Some("refinement" | "concession" | "stet:concession_on" | "qualification") => {
+                "refinement"
+            }
+            _ => continue,
+        };
+        let Some(newer_raw) = map.get("newer_meme").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(older_raw) = map.get("older_meme").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(newer_id) = resolve_ref(newer_raw, newer_alias_map) else {
+            continue;
+        };
+        let Some(older_id) = resolve_ref(older_raw, older_alias_map) else {
+            continue;
+        };
+        if newer_id == older_id {
+            continue;
+        }
+        let Some(rationale) = map
+            .get("rationale")
+            .and_then(Value::as_str)
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| s.chars().count() >= 12)
+        else {
+            continue;
+        };
+        if !seen.insert((newer_id.clone(), older_id.clone(), kind.to_owned())) {
+            continue;
+        }
+        out.push(ParsedChronologyFinding {
+            kind: kind.to_owned(),
+            newer_meme_id: newer_id,
+            older_meme_id: older_id,
+            rationale: rationale.chars().take(380).collect(),
+        });
+        if out.len() >= 10 {
+            break;
+        }
+    }
+
+    Some(out)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Convert Gregorian `(year, month, day)` to days since `1970-01-01` (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1970..=2200).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let dim = days_in_month(year, month);
+    if day < 1 || day > dim {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + (doe as i64) - 719_468)
+}
+
+/// Convert days since `1970-01-01` to Gregorian `(year, month, day)`.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+/// Format a Unix epoch millisecond timestamp as a UTC `YYYY-MM-DD` ISO date string.
+pub fn format_epoch_ms_iso_date(epoch_ms: i64) -> String {
+    if epoch_ms <= 0 {
+        return "undated".to_owned();
+    }
+    let days = epoch_ms.div_euclid(86_400_000);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn parse_month_name(tok: &str) -> Option<u32> {
+    let clean = tok
+        .trim()
+        .trim_matches(|c: char| !c.is_ascii_alphabetic())
+        .to_ascii_lowercase();
+    match clean.as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn find_iso_ymd_in_str(raw: &str) -> Option<(i64, u32, u32)> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 10 {
+        return None;
+    }
+    for i in 0..=(bytes.len() - 10) {
+        if bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+            && (bytes[i + 4] == b'-' || bytes[i + 4] == b'/')
+            && bytes[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+            && bytes[i + 7] == bytes[i + 4]
+            && bytes[i + 8..i + 10].iter().all(u8::is_ascii_digit)
+        {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let after_ok = i + 10 == bytes.len() || !bytes[i + 10].is_ascii_digit();
+            if before_ok && after_ok {
+                let y: i64 = raw[i..i + 4].parse().ok()?;
+                let m: u32 = raw[i + 5..i + 7].parse().ok()?;
+                let d: u32 = raw[i + 8..i + 10].parse().ok()?;
+                if days_from_civil(y, m, d).is_some() {
+                    return Some((y, m, d));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_date_string_ms(raw: &str, mtime_hint_ms: Option<i64>) -> Option<i64> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '*' | '_'))
+        .trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    // 1. Exact `YYYY-MM-DD` (or `YYYY/MM/DD`) anywhere inside the value.
+    if let Some((y, m, d)) = find_iso_ymd_in_str(cleaned) {
+        return days_from_civil(y, m, d).map(|days| days * 86_400_000);
+    }
+
+    let resolve_year_month = |y: i64, m: u32| -> Option<i64> {
+        if let Some(mt) = mtime_hint_ms.filter(|&v| v > 0) {
+            let (my, mm, md) = civil_from_days(mt.div_euclid(86_400_000));
+            if my == y && mm == m {
+                return days_from_civil(my, mm, md).map(|days| days * 86_400_000);
+            }
+        }
+        days_from_civil(y, m, 1).map(|days| days * 86_400_000)
+    };
+
+    // 2. `YYYY-MM`
+    let b = cleaned.as_bytes();
+    if b.len() >= 7
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+    {
+        if let (Ok(y), Ok(m)) = (cleaned[0..4].parse::<i64>(), cleaned[5..7].parse::<u32>()) {
+            if let Some(ms) = resolve_year_month(y, m) {
+                return Some(ms);
+            }
+        }
+    }
+
+    // 3. Natural English month forms: `"April 13, 2026"`, `"13 April 2026"`, `"April 2026"`.
+    let tokens: Vec<&str> = cleaned
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .filter(|s| !s.is_empty())
+        .collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let Some(month) = parse_month_name(tok) else {
+            continue;
+        };
+        // `Month Day Year`
+        if idx + 2 < tokens.len() {
+            let d_str = tokens[idx + 1].trim_end_matches(|c: char| !c.is_ascii_digit());
+            if let (Ok(d), Ok(y)) = (d_str.parse::<u32>(), tokens[idx + 2].parse::<i64>()) {
+                if let Some(days) = days_from_civil(y, month, d) {
+                    return Some(days * 86_400_000);
+                }
+            }
+        }
+        // `Day Month Year`
+        if idx >= 1 && idx + 1 < tokens.len() {
+            let d_str = tokens[idx - 1].trim_end_matches(|c: char| !c.is_ascii_digit());
+            if let (Ok(d), Ok(y)) = (d_str.parse::<u32>(), tokens[idx + 1].parse::<i64>()) {
+                if let Some(days) = days_from_civil(y, month, d) {
+                    return Some(days * 86_400_000);
+                }
+            }
+        }
+        // `Month Year`
+        if idx + 1 < tokens.len() {
+            if let Ok(y) = tokens[idx + 1].parse::<i64>() {
+                if let Some(ms) = resolve_year_month(y, month) {
+                    return Some(ms);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix.as_bytes()) {
+        // Safe: `prefix` is pure ASCII and matched byte-for-byte, so `prefix.len()` is a UTF-8 char boundary.
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Extract an essay's true authoring timestamp (UTC epoch ms) and provenance tag from a Markdown
+/// document, its `source_ref` path/filename, and an optional filesystem `mtime` fallback.
+///
+/// Priority:
+/// 1. YAML frontmatter (`date:`, `authored:`, `created:`, `published:`, `updated:`)
+/// 2. Inline metadata lines near the top of the document (`**Date:** YYYY-MM-DD`, `Published: ...`)
+/// 3. ISO `YYYY-MM-DD` date in the filename / `source_ref`
+/// 4. Filesystem `mtime` (`file_mtime_ms`)
+pub fn extract_markdown_authored_at_ms(
+    markdown: &str,
+    source_ref: &str,
+    file_mtime_ms: Option<i64>,
+) -> Option<(i64, &'static str)> {
+    // 1. YAML frontmatter (`---` ... `---` within the first 30 lines)
+    let trimmed = markdown.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix("---") {
+        let mut yaml_lines: Vec<&str> = Vec::new();
+        let mut closed = false;
+        for line in after_open.lines().skip(1).take(30) {
+            if line.trim() == "---" {
+                closed = true;
+                break;
+            }
+            yaml_lines.push(line);
+        }
+        if closed {
+            let primary_keys = ["date:", "authored:", "created:", "published:"];
+            for key in primary_keys {
+                for line in &yaml_lines {
+                    if let Some(rest) = strip_ascii_prefix_ignore_case(line.trim(), key) {
+                        if let Some(ms) = parse_date_string_ms(rest, file_mtime_ms) {
+                            return Some((ms, "yaml_frontmatter"));
+                        }
+                    }
+                }
+            }
+            for line in &yaml_lines {
+                if let Some(rest) = strip_ascii_prefix_ignore_case(line.trim(), "updated:") {
+                    if let Some(ms) = parse_date_string_ms(rest, file_mtime_ms) {
+                        return Some((ms, "yaml_frontmatter"));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Inline metadata lines in the opening ~24 non-empty lines (`**Date:** 2026-06-30 ...`)
+    for line in markdown
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(24)
+    {
+        let stripped = line.replace("**", "").replace("__", "");
+        let st = stripped.trim().trim_start_matches(['*', '-', '>']).trim();
+        for key in ["date:", "authored:", "published:", "written:", "created:"] {
+            if let Some(rest) = strip_ascii_prefix_ignore_case(st, key) {
+                if let Some(ms) = parse_date_string_ms(rest, file_mtime_ms) {
+                    return Some((ms, "inline_header"));
+                }
+            }
+        }
+    }
+
+    // 3. Date inside filename / `source_ref`
+    if let Some((y, m, d)) = find_iso_ymd_in_str(source_ref) {
+        if let Some(days) = days_from_civil(y, m, d) {
+            return Some((days * 86_400_000, "filename"));
+        }
+    }
+
+    // 4. Filesystem `mtime` fallback
+    if let Some(mt) = file_mtime_ms.filter(|&v| v > 0) {
+        return Some((mt, "file_mtime"));
+    }
+
+    None
+}
+
+/// Resolve an essay's true authoring date from `local_meta_json.authored_at`, its opening content
+/// blocks (YAML frontmatter / inline `**Date:**`), or its `source_ref` path/mtime on disk,
+/// falling back to `root.created_at`. Works for both newly ingested and legacy vaults.
+pub(crate) fn resolve_essay_authored_at_in_conn(conn: &Connection, root: &Node) -> (i64, String) {
+    if let Ok(Value::Object(lm)) = serde_json::from_str::<Value>(&root.local_meta_json) {
+        if let Some(ts) = lm
+            .get("authored_at")
+            .and_then(Value::as_i64)
+            .filter(|&v| v > 0)
+        {
+            let src = lm
+                .get("date_source")
+                .and_then(Value::as_str)
+                .unwrap_or("local_meta");
+            if src != "default" {
+                return (ts, src.to_owned());
+            }
+        }
+    }
+
+    let source_ref = serde_json::from_str::<Value>(&root.meta_json)
+        .ok()
+        .and_then(|v| {
+            v.get("source_ref")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+
+    let path_candidate = source_ref
+        .rsplit_once(':')
+        .map(|(_, p)| p)
+        .unwrap_or(source_ref.as_str());
+    let disk_mtime_ms = if !path_candidate.is_empty() && path_candidate != "stdin" {
+        fs::metadata(Path::new(path_candidate))
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+    } else {
+        None
+    };
+
+    let mut sample = root.content.clone();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT content FROM nodes \
+         WHERE parent_id = ?1 AND kind = 'block' \
+         ORDER BY created_at ASC, id ASC LIMIT 6",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![root.id], |r| r.get::<_, String>(0)) {
+            for c in rows.flatten() {
+                sample.push_str("\n\n");
+                sample.push_str(&c);
+            }
+        }
+    }
+
+    if let Some((ms, src)) = extract_markdown_authored_at_ms(&sample, &source_ref, disk_mtime_ms) {
+        return (ms, src.to_owned());
+    }
+
+    (root.created_at, "created_at".to_owned())
 }
 
 #[derive(Clone, Debug)]

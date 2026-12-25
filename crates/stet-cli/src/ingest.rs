@@ -5,11 +5,14 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use std::time::UNIX_EPOCH;
+
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use stet_vault::v8::{
-    ArrowRole, ArrowStatus, ArrowType, AuthorRole, NewArrow, NewNode, NodeKind, Vault, Visibility,
+    extract_markdown_authored_at_ms, ArrowRole, ArrowStatus, ArrowType, AuthorRole, NewArrow,
+    NewNode, NodeKind, Vault, Visibility,
 };
 
 /// Fixed deterministic epoch for idempotent content-addressed ingestion when input carries no
@@ -402,8 +405,20 @@ pub fn execute_ingest(
                 if split_markdown_blocks(&text).is_empty() {
                     continue;
                 }
+                let file_mtime_ms = fs::metadata(&file)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis().min(i64::MAX as u128) as i64);
                 let file_ref = format!("{source_ref}:{}", file.display());
-                ingest_markdown_doc(vault, &file_ref, &text, visibility, &mut report)?;
+                ingest_markdown_doc(
+                    vault,
+                    &file_ref,
+                    &text,
+                    file_mtime_ms,
+                    visibility,
+                    &mut report,
+                )?;
             }
             return Ok(report);
         }
@@ -545,7 +560,20 @@ pub fn execute_ingest(
             }
         }
         IngestFormat::Markdown => {
-            ingest_markdown_doc(vault, &source_ref, &content, visibility, &mut report)?;
+            let file_mtime_ms = target
+                .filter(|t| *t != "-")
+                .and_then(|t| fs::metadata(t).ok())
+                .and_then(|m| m.modified().ok())
+                .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis().min(i64::MAX as u128) as i64);
+            ingest_markdown_doc(
+                vault,
+                &source_ref,
+                &content,
+                file_mtime_ms,
+                visibility,
+                &mut report,
+            )?;
         }
         IngestFormat::Text => {
             let trimmed = content.trim();
@@ -592,7 +620,11 @@ fn extract_markdown_display_title(markdown: &str, source_ref: &str, first_block:
             for line in yaml.lines() {
                 let lt = line.trim();
                 for key in ["title:", "name:"] {
-                    if lt.len() > key.len() && lt[..key.len()].eq_ignore_ascii_case(key) {
+                    if lt
+                        .as_bytes()
+                        .get(..key.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(key.as_bytes()))
+                    {
                         let val = lt[key.len()..]
                             .trim()
                             .trim_matches(|c: char| c == '"' || c == '\'')
@@ -639,6 +671,7 @@ fn ingest_markdown_doc(
     vault: &Vault,
     source_ref: &str,
     markdown: &str,
+    file_mtime_ms: Option<i64>,
     visibility: Visibility,
     report: &mut IngestReport,
 ) -> Result<(), String> {
@@ -651,10 +684,14 @@ fn ingest_markdown_doc(
     let root = vault.root_actor().map_err(|e| e.to_string())?;
     let first_block = blocks[0].1.clone();
     let display_title = extract_markdown_display_title(markdown, source_ref, &first_block);
+    let (authored_at, date_source) =
+        extract_markdown_authored_at_ms(markdown, source_ref, file_mtime_ms)
+            .unwrap_or((INGEST_BASE_EPOCH_MS, "default"));
     let doc_meta = json!({
         "source_ref": source_ref,
         "ingest_format": "markdown",
         "block_count": blocks.len(),
+        "date_source": date_source,
     })
     .to_string();
     let doc_node = NewNode {
@@ -668,10 +705,16 @@ fn ingest_markdown_doc(
         publish_after: None,
         heads: vec![],
         meta_json: Some(doc_meta),
-        created_at: INGEST_BASE_EPOCH_MS,
+        created_at: authored_at,
     };
-    let doc_local_meta =
-        json!({"ui_state": "canon", "essay": true, "title": display_title}).to_string();
+    let doc_local_meta = json!({
+        "ui_state": "canon",
+        "essay": true,
+        "title": display_title,
+        "authored_at": authored_at,
+        "date_source": date_source,
+    })
+    .to_string();
 
     let mut prepared_blocks = Vec::with_capacity(blocks.len());
     for (ordinal, (block_kind, text)) in blocks.into_iter().enumerate() {
@@ -681,7 +724,7 @@ fn ingest_markdown_doc(
             "markdown_kind": block_kind,
         })
         .to_string();
-        let ts = INGEST_BASE_EPOCH_MS + (ordinal as i64) + 1;
+        let ts = authored_at + (ordinal as i64) + 1;
         let blk_node = NewNode {
             id: String::new(),
             kind: NodeKind::Block,

@@ -4339,6 +4339,8 @@ pub struct MemeQuoteGloss {
     pub block_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub essay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored_at: Option<i64>,
     pub quote: String,
     pub translation: String,
 }

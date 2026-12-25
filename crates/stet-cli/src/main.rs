@@ -932,13 +932,15 @@ fn run_analyze_cmd(
 ) -> Result<(), String> {
     let mut force = false;
     let mut web_mode = false;
+    let mut audit_only = false;
+    let mut skip_audit = false;
     let mut selector_parts: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage:\n  stet analyze <essay_id_or_title> [--force]\n  stet analyze --web [essay1] [essay2] ..."
+                    "Usage:\n  stet analyze <essay_id_or_title> [--force] [--no-audit]\n  stet analyze --audit <essay_id_or_title>\n  stet analyze --web [essay1] [essay2] ..."
                 );
                 return Ok(());
             }
@@ -948,6 +950,14 @@ fn run_analyze_cmd(
             }
             "--web" => {
                 web_mode = true;
+                i += 1;
+            }
+            "--audit" => {
+                audit_only = true;
+                i += 1;
+            }
+            "--no-audit" => {
+                skip_audit = true;
                 i += 1;
             }
             other if other.starts_with("--") => {
@@ -971,14 +981,33 @@ fn run_analyze_cmd(
             emit_json(&web)?;
         } else {
             println!(
-                "Overlapping Pure-Meme Argument Web: {} essays, {} raw #memes ({} shared across >=2 essays), {} argumentative/epistemic relations",
+                "Overlapping Pure-Meme Argument Web: {} essays, {} raw #memes ({} shared across >=2 essays), {} relations, {} chronological findings",
                 web.essays.len(),
                 web.memes.len(),
                 web.overlapping_meme_count,
-                web.edges.len()
+                web.edges.len(),
+                web.chronology_findings.len()
             );
             for e in &web.essays {
-                println!("  Essay: \"{}\" ({} #memes)", e.title, e.meme_count);
+                println!(
+                    "  [{}] \"{}\" ({} #memes)",
+                    e.date_iso, e.title, e.meme_count
+                );
+            }
+            if !web.chronology_findings.is_empty() {
+                println!("\nChronological contradictions, supersessions & refinements:");
+                for f in &web.chronology_findings {
+                    println!(
+                        "  [{}] #{} ({}) --[{}]--> #{} ({}) — {}",
+                        f.kind.to_uppercase(),
+                        f.newer_meme_label,
+                        stet_vault::v8::format_epoch_ms_iso_date(f.newer_authored_at),
+                        f.relation,
+                        f.older_meme_label,
+                        stet_vault::v8::format_epoch_ms_iso_date(f.older_authored_at),
+                        f.rationale
+                    );
+                }
             }
             println!("\nShared #memes across essays:");
             for m in web.memes.iter().filter(|m| m.essays.len() >= 2).take(15) {
@@ -997,21 +1026,74 @@ fn run_analyze_cmd(
     if selector.trim().is_empty() {
         let _ = vault.close();
         return Err(
-            "usage: stet analyze <essay_id_or_title> [--force] | stet analyze --web [essays...]"
+            "usage: stet analyze <essay_id_or_title> [--force] [--no-audit] | stet analyze --audit <essay> | stet analyze --web [essays...]"
                 .into(),
         );
     }
+
+    if audit_only {
+        let res = vault
+            .audit_essay_chronology(&selector)
+            .map_err(|e| e.to_string());
+        let _ = vault.close();
+        let audit = res?;
+        if json_out {
+            emit_json(&audit)?;
+        } else {
+            println!(
+                "Chronology Audit: \"{}\" [{}] vs {} earlier/peer #memes -> {} contradictions, {} supersessions, {} refinements (+{} vault arrows)",
+                audit.target_title,
+                stet_vault::v8::format_epoch_ms_iso_date(audit.target_authored_at),
+                audit.compared_earlier_memes,
+                audit.contradictions.len(),
+                audit.supersessions.len(),
+                audit.refinements.len(),
+                audit.persisted_arrows
+            );
+            for f in audit
+                .contradictions
+                .iter()
+                .chain(audit.supersessions.iter())
+                .chain(audit.refinements.iter())
+            {
+                println!(
+                    "  [{}] #{} --[{}]--> #{} ({}, {}) — {}",
+                    f.kind.to_uppercase(),
+                    f.newer_meme_label,
+                    f.relation,
+                    f.older_meme_label,
+                    f.older_essay,
+                    stet_vault::v8::format_epoch_ms_iso_date(f.older_authored_at),
+                    f.rationale
+                );
+            }
+        }
+        return Ok(());
+    }
+
     let res = vault
         .analyze_essay_argument(&selector, force)
         .map_err(|e| e.to_string());
+    let mut map = match res {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = vault.close();
+            return Err(e);
+        }
+    };
+    if !skip_audit && map.chronology_audit.is_none() {
+        if let Ok(audit) = vault.audit_essay_chronology(&map.doc_id) {
+            map.chronology_audit = Some(audit);
+        }
+    }
     let _ = vault.close();
-    let map = res?;
     if json_out {
         emit_json(&map)?;
     } else {
         println!(
-            "Pure-Meme Argument Graph: \"{}\" ({} #meme quotes: {} reused, {} minted; {} relations, +{} vault arrows, model={})",
+            "Pure-Meme Argument Graph: \"{}\" [{}] ({} #meme quotes: {} reused, {} minted; {} relations, +{} vault arrows, model={})",
             map.title,
+            map.date_iso,
             map.memes.len(),
             map.reused_memes,
             map.minted_memes,
@@ -1025,6 +1107,36 @@ fn run_analyze_cmd(
                     "\n  #{} --[stet:thesis_of]--> \"{}\"\n    Meme: {}\n    Cited Quote: \"{}\"",
                     th.label, map.title, th.statement, th.quote
                 );
+            }
+        }
+        if let Some(ref audit) = map.chronology_audit {
+            let total_f =
+                audit.contradictions.len() + audit.supersessions.len() + audit.refinements.len();
+            if total_f > 0 {
+                println!(
+                    "\nChronological Audit vs {} earlier/peer #memes ({} contradictions, {} supersessions, {} refinements):",
+                    audit.compared_earlier_memes,
+                    audit.contradictions.len(),
+                    audit.supersessions.len(),
+                    audit.refinements.len()
+                );
+                for f in audit
+                    .contradictions
+                    .iter()
+                    .chain(audit.supersessions.iter())
+                    .chain(audit.refinements.iter())
+                {
+                    println!(
+                        "  [{}] #{} --[{}]--> #{} ({}, {}) — {}",
+                        f.kind.to_uppercase(),
+                        f.newer_meme_label,
+                        f.relation,
+                        f.older_meme_label,
+                        f.older_essay,
+                        stet_vault::v8::format_epoch_ms_iso_date(f.older_authored_at),
+                        f.rationale
+                    );
+                }
             }
         }
         println!("\nRelations:");
