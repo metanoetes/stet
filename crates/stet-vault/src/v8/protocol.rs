@@ -4332,6 +4332,29 @@ pub fn sanitize_meme_formula(raw: &str, meme_label: &str) -> Option<String> {
     }
 }
 
+/// One verbatim direct quote from a human-authored block paired 1-to-1 with its AI translation
+/// for a `#meme` concept (`local_meta_json.quote_glosses`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemeQuoteGloss {
+    pub block_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub essay: Option<String>,
+    pub quote: String,
+    pub translation: String,
+}
+
+/// Synthesized, quote-grounded meaning stored in unsigned `local_meta_json` on a `#meme` hub
+/// (preserving BIP-340 `author_sig` immutability on `nodes`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemeSynthesis {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quote_glosses: Vec<MemeQuoteGloss>,
+}
+
 /// Read a `#meme` or `motif` node's structural `formula` from `local_meta_json` (falling back to `meta_json`).
 pub fn extract_meme_formula(node: &Node) -> Option<String> {
     if let Ok(Value::Object(local)) = serde_json::from_str::<Value>(&node.local_meta_json) {
@@ -4355,6 +4378,72 @@ pub fn extract_meme_formula(node: &Node) -> Option<String> {
         }
     }
     None
+}
+
+/// Read a `#meme` hub's quote-grounded synthesis (`definition`, `formula`, `quote_glosses`) from
+/// `local_meta_json`.
+pub fn extract_meme_synthesis(node: &Node) -> MemeSynthesis {
+    let formula = extract_meme_formula(node);
+    let mut out = MemeSynthesis {
+        definition: None,
+        formula,
+        quote_glosses: Vec::new(),
+    };
+    if let Ok(Value::Object(local)) = serde_json::from_str::<Value>(&node.local_meta_json) {
+        if let Some(def) = local
+            .get("definition")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.definition = Some(def.to_owned());
+        }
+        if let Some(arr) = local.get("quote_glosses").and_then(Value::as_array) {
+            for item in arr {
+                if let Ok(gloss) = serde_json::from_value::<MemeQuoteGloss>(item.clone()) {
+                    if !gloss.quote.trim().is_empty() && !gloss.translation.trim().is_empty() {
+                        out.quote_glosses.push(gloss);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn update_meme_synthesis_in_tx(
+    tx: &Transaction<'_>,
+    meme_id: &str,
+    definition: Option<&str>,
+    formula: Option<&str>,
+    quote_glosses: &[MemeQuoteGloss],
+) -> Result<bool, StoreError> {
+    let Some(node) = node_in_tx(tx, meme_id)? else {
+        return Ok(false);
+    };
+    let mut patch = serde_json::Map::new();
+    if let Some(def) = definition.map(str::trim).filter(|s| !s.is_empty()) {
+        let clipped: String = def.chars().take(420).collect();
+        patch.insert("definition".to_owned(), Value::String(clipped));
+    }
+    if let Some(f) = formula.and_then(|raw| sanitize_meme_formula(raw, &node.content)) {
+        patch.insert("formula".to_owned(), Value::String(f));
+    }
+    if !quote_glosses.is_empty() {
+        patch.insert(
+            "quote_glosses".to_owned(),
+            serde_json::to_value(quote_glosses).unwrap_or_else(|_| Value::Array(Vec::new())),
+        );
+    }
+    if patch.is_empty() {
+        return Ok(false);
+    }
+    let updated_local = shallow_merge_json_object(&node.local_meta_json, &Value::Object(patch))?;
+    tx.execute(
+        "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+        params![updated_local, node.id],
+    )?;
+    Ok(true)
 }
 
 pub(crate) fn ensure_meme_with_formula_in_tx(

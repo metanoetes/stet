@@ -28,13 +28,13 @@ use serde_json::{json, Value};
 
 use crate::store::StoreError;
 
-use super::autowire::normalize_meme_label;
+use super::autowire::{normalize_meme_label, stem_word};
 use super::embedding::{decode_http_response, is_loopback_host, parse_host_port};
 use super::model::{ArrowRole, ArrowStatus, ArrowType, AuthorRole, NewArrow, Node};
 use super::posture::{derived_bot_label, normalize_optional_model_id};
 use super::protocol::{
     ensure_meme_with_formula_in_tx, extract_meme_formula, sanitize_meme_formula,
-    upsert_witness_if_source_node_in_tx,
+    update_meme_synthesis_in_tx, upsert_witness_if_source_node_in_tx, MemeQuoteGloss,
 };
 use super::schema::sha256_hex;
 use super::{
@@ -47,11 +47,15 @@ pub const MODEL_ROUTING_META_KEY: &str = "model_routing";
 
 const DEFAULT_COMPILER_TIMEOUT_MS: u64 = 45_000;
 const DEFAULT_COMPILER_MAX_TOKENS: u32 = 2_200;
+const DEFAULT_SYNTHESIS_MAX_TOKENS: u32 = 4_096;
 const COMPILER_BATCH_SIZE: usize = 6;
+const SYNTHESIS_BATCH_SIZE: usize = 3;
 const COMPILER_CONCURRENCY: usize = 4;
 const MAX_MEMES_PER_BLOCK: usize = 3;
 const MAX_RELATIONS_PER_BLOCK: usize = 3;
 const MAX_MEME_RELATIONS_PER_BLOCK: usize = 4;
+const MAX_QUOTES_PER_MEME_SYNTHESIS: usize = 4;
+const MAX_EQUIVALENTS_PER_MEME: usize = 5;
 
 const COMPILE_META_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS v8_compile_meta (
@@ -1396,7 +1400,8 @@ impl Vault {
                     list.sort_by_key(|(n, _)| {
                         let t = n.content.trim();
                         let is_heading = t.starts_with('#');
-                        let is_substantive = t.chars().count() >= 140 && !is_heading;
+                        let is_substantive =
+                            is_substantive_prose_block(t) && t.chars().count() >= 140;
                         (!is_substantive, is_heading, n.created_at)
                     });
                 }
@@ -1424,10 +1429,15 @@ impl Vault {
                 let meme_sql = format!(
                     "SELECT {NODE_COLUMNS} FROM nodes n \
                      JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     LEFT JOIN ( \
+                       SELECT target_id AS mid, count(*) AS cnt FROM arrows \
+                       WHERE role = 'associative' AND status <> 'pruned' AND valid_until IS NULL \
+                       GROUP BY target_id \
+                     ) ac ON ac.mid = n.id \
                      WHERE n.kind = 'meme' AND {vis_clause} \
                        AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
                        AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                     ORDER BY n.created_at ASC, n.id ASC LIMIT 64"
+                     ORDER BY COALESCE(ac.cnt, 0) DESC, n.created_at ASC, n.id ASC LIMIT 96"
                 );
                 let mut m_stmt = conn.prepare(&meme_sql)?;
                 let m_rows = m_stmt.query_map([], row_to_node)?;
@@ -1459,7 +1469,7 @@ impl Vault {
             model: Some(clean_model.clone()),
             ..LlmCompileSummary::default()
         };
-        let mut live_memes: BTreeMap<String, Option<String>> = existing_memes.into_iter().collect();
+        let mut live_memes: Vec<(String, Option<String>)> = existing_memes;
 
         let all_chunks: Vec<&[(Node, String)]> =
             pending_nodes.chunks(COMPILER_BATCH_SIZE).collect();
@@ -1478,7 +1488,7 @@ impl Vault {
             } else {
                 live_memes
                     .iter()
-                    .take(48)
+                    .take(80)
                     .map(|(lbl, form)| match form {
                         Some(f) => format!("{lbl} [formula: {f}]"),
                         None => lbl.clone(),
@@ -1616,14 +1626,23 @@ impl Vault {
 
                 for b in &compiled_blocks {
                     for m in &b.memes {
-                        let entry = live_memes.entry(m.label.clone()).or_insert(None);
-                        if entry.is_none() && m.formula.is_some() {
-                            *entry = m.formula.clone();
+                        if let Some((_, existing_f)) =
+                            live_memes.iter_mut().find(|(lbl, _)| lbl == &m.label)
+                        {
+                            if existing_f.is_none() && m.formula.is_some() {
+                                *existing_f = m.formula.clone();
+                            }
+                        } else {
+                            live_memes.push((m.label.clone(), m.formula.clone()));
                         }
                     }
                     for mr in &b.meme_relations {
-                        live_memes.entry(mr.source_meme.clone()).or_insert(None);
-                        live_memes.entry(mr.target_meme.clone()).or_insert(None);
+                        if !live_memes.iter().any(|(lbl, _)| lbl == &mr.source_meme) {
+                            live_memes.push((mr.source_meme.clone(), None));
+                        }
+                        if !live_memes.iter().any(|(lbl, _)| lbl == &mr.target_meme) {
+                            live_memes.push((mr.target_meme.clone(), None));
+                        }
                     }
                 }
 
@@ -1906,4 +1925,1048 @@ impl Vault {
 
         Ok(summary)
     }
+
+    /// Synthesize quote-grounded `#meme` definitions, 1-to-1 direct-quote AI translations,
+    /// distinctive structural formulas, and cross-register equivalent-formulation (`aliases`)
+    /// arrows across readable non-`vault_only` body prose.
+    pub(crate) fn run_meme_synthesis_pass(
+        &self,
+        limit: usize,
+        dry_run: bool,
+        force: bool,
+    ) -> Result<MemeSynthesisSummary, StoreError> {
+        let routing = self.read_only(load_model_routing_in_conn)?;
+        let Some(client) = HttpChatEndpoint::resolve_for_compile(&routing)? else {
+            return Ok(MemeSynthesisSummary {
+                skipped_reason: Some("no_compile_endpoint_configured".into()),
+                ..MemeSynthesisSummary::default()
+            });
+        };
+
+        let clean_model = normalize_optional_model_id(Some(&client.model))?
+            .unwrap_or_else(|| client.model.clone());
+        let bot_label = derived_bot_label("stet-mcp", Some(&clean_model))?;
+
+        self.writer
+            .write_value(|tx| ensure_compile_meta_table(tx))?;
+
+        let max_memes = limit.clamp(1, 250);
+        let model_for_scan = clean_model.clone();
+
+        struct MemeCandidateInput {
+            meme: Node,
+            existing_formula: Option<String>,
+            quotes: Vec<HarvestedQuote>,
+            content_hash: String,
+        }
+
+        #[derive(Clone)]
+        struct HarvestedQuote {
+            block_id: String,
+            essay_title: String,
+            full_text: String,
+        }
+
+        let (pending_memes, all_meme_labels, label_to_id) = self.read_only(move |conn| {
+            let vis_clause = "ev.effective_visibility <> 'vault_only'";
+
+            // 1. Load all readable unpruned `#meme` nodes.
+            let meme_sql = format!(
+                "SELECT {NODE_COLUMNS} FROM nodes n \
+                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                 WHERE n.kind = 'meme' AND {vis_clause} \
+                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                 ORDER BY n.created_at ASC, n.id ASC"
+            );
+            let mut m_stmt = conn.prepare(&meme_sql)?;
+            let memes: Vec<Node> = m_stmt
+                .query_map([], row_to_node)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if memes.is_empty() {
+                return Ok((Vec::new(), Vec::new(), BTreeMap::new()));
+            }
+
+            let meme_id_set: BTreeSet<String> = memes.iter().map(|m| m.id.clone()).collect();
+            let mut lbl_to_id: BTreeMap<String, String> = BTreeMap::new();
+            for m in &memes {
+                lbl_to_id
+                    .entry(m.content.trim().to_lowercase())
+                    .or_insert_with(|| m.id.clone());
+            }
+
+            // 2. Load readable non-`vault_only` blocks & root essay titles.
+            let blk_sql = format!(
+                "SELECT {NODE_COLUMNS} FROM nodes n \
+                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                 WHERE {vis_clause} \
+                   AND n.kind IN ('block','turn_user') \
+                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                 ORDER BY n.created_at ASC, n.id ASC"
+            );
+            let mut b_stmt = conn.prepare(&blk_sql)?;
+            let all_blocks: Vec<Node> = b_stmt
+                .query_map([], row_to_node)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            let mut root_titles: BTreeMap<String, String> = BTreeMap::new();
+            let mut index_roots: BTreeSet<String> = BTreeSet::new();
+            for b in &all_blocks {
+                if b.parent_id.is_none() {
+                    if let Ok(Value::Object(lm)) = serde_json::from_str::<Value>(&b.local_meta_json)
+                    {
+                        if let Some(t) = lm
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let low = t.to_ascii_lowercase();
+                            if low == "index"
+                                || low.ends_with("— index")
+                                || low.ends_with("- index")
+                            {
+                                index_roots.insert(b.id.clone());
+                            }
+                            root_titles.insert(b.id.clone(), t.to_owned());
+                        }
+                    }
+                }
+            }
+
+            let mut body_blocks: Vec<IndexedBodyBlock> = Vec::new();
+            let mut body_idx_by_id: BTreeMap<String, usize> = BTreeMap::new();
+            let mut block_root_by_id: BTreeMap<String, String> = BTreeMap::new();
+            for b in &all_blocks {
+                let rid = b.parent_id.clone().unwrap_or_else(|| b.id.clone());
+                block_root_by_id.insert(b.id.clone(), rid.clone());
+                if index_roots.contains(&rid) || !is_substantive_prose_block(&b.content) {
+                    continue;
+                }
+                let essay_title = root_titles
+                    .get(&rid)
+                    .cloned()
+                    .unwrap_or_else(|| "Untitled Essay".to_owned());
+                let idx = body_blocks.len();
+                body_idx_by_id.insert(b.id.clone(), idx);
+                let lower = b.content.to_lowercase();
+                let stems = meaningful_stems(&b.content);
+                body_blocks.push(IndexedBodyBlock {
+                    id: b.id.clone(),
+                    root_id: rid,
+                    essay_title,
+                    content: b.content.clone(),
+                    lower,
+                    stems,
+                });
+            }
+
+            // 3. Collect direct `tagged_with` and `#meme -> #meme` `arrow_witnesses` links.
+            let mut meme_dag_degree: BTreeMap<String, usize> = BTreeMap::new();
+            let mut direct_blocks_by_meme: BTreeMap<String, Vec<(u8, String)>> = BTreeMap::new();
+            let mut essays_by_meme: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+            {
+                let mut a_stmt = conn.prepare(
+                    "SELECT id, source_id, target_id, type FROM arrows \
+                     WHERE role = 'associative' AND status <> 'pruned' AND valid_until IS NULL",
+                )?;
+                let mut meme_arrow_endpoints: BTreeMap<String, (String, String)> = BTreeMap::new();
+                let rows = a_stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (aid, src, dst, ty) = row?;
+                    if ty == "tagged_with" && meme_id_set.contains(&dst) {
+                        if let Some(rid) = block_root_by_id.get(&src) {
+                            if !index_roots.contains(rid) {
+                                essays_by_meme
+                                    .entry(dst.clone())
+                                    .or_default()
+                                    .insert(rid.clone());
+                            }
+                        }
+                        if body_idx_by_id.contains_key(&src) {
+                            direct_blocks_by_meme.entry(dst).or_default().push((1, src));
+                        }
+                    } else if ty != "tagged_with"
+                        && ty != "aliases"
+                        && meme_id_set.contains(&src)
+                        && meme_id_set.contains(&dst)
+                    {
+                        *meme_dag_degree.entry(src.clone()).or_insert(0) += 1;
+                        *meme_dag_degree.entry(dst.clone()).or_insert(0) += 1;
+                        meme_arrow_endpoints.insert(aid, (src, dst));
+                    }
+                }
+
+                // Pull witness blocks directly anchoring `#meme -> #meme` epistemic arrows (priority 0!).
+                let mut w_stmt = conn.prepare(
+                    "SELECT content_node_id, arrow_id FROM arrow_witnesses WHERE survived = 1",
+                )?;
+                let w_rows = w_stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                for row in w_rows {
+                    let (blk_id, aid) = row?;
+                    if let Some((src_m, dst_m)) = meme_arrow_endpoints.get(&aid) {
+                        if let Some(rid) = block_root_by_id.get(&blk_id) {
+                            if !index_roots.contains(rid) {
+                                essays_by_meme
+                                    .entry(src_m.clone())
+                                    .or_default()
+                                    .insert(rid.clone());
+                                essays_by_meme
+                                    .entry(dst_m.clone())
+                                    .or_default()
+                                    .insert(rid.clone());
+                            }
+                        }
+                        if body_idx_by_id.contains_key(&blk_id) {
+                            direct_blocks_by_meme
+                                .entry(src_m.clone())
+                                .or_default()
+                                .push((0, blk_id.clone()));
+                            direct_blocks_by_meme
+                                .entry(dst_m.clone())
+                                .or_default()
+                                .push((0, blk_id));
+                        }
+                    }
+                }
+            }
+
+            // Order all memes by epistemic relevance (memeDag degree DESC, direct witnesses DESC).
+            let mut ordered_memes = memes;
+            ordered_memes.sort_by(|a, b| {
+                let da = meme_dag_degree.get(&a.id).copied().unwrap_or(0);
+                let db = meme_dag_degree.get(&b.id).copied().unwrap_or(0);
+                let wa = direct_blocks_by_meme.get(&a.id).map_or(0, Vec::len);
+                let wb = direct_blocks_by_meme.get(&b.id).map_or(0, Vec::len);
+                db.cmp(&da)
+                    .then_with(|| wb.cmp(&wa))
+                    .then_with(|| a.content.cmp(&b.content))
+            });
+
+            let glossary_labels: Vec<String> = ordered_memes
+                .iter()
+                .map(|m| m.content.clone())
+                .take(250)
+                .collect();
+            let glossary_hash = sha256_hex(glossary_labels.join("|").as_bytes());
+
+            let mut pending = Vec::new();
+            for m in ordered_memes {
+                let meme_stems = meaningful_stems(&m.content);
+                let meme_lower = m.content.trim().to_lowercase();
+                let meme_essays = essays_by_meme.get(&m.id);
+
+                let mut chosen_indices: Vec<usize> = Vec::new();
+                let mut used_ids: BTreeSet<String> = BTreeSet::new();
+                let mut used_essays: BTreeSet<String> = BTreeSet::new();
+
+                // Tier A: direct witness substantive blocks (diversified across essays first).
+                if let Some(mut direct) = direct_blocks_by_meme.get(&m.id).cloned() {
+                    direct.sort_by(|a, b| {
+                        let ba = &body_blocks[body_idx_by_id[&a.1]];
+                        let bb = &body_blocks[body_idx_by_id[&b.1]];
+                        let sa = score_block_for_meme(ba, &meme_lower, &meme_stems, meme_essays);
+                        let sb = score_block_for_meme(bb, &meme_lower, &meme_stems, meme_essays);
+                        a.0.cmp(&b.0).then_with(|| sb.cmp(&sa))
+                    });
+                    for (_, bid) in &direct {
+                        if chosen_indices.len() >= MAX_QUOTES_PER_MEME_SYNTHESIS {
+                            break;
+                        }
+                        if let Some(&bidx) = body_idx_by_id.get(bid) {
+                            let b = &body_blocks[bidx];
+                            if !used_ids.contains(&b.id) && !used_essays.contains(&b.root_id) {
+                                used_ids.insert(b.id.clone());
+                                used_essays.insert(b.root_id.clone());
+                                chosen_indices.push(bidx);
+                            }
+                        }
+                    }
+                    for (_, bid) in &direct {
+                        if chosen_indices.len() >= MAX_QUOTES_PER_MEME_SYNTHESIS {
+                            break;
+                        }
+                        if let Some(&bidx) = body_idx_by_id.get(bid) {
+                            let b = &body_blocks[bidx];
+                            if !used_ids.contains(&b.id) {
+                                used_ids.insert(b.id.clone());
+                                chosen_indices.push(bidx);
+                            }
+                        }
+                    }
+                }
+
+                // Tier B: enrich up to `MAX_QUOTES_PER_MEME_SYNTHESIS` from substantive body
+                // paragraphs matching the concept's phrasing/stems across the corpus.
+                if chosen_indices.len() < MAX_QUOTES_PER_MEME_SYNTHESIS && !meme_stems.is_empty() {
+                    let min_stem_hits = if meme_stems.len() == 1 { 1 } else { 2 };
+                    let mut scored: Vec<(usize, usize)> = Vec::new();
+                    for (bidx, b) in body_blocks.iter().enumerate() {
+                        if used_ids.contains(&b.id) {
+                            continue;
+                        }
+                        let exact = meme_lower.len() >= 5 && b.lower.contains(&meme_lower);
+                        let stem_hits = meme_stems.iter().filter(|s| b.stems.contains(*s)).count();
+                        if !exact && stem_hits < min_stem_hits {
+                            continue;
+                        }
+                        let sc = score_block_for_meme(b, &meme_lower, &meme_stems, meme_essays);
+                        if sc > 0 {
+                            scored.push((sc, bidx));
+                        }
+                    }
+                    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    for (_, bidx) in &scored {
+                        if chosen_indices.len() >= MAX_QUOTES_PER_MEME_SYNTHESIS {
+                            break;
+                        }
+                        let b = &body_blocks[*bidx];
+                        if !used_essays.contains(&b.root_id) {
+                            used_ids.insert(b.id.clone());
+                            used_essays.insert(b.root_id.clone());
+                            chosen_indices.push(*bidx);
+                        }
+                    }
+                    for (_, bidx) in &scored {
+                        if chosen_indices.len() >= MAX_QUOTES_PER_MEME_SYNTHESIS {
+                            break;
+                        }
+                        let b = &body_blocks[*bidx];
+                        if !used_ids.contains(&b.id) {
+                            used_ids.insert(b.id.clone());
+                            chosen_indices.push(*bidx);
+                        }
+                    }
+                }
+
+                if chosen_indices.is_empty() {
+                    continue;
+                }
+
+                let quotes: Vec<HarvestedQuote> = chosen_indices
+                    .into_iter()
+                    .map(|bidx| {
+                        let b = &body_blocks[bidx];
+                        HarvestedQuote {
+                            block_id: b.id.clone(),
+                            essay_title: b.essay_title.clone(),
+                            full_text: b.content.clone(),
+                        }
+                    })
+                    .collect();
+
+                let mut hash_input = format!("synth:v1:{}:{}", m.content, &glossary_hash[..16]);
+                for q in &quotes {
+                    hash_input.push('|');
+                    hash_input.push_str(&q.block_id);
+                }
+                let chash = sha256_hex(hash_input.as_bytes());
+                let up_to_date = if force {
+                    false
+                } else {
+                    let already: Option<(String, String, String)> = conn
+                        .query_row(
+                            "SELECT model, content_hash, action FROM v8_compile_meta WHERE node_id = ?1",
+                            params![m.id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    already.as_ref().is_some_and(|(mod_s, h, act)| {
+                        mod_s == &model_for_scan && h == &chash && act == "COMPILE"
+                    })
+                };
+                if !up_to_date {
+                    let existing_formula = extract_meme_formula(&m);
+                    pending.push(MemeCandidateInput {
+                        meme: m,
+                        existing_formula,
+                        quotes,
+                        content_hash: chash,
+                    });
+                    if pending.len() >= max_memes {
+                        break;
+                    }
+                }
+            }
+
+            Ok((pending, glossary_labels, lbl_to_id))
+        })?;
+
+        if pending_memes.is_empty() || dry_run {
+            return Ok(MemeSynthesisSummary {
+                synthesized_memes: 0,
+                equivalence_arrows: 0,
+                batches: 0,
+                model: Some(clean_model),
+                skipped_reason: if dry_run {
+                    Some("dry_run".into())
+                } else {
+                    None
+                },
+            });
+        }
+
+        let glossary_prompt = all_meme_labels
+            .iter()
+            .enumerate()
+            .map(|(i, lbl)| format!("#{i}:{lbl}"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+
+        let mut summary = MemeSynthesisSummary {
+            model: Some(clean_model.clone()),
+            ..MemeSynthesisSummary::default()
+        };
+
+        let all_chunks: Vec<&[MemeCandidateInput]> =
+            pending_memes.chunks(SYNTHESIS_BATCH_SIZE).collect();
+
+        for wave in all_chunks.chunks(COMPILER_CONCURRENCY) {
+            struct PreparedSynthBatch {
+                allowed_meme_ids: BTreeSet<String>,
+                allowed_block_ids: BTreeSet<String>,
+                quotes_by_meme: BTreeMap<String, Vec<(String, String, String)>>,
+                meta_updates: Vec<(String, String)>,
+                system: String,
+                user: String,
+            }
+
+            let mut prepared = Vec::with_capacity(wave.len());
+            for chunk in wave {
+                summary.batches += 1;
+                let mut allowed_meme_ids = BTreeSet::new();
+                let mut allowed_block_ids = BTreeSet::new();
+                let mut quotes_by_meme: BTreeMap<String, Vec<(String, String, String)>> =
+                    BTreeMap::new();
+                let mut meta_updates = Vec::with_capacity(chunk.len());
+                let mut items_text = String::new();
+
+                for item in *chunk {
+                    allowed_meme_ids.insert(item.meme.id.clone());
+                    meta_updates.push((item.meme.id.clone(), item.content_hash.clone()));
+                    items_text.push_str(&format!(
+                        "\n- meme_id={} label=\"{}\"",
+                        item.meme.id, item.meme.content
+                    ));
+                    if let Some(ref f) = item.existing_formula {
+                        items_text
+                            .push_str(&format!(" current_formula=\"{}\"", compact_snippet(f, 140)));
+                    }
+                    items_text.push('\n');
+                    let mut q_entries = Vec::new();
+                    for q in &item.quotes {
+                        allowed_block_ids.insert(q.block_id.clone());
+                        q_entries.push((
+                            q.block_id.clone(),
+                            q.essay_title.clone(),
+                            q.full_text.clone(),
+                        ));
+                        items_text.push_str(&format!(
+                            "    quote block_id={} essay=\"{}\": {}\n",
+                            q.block_id,
+                            compact_snippet(&q.essay_title, 56),
+                            compact_snippet(&q.full_text, 560)
+                        ));
+                    }
+                    quotes_by_meme.insert(item.meme.id.clone(), q_entries);
+                }
+
+                let system = concat!(
+                    "You are Stet's quote-grounded concept lexicographer and equivalence linker. ",
+                    "Given a batch of `#meme` concepts, verbatim direct quotes from the author's essays, and the corpus glossary of all existing `#meme` labels, return STRICT JSON ONLY (no markdown fences) with:\n",
+                    "1. `definition`: 1 to 2 crisp plain-English sentences stating what this specific concept claims and what it distinguishes or rules out, grounded strictly in its direct quotes (never generic copy-paste across distinct concepts).\n",
+                    "2. `formula`: a distinctive 1-line relational template (e.g. `A -> B -> C` or `X ⊥ Y -> Z`) specific to THIS concept.\n",
+                    "3. `quote_translations`: for EACH relevant direct quote (aim to link 2-4 quotes when provided), emit `{block_id, excerpt, translation}` where `excerpt` is copied VERBATIM character-for-character (1-2 sentences) from that quote and `translation` is ONE concise sentence translating what that exact direct quote contributes to the concept.\n",
+                    "4. `equivalents`: up to 4 entries `{target_label, kind, rationale}` pointing to OTHER labels in `existing_meme_glossary` that express the SAME underlying concept or invariant across essays or registers (`kind`: `\"equivalent\"` for near-synonymous formulations, `\"register_variant\"` for the same structural pattern expressed in another domain/register such as theology vs physics vs consciousness). Only link genuine equivalences or cross-register restatements; omit weak topical overlap.\n",
+                    "Schema:\n",
+                    "{\"action\":\"SYNTHESIZE_MEMES\",\"memes\":[{\"meme_id\":\"<exact meme_id>\",\"definition\":\"<1-2 sentences>\",\"formula\":\"<distinctive 1-line template>\",\"quote_translations\":[{\"block_id\":\"<exact block_id>\",\"excerpt\":\"<exact verbatim substring from quote>\",\"translation\":\"<1-sentence AI translation of this quote>\"}],\"equivalents\":[{\"target_label\":\"<exact label from glossary>\",\"kind\":\"equivalent\"|\"register_variant\",\"rationale\":\"<1 concise sentence>\"}]}]}"
+                )
+                .to_owned();
+
+                let user = format!(
+                    "Existing corpus #meme glossary:\n{glossary_prompt}\n\nConcepts and verbatim direct quotes to synthesize:\n{items_text}"
+                );
+
+                prepared.push(PreparedSynthBatch {
+                    allowed_meme_ids,
+                    allowed_block_ids,
+                    quotes_by_meme,
+                    meta_updates,
+                    system,
+                    user,
+                });
+            }
+
+            let replies: Vec<Result<String, String>> = if prepared.len() == 1 {
+                vec![call_chat_completion(
+                    &client,
+                    &prepared[0].system,
+                    &prepared[0].user,
+                    DEFAULT_SYNTHESIS_MAX_TOKENS,
+                )]
+            } else {
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = prepared
+                        .iter()
+                        .map(|pb| {
+                            let c = &client;
+                            s.spawn(move || {
+                                call_chat_completion(
+                                    c,
+                                    &pb.system,
+                                    &pb.user,
+                                    DEFAULT_SYNTHESIS_MAX_TOKENS,
+                                )
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .unwrap_or_else(|_| Err("synthesis worker panicked".into()))
+                        })
+                        .collect()
+                })
+            };
+
+            for (pb, reply_res) in prepared.into_iter().zip(replies) {
+                let raw_reply = reply_res.map_err(|e| {
+                    StoreError::InvalidInput(format!("meme synthesis LLM call failed: {e}"))
+                })?;
+                let Some(parsed_memes) = parse_meme_synthesis_json(
+                    &raw_reply,
+                    &pb.allowed_meme_ids,
+                    &pb.allowed_block_ids,
+                ) else {
+                    continue;
+                };
+
+                let bot_lbl = bot_label.clone();
+                let model_tag = clean_model.clone();
+                let lbl_map = label_to_id.clone();
+                let quotes_by_meme = pb.quotes_by_meme;
+                let meta_updates = pb.meta_updates;
+
+                let (synth_cnt, eq_cnt) = self.writer.write_value(move |tx| {
+                    ensure_compile_meta_table(tx)?;
+                    let now = now_ms();
+                    let bot = ensure_derived_actor_in_tx(tx, AuthorRole::Bot, &bot_lbl)?;
+                    let mut synth_done = 0usize;
+                    let mut eq_created = 0usize;
+                    let mut done_ids = BTreeSet::new();
+
+                    for item in &parsed_memes {
+                        let Some(raw_quotes) = quotes_by_meme.get(&item.meme_id) else {
+                            continue;
+                        };
+                        let mut verified_glosses: Vec<MemeQuoteGloss> = Vec::new();
+                        let mut seen_b = BTreeSet::new();
+                        for qt in &item.quote_translations {
+                            if !seen_b.insert(qt.block_id.clone()) {
+                                continue;
+                            }
+                            if let Some((_, essay_title, full_text)) =
+                                raw_quotes.iter().find(|(bid, _, _)| bid == &qt.block_id)
+                            {
+                                let exact_quote = verify_verbatim_quote_excerpt(
+                                    full_text,
+                                    qt.excerpt.as_deref(),
+                                    360,
+                                );
+                                verified_glosses.push(MemeQuoteGloss {
+                                    block_id: qt.block_id.clone(),
+                                    essay: Some(essay_title.clone()),
+                                    quote: exact_quote,
+                                    translation: qt.translation.clone(),
+                                });
+                            }
+                        }
+
+                        if update_meme_synthesis_in_tx(
+                            tx,
+                            &item.meme_id,
+                            item.definition.as_deref(),
+                            item.formula.as_deref(),
+                            &verified_glosses,
+                        )? {
+                            synth_done += 1;
+                            done_ids.insert(item.meme_id.clone());
+                        }
+
+                        let primary_witness_block = verified_glosses
+                            .first()
+                            .map(|g| g.block_id.as_str())
+                            .or_else(|| raw_quotes.first().map(|(bid, _, _)| bid.as_str()));
+
+                        for eq in &item.equivalents {
+                            let Some(target_id) = lbl_map.get(&eq.target_label) else {
+                                continue;
+                            };
+                            if target_id == &item.meme_id {
+                                continue;
+                            }
+                            let existing_sym: Option<String> = tx
+                                .query_row(
+                                    "SELECT id FROM arrows \
+                                     WHERE ((source_id = ?1 AND target_id = ?2) OR (source_id = ?2 AND target_id = ?1)) \
+                                       AND role = 'associative' AND type = 'aliases' \
+                                       AND status <> 'pruned' AND valid_until IS NULL \
+                                     LIMIT 1",
+                                    params![item.meme_id, target_id],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                            let aid = match existing_sym {
+                                Some(id) => id,
+                                None => {
+                                    let extra_meta = json!({
+                                        "equivalence_kind": eq.kind,
+                                        "rationale": eq.rationale,
+                                    });
+                                    let cand = NewArrow {
+                                        id: String::new(),
+                                        source_id: item.meme_id.clone(),
+                                        target_id: target_id.clone(),
+                                        role: ArrowRole::Associative,
+                                        arrow_type: ArrowType::Aliases,
+                                        author_pubkey: bot.pubkey.clone(),
+                                        status: ArrowStatus::Proposed,
+                                        rationale: Some(eq.rationale.clone()),
+                                        meta_json: Some(extra_meta.to_string()),
+                                        valid_from: now,
+                                        valid_until: None,
+                                        created_at: now,
+                                    };
+                                    let merged = super::merge_meta(
+                                        json!({ "rationale": eq.rationale }),
+                                        cand.meta_json.as_deref(),
+                                    )?;
+                                    let expected_id =
+                                        super::signing::compute_arrow_id(&cand, &merged);
+                                    if super::arrow_in_tx(tx, &expected_id)?.is_some() {
+                                        expected_id
+                                    } else {
+                                        eq_created += 1;
+                                        insert_arrow_returning_id_in_tx(tx, &cand)?
+                                    }
+                                }
+                            };
+                            if let Some(w_bid) = primary_witness_block {
+                                upsert_witness_if_source_node_in_tx(tx, w_bid, &aid, true, now)?;
+                            }
+                        }
+                    }
+
+                    for (mid, chash) in &meta_updates {
+                        let act = if done_ids.contains(mid) {
+                            "COMPILE"
+                        } else {
+                            "NO_OP"
+                        };
+                        tx.execute(
+                            "INSERT INTO v8_compile_meta(node_id, model, content_hash, action, updated_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5) \
+                             ON CONFLICT(node_id) DO UPDATE SET \
+                               model = excluded.model, \
+                               content_hash = excluded.content_hash, \
+                               action = excluded.action, \
+                               updated_at = excluded.updated_at",
+                            params![mid, model_tag, chash, act, now],
+                        )?;
+                    }
+
+                    Ok((synth_done, eq_created))
+                })?;
+
+                summary.synthesized_memes += synth_cnt;
+                summary.equivalence_arrows += eq_cnt;
+            }
+        }
+
+        Ok(summary)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct MemeSynthesisSummary {
+    pub synthesized_memes: usize,
+    pub equivalence_arrows: usize,
+    pub batches: usize,
+    pub model: Option<String>,
+    pub skipped_reason: Option<String>,
+}
+
+/// One parsed quote-translation link returned by `SYNTHESIZE_MEMES`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedMemeQuoteTranslation {
+    pub block_id: String,
+    pub excerpt: Option<String>,
+    pub translation: String,
+}
+
+/// One parsed equivalent-formulation link returned by `SYNTHESIZE_MEMES`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedMemeEquivalent {
+    pub target_label: String,
+    pub kind: String,
+    pub rationale: String,
+}
+
+/// One parsed `#meme` synthesis item returned by `SYNTHESIZE_MEMES`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedMemeSynthesis {
+    pub meme_id: String,
+    pub definition: Option<String>,
+    pub formula: Option<String>,
+    pub quote_translations: Vec<ParsedMemeQuoteTranslation>,
+    pub equivalents: Vec<ParsedMemeEquivalent>,
+}
+
+/// True when `text` is substantive body prose suitable for direct quoting and concept compilation
+/// (excluding YAML frontmatter, Markdown tables, bare headings, and editorial provenance banners).
+pub(crate) fn is_substantive_prose_block(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.chars().count() < 80 {
+        return false;
+    }
+    if trimmed.starts_with("---")
+        && (trimmed.ends_with("---")
+            || trimmed.contains("\ntitle:")
+            || trimmed.contains("title:")
+                && (trimmed.contains("author:") || trimmed.contains("status:")))
+    {
+        return false;
+    }
+    if trimmed.starts_with('|') {
+        return false;
+    }
+    let pipe_lines = trimmed
+        .lines()
+        .filter(|l| l.trim_start().starts_with('|'))
+        .count();
+    if pipe_lines >= 2 {
+        return false;
+    }
+    if trimmed.starts_with('#') && !trimmed.contains('\n') {
+        return false;
+    }
+    let low = trimmed.to_lowercase();
+    const PROVENANCE_PREFIXES: &[&str] = &[
+        "*a fourth rendering",
+        "*revised after",
+        "*the current statement",
+        "*draft ",
+        "*a companion to",
+        "**date:**",
+        "**provenance:**",
+        "> *referee-corrected",
+        "> **current statement",
+        "[replaces the current",
+        "sources reconstructed from",
+    ];
+    if PROVENANCE_PREFIXES.iter().any(|p| low.starts_with(p)) {
+        return false;
+    }
+    true
+}
+
+fn meaningful_stems(text: &str) -> BTreeSet<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "that", "this", "with", "from", "into", "not", "but", "are", "was",
+        "were", "been", "being", "have", "has", "had", "what", "which", "when", "where", "who",
+        "why", "how", "can", "will", "would", "could", "should", "than", "then", "them", "they",
+        "their", "there", "these", "those", "its", "our", "your", "you", "one", "two", "all",
+        "any", "each", "more", "most", "only", "same", "such", "does", "did", "about", "between",
+        "through", "over", "under", "after", "before", "without", "within", "against", "part",
+    ];
+    text.chars()
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .map(stem_word)
+        .filter(|s| s.len() >= 3 && !STOP.contains(&s.as_str()))
+        .collect()
+}
+
+struct IndexedBodyBlock {
+    id: String,
+    root_id: String,
+    essay_title: String,
+    content: String,
+    lower: String,
+    stems: BTreeSet<String>,
+}
+
+fn score_block_for_meme(
+    block: &IndexedBodyBlock,
+    meme_lower: &str,
+    meme_stems: &BTreeSet<String>,
+    meme_essays: Option<&BTreeSet<String>>,
+) -> usize {
+    let mut score = 0usize;
+    if meme_lower.len() >= 4 && block.lower.contains(meme_lower) {
+        score += 12;
+    }
+    let stem_hits = meme_stems
+        .iter()
+        .filter(|s| block.stems.contains(*s))
+        .count();
+    score += stem_hits * 4;
+    if meme_essays.is_some_and(|es| es.contains(&block.root_id)) {
+        score += 5;
+    }
+    let len = block.content.chars().count();
+    if (140..=900).contains(&len) {
+        score += 2;
+    }
+    score
+}
+
+/// Clip `text` cleanly at a sentence or word boundary without fabricating text.
+fn clip_sentence_verbatim(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let prefix: String = collapsed.chars().take(max_chars).collect();
+    for pat in [". ", "! ", "? "] {
+        if let Some(pos) = prefix.rfind(pat) {
+            if pos >= max_chars / 3 {
+                return prefix[..=pos].trim().to_owned();
+            }
+        }
+    }
+    if let Some(sp) = prefix.rfind(' ') {
+        if sp >= max_chars / 2 {
+            return format!("{}…", prefix[..sp].trim_end());
+        }
+    }
+    format!("{}…", prefix.trim_end())
+}
+
+/// Guarantee that a quote excerpt is 100% verbatim text from `source_text`. If the model's
+/// `candidate` matches a contiguous substring of `source_text` (case/whitespace-normalized),
+/// returns the exact verbatim characters from `source_text`; otherwise clips `source_text` cleanly.
+pub(crate) fn verify_verbatim_quote_excerpt(
+    source_text: &str,
+    candidate: Option<&str>,
+    max_chars: usize,
+) -> String {
+    let collapsed = source_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(raw) = candidate {
+        let cleaned = raw
+            .trim()
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’'))
+            .trim_end_matches("...")
+            .trim_end_matches('…')
+            .trim();
+        let needle = cleaned
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if needle.chars().count() >= 28 {
+            // Map lowercased collapsed text back to exact char indices in `collapsed` when char counts align.
+            let haystack_chars: Vec<char> = collapsed.chars().collect();
+            let hay_lower_chars: Vec<char> = haystack_chars
+                .iter()
+                .map(|c| c.to_lowercase().next().unwrap_or(*c))
+                .collect();
+            let needle_chars: Vec<char> = needle.chars().collect();
+            if needle_chars.len() <= hay_lower_chars.len() {
+                for start in 0..=(hay_lower_chars.len() - needle_chars.len()) {
+                    if hay_lower_chars[start..start + needle_chars.len()] == needle_chars[..] {
+                        let matched: String = haystack_chars[start..start + needle_chars.len()]
+                            .iter()
+                            .collect();
+                        return clip_sentence_verbatim(&matched, max_chars);
+                    }
+                }
+            }
+        }
+    }
+    clip_sentence_verbatim(&collapsed, max_chars)
+}
+
+/// Strictly parse and validate the `SYNTHESIZE_MEMES` JSON output from the compiler LLM.
+pub fn parse_meme_synthesis_json(
+    raw: &str,
+    allowed_meme_ids: &BTreeSet<String>,
+    allowed_block_ids: &BTreeSet<String>,
+) -> Option<Vec<ParsedMemeSynthesis>> {
+    let cleaned = strip_json_fence(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(cleaned)
+        .or_else(|_| {
+            let start = cleaned.find('{').ok_or(())?;
+            let end = cleaned.rfind('}').ok_or(())?;
+            if end <= start {
+                return Err(());
+            }
+            serde_json::from_str(&cleaned[start..=end]).map_err(|_| ())
+        })
+        .ok()?;
+    let obj = parsed.as_object()?;
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    if action != "SYNTHESIZE_MEMES" {
+        return None;
+    }
+    let arr = obj.get("memes").and_then(Value::as_array)?;
+    let mut out = Vec::new();
+    let mut seen_memes = BTreeSet::new();
+
+    for entry in arr {
+        let Some(map) = entry.as_object() else {
+            continue;
+        };
+        let Some(meme_id) = map
+            .get("meme_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| allowed_meme_ids.contains(*id))
+        else {
+            continue;
+        };
+        if !seen_memes.insert(meme_id.to_owned()) {
+            continue;
+        }
+        let definition = map
+            .get("definition")
+            .and_then(Value::as_str)
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| s.chars().count() >= 16)
+            .map(|s| s.chars().take(420).collect::<String>());
+        let formula = map
+            .get("formula")
+            .and_then(Value::as_str)
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| s.chars().count() >= 6)
+            .map(|s| s.chars().take(200).collect::<String>());
+
+        let mut quote_translations = Vec::new();
+        if let Some(q_arr) = map.get("quote_translations").and_then(Value::as_array) {
+            let mut seen_b = BTreeSet::new();
+            for q in q_arr {
+                let Some(qm) = q.as_object() else {
+                    continue;
+                };
+                let Some(block_id) = qm
+                    .get("block_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|bid| allowed_block_ids.contains(*bid))
+                else {
+                    continue;
+                };
+                let Some(translation) = qm
+                    .get("translation")
+                    .and_then(Value::as_str)
+                    .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .filter(|s| s.chars().count() >= 10)
+                else {
+                    continue;
+                };
+                if !seen_b.insert(block_id.to_owned()) {
+                    continue;
+                }
+                let excerpt = qm
+                    .get("excerpt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                quote_translations.push(ParsedMemeQuoteTranslation {
+                    block_id: block_id.to_owned(),
+                    excerpt,
+                    translation: translation.chars().take(300).collect(),
+                });
+                if quote_translations.len() >= MAX_QUOTES_PER_MEME_SYNTHESIS {
+                    break;
+                }
+            }
+        }
+
+        let mut equivalents = Vec::new();
+        if let Some(eq_arr) = map.get("equivalents").and_then(Value::as_array) {
+            let mut seen_eq = BTreeSet::new();
+            for eq in eq_arr {
+                let Some(em) = eq.as_object() else {
+                    continue;
+                };
+                let Some(raw_target) = em.get("target_label").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(target_label) = normalize_meme_label(raw_target) else {
+                    continue;
+                };
+                let kind = match em
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("register_variant") => "register_variant".to_owned(),
+                    _ => "equivalent".to_owned(),
+                };
+                let Some(rationale) = em
+                    .get("rationale")
+                    .and_then(Value::as_str)
+                    .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .filter(|s| s.chars().count() >= 8)
+                else {
+                    continue;
+                };
+                if !seen_eq.insert(target_label.clone()) {
+                    continue;
+                }
+                equivalents.push(ParsedMemeEquivalent {
+                    target_label,
+                    kind,
+                    rationale: rationale.chars().take(260).collect(),
+                });
+                if equivalents.len() >= MAX_EQUIVALENTS_PER_MEME {
+                    break;
+                }
+            }
+        }
+
+        if definition.is_some()
+            || formula.is_some()
+            || !quote_translations.is_empty()
+            || !equivalents.is_empty()
+        {
+            out.push(ParsedMemeSynthesis {
+                meme_id: meme_id.to_owned(),
+                definition,
+                formula,
+                quote_translations,
+                equivalents,
+            });
+        }
+    }
+
+    Some(out)
 }

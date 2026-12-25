@@ -1098,6 +1098,7 @@ fn role_based_model_routing_meme_formulas_and_llm_compiler_batching_with_vault_o
             align: true,
             dry_run: false,
             llm: true,
+            synthesize_memes: false,
             force: false,
             limit: Some(16),
         })
@@ -1124,6 +1125,7 @@ fn role_based_model_routing_meme_formulas_and_llm_compiler_batching_with_vault_o
             align: false,
             dry_run: false,
             llm: true,
+            synthesize_memes: false,
             force: false,
             limit: Some(16),
         })
@@ -1187,4 +1189,224 @@ fn role_based_model_routing_meme_formulas_and_llm_compiler_batching_with_vault_o
         .unwrap();
     assert!(!cleared.effective.compile.enabled);
     assert!(!cleared.effective.gate.enabled);
+}
+
+#[test]
+fn meme_synthesis_links_verbatim_quotes_translations_and_equivalents() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use stet_vault::v8::{extract_meme_synthesis, ModelRoleSlot, SetModelRoutingRequest};
+
+    let vault = mem_vault();
+    let doc_a = vault
+        .create_document(CreateDocumentRequest {
+            text: "The word consciousness runs together two questions that deserve separate lives: why anything is felt at all versus how richly unified an inner life is. Separating presence from intensity dissolves the false on-off debate.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: Some(json!({ "title": "Presence and Intensity" })),
+        })
+        .unwrap();
+    let doc_b = vault
+        .create_document(CreateDocumentRequest {
+            text: "Graded phenomenality treats consciousness as a spectrum, not a binary switch; a system occupies a continuum based on how deeply its retained past constrains its own next state.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: Some(json!({ "title": "Memory Engines" })),
+        })
+        .unwrap();
+
+    let m_spec = vault
+        .ensure_meme(EnsureMemeRequest {
+            label: "consciousness as spectrum not switch".into(),
+            by_human: false,
+            formula: None,
+        })
+        .unwrap()
+        .node;
+    let m_graded = vault
+        .ensure_meme(EnsureMemeRequest {
+            label: "graded phenomenality".into(),
+            by_human: false,
+            formula: None,
+        })
+        .unwrap()
+        .node;
+    vault
+        .create_arrow(CreateArrowRequest {
+            source_id: doc_a.id.clone(),
+            target_id: m_spec.id.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::TaggedWith,
+            rationale: Some("witness".into()),
+            valid_from: None,
+        })
+        .unwrap();
+    vault
+        .create_arrow(CreateArrowRequest {
+            source_id: doc_b.id.clone(),
+            target_id: m_graded.id.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::TaggedWith,
+            rationale: Some("witness".into()),
+            valid_from: None,
+        })
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let m_spec_id = m_spec.id.clone();
+    let doc_a_id = doc_a.id.clone();
+    let doc_b_id = doc_b.id.clone();
+
+    let server_handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&raw[..split]);
+                    let content_len = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= split + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            let inner_json = json!({
+                "action": "SYNTHESIZE_MEMES",
+                "memes": [{
+                    "meme_id": m_spec_id,
+                    "definition": "Reframes consciousness from a binary on-off predicate into a continuous spectrum of self-modulating depth.",
+                    "formula": "binary switch framing -> rejected -> continuous spectrum of retained self-modulation",
+                    "quote_translations": [
+                        {
+                            "block_id": doc_a_id,
+                            "excerpt": "Separating presence from intensity dissolves the false on-off debate.",
+                            "translation": "Explains that separating felt presence from structural intensity retires the binary consciousness debate."
+                        },
+                        {
+                            "block_id": doc_b_id,
+                            "excerpt": "THIS HALLUCINATED PARAPHRASE DOES NOT EXIST IN THE ESSAY AT ALL",
+                            "translation": "Links continuum grading to how deeply retained past state constrains subsequent evolution."
+                        }
+                    ],
+                    "equivalents": [{
+                        "target_label": "graded phenomenality",
+                        "kind": "register_variant",
+                        "rationale": "Expresses the exact same non-binary continuum thesis in the geometric Memory Engines register."
+                    }]
+                }]
+            });
+            let chat_envelope = json!({
+                "choices": [{
+                    "message": { "content": inner_json.to_string() }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                chat_envelope.len(),
+                chat_envelope
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+
+    vault
+        .set_model_routing(SetModelRoutingRequest {
+            compile: Some(ModelRoleSlot {
+                route: Some("deepseek/deepseek-chat".into()),
+                endpoint: Some(format!("http://{addr}/v1/chat/completions")),
+                api_key_env: Some("STET_TEST_NONEXISTENT_KEY_ENV".into()),
+                enabled: Some(true),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let out = vault
+        .compile_ontology(CompileOntologyRequest {
+            align: false,
+            dry_run: false,
+            llm: false,
+            synthesize_memes: true,
+            force: false,
+            limit: Some(16),
+        })
+        .unwrap();
+    server_handle.join().unwrap();
+
+    assert_eq!(out.synthesized_memes, 1);
+    assert_eq!(out.equivalence_arrows, 1);
+
+    let refreshed = vault
+        .list_nodes()
+        .unwrap()
+        .into_iter()
+        .find(|n| n.id == m_spec.id)
+        .unwrap();
+    let synth = extract_meme_synthesis(&refreshed);
+    assert!(synth
+        .definition
+        .as_deref()
+        .unwrap_or("")
+        .contains("continuous spectrum"));
+    assert_eq!(synth.quote_glosses.len(), 2);
+    // Exact substring matched verbatim:
+    assert_eq!(
+        synth.quote_glosses[0].quote,
+        "Separating presence from intensity dissolves the false on-off debate."
+    );
+    // Hallucinated excerpt was rejected and replaced verbatim from `doc_b.content`!
+    assert!(
+        synth.quote_glosses[1]
+            .quote
+            .contains("Graded phenomenality treats consciousness as a spectrum"),
+        "hallucinated quote excerpt must be replaced with verbatim human text, got: {}",
+        synth.quote_glosses[1].quote
+    );
+
+    // Equivalent formulation linked via `associative.aliases` (Proposed) + surfaced in `get_topic_brief`:
+    assert!(vault.list_arrows().unwrap().iter().any(|a| {
+        a.source_id == m_spec.id
+            && a.target_id == m_graded.id
+            && a.role == ArrowRole::Associative
+            && a.arrow_type == ArrowType::Aliases
+            && a.status == ArrowStatus::Proposed
+    }));
+
+    let brief = vault
+        .get_topic_brief(TopicBriefRequest {
+            query: "presence intensity false on-off debate".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let bm = brief
+        .active_memes
+        .iter()
+        .find(|m| m.label == "consciousness as spectrum not switch")
+        .expect("brief includes synthesized meme");
+    assert!(bm.definition.is_some());
+    assert!(!bm.quote_glosses.is_empty());
+    assert!(bm
+        .equivalent_memes
+        .contains(&"graded phenomenality".to_owned()));
 }

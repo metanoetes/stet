@@ -103,14 +103,15 @@ pub use prompt_essay::{
     PRED_CATALYZED_BY, PRED_EDITS_DRAFT, PRED_PROMPTS_ON, PRED_QUOTES,
 };
 pub use protocol::{
-    extract_meme_formula, sanitize_meme_formula, AttestArrowOutcome, AttestArrowRequest,
-    BurstGraphOutcome, BurstGraphRequest, CiteExternalSourceOutcome, CiteExternalSourceRequest,
-    CreateArrowRequest, CreateDocumentRequest, CreateTraceGlossOutcome, CreateTraceGlossRequest,
-    EnsureMemeOutcome, EnsureMemeRequest, EssayDraftBlockInput, ExportJsonlOutcome,
-    ImportDshTurnOutcome, ImportDshTurnRequest, ImportJsonlOutcome, ImportJsonlRequest,
-    IngestTraceOutcome, IngestV8PulseOutcome, InvalidJsonlLine, LoadEssayAutomergeOutcome,
-    LoadEssayAutomergeRequest, PeerImportReport, ProposeArrowRequest, SaveEssayDraftOutcome,
-    SaveEssayDraftRequest, SettleEditionOutcome, SettleEditionRequest, TraceSummary,
+    extract_meme_formula, extract_meme_synthesis, sanitize_meme_formula, AttestArrowOutcome,
+    AttestArrowRequest, BurstGraphOutcome, BurstGraphRequest, CiteExternalSourceOutcome,
+    CiteExternalSourceRequest, CreateArrowRequest, CreateDocumentRequest, CreateTraceGlossOutcome,
+    CreateTraceGlossRequest, EnsureMemeOutcome, EnsureMemeRequest, EssayDraftBlockInput,
+    ExportJsonlOutcome, ImportDshTurnOutcome, ImportDshTurnRequest, ImportJsonlOutcome,
+    ImportJsonlRequest, IngestTraceOutcome, IngestV8PulseOutcome, InvalidJsonlLine,
+    LoadEssayAutomergeOutcome, LoadEssayAutomergeRequest, MemeQuoteGloss, MemeSynthesis,
+    PeerImportReport, ProposeArrowRequest, SaveEssayDraftOutcome, SaveEssayDraftRequest,
+    SettleEditionOutcome, SettleEditionRequest, TraceSummary,
 };
 pub use retrieval::{
     ListUnembeddedNodesOutcome, ListUnembeddedNodesRequest, NodeSubgraph, PendingSemanticNode,
@@ -118,9 +119,9 @@ pub use retrieval::{
     UpsertEmbeddingRequest, WalkArrowsRequest, WalkArrowsResult, WalkNode, DEFAULT_RETRIEVAL_KINDS,
 };
 pub use routing::{
-    ensure_compile_meta_table, parse_compiler_json, resolve_effective_routing, EffectiveRoleRoute,
-    EffectiveRoutingTable, ModelRole, ModelRoleSlot, ModelRoutingConfig, ModelRoutingOverview,
-    SetModelRoutingRequest, MODEL_ROUTING_META_KEY,
+    ensure_compile_meta_table, parse_compiler_json, parse_meme_synthesis_json,
+    resolve_effective_routing, EffectiveRoleRoute, EffectiveRoutingTable, ModelRole, ModelRoleSlot,
+    ModelRoutingConfig, ModelRoutingOverview, SetModelRoutingRequest, MODEL_ROUTING_META_KEY,
 };
 pub use schema::{MigrationReport, SCHEMA_VERSION_V7, SCHEMA_VERSION_V8};
 pub use settle_gate::{

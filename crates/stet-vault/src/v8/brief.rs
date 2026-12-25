@@ -74,7 +74,9 @@ pub struct BriefTensionItem {
     pub rationale: Option<String>,
 }
 
-/// One active `#meme` or `motif` hub (and optional structural `formula`) in [`TopicBrief::active_memes`].
+/// One active `#meme` or `motif` hub (with optional structural `formula`, plain-English
+/// `definition`, verbatim `quote_glosses`, and linked `equivalent_memes`) in
+/// [`TopicBrief::active_memes`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BriefMemeItem {
     pub meme_id: String,
@@ -82,6 +84,12 @@ pub struct BriefMemeItem {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formula: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quote_glosses: Vec<super::protocol::MemeQuoteGloss>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub equivalent_memes: Vec<String>,
     pub canon_hits: i64,
     pub ghost_hits: i64,
 }
@@ -745,16 +753,74 @@ impl Vault {
                 });
             }
 
+            // Collect non-pruned `associative.aliases` peer `#meme` IDs so `active_memes` surfaces
+            // equivalent formulations across registers/essays.
+            let mut equiv_peer_ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut extra_equiv_ids: BTreeSet<String> = BTreeSet::new();
+            for arrow in &snapshot.arrows {
+                if arrow.role == ArrowRole::Associative
+                    && arrow.arrow_type == ArrowType::Aliases
+                    && arrow.status != ArrowStatus::Pruned
+                    && arrow.valid_from <= as_of
+                    && arrow.valid_until.is_none_or(|u| u > as_of)
+                {
+                    if relevant_memes.contains(&arrow.source_id)
+                        && snapshot.readable_node_at(&arrow.target_id, as_of).is_some()
+                    {
+                        equiv_peer_ids
+                            .entry(arrow.source_id.clone())
+                            .or_default()
+                            .insert(arrow.target_id.clone());
+                        if !hydrated.contains_key(&arrow.target_id) {
+                            extra_equiv_ids.insert(arrow.target_id.clone());
+                        }
+                    }
+                    if relevant_memes.contains(&arrow.target_id)
+                        && snapshot.readable_node_at(&arrow.source_id, as_of).is_some()
+                    {
+                        equiv_peer_ids
+                            .entry(arrow.target_id.clone())
+                            .or_default()
+                            .insert(arrow.source_id.clone());
+                        if !hydrated.contains_key(&arrow.source_id) {
+                            extra_equiv_ids.insert(arrow.source_id.clone());
+                        }
+                    }
+                }
+            }
+            let extra_equiv_nodes = hydrate_nodes_map(conn, &extra_equiv_ids)?;
+
             let mut active_memes: Vec<BriefMemeItem> = relevant_memes
                 .iter()
                 .filter_map(|mid| {
                     let m_node = hydrated.get(mid)?;
                     let (ch, gh) = meme_hit_totals.get(mid).copied().unwrap_or((0, 0));
+                    let synth = super::protocol::extract_meme_synthesis(m_node);
+                    let mut quote_glosses = synth.quote_glosses;
+                    quote_glosses.truncate(2);
+                    let mut equivalent_memes: Vec<String> = equiv_peer_ids
+                        .get(mid)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|pid| {
+                            hydrated
+                                .get(pid)
+                                .or_else(|| extra_equiv_nodes.get(pid))
+                                .filter(|n| matches!(n.kind, NodeKind::Meme | NodeKind::Motif))
+                                .map(|n| n.content.clone())
+                        })
+                        .collect();
+                    equivalent_memes.sort();
+                    equivalent_memes.dedup();
+                    equivalent_memes.truncate(6);
                     Some(BriefMemeItem {
                         meme_id: mid.clone(),
                         kind: m_node.kind,
                         label: m_node.content.clone(),
-                        formula: super::protocol::extract_meme_formula(m_node),
+                        formula: synth.formula,
+                        definition: synth.definition,
+                        quote_glosses,
+                        equivalent_memes,
                         canon_hits: ch,
                         ghost_hits: gh,
                     })

@@ -720,10 +720,15 @@ pub struct CompileOntologyRequest {
     /// Also run batched LLM semantic `#meme` + `formula` + associative arrow compilation via the `compile` role slot.
     #[serde(default)]
     pub llm: bool,
-    /// Recompile eligible blocks via the `compile` LLM even if already recorded in `v8_compile_meta`.
+    /// Synthesize quote-grounded `#meme` definitions, 1-to-1 direct-quote AI translations,
+    /// distinctive formulas, and cross-register equivalent-formulation (`aliases`) arrows via the
+    /// `compile` role slot.
+    #[serde(default)]
+    pub synthesize_memes: bool,
+    /// Recompile eligible blocks / memes via the `compile` LLM even if already recorded in `v8_compile_meta`.
     #[serde(default)]
     pub force: bool,
-    /// Maximum uncompiled nodes to pass to the `compile` LLM (default `24`, cap `200`).
+    /// Maximum uncompiled nodes or memes to pass to the `compile` LLM (default `24` for `--llm`, `200` for `--synthesize-memes`).
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -744,6 +749,10 @@ pub struct CompileOntologyOutcome {
     pub llm_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_skipped_reason: Option<String>,
+    #[serde(default)]
+    pub synthesized_memes: usize,
+    #[serde(default)]
+    pub equivalence_arrows: usize,
 }
 
 fn doc_lookup_slug(raw: &str) -> String {
@@ -1382,7 +1391,7 @@ impl Vault {
                 Ok((ids.len(), minted, arrows, motifs))
             })?;
 
-        let llm_summary = if request.llm {
+        let mut llm_summary = if request.llm {
             let s = self.run_llm_ontology_pass(
                 request.limit.unwrap_or(24),
                 request.dry_run,
@@ -1403,6 +1412,25 @@ impl Vault {
             s
         } else {
             super::routing::LlmCompileSummary::default()
+        };
+
+        let synth_summary = if request.synthesize_memes {
+            let s = self.run_meme_synthesis_pass(
+                request.limit.unwrap_or(200),
+                request.dry_run,
+                request.force,
+            )?;
+            created_arrows += s.equivalence_arrows;
+            llm_summary.batches += s.batches;
+            if llm_summary.model.is_none() {
+                llm_summary.model = s.model.clone();
+            }
+            if llm_summary.skipped_reason.is_none() && !request.llm {
+                llm_summary.skipped_reason = s.skipped_reason.clone();
+            }
+            s
+        } else {
+            super::routing::MemeSynthesisSummary::default()
         };
 
         let alignment = if request.align {
@@ -1426,6 +1454,8 @@ impl Vault {
             llm_batches: llm_summary.batches,
             llm_model: llm_summary.model,
             llm_skipped_reason: llm_summary.skipped_reason,
+            synthesized_memes: synth_summary.synthesized_memes,
+            equivalence_arrows: synth_summary.equivalence_arrows,
         })
     }
 

@@ -829,6 +829,7 @@ fn run_compile_cmd(
     let mut align = false;
     let mut dry_run = false;
     let mut llm = false;
+    let mut synthesize_memes = false;
     let mut force = false;
     let mut limit: Option<usize> = None;
     let mut i = 0;
@@ -836,7 +837,7 @@ fn run_compile_cmd(
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: stet compile [--llm] [--force] [--limit <N>] [--align] [--dry-run]"
+                    "Usage: stet compile [--llm] [--synthesize-memes] [--force] [--limit <N>] [--align] [--dry-run]"
                 );
                 return Ok(());
             }
@@ -850,6 +851,10 @@ fn run_compile_cmd(
             }
             "--llm" => {
                 llm = true;
+                i += 1;
+            }
+            "--synthesize-memes" => {
+                synthesize_memes = true;
                 i += 1;
             }
             "--force" => {
@@ -877,6 +882,7 @@ fn run_compile_cmd(
             align,
             dry_run,
             llm,
+            synthesize_memes,
             force,
             limit,
         })
@@ -893,14 +899,16 @@ fn run_compile_cmd(
             outcome.created_arrows,
             outcome.promoted_motifs.len()
         );
-        if llm {
+        if llm || synthesize_memes {
             if let Some(reason) = &outcome.llm_skipped_reason {
                 println!("LLM compiler pass skipped: {reason} (configure via `stet models set compile ...`)");
             } else {
                 println!(
-                    "LLM compiler pass ({}) processed {} nodes across {} batch(es)",
+                    "LLM compiler pass ({}) processed {} nodes, synthesized {} memes (+{} equivalence arrows) across {} batch(es)",
                     outcome.llm_model.as_deref().unwrap_or("compile"),
                     outcome.llm_compiled_nodes,
+                    outcome.synthesized_memes,
+                    outcome.equivalence_arrows,
                     outcome.llm_batches
                 );
             }
