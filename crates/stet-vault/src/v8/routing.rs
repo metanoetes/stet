@@ -49,7 +49,7 @@ pub const MODEL_ROUTING_META_KEY: &str = "model_routing";
 const DEFAULT_COMPILER_TIMEOUT_MS: u64 = 90_000;
 const DEFAULT_COMPILER_MAX_TOKENS: u32 = 2_200;
 const DEFAULT_SYNTHESIS_MAX_TOKENS: u32 = 4_096;
-const DEFAULT_ARGUMENT_MAX_TOKENS: u32 = 6_000;
+const DEFAULT_ARGUMENT_MAX_TOKENS: u32 = 7_500;
 const COMPILER_BATCH_SIZE: usize = 6;
 const SYNTHESIS_BATCH_SIZE: usize = 3;
 const COMPILER_CONCURRENCY: usize = 4;
@@ -2386,7 +2386,7 @@ impl Vault {
                 let system = concat!(
                     "You are Stet's quote-grounded concept lexicographer and equivalence linker. ",
                     "Given a batch of `#meme` concepts, verbatim direct quotes from the author's essays, and the corpus glossary of all existing `#meme` labels, return STRICT JSON ONLY (no markdown fences) with:\n",
-                    "1. `definition`: 1 to 2 crisp plain-English sentences stating what this specific concept claims and what it distinguishes or rules out, grounded strictly in its direct quotes (never generic copy-paste across distinct concepts).\n",
+                    "1. `definition`: 1 to 2 crisp, COMPLETELY SELF-CONTAINED plain-English sentences that any reader can understand cold without seeing graph relations or reading the essay (define any specialized, math, or Sanskrit term inline), stating what this concept claims and rules out, grounded strictly in its direct quotes (never generic copy-paste across distinct concepts).\n",
                     "2. `formula`: a distinctive 1-line relational template (e.g. `A -> B -> C` or `X ⊥ Y -> Z`) specific to THIS concept.\n",
                     "3. `quote_translations`: for EACH relevant direct quote (aim to link 2-4 quotes when provided), emit `{block_id, excerpt, translation}` where `excerpt` is copied VERBATIM character-for-character (1-2 sentences) from that quote and `translation` is ONE concise sentence translating what that exact direct quote contributes to the concept.\n",
                     "4. `equivalents`: up to 4 entries `{target_label, kind, rationale}` pointing to OTHER labels in `existing_meme_glossary` that express the SAME underlying concept or invariant across essays or registers (`kind`: `\"equivalent\"` for near-synonymous formulations, `\"register_variant\"` for the same structural pattern expressed in another domain/register such as theology vs physics vs consciousness). Only link genuine equivalences or cross-register restatements; omit weak topical overlap.\n",
@@ -2824,7 +2824,7 @@ impl Vault {
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?
                     .into_iter()
-                    .filter(|(_, lbl, _)| !lbl.is_empty())
+                    .filter(|(_, lbl, _)| !lbl.is_empty() && !is_opaque_filename_meme(lbl))
                     .map(|(id, lbl, hits)| {
                         let in_arg = if arg_meme_ids.contains(&id) { 500 } else { 0 };
                         let in_here = if tagged_here.contains(&id) { 300 } else { 0 };
@@ -2926,18 +2926,23 @@ impl Vault {
         let system = concat!(
             "You are Stet's pure-meme relational argument compiler.\n",
             "CRITICAL ONTOLOGY RULE: There are NO thesis/premise/objection/rebuttal node types! ",
-            "EVERY node in the graph is simply a raw `#meme` (an atomic idea, claim, principle, case, or tension, anchored to a verbatim direct quote and its 1-sentence AI translation). ",
+            "EVERY node in the graph is simply a raw `#meme` that STANDS COMPLETELY ON ITS OWN without needing its graph neighbors to be understood, and cites the verbatim direct quote(s) showing why it exists. ",
             "Thesis, premise, evidence, objection, rebuttal, concession, and falsifier are PURELY RELATIONS (edges) between `#meme`s (and `thesis_memes` marks which `#meme` serves as `stet:thesis_of` this essay).\n",
-            "CROSS-ESSAY OVERLAP RULE: You are given the existing vault `#meme` glossary from other essays. Whenever a paragraph expresses, invokes, challenges, or refines a concept already in that glossary, REUSE THE EXACT GLOSSARY `#meme` LABEL character-for-character so essays overlap on the same `#meme` nodes! Coin a concise new lowercase `#meme` label (2-7 words, <= 60 chars) only when no existing glossary `#meme` captures the concept.\n",
+            "STANDALONE INTELLIGIBILITY RULE:\n",
+            "- NEVER use date/filenames (`2026-...`), vague section headers (`the datum, and the one exit...`), or cryptic insider nicknames (`constantine as the sword`, `honest boundary`) as `#meme` labels. Every `#meme` handle must be a clear, plain-English propositional title (2-8 words, <= 60 chars).\n",
+            "- For EVERY `#meme`, write a `statement` (1 to 2 crisp, SELF-CONTAINED plain-English sentences) that a reader can pick up completely in isolation — with ZERO graph edges or essay context — and immediately understand what the meme asserts and why it matters. Define any specialized term (e.g. `svabhāva`, `prajñāpti`, `J_ℓ`, `Stag Hunt`) inline in plain English.\n",
+            "- Cite the exact character-for-character VERBATIM `excerpt` from `[P#]` proving why this meme exists, plus a 1-sentence `translation` explaining how that cited quote grounds the meme.\n",
+            "CROSS-ESSAY OVERLAP RULE: You are given the existing vault `#meme` glossary from other essays. Whenever a paragraph expresses, invokes, challenges, or refines a concept already in that glossary (and its label is clear, not a filename/nickname), REUSE THE EXACT GLOSSARY `#meme` LABEL character-for-character so essays overlap on the same `#meme` nodes!\n",
             "Return STRICT JSON ONLY (no markdown fences):\n",
-            "1. `memes`: 12 to 24 raw `#meme` entries covering every major section of the essay. Each entry has:\n",
-            "   - `meme`: canonical lowercase `#meme` label (reused verbatim from glossary whenever possible, <= 60 chars)\n",
+            "1. `memes`: 12 to 22 raw standalone `#meme` entries covering every major section of the essay. Each entry has:\n",
+            "   - `meme`: clear plain-English lowercase handle (reused verbatim from glossary whenever concepts overlap, <= 60 chars)\n",
+            "   - `statement`: 1-2 self-contained plain-English sentences completely intelligible on their own without any relations or essay context\n",
             "   - `block_id`: exact paragraph tag (`\"P1\"`, `\"P2\"`, ...)\n",
-            "   - `excerpt`: exact character-for-character VERBATIM 1-sentence direct quote from that paragraph\n",
-            "   - `translation`: 1 crisp plain-English sentence translating what that quote claims\n",
-            "   - `formula` (optional): concise 1-line relational template (e.g. `structure ⊥ feeling -> dim presence base`)\n",
+            "   - `excerpt`: exact character-for-character VERBATIM 1-sentence direct quote from that paragraph citing why this meme exists\n",
+            "   - `translation`: 1 crisp sentence explaining how this cited quote grounds or illustrates the meme\n",
+            "   - `formula` (optional): concise 1-line structural template (e.g. `structure ⊥ feeling -> dim presence base`)\n",
             "2. `thesis_memes`: array of 1 (or at most 2) `#meme` labels from `memes` that are the central thesis of this essay (wired as `meme --[stet:thesis_of]--> essay`).\n",
-            "3. `relations`: 16 to 36 directed `#meme -> #meme` arrows where `source` is in `memes` and `target` is in `memes` OR in the existing vault glossary (for cross-essay links!). Allowed `relation` values:\n",
+            "3. `relations`: 16 to 34 directed `#meme -> #meme` arrows where `source` is in `memes` and `target` is in `memes` OR in the existing vault glossary (for cross-essay links!). Allowed `relation` values:\n",
             "   - `stet:premise_of` (source meme is a load-bearing premise supporting target meme)\n",
             "   - `stet:evidence_for` (source meme gives concrete evidence, example, clinical/textual case, or mechanism backing target meme)\n",
             "   - `stet:objection_to` (source meme raises an objection or counterargument challenging target meme)\n",
@@ -2950,7 +2955,7 @@ impl Vault {
             "   - `aliases` (source meme is an equivalent formulation / register variant of target meme)\n",
             "4. Every meme in `memes` should connect into the relational web (directly or via a chain to `thesis_memes`).\n",
             "Schema:\n",
-            "{\"action\":\"MEME_ARGUMENT_GRAPH\",\"thesis_memes\":[\"<meme label>\"],\"memes\":[{\"meme\":\"<lowercase meme label>\",\"block_id\":\"P2\",\"excerpt\":\"<exact verbatim 1-sentence quote>\",\"translation\":\"<1-sentence AI translation>\",\"formula\":\"<optional 1-line template>\"}],\"relations\":[{\"source\":\"<meme label>\",\"target\":\"<meme label>\",\"relation\":\"stet:premise_of\"|\"stet:evidence_for\"|\"stet:objection_to\"|\"stet:rebuttal_to\"|\"stet:concession_on\"|\"stet:falsifier_of\"|\"supersedes\"|\"synthesizes\"|\"abstracts\"|\"aliases\",\"rationale\":\"<1 concise sentence>\"}]}"
+            "{\"action\":\"MEME_ARGUMENT_GRAPH\",\"thesis_memes\":[\"<meme label>\"],\"memes\":[{\"meme\":\"<clear lowercase handle>\",\"statement\":\"<1-2 standalone self-contained sentences understandable without context>\",\"block_id\":\"P2\",\"excerpt\":\"<exact verbatim 1-sentence quote>\",\"translation\":\"<1-sentence note linking quote to meme>\",\"formula\":\"<optional 1-line template>\"}],\"relations\":[{\"source\":\"<meme label>\",\"target\":\"<meme label>\",\"relation\":\"stet:premise_of\"|\"stet:evidence_for\"|\"stet:objection_to\"|\"stet:rebuttal_to\"|\"stet:concession_on\"|\"stet:falsifier_of\"|\"supersedes\"|\"synthesizes\"|\"abstracts\"|\"aliases\",\"rationale\":\"<1 concise sentence>\"}]}"
         );
 
         let user = format!(
@@ -2983,6 +2988,7 @@ impl Vault {
         // Verify every direct quote character-for-character against SQLCipher block content.
         struct VerifiedMemeOcc {
             label: String,
+            statement: String,
             block_id: String,
             section: Option<String>,
             quote: String,
@@ -3001,6 +3007,7 @@ impl Vault {
                 .or_insert_with(|| pm.block_id.clone());
             verified_occs.push(VerifiedMemeOcc {
                 label: pm.label,
+                statement: pm.statement,
                 block_id: pm.block_id,
                 section: sec.clone(),
                 quote,
@@ -3058,7 +3065,7 @@ impl Vault {
                 let _ = merge_meme_quote_glosses_in_tx(
                     tx,
                     &meme_id,
-                    None,
+                    Some(occ.statement.as_str()),
                     occ.formula.as_deref(),
                     &[gloss],
                 )?;
@@ -3109,6 +3116,7 @@ impl Vault {
                 essay_memes.push(EssayMemeItem {
                     meme_id,
                     label: occ.label.clone(),
+                    statement: occ.statement.clone(),
                     reused,
                     block_id: occ.block_id.clone(),
                     section: occ.section.clone(),
@@ -3525,7 +3533,7 @@ impl Vault {
             let mut id_to_label: BTreeMap<String, String> = BTreeMap::new();
             let mut web_memes: Vec<WebMemeNode> = Vec::new();
             for mn in all_meme_nodes {
-                if !active_meme_ids.contains(&mn.id) {
+                if !active_meme_ids.contains(&mn.id) || is_opaque_filename_meme(&mn.content) {
                     continue;
                 }
                 let synth = extract_meme_synthesis(&mn);
@@ -3673,11 +3681,14 @@ impl Vault {
     }
 }
 
-/// One raw `#meme` occurrence anchored to a verified verbatim quote + AI translation in an essay.
+/// One raw `#meme` occurrence anchored to a standalone self-contained statement and a verified
+/// verbatim quote + AI translation in an essay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EssayMemeItem {
     pub meme_id: String,
     pub label: String,
+    #[serde(default)]
+    pub statement: String,
     pub reused: bool,
     pub block_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3767,10 +3778,23 @@ pub struct MemeArgumentWeb {
 #[derive(Clone, Debug)]
 pub struct ParsedEssayMeme {
     pub label: String,
+    pub statement: String,
     pub block_id: String,
     pub excerpt: Option<String>,
     pub translation: String,
     pub formula: Option<String>,
+}
+
+/// True for date-prefixed Obsidian filenames (e.g. `2026-06-30-learning-jacobian-gap`) that are
+/// opaque file handles rather than standalone human-readable `#meme` concepts.
+pub(crate) fn is_opaque_filename_meme(label: &str) -> bool {
+    let b = label.trim().as_bytes();
+    b.len() >= 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
 }
 
 #[derive(Clone, Debug)]
@@ -3871,6 +3895,7 @@ pub fn parse_essay_argument_json(
             .or_else(|| m.get("label"))
             .and_then(Value::as_str)
             .and_then(canonical_meme_label_capped)
+            .filter(|l| !is_opaque_filename_meme(l))
         else {
             continue;
         };
@@ -3886,12 +3911,21 @@ pub fn parse_essay_argument_json(
         else {
             continue;
         };
-        let Some(translation) = m
+        let translation_opt = m
             .get("translation")
             .and_then(Value::as_str)
             .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|s| s.chars().count() >= 10)
-        else {
+            .filter(|s| s.chars().count() >= 10);
+        let statement_opt = m
+            .get("statement")
+            .or_else(|| m.get("definition"))
+            .and_then(Value::as_str)
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| s.chars().count() >= 14);
+        let (Some(statement), Some(translation)) = (
+            statement_opt.clone().or_else(|| translation_opt.clone()),
+            translation_opt.or(statement_opt),
+        ) else {
             continue;
         };
         if !seen_pair.insert((label.clone(), block_id.clone())) {
@@ -3916,6 +3950,7 @@ pub fn parse_essay_argument_json(
             .and_then(|f| sanitize_meme_formula(f, &label));
         memes.push(ParsedEssayMeme {
             label,
+            statement: statement.chars().take(420).collect(),
             block_id: block_id.clone(),
             excerpt,
             translation: translation.chars().take(320).collect(),

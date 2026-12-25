@@ -1022,8 +1022,8 @@ fn run_analyze_cmd(
         for tid in &map.thesis_meme_ids {
             if let Some(th) = map.memes.iter().find(|m| &m.meme_id == tid) {
                 println!(
-                    "\n  #{} --[stet:thesis_of]--> \"{}\"\n    Quote: \"{}\"\n    AI: {}",
-                    th.label, map.title, th.quote, th.translation
+                    "\n  #{} --[stet:thesis_of]--> \"{}\"\n    Meme: {}\n    Cited Quote: \"{}\"",
+                    th.label, map.title, th.statement, th.quote
                 );
             }
         }

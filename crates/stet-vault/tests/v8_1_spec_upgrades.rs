@@ -1558,6 +1558,7 @@ fn essay_argument_map_uses_pure_memes_relational_roles_and_overlaps_across_essay
                         "memes": [
                             {
                                 "meme": "presence and intensity",
+                                "statement": "Phenomenal presence (why anything is felt at all) and cognitive intensity (how rich and unified a mind is) are separate questions requiring philosophical and empirical explanations respectively.",
                                 "block_id": "P1",
                                 "excerpt": "presence and intensity have different explanations, different distributions, and different epistemologies.",
                                 "translation": "Splits phenomenal presence from structural intensity as distinct explananda.",
@@ -1565,9 +1566,17 @@ fn essay_argument_map_uses_pure_memes_relational_roles_and_overlaps_across_essay
                             },
                             {
                                 "meme": "clinical depersonalization seams",
+                                "statement": "In clinical depersonalization, the felt sense of self-ownership drops away while perception and conscious presence remain intact, showing that selfhood is assembled rather than primitive.",
                                 "block_id": "P2",
                                 "excerpt": "HALLUCINATED NONEXISTENT QUOTE THAT MUST BE REPLACED VERBATIM",
                                 "translation": "Shows self-ownership can fail while phenomenal presence continues."
+                            },
+                            {
+                                "meme": "2026-06-30-opaque-filename",
+                                "statement": "Should be filtered out because date-prefixed filenames are opaque handles.",
+                                "block_id": "P1",
+                                "excerpt": "presence and intensity",
+                                "translation": "Opaque filename must be rejected."
                             }
                         ],
                         "relations": [
@@ -1586,12 +1595,14 @@ fn essay_argument_map_uses_pure_memes_relational_roles_and_overlaps_across_essay
                         "memes": [
                             {
                                 "meme": "presence and intensity",
+                                "statement": "Phenomenal presence (why anything is felt at all) and cognitive intensity (how rich and unified a mind is) are separate questions requiring philosophical and empirical explanations respectively.",
                                 "block_id": "P1",
                                 "excerpt": "Self-model theory explains intensity and ownership construction, while leaving presence as an unexplained base.",
                                 "translation": "Recasts self-model theory as an intensity-only theory requiring a phenomenal base."
                             },
                             {
                                 "meme": "illusionist certainty debunker",
+                                "statement": "Radical illusionists argue that introspective certainty about being conscious could be manufactured by a purely mechanical self-model in a dark system with no actual felt experience.",
                                 "block_id": "P2",
                                 "excerpt": "introspection manufactures certainty even in a completely dark system.",
                                 "translation": "Challenges the phenomenal datum by arguing certainty could be generated without presence."
@@ -1659,11 +1670,37 @@ fn essay_argument_map_uses_pure_memes_relational_roles_and_overlaps_across_essay
     assert_eq!(map2.memes[0].meme_id, map1.memes[0].meme_id);
     assert!(map2.memes[0].reused);
 
-    // Merged verbatim quotes from BOTH essays live on the exact same `#meme` node!
+    // Merged verbatim quotes AND standalone context-free statement live on the `#meme` node!
     let shared_node = vault.node(&map1.memes[0].meme_id).unwrap().unwrap();
     assert_eq!(shared_node.kind, NodeKind::Meme);
     let synth = extract_meme_synthesis(&shared_node);
     assert_eq!(synth.quote_glosses.len(), 2);
+    assert!(
+        synth
+            .definition
+            .as_deref()
+            .unwrap_or("")
+            .contains("Phenomenal presence"),
+        "expected standalone definition persisted on #meme node"
+    );
+    // All exported web memes carry standalone definitions and zero opaque date-filename labels!
+    let web = vault.export_meme_argument_web(&[]).unwrap();
+    assert_eq!(web.essays.len(), 2);
+    assert_eq!(web.overlapping_meme_count, 1);
+    assert_eq!(web.memes.len(), 3);
+    assert_eq!(web.edges.len(), 2);
+    assert!(web
+        .memes
+        .iter()
+        .all(|m| m.definition.as_deref().is_some_and(|d| d.len() >= 20)));
+    assert!(!web.memes.iter().any(|m| m.label.starts_with("2026-")));
+    let shared_web_meme = web
+        .memes
+        .iter()
+        .find(|m| m.label == "presence and intensity")
+        .unwrap();
+    assert_eq!(shared_web_meme.essays.len(), 2);
+    assert_eq!(shared_web_meme.quotes.len(), 2);
 
     // Relations are real SQLCipher arrows (`stet:thesis_of`, `stet:evidence_for`, `stet:objection_to`)!
     let arrows = vault.list_arrows().unwrap();
@@ -1682,20 +1719,6 @@ fn essay_argument_map_uses_pure_memes_relational_roles_and_overlaps_across_essay
             && a.target_id == map1.memes[0].meme_id
             && a.arrow_type.as_str() == "stet:objection_to"
     }));
-
-    // Multi-essay overlap web shows 1 shared `#meme` bridging both essays with 0 `vault_only` leaks!
-    let web = vault.export_meme_argument_web(&[]).unwrap();
-    assert_eq!(web.essays.len(), 2);
-    assert_eq!(web.overlapping_meme_count, 1);
-    assert_eq!(web.memes.len(), 3);
-    assert_eq!(web.edges.len(), 2);
-    let shared_web_meme = web
-        .memes
-        .iter()
-        .find(|m| m.label == "presence and intensity")
-        .unwrap();
-    assert_eq!(shared_web_meme.essays.len(), 2);
-    assert_eq!(shared_web_meme.quotes.len(), 2);
 
     // Cached call hits `local_meta_json.argument_map` with 0 HTTP calls!
     let cached = vault
