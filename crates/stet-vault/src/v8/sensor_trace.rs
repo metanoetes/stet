@@ -133,6 +133,12 @@ pub fn normalize_sensor_host_app(raw: &str) -> String {
     if low.contains("claude") {
         return "claude-code".to_owned();
     }
+    if low.contains("codex") {
+        return "codex".to_owned();
+    }
+    if low.contains("gemini") {
+        return "gemini".to_owned();
+    }
     if low.contains("dsh") || low.contains("deepseek") {
         return "dsh".to_owned();
     }
@@ -166,12 +172,12 @@ pub fn sensor_host_matches(staged_host: &str, prompt_host: Option<&str>) -> bool
     if staged == prompt {
         return true;
     }
-    // Terminal-hosted agents (Hermes CLI/TUI, Claude Code, Codex, Antigravity CLI) run inside
-    // Terminal / iTerm2 / Ghostty / Warp.
+    // Terminal-hosted agents (Hermes CLI/TUI, Claude Code, Codex, Gemini CLI, Antigravity CLI)
+    // run inside Terminal / iTerm2 / Ghostty / Warp.
     staged == "terminal"
         && matches!(
             prompt.as_str(),
-            "hermes" | "claude-code" | "codex" | "antigravity"
+            "hermes" | "claude-code" | "codex" | "gemini" | "antigravity"
         )
 }
 

@@ -14,6 +14,7 @@ mod ingest;
 mod sensor;
 mod serve;
 mod setup;
+mod wrap;
 
 use std::env;
 use std::fs;
@@ -55,6 +56,7 @@ fn print_top_help() {
            models    Inspect or configure role-based model routing (gate, compile, audit, draft, embed)\n  \
            ingest    Ingest agent turns, Markdown/Mermaid Credo, or Hermes/Antigravity prompts\n  \
            sensor    Run portable privacy-first prompt keystroke-timing sensor (macOS or --backend stdin)\n  \
+           wrap      Zero-permission POSIX PTY wrapper for CLI agents (hermes, claude, codex, gemini)\n  \
            compile   Run headless L2.5 self-wiring, optional --llm / --synthesize-memes, and --align sleep\n  \
            analyze   Decompose a single essay into a Thesis -> Premises -> Evidence -> Objections argument graph\n  \
            census    Seed, answer, render Living Credo, and diff Genesis Census v1\n  \
@@ -1829,6 +1831,12 @@ fn run() -> i32 {
 
     let mut i = 0;
     while i < raw_args.len() {
+        // Never intercept `--vault` or `--json` after `--` or after the `wrap` subcommand so
+        // wrapped child commands (`stet wrap -- hermes --json`) receive their flags verbatim.
+        if raw_args[i] == "--" || cleaned.first().map(String::as_str) == Some("wrap") {
+            cleaned.extend(raw_args[i..].iter().cloned());
+            break;
+        }
         match raw_args[i].as_str() {
             "--vault" => {
                 let Some(val) = raw_args.get(i + 1) else {
@@ -1891,6 +1899,7 @@ fn run() -> i32 {
         }
         "ingest" => run_ingest_cmd(vault_override.as_deref(), json_out, rest),
         "sensor" => sensor::run_sensor_cmd(vault_override.as_deref(), json_out, rest),
+        "wrap" => return wrap::run_wrap_cmd(vault_override.as_deref(), json_out, rest),
         "compile" => run_compile_cmd(vault_override.as_deref(), json_out, rest),
         "analyze" => run_analyze_cmd(vault_override.as_deref(), json_out, rest),
         "models" => run_models_cmd(vault_override.as_deref(), json_out, rest),

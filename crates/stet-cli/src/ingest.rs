@@ -759,10 +759,33 @@ fn ingest_normalized_turns_batch(
         .unwrap_or_else(|| "Peter Wei".to_owned());
 
     let mut prepared: Vec<PreparedTurnNode> = Vec::with_capacity(turns.len() * 2);
+    let fallback_host = env::var("STET_WRAP_HOST")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = source_ref.trim();
+            if trimmed.is_empty() || trimmed == "stdin" || trimmed.contains('/') {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
     for turn in turns {
-        let base_ts = turn
-            .timestamp_ms
-            .unwrap_or_else(|| INGEST_BASE_EPOCH_MS + (turn.turn_index as i64) * 2);
+        let base_ts = turn.timestamp_ms.unwrap_or_else(|| {
+            if options.hook_mode {
+                now_ms()
+            } else {
+                INGEST_BASE_EPOCH_MS + (turn.turn_index as i64) * 2
+            }
+        });
+        let effective_host = turn.host.clone().or_else(|| {
+            if options.hook_mode {
+                fallback_host.clone()
+            } else {
+                None
+            }
+        });
         let session_key = turn.session_id.clone();
 
         if let Some(prompt_text) = turn.prompt {
@@ -777,7 +800,7 @@ fn ingest_normalized_turns_batch(
                     "provenance_label": author_label,
                     "provenance_source": "prompt_capture",
                 });
-                if let Some(ref h) = turn.host {
+                if let Some(ref h) = effective_host {
                     meta_obj["host"] = json!(h);
                 }
                 prepared.push(PreparedTurnNode {

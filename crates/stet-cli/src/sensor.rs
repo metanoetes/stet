@@ -213,7 +213,7 @@ fn try_stage_via_daemon(
     }
 }
 
-fn stage_burst_to_vault(
+pub(crate) fn stage_burst_to_vault(
     cfg: &VaultRuntimeConfig,
     req: StageSensorBurstRequest,
 ) -> Result<StageSensorBurstOutcome, String> {
