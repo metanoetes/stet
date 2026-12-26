@@ -268,9 +268,22 @@ export function buildFieldThread(state) {
     if (!children.includes(child)) children.push(child)
   }
 
+  const prunedReplySourceIds = new Set()
+  for (const arrow of normalized.arrows) {
+    if (
+      arrow.role === 'causal'
+      && arrow.type === 'replies_to'
+      && arrow.status === 'pruned'
+    ) {
+      prunedReplySourceIds.add(arrow.source_id)
+    }
+  }
+
   for (const node of normalized.nodes) {
     if (node.parent_id) addParent(node.id, node.parent_id)
-    if (isPrunedNode(node, normalized.arrows)) prunedIds.add(node.id)
+    if (nodeUiState(node) === 'pruned' || prunedReplySourceIds.has(node.id)) {
+      prunedIds.add(node.id)
+    }
   }
 
   for (const arrow of normalized.arrows) {
@@ -446,4 +459,532 @@ export function proposedMarginCardsForDoc(state, docId) {
     .slice()
     .sort((a, b) => (Number(a.created_at) || 0) - (Number(b.created_at) || 0)
       || String(a.card_id).localeCompare(String(b.card_id)))
+}
+
+/* --------------------- Unified Paragraph-Anchored Margin Attachments */
+
+export const MARGIN_ATTACHMENT_TYPES = Object.freeze({
+  AI: 'AI',
+  CROSSOVER: 'CROSSOVER',
+  SELF_ECHO: 'SELF_ECHO',
+})
+
+const MARGIN_STOPWORDS = new Set([
+  'about', 'after', 'again', 'against', 'always', 'among', 'around', 'because', 'before',
+  'being', 'between', 'could', 'every', 'first', 'found', 'great', 'having', 'house',
+  'however', 'into', 'large', 'might', 'never', 'other', 'place', 'point', 'right',
+  'should', 'since', 'small', 'still', 'study', 'their', 'there', 'these', 'thing',
+  'think', 'those', 'though', 'three', 'through', 'under', 'until', 'using', 'where',
+  'which', 'while', 'without', 'world', 'would', 'write', 'writing', 'years',
+])
+
+const NEGATION_POLARITY_RE = /\b(not|never|cannot|can't|won't|don't|doesn't|isn't|aren't|fails?|rejects?|against|instead of|rather than|myth|false|wrong|illusory|impossible|opposes?)\b/i
+
+export function sanitizePeerHandle(rawLabel, fallback = 'peer') {
+  const clean = String(rawLabel ?? '')
+    .trim()
+    .replace(/^@+/, '')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .slice(0, 40)
+  return clean || fallback
+}
+
+/**
+ * Unambiguous textual provenance badge shared across Margin Rail and Thread AI surfaces:
+ * `[peer: @name]`, `[your canon]`, or `[bot: model]`.
+ */
+export function formatProvenanceBadge({
+  trust = null,
+  authorRole = 'human',
+  peerLabel = null,
+  model = null,
+} = {}) {
+  if (trust === 'untrusted_peer') {
+    return `[peer: @${sanitizePeerHandle(peerLabel)}]`
+  }
+  const role = String(authorRole || 'human').toLowerCase()
+  if (role === 'bot' || role === 'proxy_sim') {
+    const cleanModel = String(model || '').trim().replace(/[\r\n\[\]]+/g, '') || 'model'
+    return `[bot: ${cleanModel}]`
+  }
+  if (role === 'human_accepted_ai') {
+    const cleanModel = String(model || '').trim().replace(/[\r\n\[\]]+/g, '') || 'composition'
+    return `[bot: ${cleanModel}]`
+  }
+  return '[your canon]'
+}
+
+/**
+ * Strictly verify that `quote` is an exact verbatim substring of `sourceContent`
+ * (normalizing only CRLF -> LF line endings).
+ */
+export function verifyPeerQuoteSubstring(quote, sourceContent) {
+  const src = String(sourceContent ?? '').replace(/\r\n?/g, '\n')
+  const q = String(quote ?? '').replace(/\r\n?/g, '\n').trim()
+  if (!q || !src) return { verified: false, quote: '' }
+  return { verified: src.includes(q), quote: q }
+}
+
+/**
+ * Extract an exact contiguous verbatim substring of `sourceContent` (never inserting
+ * synthetic ellipses inside the quote, so `verifyPeerQuoteSubstring` always passes).
+ */
+export function extractVerbatimExcerpt(sourceContent, maxChars = 220) {
+  const src = String(sourceContent ?? '').replace(/\r\n?/g, '\n').trim()
+  if (!src) return ''
+  if (src.length <= maxChars) return src
+  const windowStr = src.slice(0, maxChars)
+  const sentEnd = Math.max(
+    windowStr.lastIndexOf('. '),
+    windowStr.lastIndexOf('! '),
+    windowStr.lastIndexOf('? '),
+    windowStr.lastIndexOf('\n'),
+  )
+  if (sentEnd >= Math.floor(maxChars * 0.45)) {
+    return src.slice(0, sentEnd + 1).trim()
+  }
+  const spaceIdx = windowStr.lastIndexOf(' ')
+  if (spaceIdx >= Math.floor(maxChars * 0.5)) {
+    return src.slice(0, spaceIdx).trim()
+  }
+  return windowStr.trim()
+}
+
+function normalizeMarginMeme(raw) {
+  return String(raw ?? '')
+    .trim()
+    .replace(/^#+/, '')
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+}
+
+function extractSubstantiveTokens(text) {
+  const matches = String(text ?? '').toLowerCase().match(/[a-z][a-z0-9'-]{3,}/g) || []
+  const out = new Set()
+  for (const tok of matches) {
+    const clean = tok.replace(/^'+|'+$/g, '')
+    if (clean.length >= 5 && !MARGIN_STOPWORDS.has(clean)) {
+      out.add(clean)
+    }
+  }
+  return out
+}
+
+function extractInlineBlockMemes(text) {
+  const found = new Set()
+  const raw = String(text ?? '')
+  for (const m of raw.matchAll(/(?:^|[\s(])#([a-zA-Z][a-zA-Z0-9_-]{1,40})/g)) {
+    const norm = normalizeMarginMeme(m[1])
+    if (norm) found.add(norm)
+  }
+  for (const m of raw.matchAll(/\[\[([^\]\n]{2,56})\]\]/g)) {
+    const norm = normalizeMarginMeme(m[1])
+    if (norm) found.add(norm)
+  }
+  return found
+}
+
+function isLocusInhibited(inhibitedSet, keys) {
+  if (!inhibitedSet || typeof inhibitedSet.has !== 'function' || inhibitedSet.size === 0) return false
+  for (const k of keys) {
+    if (k && inhibitedSet.has(k)) return true
+  }
+  return false
+}
+
+/**
+ * Build unified paragraph-anchored (`block_id`) Margin Attachments combining:
+ * - `AI`: open `margin_card_proposals` (`COMMENT` / `INLINE_EDIT`)
+ * - `CROSSOVER`: verified peer shards (`trust="untrusted_peer"`) typed as `homology` (`≈`) or
+ *   `fault_line` (`⚡`) with substring-verified verbatim quotes and `[peer: @label]` badges
+ * - `SELF_ECHO`: the user's own superseded prior drafts or deleted `ghost_hits` / cuts touching
+ *   the same `#meme` or block locus
+ */
+export function buildParagraphMarginAttachments({
+  docId = '',
+  blocks = [],
+  state = null,
+  peerSlices = [],
+  superpositions = {},
+  ghostModel = null,
+  inhibitedLoci = null,
+  activeMemes = [],
+} = {}) {
+  const inhibited = inhibitedLoci instanceof Set
+    ? inhibitedLoci
+    : new Set(Array.isArray(inhibitedLoci) ? inhibitedLoci : [])
+
+  const normalizedBlocks = (Array.isArray(blocks) ? blocks : [])
+    .filter((b) => b && typeof b.block_id === 'string')
+    .map((b, idx) => ({
+      block_id: b.block_id,
+      ordinal: Number.isFinite(Number(b.ordinal)) ? Number(b.ordinal) : idx,
+      kind: b.kind || 'paragraph',
+      content: String(b.content ?? ''),
+    }))
+
+  const byBlock = new Map()
+  for (const b of normalizedBlocks) byBlock.set(b.block_id, [])
+  const fallbackBlockId = normalizedBlocks[0]?.block_id || 'b_0'
+
+  const pushAttachment = (att) => {
+    const bid = byBlock.has(att.block_id) ? att.block_id : fallbackBlockId
+    const entry = { ...att, block_id: bid }
+    let list = byBlock.get(bid)
+    if (!list) {
+      list = []
+      byBlock.set(bid, list)
+    }
+    list.push(entry)
+  }
+
+  // 1. AI Margin Cards (`margin_card_proposals`)
+  const openCards = state && docId ? proposedMarginCardsForDoc(state, docId) : []
+  for (const card of openCards) {
+    const modelLabel = card.model || card.kind || 'active'
+    pushAttachment({
+      id: `ai:${card.card_id}`,
+      type: MARGIN_ATTACHMENT_TYPES.AI,
+      subtype: card.action || 'COMMENT',
+      glyph: card.action === 'INLINE_EDIT' ? '✎' : '✦',
+      block_id: card.target_block_id || fallbackBlockId,
+      locus_key: `${card.target_block_id || fallbackBlockId}::ai:${card.card_id}`,
+      memes: [],
+      provenance_badge: formatProvenanceBadge({ authorRole: 'bot', model: modelLabel }),
+      card,
+    })
+  }
+
+  // Prepare per-block `#meme` & domain-token index
+  const essayMemeLabels = (Array.isArray(activeMemes) ? activeMemes : [])
+    .map((m) => normalizeMarginMeme(typeof m === 'string' ? m : m?.label))
+    .filter(Boolean)
+  const blockProfiles = normalizedBlocks.map((b) => {
+    const lower = b.content.toLowerCase()
+    const inlineMemes = extractInlineBlockMemes(b.content)
+    const matchedEssayMemes = new Set(inlineMemes)
+    const tokens = extractSubstantiveTokens(b.content)
+    for (const label of essayMemeLabels) {
+      if (lower.includes(label)) {
+        matchedEssayMemes.add(label)
+      } else {
+        const labelTokens = label.split(/\s+/).filter((t) => t.length >= 4)
+        if (labelTokens.length > 0 && labelTokens.some((t) => tokens.has(t))) {
+          matchedEssayMemes.add(label)
+        }
+      }
+    }
+    return {
+      block: b,
+      lower,
+      memes: matchedEssayMemes,
+      tokens,
+      hasNegation: NEGATION_POLARITY_RE.test(b.content),
+    }
+  })
+
+  // 2. CROSSOVER attachments from verified loaded `peerSlices` (`trust="untrusted_peer"`)
+  const slicesList = Array.isArray(peerSlices) ? peerSlices : []
+  for (const slice of slicesList) {
+    if (!slice || typeof slice.slice_id !== 'string') continue
+    if (slice.trust && slice.trust !== 'untrusted_peer') continue
+    const sliceId = slice.slice_id
+    const peerLabel = sanitizePeerHandle(slice.label || sliceId)
+    const peerPubkey = typeof slice.peer_pubkey === 'string' ? slice.peer_pubkey : ''
+    const sup = superpositions && typeof superpositions === 'object' ? superpositions[sliceId] : null
+    const faultLineMemes = new Set(
+      (sup?.cross_slice_diff?.fault_lines || [])
+        .map((f) => normalizeMarginMeme(f))
+        .filter(Boolean),
+    )
+    const constructiveMemes = new Set(
+      (sup?.cross_slice_diff?.constructive_memes || [])
+        .map((m) => normalizeMarginMeme(m))
+        .filter(Boolean),
+    )
+    const peerArrows = Array.isArray(slice.arrows) ? slice.arrows : []
+    const contestedPeerNodeIds = new Set()
+    for (const a of peerArrows) {
+      if (!a) continue
+      if (a.type === 'contradicts' || a.type === 'rejects') {
+        if (a.source_id) contestedPeerNodeIds.add(a.source_id)
+        if (a.target_id) contestedPeerNodeIds.add(a.target_id)
+      }
+    }
+    const peerNodes = (Array.isArray(slice.nodes) ? slice.nodes : []).filter(
+      (n) => n && typeof n.id === 'string' && n.kind !== 'meme' && typeof n.content === 'string' && n.content.trim().length >= 12,
+    )
+
+    for (const prof of blockProfiles) {
+      if (prof.block.content.trim().length < 10) continue
+      const candidates = []
+      for (const pNode of peerNodes) {
+        const pMemes = new Set([
+          ...(Array.isArray(pNode.memes) ? pNode.memes.map(normalizeMarginMeme).filter(Boolean) : []),
+          ...extractInlineBlockMemes(pNode.content),
+        ])
+        for (const sm of Array.isArray(slice.memes) ? slice.memes : []) {
+          const norm = normalizeMarginMeme(sm)
+          if (norm && pNode.content.toLowerCase().includes(norm)) pMemes.add(norm)
+        }
+        const sharedMemes = []
+        for (const m of prof.memes) {
+          if (pMemes.has(m)) sharedMemes.push(m)
+        }
+        // Also match if block contains a superposition constructive/fault-line meme present on the peer node
+        for (const m of pMemes) {
+          if (
+            !sharedMemes.includes(m)
+            && (faultLineMemes.has(m) || constructiveMemes.has(m))
+            && (prof.lower.includes(m) || essayMemeLabels.includes(m))
+          ) {
+            sharedMemes.push(m)
+          }
+        }
+        const pTokens = extractSubstantiveTokens(pNode.content)
+        const sharedTokens = []
+        for (const tok of prof.tokens) {
+          if (pTokens.has(tok)) sharedTokens.push(tok)
+        }
+        const score = sharedMemes.length * 4 + sharedTokens.length
+        if (sharedMemes.length === 0 && sharedTokens.length < 2) continue
+
+        const locusKeys = [
+          `block:${prof.block.block_id}`,
+          `peer:${pNode.id}`,
+          `${prof.block.block_id}::peer:${pNode.id}`,
+          ...sharedMemes.flatMap((m) => [`meme:${m}`, `${prof.block.block_id}::${m}`]),
+        ]
+        if (isLocusInhibited(inhibited, locusKeys)) continue
+
+        const isFaultLine = sharedMemes.some((m) => faultLineMemes.has(m))
+          || contestedPeerNodeIds.has(pNode.id)
+          || (prof.hasNegation !== NEGATION_POLARITY_RE.test(pNode.content) && score >= 3)
+
+        const quote = extractVerbatimExcerpt(pNode.content, 240)
+        if (!verifyPeerQuoteSubstring(quote, pNode.content).verified) continue
+
+        candidates.push({
+          score: score + (isFaultLine ? 1.5 : 0),
+          attachment: {
+            id: `xover:${prof.block.block_id}:${sliceId}:${pNode.id}`,
+            type: MARGIN_ATTACHMENT_TYPES.CROSSOVER,
+            subtype: isFaultLine ? 'fault_line' : 'homology',
+            glyph: isFaultLine ? '⚡' : '≈',
+            block_id: prof.block.block_id,
+            locus_key: sharedMemes[0] ? `${prof.block.block_id}::${sharedMemes[0]}` : `${prof.block.block_id}::peer:${pNode.id}`,
+            memes: sharedMemes.slice(0, 4),
+            matched_terms: sharedTokens.slice(0, 4),
+            provenance_badge: formatProvenanceBadge({ trust: 'untrusted_peer', peerLabel }),
+            slice_id: sliceId,
+            peer_label: peerLabel,
+            peer_pubkey: pNode.author_pubkey || peerPubkey,
+            peer_node_id: pNode.id,
+            peer_quote: quote,
+            peer_source_content: pNode.content,
+            peer_trust: 'untrusted_peer',
+            reason: isFaultLine
+              ? `Fault line with @${peerLabel}${sharedMemes[0] ? ` on #${sharedMemes[0]}` : ''}`
+              : `Homology with @${peerLabel}${sharedMemes[0] ? ` on #${sharedMemes[0]}` : ''}`,
+          },
+        })
+      }
+      candidates.sort((a, b) => b.score - a.score || a.attachment.id.localeCompare(b.attachment.id))
+      for (const top of candidates.slice(0, 2)) {
+        pushAttachment(top.attachment)
+      }
+    }
+  }
+
+  // 3. SELF_ECHO / GHOST attachments (superseded prior drafts + negative-space cuts / ghost_hits)
+  const nodes = Array.isArray(state?.nodes) ? state.nodes : []
+  const arrows = Array.isArray(state?.arrows) ? state.arrows : []
+  const nodesById = new Map(nodes.map((n) => [n.id, n]))
+  const supersededIds = new Set()
+  const ghostMemesCount = new Map()
+  for (const a of arrows) {
+    if (!a || a.status === 'pruned') continue
+    if (a.role === 'associative' && a.type === 'supersedes' && a.target_id) {
+      supersededIds.add(a.target_id)
+    }
+    if (a.role === 'associative' && a.type === 'tagged_with' && (Number(a.ghost_hits) || 0) > 0) {
+      const target = nodesById.get(a.target_id)
+      if (target?.kind === 'meme') {
+        const lbl = normalizeMarginMeme(target.content)
+        if (lbl) ghostMemesCount.set(lbl, (ghostMemesCount.get(lbl) || 0) + Number(a.ghost_hits))
+      }
+    }
+  }
+
+  const seenEchoText = new Set()
+  // 3a. Superseded prior canon blocks / drafts
+  const priorBlocks = nodes.filter((n) => {
+    if (!n || typeof n.id !== 'string' || n.kind === 'meme' || n.kind === 'tool_run') return false
+    if (n.id === docId) return false
+    const content = String(n.content ?? '').trim()
+    if (content.length < 12) return false
+    if (supersededIds.has(n.id)) return true
+    if (n.parent_id === docId && n.kind === 'block') return true
+    return false
+  })
+
+  for (const prior of priorBlocks) {
+    const priorMeta = parseNodeMeta(prior)
+    const priorBlockHint = priorMeta?.settled_from?.block_id || priorMeta?.block_id || null
+    const priorTokens = extractSubstantiveTokens(prior.content)
+    const priorMemes = extractInlineBlockMemes(prior.content)
+    for (const a of arrows) {
+      if (a && a.source_id === prior.id && a.type === 'tagged_with') {
+        const m = nodesById.get(a.target_id)
+        if (m?.kind === 'meme') priorMemes.add(normalizeMarginMeme(m.content))
+      }
+    }
+    let bestProfile = null
+    let bestScore = 0
+    for (const prof of blockProfiles) {
+      if (prof.block.content.trim() === prior.content.trim()) continue
+      let score = 0
+      if (priorBlockHint && prof.block.block_id === priorBlockHint) score += 6
+      for (const m of prof.memes) {
+        if (priorMemes.has(m)) score += 4
+      }
+      for (const tok of prof.tokens) {
+        if (priorTokens.has(tok)) score += 1
+      }
+      if (score > bestScore && score >= 2) {
+        bestScore = score
+        bestProfile = prof
+      }
+    }
+    if (!bestProfile) continue
+    const sharedMemes = [...bestProfile.memes].filter((m) => priorMemes.has(m))
+    const keyText = `${bestProfile.block.block_id}:${prior.content.trim().toLowerCase()}`
+    if (seenEchoText.has(keyText)) continue
+    const locusKeys = [
+      `block:${bestProfile.block.block_id}`,
+      `echo:${prior.id}`,
+      `${bestProfile.block.block_id}::echo:${prior.id}`,
+      ...sharedMemes.flatMap((m) => [`meme:${m}`, `${bestProfile.block.block_id}::${m}`]),
+    ]
+    if (isLocusInhibited(inhibited, locusKeys)) continue
+    seenEchoText.add(keyText)
+
+    const quote = extractVerbatimExcerpt(prior.content, 220)
+    const isSuperseded = supersededIds.has(prior.id)
+    pushAttachment({
+      id: `echo:${bestProfile.block.block_id}:${prior.id}`,
+      type: MARGIN_ATTACHMENT_TYPES.SELF_ECHO,
+      subtype: isSuperseded ? 'superseded_draft' : 'prior_edition',
+      glyph: '↺',
+      block_id: bestProfile.block.block_id,
+      locus_key: sharedMemes[0] ? `${bestProfile.block.block_id}::${sharedMemes[0]}` : `${bestProfile.block.block_id}::echo:${prior.id}`,
+      memes: sharedMemes.slice(0, 4),
+      provenance_badge: formatProvenanceBadge({ authorRole: prior.author_role || 'human' }),
+      echo_node_id: prior.id,
+      echo_text: quote,
+      echo_source: isSuperseded
+        ? 'Superseded prior draft'
+        : (priorMeta?.settled_from?.edition ? `Edition ${priorMeta.settled_from.edition} block` : 'Prior canon block'),
+      ghost_hits: 0,
+    })
+  }
+
+  // 3b. Negative-space cuts / `ghost_hits` from `ghostModel.cuts` & `dpo_pairs`
+  const rawCuts = [
+    ...(Array.isArray(ghostModel?.cuts) ? ghostModel.cuts : []),
+    ...((Array.isArray(state?.dpo_pairs) ? state.dpo_pairs : [])
+      .filter((p) => p && typeof p.rejected_text === 'string' && p.rejected_text.trim().length >= 10)
+      .map((p) => ({ text: p.rejected_text.trim(), source: p.signal_source || 'dpo_pair', detail: p.signal_source || 'cut' }))),
+  ]
+  for (let i = 0; i < rawCuts.length; i += 1) {
+    const cut = rawCuts[i]
+    const cutText = String(cut?.text ?? '').trim()
+    if (cutText.length < 10) continue
+    const cutTokens = extractSubstantiveTokens(cutText)
+    const cutMemes = extractInlineBlockMemes(cutText)
+    let bestProfile = null
+    let bestScore = 0
+    for (const prof of blockProfiles) {
+      if (prof.block.content.includes(cutText)) continue
+      let score = 0
+      for (const m of prof.memes) {
+        if (cutMemes.has(m) || cutText.toLowerCase().includes(m)) score += 4
+        if (ghostMemesCount.has(m)) score += 2
+      }
+      for (const tok of prof.tokens) {
+        if (cutTokens.has(tok)) score += 1
+      }
+      if (score > bestScore && score >= 2) {
+        bestScore = score
+        bestProfile = prof
+      }
+    }
+    if (!bestProfile && blockProfiles.length > 0 && cut?.source === 'crdt_cut') {
+      bestProfile = blockProfiles[blockProfiles.length - 1]
+    }
+    if (!bestProfile) continue
+    const keyText = `${bestProfile.block.block_id}:${cutText.toLowerCase()}`
+    if (seenEchoText.has(keyText)) continue
+    const matchedGhostMemes = [...bestProfile.memes].filter(
+      (m) => cutMemes.has(m) || cutText.toLowerCase().includes(m) || ghostMemesCount.has(m),
+    )
+    const locusKeys = [
+      `block:${bestProfile.block.block_id}`,
+      `${bestProfile.block.block_id}::ghost:${i}`,
+      ...matchedGhostMemes.flatMap((m) => [`meme:${m}`, `${bestProfile.block.block_id}::${m}`]),
+    ]
+    if (isLocusInhibited(inhibited, locusKeys)) continue
+    seenEchoText.add(keyText)
+
+    const ghostHitTotal = matchedGhostMemes.reduce((acc, m) => acc + (ghostMemesCount.get(m) || 1), 0) || 1
+    pushAttachment({
+      id: `ghost:${bestProfile.block.block_id}:${i}:${cutText.slice(0, 16)}`,
+      type: MARGIN_ATTACHMENT_TYPES.SELF_ECHO,
+      subtype: 'ghost_cut',
+      glyph: '👻',
+      block_id: bestProfile.block.block_id,
+      locus_key: matchedGhostMemes[0] ? `${bestProfile.block.block_id}::${matchedGhostMemes[0]}` : `${bestProfile.block.block_id}::ghost:${i}`,
+      memes: matchedGhostMemes.slice(0, 4),
+      provenance_badge: '[your canon]',
+      echo_node_id: null,
+      echo_text: extractVerbatimExcerpt(cutText, 220),
+      echo_source: `Ghost cut (${cut.detail || cut.source || 'negative space'})`,
+      ghost_hits: ghostHitTotal,
+    })
+  }
+
+  // Build per-block gutter pill summaries
+  const all = []
+  const pillSummaryByBlock = new Map()
+  for (const [bid, list] of byBlock.entries()) {
+    let foils = 0
+    let homologies = 0
+    let echoes = 0
+    let ai = 0
+    for (const item of list) {
+      all.push(item)
+      if (item.type === MARGIN_ATTACHMENT_TYPES.AI) ai += 1
+      else if (item.type === MARGIN_ATTACHMENT_TYPES.CROSSOVER) {
+        if (item.subtype === 'fault_line') foils += 1
+        else homologies += 1
+      } else if (item.type === MARGIN_ATTACHMENT_TYPES.SELF_ECHO) {
+        echoes += 1
+      }
+    }
+    const parts = []
+    if (foils > 0) parts.push(`⚡ ${foils} foil${foils === 1 ? '' : 's'}`)
+    if (homologies > 0) parts.push(`≈ ${homologies}`)
+    if (echoes > 0) parts.push(`👻 ${echoes}`)
+    pillSummaryByBlock.set(bid, {
+      foils,
+      homologies,
+      echoes,
+      ai,
+      quietCount: foils + homologies + echoes,
+      pillLabel: parts.join(' · '),
+    })
+  }
+
+  return { byBlock, all, pillSummaryByBlock }
 }

@@ -36,9 +36,11 @@ const ARROW_ROLES: &[&str] = &[
     "associative",
     "preference",
 ];
+const PROPOSE_ARROW_ROLES: &[&str] = &["causal", "compilation", "associative", "preference"];
 const PROPOSE_NODE_ARROW_ROLES: &[&str] = &["causal", "compilation", "associative"];
 const TOPOLOGY_LENSES: &[&str] = &["default", "spar", "crossover", "lineage"];
 const ARROW_TYPE_PATTERN: &str = "^(replies_to|forks_from|merges|contains|span_of|member_of|compiles_from|interprets|distills|tagged_with|aliases|supports|contradicts|synthesizes|abstracts|supersedes|prefers|rejects|[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*)$";
+const PROPOSE_ARROW_TYPE_PATTERN: &str = "^(forks_from|merges|compiles_from|interprets|distills|tagged_with|aliases|supports|contradicts|synthesizes|abstracts|supersedes|prefers|rejects|[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*)$";
 
 fn tools() -> Value {
     json!([
@@ -115,7 +117,7 @@ fn tools() -> Value {
         },
         {
             "name": "propose_arrow",
-            "description": "Create a proposal-only Arrow authored by the local derived bot key (`stet-mcp:<model>`). Always writes status=proposed; never canonizes, prunes or edits human text.",
+            "description": "Create a proposal-only Arrow authored by the local derived bot key (`stet-mcp:<model>`). Always writes status=proposed; forbids `structural` containment and `replies_to` arrows (bot replies belong in `propose_node`); enforces per-model posture and trailing-hour/open-proposal caps; never canonizes, prunes or edits human text.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -123,8 +125,8 @@ fn tools() -> Value {
                 "properties": {
                     "source_id": {"type": "string", "minLength": 1},
                     "target_id": {"type": "string", "minLength": 1},
-                    "role": {"enum": ARROW_ROLES},
-                    "type": {"type": "string", "maxLength": 128, "pattern": ARROW_TYPE_PATTERN},
+                    "role": {"enum": PROPOSE_ARROW_ROLES},
+                    "type": {"type": "string", "maxLength": 128, "pattern": PROPOSE_ARROW_TYPE_PATTERN},
                     "rationale": {"type": "string", "minLength": 1, "maxLength": 2048},
                     "model": {"type": "string", "minLength": 1, "maxLength": 128}
                 }
@@ -288,6 +290,73 @@ fn tools() -> Value {
                 }
             },
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "get_subconscious_inbox",
+            "description": "Read unread/surfaced salient findings raised by Stet's Markov crawlers (built-in kinds: logic_issue, unexplored_relation, graph_anomaly, forgotten_thread, chinese_gloss, or custom `[a-z][a-z0-9_-]{0,63}` kinds — including stacked peer-memome crossover introductions), ranked by habituation-adjusted salience. Fail-closed against vault_only.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "species": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "finding_kind": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+                    "anchor_id": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "include_resolved": {"type": "boolean", "default": false},
+                    "min_salience": {"type": "number", "minimum": 0, "maximum": 1},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "get_memome_strands",
+            "description": "Decompose `solo` or an imported verified peer slice into its empirical memosomes (connected components of #meme and motif nodes) and per-memosome Hasse-diagram DAG transitive reductions.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "slice_id": {"type": "string", "minLength": 1, "maxLength": 256, "default": "solo"},
+                    "include_singletons": {"type": "boolean", "default": false},
+                    "limit_strands": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "list_memome_flags",
+            "description": "List active epigenetic binding flags (accessibility, affinity, insulator, poised, refractory) controlling crawler binding across readable non-vault_only memome targets.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "target_id": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "species": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "mark_kind": {"enum": ["accessibility", "affinity", "insulator", "poised", "refractory"]},
+                    "include_expired": {"type": "boolean", "default": false},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "set_memome_flag",
+            "description": "Plant a soft crawler-sourced epigenetic binding hint (promote/inhibit) on a readable non-vault_only memome target. Never overwrites human flags and never overrides human epistasis.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["target_id", "polarity"],
+                "properties": {
+                    "target_id": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "species": {"type": "string", "minLength": 1, "maxLength": 64, "default": "*"},
+                    "mark_kind": {"enum": ["accessibility", "affinity", "insulator", "poised", "refractory"], "default": "affinity"},
+                    "polarity": {"enum": ["promote", "inhibit"]},
+                    "strength": {"type": "number", "exclusiveMinimum": 0, "maximum": 4, "default": 1},
+                    "reason": {"type": "string", "maxLength": 512},
+                    "half_life_ms": {"type": "integer", "minimum": 1},
+                    "ttl_ms": {"type": "integer", "minimum": 1}
+                }
+            },
+            "annotations": {"readOnlyHint": false, "openWorldHint": false}
         }
     ])
 }
@@ -554,10 +623,22 @@ fn validate_propose_arrow(args: &Value) -> Result<(), String> {
         .get("role")
         .and_then(Value::as_str)
         .ok_or("role is required")?;
-    if !ARROW_ROLES.contains(&role) {
+    if role == "structural" {
+        return Err(
+            "propose_arrow forbids role `structural`; structural containment belongs to human canon writes"
+                .into(),
+        );
+    }
+    if !PROPOSE_ARROW_ROLES.contains(&role) {
         return Err("role contains an unknown role".into());
     }
     validate_string(object.get("type").ok_or("type is required")?, "type", 128)?;
+    if object.get("type").and_then(Value::as_str).map(str::trim) == Some("replies_to") {
+        return Err(
+            "propose_arrow forbids arrow type `replies_to`; bot replies belong in `propose_node`"
+                .into(),
+        );
+    }
     if let Some(model) = object.get("model") {
         validate_model_arg(model)?;
     }
@@ -994,6 +1075,205 @@ fn validate_chronology_findings(args: &Value) -> Result<(), (&'static str, Strin
     Ok(())
 }
 
+fn validate_subconscious_inbox(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(
+        object,
+        &[
+            "species",
+            "finding_kind",
+            "anchor_id",
+            "include_resolved",
+            "min_salience",
+            "limit",
+        ],
+    )?;
+    if let Some(sp) = object.get("species") {
+        validate_string(sp, "species", 64).map_err(invalid)?;
+    }
+    if let Some(fk) = object.get("finding_kind") {
+        let s = fk
+            .as_str()
+            .ok_or_else(|| invalid("finding_kind must be a string"))?;
+        let bytes = s.as_bytes();
+        let valid_slug = !bytes.is_empty()
+            && bytes.len() <= 64
+            && bytes[0].is_ascii_lowercase()
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-');
+        if !valid_slug {
+            return Err(invalid(format!(
+                "invalid finding_kind `{s}` (expected `[a-z][a-z0-9_-]{{0,63}}`)"
+            )));
+        }
+    }
+    if let Some(anc) = object.get("anchor_id") {
+        validate_string(anc, "anchor_id", 4096).map_err(invalid)?;
+    }
+    if let Some(ir) = object.get("include_resolved") {
+        if !ir.is_boolean() {
+            return Err(invalid("include_resolved must be a boolean"));
+        }
+    }
+    if let Some(ms) = object.get("min_salience") {
+        match ms.as_f64() {
+            Some(v) if (0.0..=1.0).contains(&v) => {}
+            _ => return Err(invalid("min_salience must be in [0, 1]")),
+        }
+    }
+    if let Some(lim) = object.get("limit") {
+        match lim.as_u64() {
+            Some(v) if (1..=200).contains(&v) => {}
+            _ => return Err(invalid("limit must be an integer between 1 and 200")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_memome_strands(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(object, &["slice_id", "include_singletons", "limit_strands"])?;
+    if let Some(s) = object.get("slice_id") {
+        validate_string(s, "slice_id", 256).map_err(invalid)?;
+    }
+    if let Some(b) = object.get("include_singletons") {
+        if !b.is_boolean() {
+            return Err(invalid("include_singletons must be a boolean"));
+        }
+    }
+    if let Some(lim) = object.get("limit_strands") {
+        match lim.as_u64() {
+            Some(v) if (1..=500).contains(&v) => {}
+            _ => return Err(invalid("limit_strands must be in 1..=500")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_list_memome_flags(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(
+        object,
+        &[
+            "target_id",
+            "species",
+            "mark_kind",
+            "include_expired",
+            "limit",
+        ],
+    )?;
+    if let Some(t) = object.get("target_id") {
+        validate_string(t, "target_id", 4096).map_err(invalid)?;
+    }
+    if let Some(s) = object.get("species") {
+        validate_string(s, "species", 64).map_err(invalid)?;
+    }
+    if let Some(mk) = object.get("mark_kind") {
+        let s = mk
+            .as_str()
+            .ok_or_else(|| invalid("mark_kind must be a string"))?;
+        if ![
+            "accessibility",
+            "affinity",
+            "insulator",
+            "poised",
+            "refractory",
+        ]
+        .contains(&s)
+        {
+            return Err(invalid(format!("unknown mark_kind `{s}`")));
+        }
+    }
+    if let Some(b) = object.get("include_expired") {
+        if !b.is_boolean() {
+            return Err(invalid("include_expired must be a boolean"));
+        }
+    }
+    if let Some(lim) = object.get("limit") {
+        match lim.as_u64() {
+            Some(v) if (1..=500).contains(&v) => {}
+            _ => return Err(invalid("limit must be in 1..=500")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_set_memome_flag(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(
+        object,
+        &[
+            "target_id",
+            "species",
+            "mark_kind",
+            "polarity",
+            "strength",
+            "reason",
+            "half_life_ms",
+            "ttl_ms",
+        ],
+    )?;
+    require_id(object, "target_id")?;
+    let pol = object
+        .get("polarity")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("polarity is required and must be \"promote\" or \"inhibit\""))?;
+    if pol != "promote" && pol != "inhibit" {
+        return Err(invalid("polarity must be \"promote\" or \"inhibit\""));
+    }
+    if let Some(s) = object.get("species") {
+        validate_string(s, "species", 64).map_err(invalid)?;
+    }
+    if let Some(mk) = object.get("mark_kind") {
+        let s = mk
+            .as_str()
+            .ok_or_else(|| invalid("mark_kind must be a string"))?;
+        if ![
+            "accessibility",
+            "affinity",
+            "insulator",
+            "poised",
+            "refractory",
+        ]
+        .contains(&s)
+        {
+            return Err(invalid(format!("unknown mark_kind `{s}`")));
+        }
+    }
+    if let Some(st) = object.get("strength") {
+        match st.as_f64() {
+            Some(v) if v.is_finite() && v > 0.0 && v <= 4.0 => {}
+            _ => return Err(invalid("strength must be in (0, 4]")),
+        }
+    }
+    if let Some(r) = object.get("reason") {
+        match r.as_str() {
+            Some(text) if text.chars().count() <= 512 => {}
+            _ => return Err(invalid("reason must be a string of at most 512 characters")),
+        }
+    }
+    if let Some(hl) = object.get("half_life_ms") {
+        if hl.as_u64().is_none_or(|v| v < 1) {
+            return Err(invalid("half_life_ms must be a positive integer"));
+        }
+    }
+    if let Some(ttl) = object.get("ttl_ms") {
+        if ttl.as_u64().is_none_or(|v| v < 1) {
+            return Err(invalid("ttl_ms must be a positive integer"));
+        }
+    }
+    Ok(())
+}
+
 fn default_socket_path() -> PathBuf {
     if let Ok(value) = env::var("STET_IPC_SOCKET") {
         if !value.trim().is_empty() {
@@ -1187,6 +1467,10 @@ fn handle_call(socket_override: Option<&Path>, id: &Value, params: &Value) -> Va
         "propose_margin_card" => validate_margin_card(&args),
         "get_meme_web" => validate_meme_web(&args),
         "get_chronology_findings" => validate_chronology_findings(&args),
+        "get_subconscious_inbox" => validate_subconscious_inbox(&args),
+        "get_memome_strands" => validate_memome_strands(&args),
+        "list_memome_flags" => validate_list_memome_flags(&args),
+        "set_memome_flag" => validate_set_memome_flag(&args),
         _ => return tool_error(id, format!("unknown tool: {name}"), "unknown_tool"),
     };
     if let Err((code, message)) = validation {
@@ -1219,7 +1503,12 @@ fn handle_call(socket_override: Option<&Path>, id: &Value, params: &Value) -> Va
             }
         }
     }
-    match daemon_call(socket_override, name, forwarded) {
+    let daemon_method = match name {
+        "list_memome_flags" => "list_memome_flags_mcp",
+        "set_memome_flag" => "set_memome_flag_mcp",
+        other => other,
+    };
+    match daemon_call(socket_override, daemon_method, forwarded) {
         Ok(value) => tool_success(id, &value),
         Err(message) => {
             let code = message.split(':').next().unwrap_or("internal").to_owned();

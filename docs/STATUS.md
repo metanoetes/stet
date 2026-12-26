@@ -1,5 +1,23 @@
 # STATUS — DSH-first disk handoff
 
+## Memome Subconscious Layer, Lossless Capture, DSH Scoped Sync & Eng Review T1–T9 Closure (2026-12-25)
+
+- **Epigenetic Memome, Markov Crawlers & `stet doctor` (`v8/{memome,crawler,doctor,schema}.rs`, `tools/crawlers/`, `stet-mcp` 18 tools):**
+  - Added mutable arrows with `vault_only` ratchet, 5 chromatin mark kinds (`accessibility`, `affinity`, `insulator`, `poised`, `refractory`, with `promote`/`inhibit` polarity) and **Human Epistasis**, Hasse-diagram `memosomes`, 5-species Markov crawlers (`pioneer`, `logician`, `chiasma`, `repair`, `eraser` + `archaeologist => pioneer` alias), unread `subconscious_inbox` (`v8_inbox_markers` + `emit_crawler_finding` supporting custom kinds such as `chinese_gloss`), deterministic `stet doctor [--fix]`, and 4 new fail-closed MCP tools (`get_subconscious_inbox`, `get_memome_strands`, `list_memome_flags`, `set_memome_flag`; total **18 MCP tools**).
+  - Added declarative Ribosome crawler harness + `wen` Chinese-thought crawler (`tools/crawlers/{harness,wen}.py`), transactional live-vault schema upgrades for `v8_memome_flags` and `v8_inbox_markers`, and `crates/stet-vault/build.rs` (`STET_BUILD_GIT_SHA` in `health`).
+- **Lossless Prompt Capture (`10char`), Native Voice Ingestion (`Stet Voice`), & Materialized Visibility (`review` Passes #1–#4):**
+  - Removed lossy 10-char drop threshold (`MIN_USER_CHARS = 1`) with `prompt_signal` read/embed/taste gating, SQL-pushed quote recall, and burst-throttled 1-char sensor/wrap checkpointing (`stet-cli/src/{ingest,sensor,wrap}.rs`).
+  - Added native Antigravity `voice_chats/*.json`, strict `<voice_call_context>`, and Codex `<realtime_delegation>` voice ingestion (`modality: "voice"`).
+  - Materialized $O(N)$ `v8_node_effective_visibility`, inline `superseded_lineage` in `get_topic_brief`, and exact distinct-arrow vault-wide `canon_hits`/`ghost_hits` summing in `brief.rs`.
+- **DSH Plugin `field_state` Timeout Fix & Bounded `ReaderPool` RPCs (`T9`):**
+  - Replaced $O(N^2)$ socket string concatenation in `packages/dsh-plugin-stet/host/v8-route.js` with $O(N)$ `Buffer` framing + in-flight coalescing; added native SQL `field_state({ scope: "palette" })` (shrinking 59 MB full-vault payloads 33× to 1.76 MB).
+  - Added 4 bounded `ReaderPool` RPCs (`list_top_memes`, `get_nodes_by_ids`, `list_compositions_summary`, `get_session_turns`) in `v8/{mod,daemon}.rs`, refactored `host/v8-ontology.js` to make **0** unbounded `field_state({})` calls, and added the golden fixture eval suite `packages/dsh-plugin-stet/tests/v8-ontology-eval.test.mjs` (`T9`/`R9`/`R11`).
+- **GStack Eng Review `T1–T9` Closure (`T2`, `T4`, `T7`, `T8`, `T9`):**
+  - **`T2`:** Routed `stet` CLI (`census`, `export`, `import`, `compile`, `backup`, `models`, `doctor`, `crawl`, `flag`, `drone`, `memosomes`, `arrow`) over live `vault.sock` via `try_daemon_rpc` with offline direct-open fallback.
+  - **`T4` (`R10`):** Upgraded `stet serve` (`crates/stet-cli/src/serve.rs`) to a bounded `Arc<Vault>` concurrent worker pool (`<= 16` threads, panic-safe slot release, clean drain on `--max-requests`) with a `2s` initial header read timeout.
+  - **`T7`:** Made `evaluate_pinned_rule_on_block` (`v8/settle_gate.rs`) positive-contrast-quote aware (`Avoid "utilize"; use "use"`), Unicode word-boundary matched, and exposed `unlinted_semantic_rules` on `PreviewSettleOutcome`.
+  - **`T8`:** Deduplicated `v8::sleep::stem_token` → `v8::autowire::stem_word`, aligned `_` → `" "` normalization across Rust `autowire.rs` and JS `v8-ontology.js`, added cross-language meme-normalization vectors in `contract/verify-stet-core-v1.test.mjs`, and removed dead `@tauri-apps/*` deps from root `package.json`.
+
 ## Security & Correctness Audit Closure (`stet-vault`, `stet-cli`, `dsh-plugin-stet`, `@stet/trace`, 2026-12-25)
 
 - **Key Isolation, Secret Hygiene & Transport Hardening (`v8/routing.rs`, `v8/daemon.rs`, `v8/privacy.rs`, `v8/embedding.rs`, `host/vault.js`, `host/v8-route.js`):**

@@ -11,6 +11,7 @@ import {
   createStetV8Route,
   createV8ApiHandler,
   createV8HostCaller,
+  projectPaletteFieldState,
   STET_V8_API_PATH,
   STET_V8_METHODS,
 } from '../host/v8-route.js'
@@ -409,4 +410,111 @@ test('V8SocketClient clears partial JSON buffer on socket close so reconnect par
   assert.equal(reqCount, 2, 'client reconnected and retried after abrupt close')
   assert.equal(res.ok, true, JSON.stringify(res))
   assert.deepEqual(res.value, { recovered: true })
+})
+
+test('V8SocketClient reads multi-megabyte chunked JSON lines in linear O(N) time without timing out', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'stet-v8-large-line-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'vault.sock')
+  const noopVaultd = join(dir, 'noop-vaultd')
+  writeFileSync(noopVaultd, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  chmodSync(noopVaultd, 0o755)
+
+  // ~16 MB payload with multibyte UTF-8 characters split across ~2,000 8 KB chunks.
+  const bigBlob = 'αβγ—essay—'.repeat(1_200_000)
+  const server = createServer((socket) => {
+    socket.on('data', (chunk) => {
+      const nl = chunk.indexOf(0x0a)
+      if (nl === -1) return
+      const req = JSON.parse(chunk.subarray(0, nl).toString('utf8'))
+      const payload = Buffer.from(`${JSON.stringify({ id: req.id, ok: true, value: { size: bigBlob.length, blob: bigBlob } })}\n`, 'utf8')
+      const chunkSize = 8192
+      let off = 0
+      const pump = () => {
+        while (off < payload.length) {
+          const end = Math.min(off + chunkSize, payload.length)
+          const ok = socket.write(payload.subarray(off, end))
+          off = end
+          if (!ok) {
+            socket.once('drain', pump)
+            return
+          }
+        }
+      }
+      pump()
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => server.close())
+
+  const route = createStetV8Route({
+    webServer: fakeWebServer(),
+    config: { vaultPath: join(dir, 'vault.db'), vaultKeyHex: 'ab'.repeat(32), ipcSocket: sockPath, vaultdPath: noopVaultd },
+    env: {},
+    logger: { error() {}, warn() {} },
+  })
+  t.after(() => route.dispose())
+
+  const started = Date.now()
+  const res = await route.call('field_state', {})
+  const elapsedMs = Date.now() - started
+  assert.equal(res.ok, true, JSON.stringify(res.error))
+  assert.equal(res.value.size, bigBlob.length)
+  assert.equal(res.value.blob.length, bigBlob.length)
+  assert.ok(elapsedMs < 5000, `expected linear-time parse (<5000ms), got ${elapsedMs}ms`)
+})
+
+test('v8 route coalesces concurrent identical field_state calls and projects scope:palette fallback cleanly', async () => {
+  let baseCalls = 0
+  let releaseFirst
+  const fullState = {
+    author_pubkey: 'aa'.repeat(32),
+    schema_version: 8,
+    nodes: [
+      { id: 'essay_1', kind: 'block', parent_id: null, visibility: 'public', content: '# Essay', meta_json: '{}', local_meta_json: '{"essay":true}' },
+      { id: 'block_1', kind: 'block', parent_id: 'essay_1', visibility: 'public', content: 'Body paragraph', meta_json: '{}', local_meta_json: '{}' },
+      { id: 'turn_1', kind: 'turn_user', parent_id: null, visibility: 'public', content: 'Imported chat prompt', meta_json: '{}', local_meta_json: '{}' },
+      { id: 'meme_1', kind: 'meme', parent_id: null, visibility: 'public', content: 'logos', meta_json: '{}', local_meta_json: '{}' },
+    ],
+    arrows: [
+      { id: 'a1', source_id: 'block_1', target_id: 'meme_1', role: 'associative', type: 'tagged_with', status: 'canon' },
+      { id: 'a2', source_id: 'turn_1', target_id: 'meme_1', role: 'associative', type: 'tagged_with', status: 'proposed' },
+    ],
+    live_projections: [{ doc_id: 'essay_1', block_id: 'b_0', ordinal: 0, kind: 'heading', content: '# Essay', head_hash: 'h', updated_at: 1 }],
+    margin_cards: [],
+    delegations: [],
+    attestations: [{ id: 'att_1' }],
+  }
+
+  const route = createStetV8Route({
+    ...settings(),
+    request: async (method) => {
+      if (method === 'field_state') {
+        baseCalls += 1
+        if (baseCalls === 1) {
+          await new Promise((resolve) => { releaseFirst = resolve })
+        }
+        return JSON.parse(JSON.stringify(fullState))
+      }
+      return { ok: true }
+    },
+  })
+
+  // Two concurrent identical palette field_state calls share ONE underlying daemon request
+  const p1 = route.call('field_state', { scope: 'palette', active_doc_id: 'essay_1' })
+  const p2 = route.call('field_state', { scope: 'palette', active_doc_id: 'essay_1' })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  releaseFirst()
+  const [r1, r2] = await Promise.all([p1, p2])
+  assert.equal(baseCalls, 1)
+  assert.equal(r1.ok, true)
+  assert.equal(r2.ok, true)
+  assert.equal(r1.value.scoped, 'palette')
+  assert.deepEqual(r1.value.nodes.map((n) => n.id).sort(), ['block_1', 'essay_1', 'meme_1'])
+  assert.deepEqual(r1.value.arrows.map((a) => a.id), ['a1'])
+  assert.deepEqual(r1.value.attestations, [])
+
+  // Direct projection preserves fail-closed vault_only links
+  const projected = projectPaletteFieldState(fullState, 'essay_1')
+  assert.equal(projected.nodes.some((n) => n.id === 'turn_1'), false)
 })

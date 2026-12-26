@@ -158,7 +158,7 @@ fn seed_vault(path: &Path) {
     vault.close().unwrap();
 }
 
-const TOOL_NAMES: [&str; 14] = [
+const TOOL_NAMES: [&str; 18] = [
     "search_field",
     "walk_arrows",
     "get_node_subgraph",
@@ -173,6 +173,10 @@ const TOOL_NAMES: [&str; 14] = [
     "propose_margin_card",
     "get_meme_web",
     "get_chronology_findings",
+    "get_subconscious_inbox",
+    "get_memome_strands",
+    "list_memome_flags",
+    "set_memome_flag",
 ];
 
 struct Harness {
@@ -278,13 +282,29 @@ fn mcp_lists_the_full_tool_surface_and_filters_private_nodes() {
             );
         }
     }
-    // Only the three proposal tools write.
+    // Only the proposal and crawler-hint tools write; propose_arrow forbids `structural` in its schema.
     for tool in tools {
         let expected = !matches!(
             tool["name"].as_str(),
-            Some("propose_arrow" | "propose_margin_card" | "propose_node")
+            Some("propose_arrow" | "propose_margin_card" | "propose_node" | "set_memome_flag")
         );
         assert_eq!(tool["annotations"]["readOnlyHint"], expected, "{tool}");
+        if tool["name"].as_str() == Some("propose_arrow") {
+            let roles = tool["inputSchema"]["properties"]["role"]["enum"]
+                .as_array()
+                .unwrap();
+            assert!(
+                !roles.iter().any(|r| r.as_str() == Some("structural")),
+                "propose_arrow schema must exclude structural role: {roles:?}"
+            );
+            let type_pat = tool["inputSchema"]["properties"]["type"]["pattern"]
+                .as_str()
+                .unwrap();
+            assert!(
+                !type_pat.contains("replies_to"),
+                "propose_arrow schema must exclude replies_to type: {type_pat}"
+            );
+        }
     }
 
     let search = harness.call(3, "search_field", json!({"query":"alpha","as_of":2000}));
@@ -317,6 +337,90 @@ fn mcp_lists_the_full_tool_surface_and_filters_private_nodes() {
     // touches the private node.
     assert_eq!(proposed["result"]["isError"], true);
     assert!(text_of(&proposed).contains("not_found"));
+
+    // `propose_arrow` must reject `role: "structural"` and `type: "replies_to"` before touching the daemon.
+    let structural_rejected = harness.call(
+        6,
+        "propose_arrow",
+        json!({
+            "source_id":"visible","target_id":"visible",
+            "role":"structural","type":"contains","rationale":"forbidden"
+        }),
+    );
+    assert_eq!(error_code(&structural_rejected), "invalid_params");
+    assert!(text_of(&structural_rejected).contains("structural"));
+
+    let replies_to_rejected = harness.call(
+        7,
+        "propose_arrow",
+        json!({
+            "source_id":"visible","target_id":"visible",
+            "role":"causal","type":"replies_to","rationale":"forbidden"
+        }),
+    );
+    assert_eq!(error_code(&replies_to_rejected), "invalid_params");
+    assert!(text_of(&replies_to_rejected).contains("replies_to"));
+
+    // Memome crawler tools fail closed against `vault_only`, invalid slugs, and excessive strength.
+    let vo_flag = harness.call(
+        8,
+        "set_memome_flag",
+        json!({
+            "target_id": "private",
+            "species": "archaeologist",
+            "polarity": "promote",
+            "strength": 1.5
+        }),
+    );
+    assert_eq!(vo_flag["result"]["isError"], true);
+    assert!(text_of(&vo_flag).contains("not_found"));
+
+    let bad_strength = harness.call(
+        9,
+        "set_memome_flag",
+        json!({
+            "target_id": "visible",
+            "polarity": "promote",
+            "strength": 9.0
+        }),
+    );
+    assert_eq!(error_code(&bad_strength), "invalid_params");
+
+    let ok_flag = payload_of(&harness.call(
+        10,
+        "set_memome_flag",
+        json!({
+            "target_id": "visible",
+            "species": "archaeologist",
+            "mark_kind": "affinity",
+            "polarity": "promote",
+            "strength": 2.0,
+            "reason": "mcp hint"
+        }),
+    ));
+    assert_eq!(ok_flag["species"], "pioneer");
+    assert_eq!(ok_flag["source"], "crawler");
+
+    let flags = payload_of(&harness.call(11, "list_memome_flags", json!({"species": "pioneer"})));
+    assert_eq!(flags.as_array().unwrap().len(), 1);
+    assert_eq!(flags[0]["target_id"], "visible");
+
+    let bad_kind = harness.call(
+        12,
+        "get_subconscious_inbox",
+        json!({"finding_kind": "BAD KIND!"}),
+    );
+    assert_eq!(error_code(&bad_kind), "invalid_params");
+
+    let wen_inbox = payload_of(&harness.call(
+        13,
+        "get_subconscious_inbox",
+        json!({"species": "wen", "finding_kind": "chinese_gloss"}),
+    ));
+    assert_eq!(wen_inbox["total_returned"], 0);
+
+    let strands = payload_of(&harness.call(14, "get_memome_strands", json!({})));
+    assert_eq!(strands["slice_id"], "solo");
 }
 
 #[test]

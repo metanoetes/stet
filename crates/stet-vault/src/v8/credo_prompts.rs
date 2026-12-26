@@ -499,7 +499,7 @@ pub struct MemeWebQueryRequest {
 }
 
 /// Filtered, MCP-sized view of the Layer 2 pure-`#meme` web plus matching human prompt quotes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MemeWebQueryResponse {
     pub essays: Vec<super::routing::WebEssaySummary>,
     pub total_memes: usize,
@@ -510,6 +510,9 @@ pub struct MemeWebQueryResponse {
     pub chronology_findings: Vec<ChronologyFinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_quotes: Vec<PromptQuoteHit>,
+    /// Unread/surfaced salient crawler findings anchored to the returned `#meme`s.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subconscious_inbox: Vec<super::memome::RegionInboxItem>,
 }
 
 /// Request payload for `get_chronology_findings` RPC / MCP tool.
@@ -666,6 +669,108 @@ fn ensure_credo_meme_in_tx(
     )
 }
 
+/// Default character threshold separating `micro` from `substantive` prompts at read, embedding,
+/// and Taste Profile analysis time. Capture itself is lossless (`min_chars = 0`).
+pub const MICRO_PROMPT_MAX_CHARS: usize = 10;
+
+/// Return `true` when `text` is a short/operational prompt (`< 10` chars, single-token `/cmd`, or
+/// routine ack like `"go"`, `"ok"`, `"proceed"`, `"commit"`).
+///
+/// This classifier is used for **read-time and index-time gating** (Author Taste Profile, neural
+/// embedding backfill, and default unqueried prompt-quote lists) — never to drop human utterances
+/// at capture time.
+pub fn is_micro_prompt_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().count() < MICRO_PROMPT_MAX_CHARS {
+        return true;
+    }
+    if trimmed.starts_with('/') && !trimmed.contains(' ') {
+        return true;
+    }
+    let low = trimmed
+        .to_ascii_lowercase()
+        .trim_end_matches(['.', '!', '?'])
+        .to_owned();
+    matches!(
+        low.as_str(),
+        "ok" | "okay"
+            | "yes"
+            | "no"
+            | "y"
+            | "n"
+            | "sure"
+            | "proceed"
+            | "continue"
+            | "go"
+            | "status"
+            | "stuats"
+            | "commit"
+            | "commit, then proceed"
+            | "thanks"
+            | "thank you"
+            | "done"
+            | "k"
+            | "kk"
+            | "yep"
+            | "nope"
+            | "approved"
+            | "lgtm"
+            | "prcoeed"
+            | "all 3"
+            | "actually 3"
+            | "act ually 3"
+    )
+}
+
+/// Canonical `local_meta_json.prompt_signal` label (`"micro"` or `"substantive"`).
+pub fn prompt_signal_class(text: &str) -> &'static str {
+    if is_micro_prompt_text(text) {
+        "micro"
+    } else {
+        "substantive"
+    }
+}
+
+/// Return `true` when a node's `meta_json` records non-trivial composition friction or revision
+/// (e.g., typing and deleting text before settling on a short prompt).
+pub fn meta_has_prompt_friction(meta_json: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(meta_json) else {
+        return false;
+    };
+    let deleted = val
+        .get("trace_stats")
+        .and_then(|s| s.get("deleted_chars"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let high_friction = val
+        .get("trace_stats")
+        .and_then(|s| s.get("high_friction_bursts"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let revision_count = val
+        .get("trace")
+        .and_then(|t| t.get("revision_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    deleted >= 6 || high_friction >= 1 || revision_count >= 1
+}
+
+/// Return `true` when a `TurnUser` node is a low-entropy micro prompt without composition friction.
+pub fn is_micro_turn_node(content: &str, meta_json: &str, local_meta_json: &str) -> bool {
+    if meta_has_prompt_friction(meta_json) {
+        return false;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(local_meta_json) {
+        if let Some(sig) = val.get("prompt_signal").and_then(Value::as_str) {
+            return sig == "micro";
+        }
+    }
+    is_micro_prompt_text(content)
+}
+
 pub(crate) fn query_matching_prompt_quotes_in_conn(
     conn: &Connection,
     query: Option<&str>,
@@ -685,24 +790,77 @@ pub(crate) fn query_matching_prompt_quotes_in_conn(
         }
     }
 
-    let sql = format!(
-        "SELECT {NODE_COLUMNS} FROM nodes n \
-         JOIN node_effective_visibility ev ON ev.node_id = n.id \
-         WHERE n.kind = 'turn_user' \
-           AND n.author_role = 'human' \
-           AND ev.effective_visibility <> 'vault_only' \
-           AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-           AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-           AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
-         ORDER BY n.created_at DESC, n.id DESC LIMIT 400"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<Node> = stmt
-        .query_map([], row_to_node)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows: Vec<Node> = if query_trimmed.is_none() {
+        // Browsing recent prompt quotes without a search query: exclude low-entropy micro acks in
+        // SQL so they never crowd out substantive or high-friction prompts from the 400-row window.
+        let sql = format!(
+            "SELECT {NODE_COLUMNS} FROM nodes n \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.kind = 'turn_user' \
+               AND n.author_role = 'human' \
+               AND {} \
+               AND ( \
+                 (COALESCE(json_extract(n.local_meta_json, '$.prompt_signal'), '') <> 'micro' \
+                  AND length(trim(n.content)) >= {MICRO_PROMPT_MAX_CHARS}) \
+                 OR COALESCE(json_extract(n.meta_json, '$.trace_stats.deleted_chars'), 0) >= 6 \
+                 OR COALESCE(json_extract(n.meta_json, '$.trace_stats.high_friction_bursts'), 0) >= 1 \
+                 OR COALESCE(json_extract(n.meta_json, '$.trace.revision_count'), 0) >= 1 \
+               ) \
+             ORDER BY n.created_at DESC, n.id DESC LIMIT 400",
+            super::retrieval::READABLE_PREDICATE
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let out = stmt
+            .query_map([], row_to_node)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        out
+    } else if !terms.is_empty() && terms.len() <= 16 && terms.iter().all(|t| t.is_ascii()) {
+        // Push ASCII substring filtering down into SQL BEFORE LIMIT so high-volume short prompts
+        // (`"go"`, `"ok"`, etc.) can never evict older matching prompts from the recall window,
+        // while still allowing exact queries against short prompts (`"stop"`, `"revert"`, etc.).
+        let predicates: Vec<String> = (1..=terms.len())
+            .map(|idx| format!("instr(lower(n.content), ?{idx}) > 0"))
+            .collect();
+        let sql = format!(
+            "SELECT {NODE_COLUMNS} FROM nodes n \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.kind = 'turn_user' \
+               AND n.author_role = 'human' \
+               AND {} \
+               AND ({}) \
+             ORDER BY n.created_at DESC, n.id DESC LIMIT 400",
+            super::retrieval::READABLE_PREDICATE,
+            predicates.join(" OR ")
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let out = stmt
+            .query_map(rusqlite::params_from_iter(terms.iter()), row_to_node)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        out
+    } else {
+        // Fallback for non-ASCII or very long queries: scan a generous window and fold Unicode in Rust.
+        let sql = format!(
+            "SELECT {NODE_COLUMNS} FROM nodes n \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.kind = 'turn_user' \
+               AND n.author_role = 'human' \
+               AND {} \
+             ORDER BY n.created_at DESC, n.id DESC LIMIT 4000",
+            super::retrieval::READABLE_PREDICATE
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let out = stmt
+            .query_map([], row_to_node)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        out
+    };
 
-    let mut scored: Vec<(usize, i64, PromptQuoteHit)> = Vec::new();
+    let mut scored: Vec<(usize, bool, i64, PromptQuoteHit)> = Vec::new();
     for node in rows {
+        let is_micro = is_micro_turn_node(&node.content, &node.meta_json, &node.local_meta_json);
+        if query_trimmed.is_none() && is_micro {
+            continue;
+        }
         let low = node.content.to_lowercase();
         let hits = if query_trimmed.is_none() {
             1
@@ -724,6 +882,7 @@ pub(crate) fn query_matching_prompt_quotes_in_conn(
             .map(ToOwned::to_owned);
         scored.push((
             hits,
+            !is_micro,
             node.created_at,
             PromptQuoteHit {
                 node_id: node.id,
@@ -737,8 +896,12 @@ pub(crate) fn query_matching_prompt_quotes_in_conn(
             },
         ));
     }
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    Ok(scored.into_iter().take(cap).map(|(_, _, h)| h).collect())
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    Ok(scored.into_iter().take(cap).map(|(_, _, _, h)| h).collect())
 }
 
 impl Vault {
@@ -1407,6 +1570,12 @@ impl Vault {
             .iter()
             .filter(|m| m.essays.len() >= 2)
             .count();
+        let returned_meme_ids: BTreeSet<String> =
+            filtered_memes.iter().map(|m| m.id.clone()).collect();
+        let subconscious_inbox = self.read_only(move |conn| {
+            super::memome::surface_region_inbox_in_conn(conn, &returned_meme_ids, 10)
+        })?;
+
         Ok(MemeWebQueryResponse {
             essays: web.essays,
             total_memes,
@@ -1416,6 +1585,7 @@ impl Vault {
             edges: filtered_edges,
             chronology_findings: findings,
             prompt_quotes,
+            subconscious_inbox,
         })
     }
 
@@ -1457,11 +1627,9 @@ impl Vault {
                 "SELECT {NODE_COLUMNS} FROM nodes n \
                  JOIN node_effective_visibility ev ON ev.node_id = n.id \
                  WHERE n.kind = 'block' AND n.parent_id IS NULL \
-                   AND ev.effective_visibility <> 'vault_only' \
-                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
-                 ORDER BY n.created_at ASC, n.id ASC"
+                   AND {} \
+                 ORDER BY n.created_at ASC, n.id ASC",
+                super::retrieval::READABLE_PREDICATE
             );
             let mut stmt = conn.prepare(&root_sql)?;
             let roots: Vec<Node> = stmt

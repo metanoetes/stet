@@ -821,3 +821,66 @@ test('isNodeVaultOnly, meme visibility filtering, refDocs filtering, friction gl
   assert.equal(promptsSeen.length, 1)
   await compiler.dispose()
 })
+
+test('v8-embedder.js guards remote embedQuery fail-closed unless allowRemoteQueryEmbed is enabled', async () => {
+  const { isLoopbackEndpoint, createV8SemanticEmbedder } = await import('../host/v8-embedder.js')
+
+  assert.equal(isLoopbackEndpoint('http://127.0.0.1:11434/api/embed'), true)
+  assert.equal(isLoopbackEndpoint('http://localhost:11434/api/embed'), true)
+  assert.equal(isLoopbackEndpoint('http://[::1]:11434/api/embed'), true)
+  assert.equal(isLoopbackEndpoint('unix:///tmp/stet-embed.sock'), true)
+  assert.equal(isLoopbackEndpoint('https://api.openai.com/v1/embeddings'), false)
+  assert.equal(isLoopbackEndpoint('https://127.0.0.1:11434/api/embed'), false)
+  assert.equal(isLoopbackEndpoint('http://10.0.0.5:11434/api/embed'), false)
+  assert.equal(isLoopbackEndpoint('http://localhost.evil.com/v1/embeddings'), false)
+
+  const unit384 = Array.from({ length: 384 }, (_, i) => (i === 0 ? 1 : 0))
+  let fetchCalls = 0
+  const fakeFetch = async () => {
+    fetchCalls += 1
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ embeddings: [unit384] }),
+    }
+  }
+
+  // Remote endpoint with default allowRemoteQueryEmbed (false) MUST block embedQuery with 0 fetches.
+  const remoteDefault = createV8SemanticEmbedder({
+    config: { embedding: { endpoint: 'https://api.openai.com/v1/embeddings', model: 'text-embedding-3-small' } },
+    env: {},
+    fetchImpl: fakeFetch,
+  })
+  assert.equal(remoteDefault.isActive(), true)
+  assert.equal(await remoteDefault.embedQuery('private user thoughts'), null)
+  assert.equal(fetchCalls, 0, 'remote embedQuery must never invoke fetch without explicit opt-in')
+  remoteDefault.dispose()
+
+  // Explicit opt-in allows remote embedQuery.
+  const remoteOptIn = createV8SemanticEmbedder({
+    config: {
+      embedding: {
+        endpoint: 'https://api.openai.com/v1/embeddings',
+        model: 'text-embedding-3-small',
+        allowRemoteQueryEmbed: true,
+      },
+    },
+    env: {},
+    fetchImpl: fakeFetch,
+  })
+  const optInVec = await remoteOptIn.embedQuery('allowed remote query')
+  assert.ok(Array.isArray(optInVec) && optInVec.length === 384)
+  assert.equal(fetchCalls, 1)
+  remoteOptIn.dispose()
+
+  // Loopback HTTP endpoint works by default without allowRemoteQueryEmbed.
+  const localLoopback = createV8SemanticEmbedder({
+    config: { embedding: { endpoint: 'http://127.0.0.1:11434/api/embed', model: 'nomic-embed-text' } },
+    env: {},
+    fetchImpl: fakeFetch,
+  })
+  const localVec = await localLoopback.embedQuery('local loopback query')
+  assert.ok(Array.isArray(localVec) && localVec.length === 384)
+  assert.equal(fetchCalls, 2)
+  localLoopback.dispose()
+})

@@ -2831,6 +2831,7 @@ fn milestone_1b_portable_sensor_trace_staging_binds_prompt_hooks_and_blocks_past
                     app: "Antigravity".into(),
                 },
             ],
+            session_id: None,
         })
         .unwrap();
     assert!(!paste_out.qualifies_for_trace);
@@ -2869,6 +2870,7 @@ fn milestone_1b_portable_sensor_trace_staging_binds_prompt_hooks_and_blocks_past
             host_app: "Antigravity".into(),
             submitted_at_ms: Some(now),
             events,
+            session_id: None,
         })
         .unwrap();
     assert!(staged.qualifies_for_trace);
@@ -2966,6 +2968,245 @@ fn milestone_1b_portable_sensor_trace_staging_binds_prompt_hooks_and_blocks_past
     let untraced_node = vault.node(&roots2[0]).unwrap().unwrap();
     let untraced_meta: serde_json::Value = serde_json::from_str(&untraced_node.meta_json).unwrap();
     assert!(untraced_meta.get("trace_root_hash").is_none());
+
+    // 5. Lossless short-prompt sensor capture (e.g. 2-char "go") + burst-idle checkpoint upsert:
+    //    checkpoint at burst 1 stages 1 row; final Submit with same `session_id` replaces it
+    //    in-place (still 1 row, 2 bursts unified) and binds to a 2-char prompt cleanly!
+    let cp_out = vault
+        .stage_sensor_burst(StageSensorBurstRequest {
+            host_app: "Antigravity".into(),
+            submitted_at_ms: Some(now + 1_000),
+            events: vec![
+                SensorKeyEvent {
+                    t_us: 1_000_000,
+                    kind: SensorKeyKind::Insert,
+                    chars: 1,
+                    app: "Antigravity".into(),
+                },
+                SensorKeyEvent {
+                    t_us: 1_080_000,
+                    kind: SensorKeyKind::Insert,
+                    chars: 1,
+                    app: "Antigravity".into(),
+                },
+            ],
+            session_id: Some("p-test-42".into()),
+        })
+        .unwrap();
+    assert!(cp_out.qualifies_for_trace);
+    assert!(cp_out.staged);
+    assert_eq!(cp_out.burst_count, 1);
+    assert_eq!(vault.staged_sensor_trace_count().unwrap(), 1);
+
+    // Burst 2 after 5s pause replaces the checkpoint in-place under the same `session_id`.
+    let final_out = vault
+        .stage_sensor_burst(StageSensorBurstRequest {
+            host_app: "Antigravity".into(),
+            submitted_at_ms: Some(now + 6_000),
+            events: vec![
+                SensorKeyEvent {
+                    t_us: 1_000_000,
+                    kind: SensorKeyKind::Insert,
+                    chars: 1,
+                    app: "Antigravity".into(),
+                },
+                SensorKeyEvent {
+                    t_us: 1_080_000,
+                    kind: SensorKeyKind::Insert,
+                    chars: 1,
+                    app: "Antigravity".into(),
+                },
+                SensorKeyEvent {
+                    t_us: 6_200_000,
+                    kind: SensorKeyKind::Delete,
+                    chars: 1,
+                    app: "Antigravity".into(),
+                },
+                SensorKeyEvent {
+                    t_us: 6_300_000,
+                    kind: SensorKeyKind::Insert,
+                    chars: 1,
+                    app: "Antigravity".into(),
+                },
+            ],
+            session_id: Some("p-test-42".into()),
+        })
+        .unwrap();
+    assert!(final_out.staged);
+    assert_eq!(final_out.burst_count, 2);
+    assert_eq!(
+        vault.staged_sensor_trace_count().unwrap(),
+        1,
+        "checkpoint + final submit under same session_id must upsert 1 row"
+    );
+
+    vault.close().unwrap();
+}
+
+#[test]
+fn lossless_micro_prompts_preserve_recall_without_crowding_quotes_or_embeddings() {
+    use stet_vault::v8::{
+        ListUnembeddedNodesRequest, MemeWebQueryRequest, NewNode, NodeKind, PreparedTurnNode,
+    };
+
+    let vault =
+        Vault::open_in_memory_with_entropy(Key::from_bytes(KEY), RootEntropy::from_bytes(ENTROPY))
+            .unwrap();
+    let root_pubkey = vault.root_actor().unwrap().pubkey;
+    let base_ts = 1_766_500_000_000i64;
+
+    // 1. Insert one older substantive prompt followed by 450 micro prompts ("go", "ok", "revert")
+    //    plus one short micro prompt that carried high typing friction (deleted 14 chars).
+    let mut batch = Vec::with_capacity(453);
+    batch.push(PreparedTurnNode {
+        node: NewNode {
+            id: String::new(),
+            kind: NodeKind::TurnUser,
+            author_pubkey: root_pubkey.clone(),
+            parent_id: None,
+            span: None,
+            content: "We need lossless keystroke bursts without arbitrary char minimums.".into(),
+            visibility: Visibility::Staged,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(
+                json!({
+                    "source_ref": "antigravity",
+                    "session_id": "s-lossless",
+                    "provenance_role": "human",
+                    "provenance_source": "prompt_capture",
+                })
+                .to_string(),
+            ),
+            created_at: base_ts,
+        },
+        local_meta_json: r#"{"ui_state":"canon","prompt_signal":"substantive"}"#.into(),
+        replies_to_prev_in_session: false,
+        session_key: "s-lossless".into(),
+    });
+    for i in 1..=450i64 {
+        let txt = if i == 225 {
+            "revert"
+        } else if i % 2 == 0 {
+            "go"
+        } else {
+            "ok"
+        };
+        batch.push(PreparedTurnNode {
+            node: NewNode {
+                id: String::new(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root_pubkey.clone(),
+                parent_id: None,
+                span: None,
+                content: txt.into(),
+                visibility: Visibility::Staged,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({
+                        "source_ref": "antigravity",
+                        "session_id": "s-lossless",
+                        "turn_index": i,
+                        "provenance_role": "human",
+                        "provenance_source": "prompt_capture",
+                    })
+                    .to_string(),
+                ),
+                created_at: base_ts + i * 10,
+            },
+            local_meta_json: r#"{"ui_state":"canon","prompt_signal":"micro"}"#.into(),
+            replies_to_prev_in_session: false,
+            session_key: "s-lossless".into(),
+        });
+    }
+    // High-friction micro prompt ("no" after deleting 14 chars).
+    batch.push(PreparedTurnNode {
+        node: NewNode {
+            id: String::new(),
+            kind: NodeKind::TurnUser,
+            author_pubkey: root_pubkey,
+            parent_id: None,
+            span: None,
+            content: "no".into(),
+            visibility: Visibility::Staged,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(
+                json!({
+                    "source_ref": "antigravity",
+                    "session_id": "s-lossless",
+                    "turn_index": 999,
+                    "provenance_role": "human",
+                    "provenance_source": "prompt_capture",
+                    "trace_stats": { "typed_chars": 16, "deleted_chars": 14, "high_friction_bursts": 1 },
+                })
+                .to_string(),
+            ),
+            created_at: base_ts + 50_000,
+        },
+        local_meta_json: r#"{"ui_state":"canon","prompt_signal":"micro"}"#.into(),
+        replies_to_prev_in_session: false,
+        session_key: "s-lossless".into(),
+    });
+
+    let (_, ingested, _, _, _, _) = vault.ingest_turns_batch_atomic(batch).unwrap();
+    assert_eq!(ingested, 452);
+
+    // 2. Unqueried prompt quotes skip the 450 bare micro acks, surfacing the substantive prompt
+    //    AND the high-friction "no" prompt without crowding out older history.
+    let unqueried = vault
+        .query_meme_web(MemeWebQueryRequest {
+            query: None,
+            include_prompt_quotes: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        unqueried.prompt_quotes.len(),
+        2,
+        "expected substantive + high-friction prompts only: {:?}",
+        unqueried.prompt_quotes
+    );
+
+    // 3. Querying "lossless" finds the older substantive prompt despite 450 newer micro turns!
+    let found_old = vault
+        .query_meme_web(MemeWebQueryRequest {
+            query: Some("lossless".into()),
+            include_prompt_quotes: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(found_old.prompt_quotes.len(), 1);
+    assert!(found_old.prompt_quotes[0]
+        .content
+        .contains("lossless keystroke bursts"));
+
+    // 4. Exact query for a micro prompt ("revert") still recalls it (perfect recall!).
+    let found_micro = vault
+        .query_meme_web(MemeWebQueryRequest {
+            query: Some("revert".into()),
+            include_prompt_quotes: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(found_micro.prompt_quotes.len(), 1);
+    assert_eq!(found_micro.prompt_quotes[0].content, "revert");
+
+    // 5. `list_unembedded_nodes` skips the 450 bare micro acks so neural embedders don't burn
+    //    cycles on `"go"`/`"ok"`, while still queuing the substantive + high-friction prompts!
+    let pending = vault
+        .list_unembedded_nodes(ListUnembeddedNodesRequest {
+            model: "nomic-embed-text".into(),
+            limit: Some(128),
+        })
+        .unwrap();
+    assert_eq!(
+        pending.items.len(),
+        2,
+        "expected only substantive + high-friction prompts queued for neural embedding: {:?}",
+        pending.items
+    );
 
     vault.close().unwrap();
 }
@@ -3163,4 +3404,534 @@ fn retrieval_hardening_idf_hub_damping_scoped_open_tensions_and_model_routing_em
         Some("nomic-embed-text")
     );
     reopened.close().unwrap();
+}
+
+#[test]
+fn eng_review_t7_t8_t9_and_brief_distinct_arrow_hit_rollup() {
+    use stet_vault::v8::{
+        evaluate_pinned_rule_on_block, is_rule_deterministically_lintable, normalize_meme_label,
+        AddTasteRuleRequest, PreviewSettleRequest,
+    };
+
+    // --- T7: contrast-quote awareness, word-boundary matching & unlinted_semantic_rules ---
+    assert!(is_rule_deterministically_lintable(
+        "avoid",
+        r#"Avoid "utilize"; use "use""#
+    ));
+    assert!(!is_rule_deterministically_lintable(
+        "prefer",
+        "Write with quiet structural precision and rhythmic restraint."
+    ));
+    let clean_hits = evaluate_pinned_rule_on_block(
+        "r1",
+        "avoid",
+        r#"Avoid "utilize"; use "use""#,
+        "b_0",
+        "We use local keys because user custody matters.",
+    );
+    assert!(
+        clean_hits.is_empty(),
+        "positive-contrast quote 'use' and substrings 'because'/'user' must not trigger: {clean_hits:?}"
+    );
+    let banned_hits = evaluate_pinned_rule_on_block(
+        "r1",
+        "avoid",
+        r#"Avoid "utilize"; use "use""#,
+        "b_0",
+        "Never utilize a centralized registry.",
+    );
+    assert_eq!(banned_hits.len(), 1);
+    assert!(banned_hits[0].detail.contains("utilize"));
+
+    let swap_hits = evaluate_pinned_rule_on_block(
+        "r2",
+        "prefer",
+        r#"Use "clear" instead of "lucid""#,
+        "b_0",
+        "Keep the argument clear and never lucid.",
+    );
+    assert_eq!(swap_hits.len(), 1);
+    assert!(swap_hits[0].detail.contains("lucid"));
+
+    let vault = mem_vault();
+    vault
+        .add_taste_rule(AddTasteRuleRequest {
+            rule_id: None,
+            polarity: "avoid".into(),
+            instruction: r#"Avoid "utilize"; use "use""#.into(),
+            scope: Some("global".into()),
+            scope_ref: None,
+        })
+        .unwrap();
+    vault
+        .add_taste_rule(AddTasteRuleRequest {
+            rule_id: None,
+            polarity: "prefer".into(),
+            instruction: "Prefer spare geometric prose over ornament.".into(),
+            scope: Some("global".into()),
+            scope_ref: None,
+        })
+        .unwrap();
+    let doc = vault
+        .create_document(CreateDocumentRequest {
+            text: "Custody Essay".into(),
+            kind: Some(NodeKind::Motif),
+            visibility: Some(Visibility::Staged),
+            meta: Some(json!({ "essay": true })),
+            local_meta: Some(json!({ "essay": true, "title": "Custody Essay" })),
+        })
+        .unwrap();
+    vault
+        .upsert_live_projection(stet_vault::v8::NewLiveProjection {
+            doc_id: doc.id.clone(),
+            block_id: "b_0".into(),
+            kind: stet_vault::v8::ProjectionKind::Paragraph,
+            content: "We use local custody because user ownership matters.".into(),
+            head_hash: "a".repeat(64),
+            updated_at: 1000,
+        })
+        .unwrap();
+    let preview = vault
+        .preview_settle_edition(PreviewSettleRequest {
+            doc_id: doc.id.clone(),
+        })
+        .unwrap();
+    assert!(preview.rule_violations.is_empty());
+    assert_eq!(preview.unlinted_semantic_rules, 1);
+
+    // --- T8: underscore meme normalization parity with JS contract ---
+    assert_eq!(
+        normalize_meme_label("#ai_safety").as_deref(),
+        Some("ai safety")
+    );
+    assert_eq!(
+        normalize_meme_label("(local_first)").as_deref(),
+        Some("local first")
+    );
+    assert_eq!(
+        normalize_meme_label("[epistemic_hygiene]").as_deref(),
+        Some("epistemic hygiene")
+    );
+    assert_eq!(normalize_meme_label("#user_prompt"), None);
+
+    // --- T9: bounded ReaderPool RPCs (`list_top_memes`, `get_nodes_by_ids`, `list_compositions_summary`, `get_session_turns`) ---
+    let b1 = vault
+        .create_document(CreateDocumentRequest {
+            text: "Local sovereignty preserves #local_custody across decades.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    let b2 = vault
+        .create_document(CreateDocumentRequest {
+            text: "Offline keys anchor #local_custody without cloud trust.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    let priv_b = vault
+        .create_document(CreateDocumentRequest {
+            text: "Private journal note on #secret_diary_only.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::VaultOnly),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    let _ = vault.autowire_node(&b1.id).unwrap();
+    let _ = vault.autowire_node(&b2.id).unwrap();
+    let _ = vault.autowire_node(&priv_b.id).unwrap();
+
+    let top_memes = vault.list_top_memes(20).unwrap();
+    assert!(top_memes
+        .iter()
+        .any(|m| m["label"] == "local custody" && m["count"].as_i64().unwrap_or(0) >= 2));
+    assert!(
+        top_memes.iter().all(|m| m["label"] != "secret diary only"),
+        "vault_only-exclusive meme must never appear in list_top_memes"
+    );
+
+    let by_ids = vault
+        .get_nodes_by_ids(
+            &[doc.id.clone(), b1.id.clone(), priv_b.id.clone()],
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        by_ids["effective_visibility_by_id"][&priv_b.id],
+        json!("vault_only")
+    );
+    assert_eq!(by_ids["live_projections"].as_array().unwrap().len(), 1);
+
+    let comps = vault.list_compositions_summary(10).unwrap();
+    assert!(comps
+        .iter()
+        .any(|c| c["id"] == doc.id && c["live_projection_count"] == 1));
+
+    let turn_out = vault
+        .import_dsh_turn(stet_vault::v8::ImportDshTurnRequest {
+            session_id: "sess_bounded_t9".into(),
+            turn: 1,
+            prompt_text: "Discuss #local_custody guarantees.".into(),
+            response_text: "Keys never leave SQLCipher.".into(),
+            started_at_ms: 10_000,
+            ended_at_ms: 11_000,
+            outcome: "completed".into(),
+            provider: None,
+            model: None,
+            parent_session_id: None,
+            prompt_event_seqs: vec![],
+            response_event_seqs: vec![],
+            prompt_message_ids: vec![],
+            response_message_ids: vec![],
+            extractor_version: None,
+        })
+        .unwrap();
+    let _ = vault.autowire_node(&turn_out.prompt_node_id).unwrap();
+    let sess = vault.get_session_turns("sess_bounded_t9", 50).unwrap();
+    assert!(sess["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["id"] == turn_out.prompt_node_id));
+
+    // --- brief.rs distinct-arrow sum rollup (not `.max()`) ---
+    // Mint 2 distinct L2 burst snapshots on `doc` that both carry `#local_custody` (`canon_hits = 1`
+    // on two separate `tagged_with` arrows). Under the old `.max()` bug, `canon_hits` collapsed to `1`;
+    // summing across distinct arrows must yield `>= 2`.
+    let _ = vault
+        .ingest_v8_pulse(json!({
+            "batch": {
+                "schema": "stet.pulse.batch.v1",
+                "session_id": "sess_rollup_sum",
+                "doc_id": doc.id,
+                "batch_seq": 1,
+                "close_reason": "manual",
+                "events": [
+                    {
+                        "seq": 1,
+                        "node_id": "b_0",
+                        "hw_ts_us": 1_000_000,
+                        "edit": {
+                            "inserted": "First burst affirming #local_custody guarantees.",
+                            "deleted": ""
+                        },
+                        "block_text": "First burst affirming #local_custody guarantees."
+                    },
+                    {
+                        "seq": 2,
+                        "node_id": "b_0",
+                        "hw_ts_us": 7_000_000,
+                        "edit": {
+                            "inserted": "Second burst deepening #local_custody architecture.",
+                            "deleted": ""
+                        },
+                        "block_text": "First burst affirming #local_custody guarantees. Second burst deepening #local_custody architecture."
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+    let brief = vault
+        .get_topic_brief(TopicBriefRequest {
+            query: "local sovereignty custody".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let lc = brief
+        .active_memes
+        .iter()
+        .find(|m| m.label == "local custody")
+        .expect("local custody meme in topic brief");
+    assert!(
+        lc.canon_hits >= 2,
+        "distinct tagged_with burst arrows must sum instead of max (got {})",
+        lc.canon_hits
+    );
+    vault.close().unwrap();
+}
+
+#[test]
+fn review_regressions_settle_gate_doctor_attestation_and_vault_only_isolation() {
+    let vault = mem_vault();
+
+    // 1. `settle_gate`: multi-word negation ("Do not use", "Don’t say"), "Replace X with Y", and
+    //    contractions ("Avoid 'don't'") must lint accurately without flipping polarity.
+    for instruction in [
+        "Do not use \"delve\"",
+        "Don’t say \"synergy\"",
+        "Replace \"utilize\" with \"use\"",
+        "Avoid 'don't'",
+    ] {
+        vault
+            .add_taste_rule(AddTasteRuleRequest {
+                rule_id: None,
+                polarity: "avoid".into(),
+                instruction: instruction.into(),
+                scope: Some("global".into()),
+                scope_ref: None,
+            })
+            .unwrap();
+    }
+    let doc = vault
+        .create_document(CreateDocumentRequest {
+            text: "Style lint doc".into(),
+            kind: Some(NodeKind::Motif),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    vault
+        .save_essay_draft(SaveEssayDraftRequest {
+            doc_id: doc.id.clone(),
+            blocks: vec![
+                EssayDraftBlockInput {
+                    block_id: "b_bad".into(),
+                    ordinal: Some(0),
+                    kind: Some(stet_vault::v8::ProjectionKind::Paragraph),
+                    content: "We delve into synergy and utilize prose you don't love.".into(),
+                },
+                EssayDraftBlockInput {
+                    block_id: "b_good".into(),
+                    ordinal: Some(1),
+                    kind: Some(stet_vault::v8::ProjectionKind::Paragraph),
+                    content: "We explore ideas and use crisp prose.".into(),
+                },
+            ],
+            head_hash: None,
+            automerge_doc_base64: None,
+            local_meta: None,
+        })
+        .unwrap();
+    let preview = vault
+        .preview_settle_edition(PreviewSettleRequest {
+            doc_id: doc.id.clone(),
+        })
+        .unwrap();
+    let bad_msgs: Vec<&str> = preview
+        .rule_violations
+        .iter()
+        .filter(|v| v.block_id == "b_bad")
+        .map(|v| v.detail.as_str())
+        .collect();
+    assert!(
+        bad_msgs.iter().any(|m| m.contains("delve")),
+        "expected 'Do not use \"delve\"' violation, got {bad_msgs:?}"
+    );
+    assert!(
+        bad_msgs.iter().any(|m| m.contains("synergy")),
+        "expected 'Don’t say \"synergy\"' violation, got {bad_msgs:?}"
+    );
+    assert!(
+        bad_msgs.iter().any(|m| m.contains("utilize")),
+        "expected 'Replace \"utilize\" with \"use\"' violation, got {bad_msgs:?}"
+    );
+    assert!(
+        bad_msgs.iter().any(|m| m.contains("don't")),
+        "expected \"Avoid 'don't'\" violation, got {bad_msgs:?}"
+    );
+    let good_violations: Vec<_> = preview
+        .rule_violations
+        .iter()
+        .filter(|v| v.block_id == "b_good")
+        .collect();
+    assert!(
+        good_violations.is_empty(),
+        "recommended replacement 'use' must NOT trigger violation: {good_violations:?}"
+    );
+
+    // 2. `doctor_audit`: human-attested bot-proposed arrow (`attest_arrow` AND human `update_arrow`)
+    //    must NOT be flagged as `bot_canon_arrows`.
+    let a_node = vault
+        .create_document(CreateDocumentRequest {
+            text: "Public claim A on epistemic hygiene.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    let b_node = vault
+        .create_document(CreateDocumentRequest {
+            text: "Public claim B reinforcing epistemic hygiene.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    let bot_arr1 = vault
+        .propose_arrow(stet_vault::v8::ProposeArrowRequest {
+            source_id: a_node.id.clone(),
+            target_id: b_node.id.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Supports,
+            rationale: "bot link 1".into(),
+        })
+        .unwrap();
+    let _ = vault
+        .attest_arrow(stet_vault::v8::AttestArrowRequest {
+            arrow_id: bot_arr1.id.clone(),
+            standing: stet_vault::v8::AttestationStanding::Canon,
+            valid_until: None,
+        })
+        .unwrap();
+    let bot_arr2 = vault
+        .propose_arrow(stet_vault::v8::ProposeArrowRequest {
+            source_id: b_node.id.clone(),
+            target_id: a_node.id.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Synthesizes,
+            rationale: "bot link 2".into(),
+        })
+        .unwrap();
+    let _ = vault
+        .update_arrow(stet_vault::v8::UpdateArrowRequest {
+            arrow_id: bot_arr2.id.clone(),
+            status: Some(ArrowStatus::Canon),
+            ..Default::default()
+        })
+        .unwrap();
+    let doc_report = vault
+        .doctor_audit(stet_vault::v8::DoctorRequest::default())
+        .unwrap();
+    assert!(
+        doc_report
+            .issues
+            .iter()
+            .all(|i| i.code != "bot_canon_arrows"),
+        "human-attested bot canon arrows must pass doctor_audit cleanly: {:?}",
+        doc_report.issues
+    );
+
+    // 3. `get_nodes_by_ids`, `get_session_turns`, and `memome` multi-anchor `vault_only` isolation:
+    let pub_anchor = vault
+        .create_document(CreateDocumentRequest {
+            text: "Public anchor alpha for crawler finding.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    let later_private = vault
+        .create_document(CreateDocumentRequest {
+            text: "Top-secret zebra-codename diary passage.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Staged),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    let emitted = vault
+        .emit_crawler_finding(stet_vault::v8::EmitCrawlerFindingRequest {
+            species: "logician".into(),
+            finding_kind: stet_vault::v8::FindingKind::LogicIssue,
+            salience: 0.9,
+            summary: "Contradiction quoting top-secret zebra-codename diary passage.".into(),
+            anchor_ids: vec![pub_anchor.id.clone(), later_private.id.clone()],
+            walk_path: vec![pub_anchor.id.clone(), later_private.id.clone()],
+            suggested_edge: None,
+            evidence_hash: "ev_multi_anchor_priv".into(),
+            peer_slice_id: None,
+            model: None,
+            extra_meta: None,
+        })
+        .unwrap();
+    assert!(emitted.emitted);
+
+    // Elevate the second anchor to `vault_only` — finding must disappear from inbox, counts, AND search_field!
+    vault
+        .set_visibility(&later_private.id, Visibility::VaultOnly)
+        .unwrap();
+    let inbox = vault
+        .list_subconscious_inbox(stet_vault::v8::ListSubconsciousInboxRequest::default())
+        .unwrap();
+    assert_eq!(
+        inbox.items.len(),
+        0,
+        "multi-anchor finding with vault_only anchor must hide"
+    );
+    assert_eq!(
+        inbox.unread_count, 0,
+        "unread_count must not leak hidden vault_only finding"
+    );
+    let search = vault
+        .search_field(stet_vault::v8::SearchFieldRequest {
+            query: "zebra-codename".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        search.items.is_empty(),
+        "silenced crawler finding must not surface via search_field"
+    );
+
+    // `get_nodes_by_ids` on `pub_anchor` must NOT leak `later_private` via arrows/neighbors
+    let _ = vault
+        .create_arrow(stet_vault::v8::CreateArrowRequest {
+            source_id: pub_anchor.id.clone(),
+            target_id: later_private.id.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Supports,
+            rationale: Some("secret link".into()),
+            valid_from: None,
+        })
+        .unwrap();
+    let hydrated = vault
+        .get_nodes_by_ids(std::slice::from_ref(&pub_anchor.id), false, true, false)
+        .unwrap();
+    assert!(
+        hydrated["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["id"] != later_private.id),
+        "get_nodes_by_ids must never hydrate vault_only neighbors"
+    );
+    assert!(
+        hydrated["arrows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["target_id"] != later_private.id),
+        "get_nodes_by_ids must never emit arrows pointing to vault_only neighbors"
+    );
+
+    // `get_session_turns` must filter out `vault_only` turns
+    let priv_turn = vault
+        .import_dsh_turn(stet_vault::v8::ImportDshTurnRequest {
+            session_id: "sess_priv_filter".into(),
+            turn: 1,
+            prompt_text: "Confidential prompt text".into(),
+            response_text: "Confidential reply".into(),
+            started_at_ms: 20_000,
+            ended_at_ms: 21_000,
+            outcome: "completed".into(),
+            provider: None,
+            model: None,
+            parent_session_id: None,
+            prompt_event_seqs: vec![],
+            response_event_seqs: vec![],
+            prompt_message_ids: vec![],
+            response_message_ids: vec![],
+            extractor_version: None,
+        })
+        .unwrap();
+    vault
+        .set_visibility(&priv_turn.prompt_node_id, Visibility::VaultOnly)
+        .unwrap();
+    let sess = vault.get_session_turns("sess_priv_filter", 50).unwrap();
+    assert!(
+        sess["nodes"].as_array().unwrap().is_empty(),
+        "get_session_turns must exclude vault_only turns and replies"
+    );
+    vault.close().unwrap();
 }

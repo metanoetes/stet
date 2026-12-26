@@ -2112,6 +2112,11 @@ export function createPlugin(React, runtimeOptions = {}) {
           name: 'conversation.chat.aside',
           priority: 95,
         }, v8Palette.WorkbenchPortalAnchor))
+        slots.inject('conversation.input.overlay', () => slots.register({
+          name: 'conversation.input.overlay',
+          id: 'stet-v8-workbench-overlay',
+          order: 3,
+        }, v8Palette.WorkbenchPortalAnchor))
       }
 
       // Without `uiSession`, v7 Essay takeover cannot elect; in explicit v8 mode we still mount the

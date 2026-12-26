@@ -18,11 +18,11 @@
     "./icon": "./icon.svg"
   },
   "optionalDependencies": {
-    "@stet/bin-darwin-arm64": "0.1.0",
-    "@stet/bin-darwin-x64": "0.1.0",
-    "@stet/bin-linux-arm64": "0.1.0",
-    "@stet/bin-linux-x64": "0.1.0",
-    "@stet/bin-win32-x64": "0.1.0"
+    "@stet/bin-darwin-arm64": "workspace:0.1.0",
+    "@stet/bin-darwin-x64": "workspace:0.1.0",
+    "@stet/bin-linux-arm64": "workspace:0.1.0",
+    "@stet/bin-linux-x64": "workspace:0.1.0",
+    "@stet/bin-win32-x64": "workspace:0.1.0"
   },
   "files": [
     "index.js",

@@ -18,6 +18,7 @@ import {
   GENESIS_CENSUS_MANIFEST,
   GENESIS_CENSUS_PROMPTS,
 } from "../packages/dsh-plugin-stet/src/v8-census.js";
+import { normalizeMemeLabel } from "../packages/dsh-plugin-stet/host/v8-ontology.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const vectorsPath = join(__dirname, "stet-core-v1-vectors.json");
@@ -413,5 +414,19 @@ test("Genesis Census v1 Rust catalog matches src/v8-census.js manifest, 30 promp
         `Option JCS ID mismatch on ${jsPrompt.code}:${jsPrompt.options[j].key}`
       );
     }
+  }
+});
+
+test("Meme normalization contract matches Rust v8::autowire::normalize_meme_label (T8)", () => {
+  assert.ok(
+    Array.isArray(vectors.meme_normalization) && vectors.meme_normalization.length >= 10,
+    "vectors.meme_normalization must be generated from Rust v8::autowire::normalize_meme_label"
+  );
+  for (const { input, expected } of vectors.meme_normalization) {
+    assert.equal(
+      normalizeMemeLabel(input),
+      expected,
+      `normalizeMemeLabel(${JSON.stringify(input)}) must match Rust contract`
+    );
   }
 });

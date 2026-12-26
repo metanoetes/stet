@@ -40,9 +40,11 @@ use super::{
 
 const MAX_STAGED_PROMPTS: usize = 16;
 const STAGED_PROMPT_TTL_MS: i64 = 5 * 60 * 1_000;
-const MIN_TRACED_PROMPT_TYPED_BYTES: i64 = 160;
+/// Lossless typed-prompt floor: any genuinely typed or revised prompt (`paste_ratio <= 0.50`)
+/// qualifies for `stet.trace.v1` staging; paste-dominated dumps remain rejected.
+const MIN_TRACED_PROMPT_TYPED_BYTES: i64 = 1;
 const MAX_TRACED_PROMPT_PASTE_RATIO: f64 = 0.50;
-const MIN_TRACED_PROMPT_DELETED_CHARS: usize = 20;
+const MIN_TRACED_PROMPT_DELETED_CHARS: usize = 1;
 const MAX_DISTILLS_PER_BLOCK: usize = 8;
 
 /// Open namespaced `associative` predicates for cross-surface Turn ↔ Essay wiring.
@@ -973,9 +975,9 @@ impl Vault {
     }
 
     /// `stage_prompt_trace`: evaluate a pre-submit Head Prompter `@stet/trace` session against the
-    /// Substance & Friction Gate, buffering qualifying traces for `import_dsh_turn` so substantive
-    /// or rewritten prompts mint `traced` `turn_user` nodes + L2 prompt burst snapshots while
-    /// routine short commands stay zero-clutter `signed` turns.
+    /// Paste-Ratio & Typing Gate, buffering genuinely typed or revised prompts (`paste_ratio <= 0.50`)
+    /// for `import_dsh_turn` so every human-typed prompt mints a `traced` `turn_user` node + L2
+    /// prompt burst snapshot while paste-dominated dumps stay untraced `signed` turns.
     pub fn stage_prompt_trace(
         &self,
         request: StagePromptTraceRequest,

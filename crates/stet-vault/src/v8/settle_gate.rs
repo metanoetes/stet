@@ -84,6 +84,10 @@ pub struct PreviewSettleOutcome {
     pub human_traced_blocks: usize,
     pub agent_blocks_pending: Vec<PendingAgentBlock>,
     pub rule_violations: Vec<TasteRuleViolation>,
+    /// Count of active pinned `taste_rules` whose instruction has no deterministic Rust linter
+    /// (e.g., purely stylistic/semantic guidance that requires human or LLM review).
+    #[serde(default)]
+    pub unlinted_semantic_rules: usize,
     pub canon_collisions: Vec<CanonCollisionWarning>,
     pub vault_only_collisions: Vec<VaultOnlyCollision>,
     pub blocking_public_hold: bool,
@@ -98,22 +102,237 @@ fn short_excerpt(text: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-fn extract_quoted_phrases(instruction: &str) -> Vec<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuotePolarity {
+    Negative,
+    Positive,
+}
+
+fn clause_cue_polarity(clause_before_quote: &str) -> Option<QuotePolarity> {
+    // Strip trailing punctuation/whitespace before the opening quote and inspect the most recent
+    // directive cue inside the same clause (separated by `;`, `.`, `\n`, `—`, `--`).
+    let normalized = clause_before_quote.replace(['\u{2019}', '\u{2018}'], "'");
+    let last_clause = normalized
+        .rsplit([';', '\n', '.', '—'])
+        .next()
+        .unwrap_or(&normalized);
+    let last_clause = last_clause.rsplit("--").next().unwrap_or(last_clause);
+    let lower = last_clause.to_lowercase();
+    let tokens: Vec<String> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != ',')
+        .flat_map(|piece| {
+            let mut parts = Vec::new();
+            let mut cur = String::new();
+            for ch in piece.chars() {
+                if ch == ',' {
+                    if !cur.is_empty() {
+                        parts.push(std::mem::take(&mut cur));
+                    }
+                    parts.push(",".to_owned());
+                } else {
+                    cur.push(ch);
+                }
+            }
+            if !cur.is_empty() {
+                parts.push(cur);
+            }
+            parts
+        })
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut polarity: Option<QuotePolarity> = None;
+    let mut clause_negated = false;
+    let mut saw_replace = false;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let cur = tokens[i].as_str();
+        let next = tokens.get(i + 1).map(String::as_str);
+        if cur == "," || cur == "but" {
+            clause_negated = false;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            (cur, next),
+            ("instead", Some("of"))
+                | ("rather", Some("than"))
+                | ("do", Some("not"))
+                | ("never", Some("use"))
+                | ("never", Some("say"))
+                | ("never", Some("write"))
+                | ("never", Some("prefer"))
+                | ("avoid", Some("using"))
+                | ("don't", Some("use"))
+                | ("don't", Some("say"))
+                | ("don't", Some("write"))
+                | ("not", Some("use"))
+                | ("not", Some("say"))
+                | ("not", Some("write"))
+        ) {
+            polarity = Some(QuotePolarity::Negative);
+            clause_negated = true;
+            i += 2;
+            continue;
+        }
+        if matches!(
+            (cur, next),
+            ("opt", Some("for")) | ("instead", Some("use")) | ("rather", Some("use"))
+        ) {
+            polarity = Some(QuotePolarity::Positive);
+            clause_negated = false;
+            saw_replace = false;
+            i += 2;
+            continue;
+        }
+        match cur {
+            "replace" | "swap" => {
+                polarity = Some(QuotePolarity::Negative);
+                clause_negated = true;
+                saw_replace = true;
+            }
+            "with" | "for" if saw_replace => {
+                polarity = Some(QuotePolarity::Positive);
+                clause_negated = false;
+                saw_replace = false;
+            }
+            "instead" | "rather" => {
+                clause_negated = false;
+            }
+            "avoid" | "never" | "ban" | "banned" | "forbid" | "forbidden" | "drop" | "cut"
+            | "remove" | "eliminate" | "skip" | "no" | "not" | "don't" | "without" => {
+                polarity = Some(QuotePolarity::Negative);
+                clause_negated = true;
+            }
+            "use" | "prefer" | "say" | "write" | "choose" | "keep" | "favor" | "favour" | "try"
+            | "adopt" => {
+                if !clause_negated {
+                    polarity = Some(QuotePolarity::Positive);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    polarity
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn contains_phrase_on_word_boundary(lower_haystack: &str, lower_phrase: &str) -> bool {
+    if lower_phrase.is_empty() {
+        return false;
+    }
+    let starts_word = lower_phrase.chars().next().is_some_and(is_word_char);
+    let ends_word = lower_phrase.chars().last().is_some_and(is_word_char);
+
+    let mut search_from = 0usize;
+    while let Some(rel) = lower_haystack[search_from..].find(lower_phrase) {
+        let start = search_from + rel;
+        let end = start + lower_phrase.len();
+
+        let left_ok = !starts_word
+            || lower_haystack[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_word_char(c));
+        let right_ok = !ends_word
+            || lower_haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_word_char(c));
+
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = lower_haystack[start..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        search_from = start + step;
+    }
+    false
+}
+
+fn is_internal_apostrophe(text: &str, byte_idx: usize, ch_len: usize) -> bool {
+    let prev_word = text[..byte_idx]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric());
+    let next_word = text[byte_idx + ch_len..]
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric());
+    prev_word && next_word
+}
+
+fn extract_banned_quoted_phrases(instruction: &str, default_negative: bool) -> Vec<String> {
     let mut out = Vec::new();
-    for quote in ['"', '\'', '“'] {
-        let close = if quote == '“' { '”' } else { quote };
-        let mut rest = instruction;
-        while let Some(start) = rest.find(quote) {
-            let after = &rest[start + quote.len_utf8()..];
-            let Some(end) = after.find(close) else {
+    let mut cursor = 0usize;
+    while cursor < instruction.len() {
+        let Some((rel_start, open_quote)) = instruction[cursor..]
+            .char_indices()
+            .find(|&(_, ch)| matches!(ch, '"' | '\'' | '“'))
+        else {
+            break;
+        };
+        let start = cursor + rel_start;
+        let open_len = open_quote.len_utf8();
+        if open_quote == '\'' {
+            let prev_word = instruction[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+            if prev_word {
+                cursor = start + open_len;
+                continue;
+            }
+        }
+        let close_quote = if open_quote == '“' {
+            '”'
+        } else {
+            open_quote
+        };
+        let content_start = start + open_len;
+        let mut scan = content_start;
+        let mut found_end = None;
+        while scan < instruction.len() {
+            let Some((rel_close, ch)) = instruction[scan..]
+                .char_indices()
+                .find(|&(_, c)| c == close_quote)
+            else {
                 break;
             };
-            let phrase = after[..end].trim().to_lowercase();
-            if phrase.len() >= 2 && !out.contains(&phrase) {
-                out.push(phrase);
+            let close_pos = scan + rel_close;
+            let close_len = ch.len_utf8();
+            if close_quote == '\'' && is_internal_apostrophe(instruction, close_pos, close_len) {
+                scan = close_pos + close_len;
+                continue;
             }
-            rest = &after[end + close.len_utf8()..];
+            found_end = Some((close_pos, close_len));
+            break;
         }
+        let Some((content_end, close_len)) = found_end else {
+            cursor = content_start;
+            continue;
+        };
+        let raw_phrase = &instruction[content_start..content_end];
+        let phrase = raw_phrase.trim().to_lowercase();
+        let prefix = &instruction[..start];
+        let cue = clause_cue_polarity(prefix);
+        let is_banned = match cue {
+            Some(QuotePolarity::Negative) => true,
+            Some(QuotePolarity::Positive) => false,
+            None => default_negative,
+        };
+        if is_banned && phrase.chars().count() >= 2 && !out.contains(&phrase) {
+            out.push(phrase);
+        }
+        cursor = content_end + close_len;
     }
     out
 }
@@ -138,6 +357,38 @@ fn parse_max_words_cap(lower_instruction: &str) -> Option<usize> {
     None
 }
 
+fn rule_is_negative(polarity: &str, lower_instr: &str) -> bool {
+    let lower_pol = polarity.trim().to_lowercase();
+    matches!(lower_pol.as_str(), "avoid" | "negative" | "ban" | "never")
+        || lower_instr.contains("avoid ")
+        || lower_instr.contains("no ")
+        || lower_instr.contains("never ")
+        || lower_instr.contains("ban ")
+        || lower_instr.contains("do not ")
+        || lower_instr.contains("don't ")
+}
+
+/// True when `evaluate_pinned_rule_on_block` can deterministically lint this pinned rule in Rust.
+pub fn is_rule_deterministically_lintable(polarity: &str, instruction: &str) -> bool {
+    let lower_instr = instruction.trim().to_lowercase();
+    if lower_instr.is_empty() {
+        return false;
+    }
+    let is_negative_rule = rule_is_negative(polarity, &lower_instr);
+    let checks_em_dash = is_negative_rule
+        && (lower_instr.contains("em dash")
+            || lower_instr.contains("em-dash")
+            || lower_instr.contains('—'));
+    let checks_semicolon = is_negative_rule && lower_instr.contains("semicolon");
+    let checks_word_cap = (!is_negative_rule
+        || lower_instr.contains("short sentence")
+        || lower_instr.contains("max "))
+        && parse_max_words_cap(&lower_instr).is_some();
+    let checks_banned_quotes =
+        !extract_banned_quoted_phrases(instruction, is_negative_rule).is_empty();
+    checks_em_dash || checks_semicolon || checks_word_cap || checks_banned_quotes
+}
+
 /// Deterministic zero-LLM lint of one prose block against one pinned `taste_rules` row.
 pub fn evaluate_pinned_rule_on_block(
     rule_id: &str,
@@ -151,14 +402,7 @@ pub fn evaluate_pinned_rule_on_block(
         return Vec::new();
     }
     let lower_instr = instruction.trim().to_lowercase();
-    let lower_pol = polarity.trim().to_lowercase();
-    let is_negative_rule = matches!(lower_pol.as_str(), "avoid" | "negative" | "ban" | "never")
-        || lower_instr.contains("avoid ")
-        || lower_instr.contains("no ")
-        || lower_instr.contains("never ")
-        || lower_instr.contains("ban ")
-        || lower_instr.contains("do not ")
-        || lower_instr.contains("don't ");
+    let is_negative_rule = rule_is_negative(polarity, &lower_instr);
 
     let mut out = Vec::new();
 
@@ -210,11 +454,12 @@ pub fn evaluate_pinned_rule_on_block(
         }
     }
 
-    // 4. Quoted banned phrase check.
-    if is_negative_rule {
+    // 4. Contrast-aware, Unicode word-boundary quoted banned phrase check.
+    let banned_phrases = extract_banned_quoted_phrases(instruction, is_negative_rule);
+    if !banned_phrases.is_empty() {
         let lower_prose = prose.to_lowercase();
-        for phrase in extract_quoted_phrases(instruction) {
-            if lower_prose.contains(&phrase) {
+        for phrase in banned_phrases {
+            if contains_phrase_on_word_boundary(&lower_prose, &phrase) {
                 out.push(TasteRuleViolation {
                     rule_id: rule_id.to_owned(),
                     polarity: polarity.to_owned(),
@@ -487,6 +732,13 @@ impl Vault {
                 Vec::new()
             };
 
+            let mut unlinted_semantic_rules = 0usize;
+            for (_, pol, instr) in &rules {
+                if !is_rule_deterministically_lintable(pol, instr) {
+                    unlinted_semantic_rules += 1;
+                }
+            }
+
             let mut rule_violations = Vec::new();
             for blk in &live_blocks {
                 for (rid, pol, instr) in &rules {
@@ -581,6 +833,7 @@ impl Vault {
                 human_traced_blocks,
                 agent_blocks_pending,
                 rule_violations,
+                unlinted_semantic_rules,
                 canon_collisions,
                 vault_only_collisions,
                 blocking_public_hold,

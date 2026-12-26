@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildFieldThread,
+  buildParagraphMarginAttachments,
   COMPOSER_DRAFT_BLOCK,
   draftsByDocument,
+  extractVerbatimExcerpt,
+  formatProvenanceBadge,
   isPrunedNode,
   liveDraftBlocks,
+  MARGIN_ATTACHMENT_TYPES,
   normalizeFieldState,
   readerNodeBody,
+  verifyPeerQuoteSubstring,
 } from './v8-field.js'
 
 function node(id, extra = {}) {
@@ -125,5 +130,78 @@ describe('v8 field view model', () => {
     expect(groups.get('doc').map((draft) => draft.block_id)).toEqual(['draft', 'n_0'])
     expect(groups.get('kid').map((draft) => draft.block_id)).toEqual(['n_1'])
     expect(COMPOSER_DRAFT_BLOCK).toBe('draft')
+  })
+
+  it('builds typed AI, CROSSOVER (homology/fault_line), and SELF_ECHO paragraph margin attachments with verified verbatim peer quotes', () => {
+    const peerText = 'Autonomous summarization removes the productive friction that forces clear prose.'
+    const s = normalizeFieldState({
+      author_pubkey: 'aa'.repeat(32),
+      schema_version: 8,
+      nodes: [
+        node('doc1', { kind: 'motif', content: '# Friction\n\nProductive friction sharpens prose.' }),
+        node('meme1', { kind: 'meme', content: 'productive friction' }),
+        node('old_blk', {
+          parent_id: 'doc1',
+          content: 'Superseded draft: friction slows writing without helping prose.',
+          meta_json: JSON.stringify({ settled_from: { block_id: 'b_1', edition: 1 } }),
+        }),
+      ],
+      arrows: [
+        arrow('a_tag', 'doc1', 'meme1', { role: 'associative', type: 'tagged_with', canon_hits: 2 }),
+        arrow('a_sup', 'doc1', 'old_blk', { role: 'associative', type: 'supersedes' }),
+      ],
+      live_projections: [
+        { doc_id: 'doc1', block_id: 'b_0', ordinal: 0, kind: 'heading', content: '# Friction', head_hash: 'h', updated_at: 10 },
+        { doc_id: 'doc1', block_id: 'b_1', ordinal: 1, kind: 'paragraph', content: 'Productive friction sharpens prose.', head_hash: 'h', updated_at: 20 },
+      ],
+      margin_cards: [
+        { card_id: 'c1', node_id: 'doc1', target_block_id: 'b_1', action: 'COMMENT', body: 'Nice claim.', status: 'proposed', model: 'deepseek-chat' },
+      ],
+    })
+    const peerSlices = [
+      {
+        slice_id: 'bob',
+        label: 'bob',
+        peer_pubkey: 'ee'.repeat(32),
+        trust: 'untrusted_peer',
+        memes: ['productive friction'],
+        nodes: [{ id: 'p1', kind: 'block', author_pubkey: 'ee'.repeat(32), content: peerText, memes: ['productive friction'] }],
+        arrows: [],
+      },
+    ]
+    const result = buildParagraphMarginAttachments({
+      docId: 'doc1',
+      blocks: s.live_projections,
+      state: s,
+      peerSlices,
+      superpositions: { bob: { cross_slice_diff: { constructive_memes: ['productive friction'], fault_lines: ['#productive friction'] } } },
+      activeMemes: [{ label: 'productive friction' }],
+    })
+    const b1Items = result.byBlock.get('b_1')
+    expect(b1Items.map((i) => i.type).sort()).toEqual([
+      MARGIN_ATTACHMENT_TYPES.AI,
+      MARGIN_ATTACHMENT_TYPES.CROSSOVER,
+      MARGIN_ATTACHMENT_TYPES.SELF_ECHO,
+    ])
+    const xover = b1Items.find((i) => i.type === MARGIN_ATTACHMENT_TYPES.CROSSOVER)
+    expect(xover.subtype).toBe('fault_line')
+    expect(xover.provenance_badge).toBe('[peer: @bob]')
+    expect(verifyPeerQuoteSubstring(xover.peer_quote, peerText).verified).toBe(true)
+    expect(extractVerbatimExcerpt(peerText, 48).length).toBeLessThanOrEqual(48)
+    expect(verifyPeerQuoteSubstring(extractVerbatimExcerpt(peerText, 48), peerText).verified).toBe(true)
+    expect(formatProvenanceBadge({ trust: 'untrusted_peer', peerLabel: 'bob' })).toBe('[peer: @bob]')
+    expect(formatProvenanceBadge({ authorRole: 'human' })).toBe('[your canon]')
+    expect(formatProvenanceBadge({ authorRole: 'bot', model: 'gpt-5' })).toBe('[bot: gpt-5]')
+
+    // Inhibiting (b_1 / productive friction) suppresses the crossover immediately
+    const inhibited = buildParagraphMarginAttachments({
+      docId: 'doc1',
+      blocks: s.live_projections,
+      state: s,
+      peerSlices,
+      inhibitedLoci: new Set(['b_1::productive friction']),
+      activeMemes: [{ label: 'productive friction' }],
+    })
+    expect(inhibited.byBlock.get('b_1').some((i) => i.type === MARGIN_ATTACHMENT_TYPES.CROSSOVER)).toBe(false)
   })
 })

@@ -98,6 +98,68 @@ fn rrf_empty_input_abstains() {
     assert_eq!(result.candidate_count, 0);
 }
 
+#[test]
+fn rrf_three_active_routes_preserves_pure_semantic_hit_and_still_abstains_when_weak() {
+    // Rank-#1 pure semantic paraphrase hit (`cosine = 0.50`) alongside disjoint BM25 and Meme
+    // hits: raw fused score is `0.50 / 2.75 = 0.1818 < 0.20`, yet the single-route rank-1
+    // semantic confidence is `0.50`, so default `min_score = 0.20` must NOT falsely abstain.
+    let routes = [
+        list(Route::Bm25, &[("bm25-only", 0.35)]),
+        list(Route::Vector, &[("semantic-paraphrase", 0.50)]),
+        list(Route::Meme, &[("meme-only", 0.30)]),
+    ];
+    let result = fuse(&routes, &FuseOptions::default());
+    assert!(
+        !result.abstained,
+        "three active routes must not falsely abstain on rank-#1 cosine 0.50 semantic hit"
+    );
+    assert_eq!(result.items[0].id, "semantic-paraphrase");
+    assert!((result.items[0].score - (0.50 / 2.75)).abs() < 1e-12);
+    assert!((result.items[0].confidence - 0.50).abs() < 1e-12);
+
+    // Multi-route agreement still ranks strictly above a single-route semantic hit.
+    let agreement = fuse(
+        &[
+            list(Route::Bm25, &[("agreed-hit", 0.40), ("bm25-only", 0.35)]),
+            list(
+                Route::Vector,
+                &[("semantic-paraphrase", 0.50), ("agreed-hit", 0.45)],
+            ),
+            list(Route::Meme, &[("meme-only", 0.30)]),
+        ],
+        &FuseOptions::default(),
+    );
+    assert!(!agreement.abstained);
+    assert_eq!(agreement.items[0].id, "agreed-hit");
+    assert_eq!(agreement.items[1].id, "semantic-paraphrase");
+
+    // Genuinely weak / off-topic candidates across all 3 active routes still abstain cleanly.
+    let weak = fuse(
+        &[
+            list(Route::Bm25, &[("weak-bm25", 0.15)]),
+            list(Route::Vector, &[("weak-vec", 0.18)]),
+            list(Route::Meme, &[("weak-meme", 0.19)]),
+        ],
+        &FuseOptions::default(),
+    );
+    assert!(weak.abstained, "weak candidates below floor must abstain");
+    assert!(weak.items.is_empty());
+    assert_eq!(weak.candidate_count, 3);
+
+    // Non-finite (`NaN`) `min_score` must fail closed and abstain cleanly.
+    let nan_floor = fuse(
+        &routes,
+        &FuseOptions {
+            min_score: f64::NAN,
+            ..FuseOptions::default()
+        },
+    );
+    assert!(
+        nan_floor.abstained && nan_floor.items.is_empty(),
+        "NaN min_score must fail closed"
+    );
+}
+
 fn edges(values: &[(&str, &str, f64)]) -> Vec<PprEdge> {
     values
         .iter()

@@ -20,7 +20,7 @@ use crate::lineage::ActiveProfile;
 use crate::store::StoreError;
 
 use super::mcp_tools::readable_nodes;
-use super::model::{Arrow, ArrowStatus, AuthorRole, DpoPair, Node};
+use super::model::{Arrow, ArrowStatus, AuthorRole, DpoPair, Node, NodeKind, Visibility};
 use super::{now_ms, Vault, ARROW_COLUMNS};
 
 const MAX_MODEL_ID_CHARS: usize = 128;
@@ -174,6 +174,8 @@ fn table_columns(conn: &Connection, table: &str) -> Result<BTreeSet<String>, Sto
 }
 
 /// Normalize a model identifier (`"Anthropic/Claude-Sonnet-5-5"` -> `"anthropic/claude-sonnet-5-5"`).
+/// Strips leading/trailing `/` and empty slash segments so `"claude-sonnet-5-5/"` and
+/// `"/openrouter//anthropic/claude-sonnet-5-5/"` cannot spoof distinct model identities.
 pub fn normalize_model_id(raw: &str) -> Result<String, StoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -191,7 +193,13 @@ pub fn normalize_model_id(raw: &str) -> Result<String, StoreError> {
             "model must not contain whitespace or control characters".into(),
         ));
     }
-    Ok(trimmed.to_ascii_lowercase())
+    let cleaned: Vec<&str> = trimmed.split('/').filter(|seg| !seg.is_empty()).collect();
+    if cleaned.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "model must be a non-empty string".into(),
+        ));
+    }
+    Ok(cleaned.join("/").to_ascii_lowercase())
 }
 
 /// Normalize an optional model identifier (`None` stays `None`; `Some` is validated).
@@ -232,9 +240,10 @@ pub fn extract_model_from_actor_label(display_name: &str) -> Option<String> {
 }
 
 fn bare_model_suffix(model: &str) -> &str {
-    match model.split_once('/') {
+    let trimmed = model.trim_end_matches('/');
+    match trimmed.rsplit_once('/') {
         Some((_, suffix)) if !suffix.is_empty() => suffix,
-        _ => model,
+        _ => trimmed,
     }
 }
 
@@ -343,6 +352,46 @@ pub(crate) fn model_for_actor_in(
         }
     }
     Ok(None)
+}
+
+/// Return all derived `stet-mcp*` bot actor pubkeys that count toward `target_model`'s budget,
+/// always including `primary_pubkey`:
+/// - When `target_model` is `None`: returns ALL `stet-mcp` / `stet-mcp:*` bot actor pubkeys
+///   (fail-closed so `Some(model) -> None` cannot bypass a throttled model's cap).
+/// - When `target_model` is `Some(target)`: returns ALL `stet-mcp:*` pubkeys matching
+///   [`model_matches`] **plus** the unlabelled `stet-mcp` actor pubkey (so `None -> Some(model)`
+///   cannot double-spend a throttled model's cap).
+pub(crate) fn matching_bot_actor_pubkeys_in(
+    conn: &Connection,
+    primary_pubkey: &str,
+    target_model: Option<&str>,
+) -> Result<Vec<String>, StoreError> {
+    let mut pubkeys = BTreeSet::new();
+    pubkeys.insert(primary_pubkey.to_owned());
+    let mut stmt = conn.prepare(
+        "SELECT pubkey, display_name FROM actors \
+         WHERE author_role = 'bot' \
+           AND (display_name = 'stet-mcp' OR display_name LIKE 'stet-mcp:%')",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (pk, display_name) = row?;
+        match target_model {
+            None => {
+                pubkeys.insert(pk);
+            }
+            Some(target) => {
+                if display_name.trim() == "stet-mcp"
+                    || model_for_actor_in(conn, &pk)?
+                        .as_deref()
+                        .is_some_and(|m| model_matches(m, target))
+                {
+                    pubkeys.insert(pk);
+                }
+            }
+        }
+    }
+    Ok(pubkeys.into_iter().collect())
 }
 
 #[derive(Default)]
@@ -469,6 +518,20 @@ pub(crate) fn compute_ai_posture_by_model_in(
     for node in visible.values() {
         if !owned_non_human_actors.contains(&node.author_pubkey) {
             continue;
+        }
+        // Exclude unreviewed `stet-mcp` bot proposals (nodes with `author_role == Bot` that are
+        // `Visibility::Staged` or carry `meta.origin == "stet-mcp"`) so a skeptical/throttled
+        // model cannot dilute its own posture score by calling `propose_node`.
+        if node.author_role == AuthorRole::Bot {
+            let parsed_meta = serde_json::from_str::<Value>(&node.meta_json).ok();
+            let is_mcp_origin = parsed_meta
+                .as_ref()
+                .and_then(|v| v.get("origin").and_then(Value::as_str))
+                == Some("stet-mcp");
+            let is_turn_assistant = node.kind == NodeKind::TurnAssistant && !is_mcp_origin;
+            if is_mcp_origin || (node.visibility == Visibility::Staged && !is_turn_assistant) {
+                continue;
+            }
         }
         let Some(model) = actor_to_model
             .get(&node.author_pubkey)
@@ -667,10 +730,11 @@ pub(crate) fn compute_ai_posture_by_model_in(
             + bucket.cards_modified
             + bucket.arrows_pruned
             + bucket.unlinked_dpo_overrides;
-        let delegation_signals = bucket.cards_accepted
-            + bucket.arrows_canon
-            + bucket.arrows_proposed
-            + bucket.turns_or_blocks;
+        // Unreviewed `arrows_proposed` (like `cards_open`) must not count as positive human
+        // delegation signals, otherwise a throttled/skeptical bot could self-dilute its own
+        // skepticism score simply by emitting additional unreviewed proposals.
+        let delegation_signals =
+            bucket.cards_accepted + bucket.arrows_canon + bucket.turns_or_blocks;
         let sample_size = sovereign_signals + delegation_signals;
         if sample_size == 0 && normalized_filter.is_none() {
             continue;
@@ -691,12 +755,12 @@ pub(crate) fn compute_ai_posture_by_model_in(
             "calibrated_operator"
         };
         let summary = format!(
-            "{sovereign_signals} override/rejection signal(s) ({} dismissed, {} modified, {} pruned) vs {delegation_signals} delegation/adoption signal(s) ({} accepted, {} canon/proposed arrows, {} turns/blocks)",
+            "{sovereign_signals} override/rejection signal(s) ({} dismissed, {} modified, {} pruned) vs {delegation_signals} delegation/adoption signal(s) ({} accepted, {} canon arrows, {} turns/blocks)",
             bucket.cards_dismissed,
             bucket.cards_modified,
             bucket.arrows_pruned,
             bucket.cards_accepted,
-            bucket.arrows_canon + bucket.arrows_proposed,
+            bucket.arrows_canon,
             bucket.turns_or_blocks,
         );
         out.insert(
@@ -759,48 +823,196 @@ pub(crate) fn load_model_policies_in(
     Ok(map)
 }
 
-fn find_direct_matching_policy<'a>(
-    policies: &'a BTreeMap<String, ModelPosturePolicy>,
+fn merge_strictest_policy(model: &str, matches: &[&ModelPosturePolicy]) -> ModelPosturePolicy {
+    let mut strictest_profile: Option<ActiveProfile> = None;
+    let mut comment_only = false;
+    let mut max_open_cards: Option<usize> = None;
+    let mut cooldown_ms: Option<i64> = None;
+    let mut auto_adapt = false;
+    let mut updated_at = 0i64;
+    for p in matches {
+        if let Some(parsed) = p.max_profile.as_deref().and_then(ActiveProfile::parse) {
+            strictest_profile = Some(match strictest_profile {
+                None => parsed,
+                Some(prev) => cap_active_profile(prev, parsed),
+            });
+        }
+        comment_only |= p.comment_only;
+        if let Some(c) = p.max_open_cards {
+            max_open_cards = Some(match max_open_cards {
+                None => c,
+                Some(prev) => prev.min(c),
+            });
+        }
+        if let Some(cd) = p.cooldown_ms {
+            cooldown_ms = Some(match cooldown_ms {
+                None => cd,
+                Some(prev) => prev.max(cd),
+            });
+        }
+        auto_adapt |= p.auto_adapt;
+        updated_at = updated_at.max(p.updated_at);
+    }
+    ModelPosturePolicy {
+        model: model.to_owned(),
+        max_profile: strictest_profile.map(|p| p.as_str().to_owned()),
+        comment_only,
+        max_open_cards,
+        cooldown_ms,
+        auto_adapt,
+        updated_at,
+    }
+}
+
+fn find_direct_matching_policy(
+    policies: &BTreeMap<String, ModelPosturePolicy>,
     model: &str,
-) -> Option<&'a ModelPosturePolicy> {
-    if let Some(exact) = policies.get(model) {
-        return Some(exact);
+) -> Option<ModelPosturePolicy> {
+    if model == "*" || model == "default" {
+        return policies.get(model).cloned();
     }
     let matches: Vec<&ModelPosturePolicy> = policies
         .values()
         .filter(|p| p.model != "*" && p.model != "default" && model_matches(&p.model, model))
         .collect();
-    if matches.len() == 1 {
-        Some(matches[0])
-    } else {
-        None
+    match matches.len() {
+        0 => None,
+        1 => Some(matches[0].clone()),
+        _ => Some(merge_strictest_policy(model, &matches)),
     }
 }
 
-fn find_matching_policy<'a>(
-    policies: &'a BTreeMap<String, ModelPosturePolicy>,
+fn find_matching_policy(
+    policies: &BTreeMap<String, ModelPosturePolicy>,
     model: &str,
-) -> Option<&'a ModelPosturePolicy> {
+) -> Option<ModelPosturePolicy> {
     find_direct_matching_policy(policies, model)
-        .or_else(|| policies.get("*"))
-        .or_else(|| policies.get("default"))
+        .or_else(|| policies.get("*").cloned())
+        .or_else(|| policies.get("default").cloned())
 }
 
-fn find_matching_posture<'a>(
-    postures: &'a BTreeMap<String, ModelAiPosture>,
-    model: &str,
-) -> Option<&'a ModelAiPosture> {
-    if let Some(exact) = postures.get(model) {
-        return Some(exact);
+fn merge_matching_postures(model: &str, matches: &[&ModelAiPosture]) -> ModelAiPosture {
+    let mut actor_pubkeys: BTreeSet<String> = BTreeSet::new();
+    let mut cited_nodes: BTreeSet<String> = BTreeSet::new();
+    let mut cited_arrows: BTreeSet<String> = BTreeSet::new();
+    let mut cards_accepted = 0usize;
+    let mut cards_modified = 0usize;
+    let mut cards_dismissed = 0usize;
+    let mut cards_open = 0usize;
+    let mut arrows_canon = 0usize;
+    let mut arrows_proposed = 0usize;
+    let mut arrows_pruned = 0usize;
+    let mut dpo_rejections = 0usize;
+    let mut dpo_human_edits = 0usize;
+    let mut turns_or_blocks = 0usize;
+    let mut sovereign_signals = 0usize;
+    let mut delegation_signals = 0usize;
+
+    for p in matches {
+        actor_pubkeys.extend(p.actor_pubkeys.iter().cloned());
+        cited_nodes.extend(p.cited_nodes.iter().cloned());
+        cited_arrows.extend(p.cited_arrows.iter().cloned());
+        cards_accepted += p.cards_accepted;
+        cards_modified += p.cards_modified;
+        cards_dismissed += p.cards_dismissed;
+        cards_open += p.cards_open;
+        arrows_canon += p.arrows_canon;
+        arrows_proposed += p.arrows_proposed;
+        arrows_pruned += p.arrows_pruned;
+        dpo_rejections += p.dpo_rejections;
+        dpo_human_edits += p.dpo_human_edits;
+        turns_or_blocks += p.turns_or_blocks;
+        let del = p.cards_accepted + p.arrows_canon + p.turns_or_blocks;
+        let sov = p.sample_size.saturating_sub(del);
+        delegation_signals += del;
+        sovereign_signals += sov;
     }
+
+    let sample_size = sovereign_signals + delegation_signals;
+    let score = if sample_size == 0 {
+        0.0
+    } else {
+        round4(
+            ((sovereign_signals as f64 - delegation_signals as f64) / sample_size as f64)
+                .clamp(-1.0, 1.0),
+        )
+    };
+    let posture = if score > SKEPTICAL_THRESHOLD {
+        "sovereign_skeptical"
+    } else if score < DELEGATOR_THRESHOLD {
+        "collaborative_delegator"
+    } else {
+        "calibrated_operator"
+    };
+    let summary = format!(
+        "{sovereign_signals} override/rejection signal(s) ({cards_dismissed} dismissed, {cards_modified} modified, {arrows_pruned} pruned) vs {delegation_signals} delegation/adoption signal(s) ({cards_accepted} accepted, {arrows_canon} canon arrows, {turns_or_blocks} turns/blocks)"
+    );
+    ModelAiPosture {
+        model: model.to_owned(),
+        actor_pubkeys: actor_pubkeys.into_iter().collect(),
+        score,
+        posture: posture.to_owned(),
+        summary,
+        sample_size,
+        cards_accepted,
+        cards_modified,
+        cards_dismissed,
+        cards_open,
+        arrows_canon,
+        arrows_proposed,
+        arrows_pruned,
+        dpo_rejections,
+        dpo_human_edits,
+        turns_or_blocks,
+        cited_nodes: cited_nodes.into_iter().take(MAX_CITED_IDS).collect(),
+        cited_arrows: cited_arrows.into_iter().take(MAX_CITED_IDS).collect(),
+    }
+}
+
+fn find_matching_posture(
+    postures: &BTreeMap<String, ModelAiPosture>,
+    model: &str,
+) -> Option<ModelAiPosture> {
     let matches: Vec<&ModelAiPosture> = postures
         .values()
         .filter(|p| model_matches(&p.model, model))
         .collect();
-    if matches.len() == 1 {
-        Some(matches[0])
-    } else {
-        None
+    match matches.len() {
+        0 => None,
+        1 => Some(matches[0].clone()),
+        _ => {
+            // Fail closed across same-family provider prefixes:
+            // 1. Merge summed signals across all matching aliases (catches rejections split
+            //    across `anthropic/X` + `openrouter/X`).
+            // 2. Also inspect the strictest qualifying skeptical individual alias (catches
+            //    cross-provider dilution of an already-skeptical alias).
+            let merged = merge_matching_postures(model, &matches);
+            let merged_skeptical =
+                merged.sample_size >= AUTO_ADAPT_MIN_SAMPLES && merged.score > SKEPTICAL_THRESHOLD;
+            let strictest_skeptical = matches
+                .iter()
+                .copied()
+                .filter(|p| {
+                    p.sample_size >= AUTO_ADAPT_MIN_SAMPLES && p.score > SKEPTICAL_THRESHOLD
+                })
+                .max_by(|a, b| {
+                    a.score
+                        .total_cmp(&b.score)
+                        .then_with(|| a.sample_size.cmp(&b.sample_size))
+                });
+            match (merged_skeptical, strictest_skeptical) {
+                (true, Some(strict)) => {
+                    if strict.score > merged.score {
+                        Some(strict.clone())
+                    } else {
+                        Some(merged)
+                    }
+                }
+                (true, None) => Some(merged),
+                (false, Some(strict)) => Some(strict.clone()),
+                (false, None) => postures.get(model).cloned().or(Some(merged)),
+            }
+        }
     }
 }
 
@@ -935,9 +1147,39 @@ pub(crate) fn resolve_effective_model_policy_in(
     Ok(build_effective_model_policy(
         &norm,
         session_profile,
-        explicit,
-        empirical,
+        explicit.as_ref(),
+        empirical.as_ref(),
     ))
+}
+
+/// Resolve all effective policies (both explicitly stored in `model_posture_policies` and
+/// empirically observed via `compute_ai_posture_by_model_in`) inside an open SQLite connection.
+pub(crate) fn resolve_all_effective_model_policies_in(
+    conn: &Connection,
+    session_profile: ActiveProfile,
+) -> Result<Vec<EffectiveModelPolicy>, StoreError> {
+    let root_pk = root_pubkey_in(conn)?;
+    let visible = readable_nodes(conn)?;
+    let all_ids = all_node_ids_in(conn)?;
+    let postures = compute_ai_posture_by_model_in(conn, &root_pk, &visible, &all_ids, None)?;
+    let policies = load_model_policies_in(conn)?;
+
+    let mut all_models: BTreeSet<String> = BTreeSet::new();
+    for m in policies.keys() {
+        all_models.insert(m.clone());
+    }
+    for m in postures.keys() {
+        all_models.insert(m.clone());
+    }
+
+    Ok(all_models
+        .into_iter()
+        .map(|m| {
+            let explicit = find_matching_policy(&policies, &m);
+            let empirical = find_matching_posture(&postures, &m);
+            build_effective_model_policy(&m, session_profile, explicit.as_ref(), empirical.as_ref())
+        })
+        .collect())
 }
 
 /// Load up to `limit` newest non-`vault_only` AI preference contrast pairs (`ai_rejection` /
@@ -1014,9 +1256,7 @@ impl Vault {
                 all_models.insert(m.clone());
             }
             for m in postures.keys() {
-                if find_direct_matching_policy(&policies, m).is_none() {
-                    all_models.insert(m.clone());
-                }
+                all_models.insert(m.clone());
             }
 
             let models = all_models
@@ -1024,7 +1264,12 @@ impl Vault {
                 .map(|m| {
                     let explicit = find_matching_policy(&policies, &m);
                     let empirical = find_matching_posture(&postures, &m);
-                    build_effective_model_policy(&m, session_profile, explicit, empirical)
+                    build_effective_model_policy(
+                        &m,
+                        session_profile,
+                        explicit.as_ref(),
+                        empirical.as_ref(),
+                    )
                 })
                 .collect();
 

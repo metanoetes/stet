@@ -1334,3 +1334,274 @@ fn stance_polarity_ppr_separates_endorsed_contested_and_superseded_and_align_mem
             && sa.arrow.valid_until.is_none()
     }));
 }
+
+#[test]
+fn reader_pool_external_epoch_invalidates_topology_on_every_external_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("vault.db");
+
+    let vault_a = Vault::open_with_entropy(
+        &db_path,
+        Key::from_bytes(KEY),
+        RootEntropy::from_bytes(ENTROPY),
+    )
+    .expect("open vault A");
+    let root_pk = root(&vault_a);
+
+    // Seed two visible nodes and advance Vault A's reader pool with sequential reads + writes.
+    add_node(
+        &vault_a,
+        "ext_n1",
+        "zephyr first visibility target",
+        NodeKind::Block,
+        Visibility::Public,
+        None,
+        1_000,
+    );
+    let r1 = vault_a
+        .search_field(SearchFieldRequest {
+            query: "zephyr".into(),
+            kinds: None,
+            as_of: Some(10_000),
+            min_score: Some(0.05),
+            limit: Some(10),
+            query_embedding: None,
+        })
+        .unwrap();
+    assert!(r1.items.iter().any(|h| h.node.id == "ext_n1"));
+
+    // Additional in-process write + sequential reads on A advance pooled connection data_versions
+    // unevenly across the LIFO pool (the exact precondition that masked external commits before).
+    add_node(
+        &vault_a,
+        "ext_n2",
+        "quasar second visibility target",
+        NodeKind::Block,
+        Visibility::Public,
+        None,
+        1_001,
+    );
+    for q in ["zephyr", "quasar", "zephyr"] {
+        let _ = vault_a
+            .search_field(SearchFieldRequest {
+                query: q.into(),
+                kinds: None,
+                as_of: Some(10_000),
+                min_score: Some(0.05),
+                limit: Some(10),
+                query_embedding: None,
+            })
+            .unwrap();
+    }
+
+    // Open external Vault B on the same SQLCipher file and mutate visibility + insert a new node.
+    let vault_b = Vault::open(&db_path, Key::from_bytes(KEY)).expect("open external vault B");
+    vault_b
+        .set_visibility("ext_n1", Visibility::VaultOnly)
+        .expect("external set_visibility vault_only");
+    vault_b
+        .insert_node(NewNode {
+            id: "ext_n3".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk.clone(),
+            parent_id: None,
+            span: None,
+            content: "solstice external addition one".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: vec![],
+            meta_json: None,
+            created_at: 1_002,
+        })
+        .expect("external insert ext_n3");
+
+    // Immediately on the VERY NEXT read, Vault A must observe both mutations!
+    let after_hide = vault_a
+        .search_field(SearchFieldRequest {
+            query: "zephyr".into(),
+            kinds: None,
+            as_of: Some(10_000),
+            min_score: Some(0.05),
+            limit: Some(10),
+            query_embedding: None,
+        })
+        .unwrap();
+    assert!(
+        !after_hide.items.iter().any(|h| h.node.id == "ext_n1"),
+        "external vault_only flip must invalidate TopologySnapshot immediately on next read"
+    );
+    let after_add = vault_a
+        .search_field(SearchFieldRequest {
+            query: "solstice".into(),
+            kinds: None,
+            as_of: Some(10_000),
+            min_score: Some(0.05),
+            limit: Some(10),
+            query_embedding: None,
+        })
+        .unwrap();
+    assert!(
+        after_add.items.iter().any(|h| h.node.id == "ext_n3"),
+        "external node insert must appear immediately on next read"
+    );
+
+    // Repeat a second external mutation after Vault A's reads to prove repeated bumps stay reliable.
+    vault_b
+        .set_visibility("ext_n2", Visibility::VaultOnly)
+        .expect("external hide ext_n2");
+    vault_b
+        .insert_node(NewNode {
+            id: "ext_n4".into(),
+            kind: NodeKind::Block,
+            author_pubkey: root_pk,
+            parent_id: None,
+            span: None,
+            content: "equinox external addition two".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: vec![],
+            meta_json: None,
+            created_at: 1_003,
+        })
+        .expect("external insert ext_n4");
+
+    let after_hide_2 = vault_a
+        .search_field(SearchFieldRequest {
+            query: "quasar".into(),
+            kinds: None,
+            as_of: Some(10_000),
+            min_score: Some(0.05),
+            limit: Some(10),
+            query_embedding: None,
+        })
+        .unwrap();
+    assert!(
+        !after_hide_2.items.iter().any(|h| h.node.id == "ext_n2"),
+        "second external vault_only flip must invalidate TopologySnapshot immediately"
+    );
+    let after_add_2 = vault_a
+        .search_field(SearchFieldRequest {
+            query: "equinox".into(),
+            kinds: None,
+            as_of: Some(10_000),
+            min_score: Some(0.05),
+            limit: Some(10),
+            query_embedding: None,
+        })
+        .unwrap();
+    assert!(
+        after_add_2.items.iter().any(|h| h.node.id == "ext_n4"),
+        "second external node insert must appear immediately"
+    );
+
+    vault_b.close().unwrap();
+    vault_a.close().unwrap();
+}
+
+#[test]
+fn search_field_three_active_routes_recalls_pure_semantic_hit_and_abstains_off_topic() {
+    let vault = vault();
+
+    // 1. Lexical BM25-only hit for query `"lantern"`.
+    add_node(
+        &vault,
+        "bm25_distractor",
+        "A brief note mentioning lantern once in passing.",
+        NodeKind::Block,
+        Visibility::Public,
+        None,
+        1_000,
+    );
+    // 2. Active `#meme` route hit for `"lantern"` tagging a disjoint block.
+    add_node(
+        &vault,
+        "meme_lantern",
+        "lantern",
+        NodeKind::Meme,
+        Visibility::Public,
+        None,
+        1_001,
+    );
+    add_node(
+        &vault,
+        "meme_tagged_block",
+        "Quiet architectural reflection tagged for review.",
+        NodeKind::Block,
+        Visibility::Public,
+        None,
+        1_002,
+    );
+    add_arrow(
+        &vault,
+        "tag_lantern",
+        "meme_tagged_block",
+        "meme_lantern",
+        ArrowRole::Associative,
+        ArrowType::TaggedWith,
+        ArrowStatus::Canon,
+        1_002,
+        None,
+    );
+    // 3. Pure semantic paraphrase hit (ZERO shared lexical tokens with `"lantern"`).
+    add_node(
+        &vault,
+        "semantic_paraphrase",
+        "Portable oil illumination guiding evening travelers through mountain fog.",
+        NodeKind::Block,
+        Visibility::Public,
+        None,
+        1_003,
+    );
+
+    // Embed `semantic_paraphrase` on axis 0; query vector has cosine exactly 0.50 with axis 0.
+    let mut doc_vec = [0.0_f32; EMBEDDING_DIM];
+    doc_vec[0] = 1.0;
+    vault
+        .upsert_semantic_embedding("semantic_paraphrase", &doc_vec, "test-sem-384")
+        .unwrap();
+
+    let mut query_vec = [0.0_f32; EMBEDDING_DIM];
+    query_vec[0] = 0.50;
+    query_vec[1] = (1.0_f32 - 0.50_f32 * 0.50_f32).sqrt();
+
+    // Default MCP floor (`min_score: None` -> 0.20) with all 3 routes active!
+    let result = vault
+        .search_field(SearchFieldRequest {
+            query: "lantern".into(),
+            kinds: None,
+            as_of: Some(5_000),
+            min_score: None,
+            limit: Some(10),
+            query_embedding: Some(query_vec.to_vec()),
+        })
+        .unwrap();
+    assert_eq!(result.min_score, 0.20);
+    assert!(
+        !result.abstained,
+        "3 active routes must not falsely abstain on rank-#1 pure semantic hit (cosine 0.50)"
+    );
+    let sem_hit = result
+        .items
+        .iter()
+        .find(|h| h.node.id == "semantic_paraphrase")
+        .expect("pure semantic paraphrase hit must clear default min_score");
+    assert_eq!(sem_hit.routes.len(), 1);
+    assert_eq!(sem_hit.routes[0].route, "vector");
+    assert!((sem_hit.routes[0].similarity - 0.50).abs() < 1e-4);
+
+    // Genuinely off-topic query (no BM25/meme match, orthogonal vector below cosine floor) abstains.
+    let mut off_topic_vec = [0.0_f32; EMBEDDING_DIM];
+    off_topic_vec[5] = 1.0;
+    let off_topic = vault
+        .search_field(SearchFieldRequest {
+            query: "xkcdqwertyunrelated".into(),
+            kinds: None,
+            as_of: Some(5_000),
+            min_score: None,
+            limit: Some(10),
+            query_embedding: Some(off_topic_vec.to_vec()),
+        })
+        .unwrap();
+    assert!(off_topic.abstained);
+    assert!(off_topic.items.is_empty());
+}

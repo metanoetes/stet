@@ -76,7 +76,7 @@ const BLOCKED_META_MEMES: &[&str] = &[
 /// Normalize a candidate `#meme` label; returns `None` for empty, numeric, overly long, or
 /// meta-conversation filler labels.
 pub fn normalize_meme_label(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_start_matches('#').trim();
+    let trimmed = raw.trim().trim_start_matches('#').trim().replace('_', " ");
     let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut s = collapsed
         .trim_matches(|c: char| {
@@ -620,14 +620,8 @@ fn autowire_node_with_cache_in_tx(
                 "UPDATE nodes SET visibility = 'vault_only', publish_after = NULL WHERE id = ?1",
                 params![node.id],
             )?;
-            tx.execute(
-                "DELETE FROM nodes_semantic_vec WHERE node_id = ?1",
-                params![node.id],
-            )?;
-            tx.execute(
-                "DELETE FROM v8_embedding_meta WHERE node_id = ?1",
-                params![node.id],
-            )?;
+            super::schema::propagate_effective_visibility_upward_in_tx(tx, &node.id, 4)?;
+            super::memome::silence_crawler_findings_for_private_anchors_in_tx(tx)?;
             report.elevated_to_vault_only = true;
         }
         // Skip `#meme` minting and bot stem matching so `#tag`s on a node citing a `vault_only`
@@ -1345,24 +1339,28 @@ fn wire_cross_document_ontology_in_tx(tx: &Transaction<'_>, now: i64) -> Result<
 }
 
 fn is_readable_target_in_tx(tx: &Transaction<'_>, id: &str) -> Result<bool, StoreError> {
-    let node_vis: Option<(String, String, String, i64)> = tx
+    let node_vis: Option<(String, String, String, i64, i64)> = tx
         .query_row(
             "SELECT ev.effective_visibility, \
                     COALESCE(json_extract(n.meta_json, '$.ui_state'), ''), \
                     COALESCE(json_extract(n.local_meta_json, '$.ui_state'), ''), \
+                    (COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 0), \
                     EXISTS (SELECT 1 FROM arrows pa WHERE pa.source_id = n.id \
                             AND pa.role = 'causal' AND pa.type = 'replies_to' \
-                            AND pa.status = 'pruned') \
+                            AND pa.status = 'pruned' \
+                            AND (pa.author_pubkey = n.author_pubkey \
+                                 OR pa.author_pubkey IN (SELECT pubkey FROM actors WHERE author_role = 'human'))) \
              FROM nodes n JOIN node_effective_visibility ev ON ev.node_id = n.id \
              WHERE n.id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    if let Some((vis, meta_ui, local_ui, pruned_reply)) = node_vis {
+    if let Some((vis, meta_ui, local_ui, is_otr, pruned_reply)) = node_vis {
         return Ok(vis != "vault_only"
             && meta_ui != "pruned"
             && local_ui != "pruned"
+            && is_otr == 0
             && pruned_reply == 0);
     }
 
@@ -1612,36 +1610,48 @@ impl Vault {
                     )?;
                     cap_for_eff(&eff)
                 } else {
-                    // Unlabelled `model: None` callers must not bypass restrictive `model_posture_policies`
-                    // (e.g. `max_profile = 'summoned'` or auto-adapted skeptical models).
-                    let policies = super::posture::load_model_policies_in(tx)?;
+                    // Unlabelled `model: None` callers must not bypass restrictive
+                    // `model_posture_policies` OR empirically `auto_adapted` skeptical models
+                    // from `compute_ai_posture_by_model_in`.
                     let mut cap = MAX_PROPOSED_BOT_NODES_PER_HOUR;
-                    for policy in policies.values() {
-                        let eff = super::posture::resolve_effective_model_policy_in(
-                            tx,
-                            ActiveProfile::Revising,
-                            &policy.model,
-                        )?;
+                    for eff in super::posture::resolve_all_effective_model_policies_in(
+                        tx,
+                        ActiveProfile::Revising,
+                    )? {
                         cap = cap.min(cap_for_eff(&eff));
-                        if policy.max_profile.as_deref() == Some("summoned") {
+                        if eff
+                            .explicit_policy
+                            .as_ref()
+                            .and_then(|p| p.max_profile.as_deref())
+                            == Some("summoned")
+                        {
                             cap = cap.min(5usize);
                         }
                     }
                     cap
                 };
-                let since = now.saturating_sub(ONE_HOUR_MS);
-                let recent_count: i64 = tx.query_row(
-                    "SELECT count(*) FROM nodes \
-                     WHERE author_pubkey = ?1 AND created_at >= ?2 \
-                       AND COALESCE(json_extract(meta_json, '$.ui_state'), '') <> 'pruned' \
-                       AND COALESCE(json_extract(local_meta_json, '$.ui_state'), '') <> 'pruned'",
-                    params![bot.pubkey, since],
-                    |r| r.get(0),
+                let model_pubkeys = super::posture::matching_bot_actor_pubkeys_in(
+                    tx,
+                    &bot.pubkey,
+                    clean_model.as_deref(),
                 )?;
-                if recent_count.max(0) as usize >= hourly_cap {
+                let since = now.saturating_sub(ONE_HOUR_MS);
+                let mut recent_count = 0i64;
+                for pk in &model_pubkeys {
+                    let n: i64 = tx.query_row(
+                        "SELECT count(*) FROM nodes \
+                         WHERE author_pubkey = ?1 AND created_at >= ?2 \
+                           AND COALESCE(json_extract(meta_json, '$.ui_state'), '') <> 'pruned' \
+                           AND COALESCE(json_extract(local_meta_json, '$.ui_state'), '') <> 'pruned'",
+                        params![pk, since],
+                        |r| r.get(0),
+                    )?;
+                    recent_count += n.max(0);
+                }
+                if recent_count as usize >= hourly_cap {
                     return Ok(Err(McpToolError::OverBudget {
                         node_id: bot_label.clone(),
-                        open: recent_count.max(0) as usize,
+                        open: recent_count as usize,
                         max: hourly_cap,
                     }));
                 }

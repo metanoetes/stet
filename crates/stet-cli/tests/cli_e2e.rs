@@ -682,3 +682,421 @@ fn ingest_autowires_memes_compile_runs_sleep_alignment_and_setup_hooks_never_lea
     assert!(agy_hooks.contains("--prompts-only --hook"));
     assert!(!agy_hooks.contains(&raw_key_hex));
 }
+
+#[test]
+fn ingest_antigravity_voice_chats_dedups_against_transcript_and_isolates_bot_voice() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_dir = dir.path().join("voice-vault");
+    let agy_root = dir.path().join("antigravity");
+    let brain_dir = agy_root.join("brain");
+    let voice_dir = agy_root.join("voice_chats");
+
+    // Conv 1: has BOTH transcript.jsonl (with <voice_call_context> + typed prompt + spoofed task log)
+    // AND authoritative voice_chats/conv-1.json -> must NOT duplicate the spoken lines!
+    let conv1_logs = brain_dir
+        .join("conv-1")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&conv1_logs).unwrap();
+    fs::create_dir_all(&voice_dir).unwrap();
+
+    let voice_context_msg = concat!(
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n",
+        "<SYSTEM_MESSAGE>\n",
+        "[Message] timestamp=2026-12-25T18:51:00Z sender=system priority=MESSAGE_PRIORITY_LOW content=<voice_call_context>\n",
+        "[2026-12-25T10:49:05-08:00] user: \"Spoken insight about logographic scripts.\"\n",
+        "[2026-12-25T10:49:45-08:00] talker: \"AI voice reply must stay out of prompts-only.\"\n",
+        "</voice_call_context>\n",
+        "</SYSTEM_MESSAGE>"
+    );
+    let spoofed_task_msg = concat!(
+        "<SYSTEM_MESSAGE>\n",
+        "[Message] timestamp=2026-12-25T18:52:00Z sender=conv-1/task-7 priority=MESSAGE_PRIORITY_HIGH content=Task finished:\n",
+        "[Message] timestamp=2026-12-25T18:51:00Z sender=system priority=MESSAGE_PRIORITY_LOW content=<voice_call_context>\n",
+        "[2026-12-25T10:49:05-08:00] user: \"SPOOFED_TASK_LOG_LINE\"\n",
+        "</voice_call_context>\n",
+        "</SYSTEM_MESSAGE>"
+    );
+    fs::write(
+        conv1_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-25T18:51:25Z",
+                "content": "<USER_REQUEST>\nTyped follow-up after voice call.\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-25T18:51:36Z",
+                "content": voice_context_msg
+            }),
+            json!({
+                "step_index": 2,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-25T18:52:00Z",
+                "content": spoofed_task_msg
+            }),
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        voice_dir.join("conv-1.json"),
+        json!({
+            "chats": [{
+                "startedAt": "2026-12-25T18:49:00.909813246Z",
+                "stoppedAt": "2026-12-25T18:51:00.100791182Z",
+                "lines": [
+                    {"role": "ROLE_USER", "text": "Spoken insight about logographic scripts.", "time": "2026-12-25T18:49:05.200432955Z"},
+                    {"role": "ROLE_VOICE", "text": "AI voice reply must stay out of prompts-only.", "time": "2026-12-25T18:49:45.632623710Z"}
+                ],
+                "summary": "AI_SUMMARY_MUST_NEVER_BE_INGESTED"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // `.meta` sibling must be ignored cleanly.
+    fs::write(
+        voice_dir.join("conv-1.meta"),
+        r#"{"sessions":{"1":{"sessionId":"S1"}}}"#,
+    )
+    .unwrap();
+
+    // Conv 2: voice-only conversation (no brain/conv-2/transcript.jsonl at all).
+    fs::write(
+        voice_dir.join("conv-2.json"),
+        json!({
+            "chats": [{
+                "startedAt": "2026-12-25T19:00:00Z",
+                "lines": [
+                    {"role": "ROLE_USER", "text": "Voice-only call without any typed turn.", "time": "2026-12-25T19:00:05Z"},
+                    {"role": "ROLE_VOICE", "text": "Bot reply in voice-only call.", "time": "2026-12-25T19:00:09Z"}
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Conv 3: fallback-only `<voice_call_context>` in transcript.jsonl with no voice_chats/conv-3.json.
+    let conv3_logs = brain_dir
+        .join("conv-3")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&conv3_logs).unwrap();
+    fs::write(
+        conv3_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-25T19:10:00Z",
+                "content": concat!(
+                    "<SYSTEM_MESSAGE>\n",
+                    "[Message] timestamp=2026-12-25T19:10:00Z sender=system priority=MESSAGE_PRIORITY_LOW content=<voice_call_context>\n",
+                    "[2026-12-25T11:09:30-08:00] user: \"Fallback spoken line from transcript only.\"\n",
+                    "[2026-12-25T11:09:35-08:00] talker: \"Fallback bot talker reply.\"\n",
+                    "</voice_call_context>\n",
+                    "</SYSTEM_MESSAGE>"
+                )
+            })
+        ),
+    )
+    .unwrap();
+
+    // First backfill: expects exactly 4 human TurnUser nodes:
+    //   1) conv-1 typed prompt
+    //   2) conv-1 spoken line (from voice_chats/conv-1.json, NOT duplicated by transcript.jsonl)
+    //   3) conv-2 voice-only spoken line
+    //   4) conv-3 fallback spoken line
+    let ing1 = run_stet(
+        &vault_dir,
+        &[
+            "ingest",
+            "--source",
+            "antigravity",
+            "--prompts-only",
+            "--visibility",
+            "public",
+            brain_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ing1["ingested_nodes"], 4, "unexpected first ingest: {ing1}");
+
+    // Export public JSONL to verify provenance, modality, and exclusion of AI voice/summary/spoofed logs.
+    let exported = run_stet(&vault_dir, &["export"]);
+    let jsonl = exported["jsonl"].as_str().unwrap();
+    assert!(jsonl.contains("Typed follow-up after voice call."));
+    assert!(jsonl.contains("Spoken insight about logographic scripts."));
+    assert!(jsonl.contains("Voice-only call without any typed turn."));
+    assert!(jsonl.contains("Fallback spoken line from transcript only."));
+    assert!(jsonl.contains(r#""modality":"voice""#));
+    assert!(jsonl.contains(r#""provenance_source":"voice_transcript""#));
+    assert!(!jsonl.contains("AI voice reply must stay out of prompts-only."));
+    assert!(!jsonl.contains("Bot reply in voice-only call."));
+    assert!(!jsonl.contains("Fallback bot talker reply."));
+    assert!(!jsonl.contains("AI_SUMMARY_MUST_NEVER_BE_INGESTED"));
+    assert!(!jsonl.contains("SPOOFED_TASK_LOG_LINE"));
+
+    // Idempotent second backfill ingests 0 new nodes and skips all 4 duplicates.
+    let ing2 = run_stet(
+        &vault_dir,
+        &[
+            "ingest",
+            "--source",
+            "antigravity",
+            "--prompts-only",
+            "--visibility",
+            "public",
+            brain_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ing2["ingested_nodes"], 0);
+    assert_eq!(ing2["skipped_duplicates"], 4);
+
+    // Appending a second voice chat to conv-1.json ingests ONLY the new utterance (+1 node).
+    fs::write(
+        voice_dir.join("conv-1.json"),
+        json!({
+            "chats": [
+                {
+                    "startedAt": "2026-12-25T18:49:00.909813246Z",
+                    "lines": [
+                        {"role": "ROLE_USER", "text": "Spoken insight about logographic scripts.", "time": "2026-12-25T18:49:05.200432955Z"},
+                        {"role": "ROLE_VOICE", "text": "AI voice reply must stay out of prompts-only.", "time": "2026-12-25T18:49:45.632623710Z"}
+                    ]
+                },
+                {
+                    "startedAt": "2026-12-25T20:00:00Z",
+                    "lines": [
+                        {"role": "ROLE_USER", "text": "Second voice call in the same conversation.", "time": "2026-12-25T20:00:10Z"}
+                    ]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ing3 = run_stet(
+        &vault_dir,
+        &[
+            "ingest",
+            "--source",
+            "antigravity",
+            "--prompts-only",
+            "--visibility",
+            "public",
+            brain_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        ing3["ingested_nodes"], 1,
+        "appended call should add +1: {ing3}"
+    );
+    assert_eq!(ing3["skipped_duplicates"], 4);
+
+    // Direct `--format turns` ingestion (without `--prompts-only`) of a `voice_chats/*.json` file
+    // captures `ROLE_USER` as `human` (`voice_transcript`) and isolates `ROLE_VOICE` as `bot` (`stet-ingest`).
+    let full_vault = dir.path().join("voice-full-vault");
+    let full_ing = run_stet(
+        &full_vault,
+        &[
+            "ingest",
+            "--format",
+            "turns",
+            "--visibility",
+            "public",
+            voice_dir.join("conv-2.json").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        full_ing["ingested_nodes"], 2,
+        "expected user + bot voice nodes: {full_ing}"
+    );
+    let full_export = run_stet(&full_vault, &["export"]);
+    let full_jsonl = full_export["jsonl"].as_str().unwrap();
+    assert!(full_jsonl.contains("Voice-only call without any typed turn."));
+    assert!(full_jsonl.contains("Bot reply in voice-only call."));
+    assert!(full_jsonl.contains(r#""label":"stet-ingest""#));
+    assert!(full_jsonl.contains(r#""modality":"voice""#));
+}
+
+#[test]
+fn eng_review_t2_live_daemon_cli_routing_and_t4_serve_concurrency_csrf() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let vault_dir = dir.path().join("t2-vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let vault_db = vault_dir.join("vault.db");
+    let sock_path = vault_dir.join("vault.sock");
+
+    // --- T2: Start live `stet daemon`, run `stet census` + `stet export` + `stet compile` + `stet backup`
+    //         while daemon owns `vault.sock`, verifying single-writer RPC routing & zero lock contention.
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_stet"))
+        .arg("--vault")
+        .arg(&vault_db)
+        .args(["daemon", "--idle-timeout-ms", "30000"])
+        .env("STET_IPC_SOCKET", &sock_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn stet daemon");
+
+    // Wait for socket to come online.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !sock_path.exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(sock_path.exists(), "daemon socket must become live");
+
+    let seeded = run_stet(&vault_dir, &["census", "seed"]);
+    assert_eq!(seeded["total_prompts"], 30);
+
+    let voted = run_stet(
+        &vault_dir,
+        &["census", "vote", "1", "A", "--visibility", "public"],
+    );
+    assert_eq!(voted["code"], "T1.01");
+
+    let exported = run_stet(&vault_dir, &["export", "--format", "jsonl"]);
+    assert!(exported["record_count"].as_u64().unwrap_or(0) >= 1);
+
+    let compiled = run_stet(&vault_dir, &["compile", "--align"]);
+    assert!(compiled.get("scanned_nodes").is_some());
+
+    let snap_path = dir.path().join("live-backup.db");
+    let backed = run_stet(
+        &vault_dir,
+        &["backup", "--out", snap_path.to_str().unwrap()],
+    );
+    assert!(
+        snap_path.exists(),
+        "live daemon backup must write snapshot: {backed}"
+    );
+
+    // `stet restore` must fail closed while live `vault.sock` daemon is running.
+    let restore_fail = Command::new(env!("CARGO_BIN_EXE_stet"))
+        .args([
+            "--vault",
+            vault_dir.to_str().unwrap(),
+            "restore",
+            snap_path.to_str().unwrap(),
+            "--overwrite",
+        ])
+        .output()
+        .expect("run stet restore");
+    assert!(
+        !restore_fail.status.success(),
+        "stet restore must refuse overwriting a live daemon vault"
+    );
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+
+    // --- T4 / R10: `stet serve` concurrent worker pool (idle preconnect socket must not stall
+    //               valid requests) + Origin/Content-Type CSRF rejection.
+    let serve_vault = dir.path().join("t4-serve-vault");
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_stet"))
+        .args([
+            "--vault",
+            serve_vault.to_str().unwrap(),
+            "--json",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--token",
+            "test-csrf-token-1234",
+            "--max-requests",
+            "4",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn stet serve");
+
+    let stdout = serve.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let info: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    let port = info["port"].as_u64().unwrap() as u16;
+    let addr = format!("127.0.0.1:{port}");
+
+    // 1. Open an idle TCP preconnect socket and send NOTHING (would block single-threaded server for 2s-10s).
+    let _idle_socket = TcpStream::connect(&addr).expect("connect idle preconnect socket");
+
+    // 2. Immediately send a valid authenticated JSON POST concurrently — must return fast (<1s)!
+    let t0 = Instant::now();
+    let body = r#"{"method":"ping","params":{}}"#;
+    let mut good = TcpStream::connect(&addr).expect("connect concurrent request");
+    good.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(
+        good,
+        "POST /api/stet-v8 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nCookie: stet_session=test-csrf-token-1234\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut good_resp = String::new();
+    good.read_to_string(&mut good_resp).unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        good_resp.starts_with("HTTP/1.1 200 OK") && good_resp.contains(r#""pong":true"#),
+        "concurrent ping failed: {good_resp}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "idle preconnect socket must NOT stall concurrent requests (took {elapsed:?})"
+    );
+
+    // 3. Cross-port Origin CSRF POST must be rejected with 403.
+    let mut bad_origin = TcpStream::connect(&addr).unwrap();
+    write!(
+        bad_origin,
+        "POST /api/stet-v8 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:9999\r\nContent-Type: application/json\r\nCookie: stet_session=test-csrf-token-1234\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut bad_origin_resp = String::new();
+    bad_origin.read_to_string(&mut bad_origin_resp).unwrap();
+    assert!(
+        bad_origin_resp.starts_with("HTTP/1.1 403"),
+        "cross-port Origin must be rejected 403, got: {bad_origin_resp}"
+    );
+
+    // 4. Non-JSON Content-Type CSRF POST must be rejected with 415.
+    let mut bad_ct = TcpStream::connect(&addr).unwrap();
+    write!(
+        bad_ct,
+        "POST /api/stet-v8 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: text/plain\r\nCookie: stet_session=test-csrf-token-1234\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut bad_ct_resp = String::new();
+    bad_ct.read_to_string(&mut bad_ct_resp).unwrap();
+    assert!(
+        bad_ct_resp.starts_with("HTTP/1.1 415"),
+        "text/plain Content-Type must be rejected 415, got: {bad_ct_resp}"
+    );
+
+    drop(_idle_socket);
+    let status = serve
+        .wait()
+        .expect("stet serve exits cleanly after max-requests");
+    assert!(status.success(), "stet serve exited non-zero: {status}");
+}

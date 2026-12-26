@@ -8,7 +8,7 @@
 
 use std::any::Any;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -208,15 +208,33 @@ fn execute_write_value(
 
 // ---- Read-Only SQLCipher WAL Pool (`WP-U2`) ------------------------------------------------
 
+struct PooledReaders {
+    conns: Mutex<Vec<Connection>>,
+    probe: Mutex<Option<(Connection, i64)>>,
+    ready: Condvar,
+    closed: AtomicBool,
+    external_epoch: AtomicU64,
+}
+
 enum ReaderBackend {
-    Pooled {
-        conns: Mutex<Vec<(Connection, i64)>>,
-        ready: Condvar,
-        closed: AtomicBool,
-        last_seen_dv: AtomicI64,
-        external_epoch: AtomicU64,
-    },
+    Pooled(Box<PooledReaders>),
     InMemoryFallback,
+}
+
+fn open_read_only_conn(path: &Path, key: &Key) -> Result<Connection, StoreError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    set_busy_timeout(&conn)?;
+    unlock(&conn, key)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    ensure_sqlite_vec(&conn)?;
+    let _ = conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |r| {
+        r.get::<_, i64>(0)
+    });
+    Ok(conn)
 }
 
 /// Concurrent read-only SQLCipher WAL connection pool (`PRAGMA query_only = ON`) eliminating
@@ -236,36 +254,22 @@ impl ReaderPool {
     ) -> Result<Self, StoreError> {
         let cap = pool_size.clamp(1, 8);
         let mut conns = Vec::with_capacity(cap);
-        let mut initial_dv = 0i64;
-        for idx in 0..cap {
-            let conn = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            set_busy_timeout(&conn)?;
-            unlock(&conn, key)?;
-            conn.pragma_update(None, "foreign_keys", "ON")?;
-            conn.pragma_update(None, "query_only", "ON")?;
-            ensure_sqlite_vec(&conn)?;
-            let _ = conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |r| {
-                r.get::<_, i64>(0)
-            });
-            let init_dv: i64 = conn
-                .query_row("PRAGMA data_version", [], |r| r.get(0))
-                .unwrap_or(0);
-            if idx == 0 {
-                initial_dv = init_dv;
-            }
-            conns.push((conn, init_dv));
+        for _ in 0..cap {
+            conns.push(open_read_only_conn(path, key)?);
         }
+        // Dedicated read-only probe connection: SQLite `PRAGMA data_version` is per-connection,
+        // so probing a single dedicated handle reliably observes every external process commit
+        // without cross-connection `data_version` skew across the LIFO pool.
+        let probe_conn = open_read_only_conn(path, key)?;
+        let initial_dv: i64 = probe_conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         Ok(Self {
-            backend: Arc::new(ReaderBackend::Pooled {
+            backend: Arc::new(ReaderBackend::Pooled(Box::new(PooledReaders {
                 conns: Mutex::new(conns),
+                probe: Mutex::new(Some((probe_conn, initial_dv))),
                 ready: Condvar::new(),
                 closed: AtomicBool::new(false),
-                last_seen_dv: AtomicI64::new(initial_dv),
                 external_epoch: AtomicU64::new(0),
-            }),
+            }))),
         })
     }
 
@@ -279,84 +283,37 @@ impl ReaderPool {
     pub(crate) fn current_external_epoch(&self) -> u64 {
         match &*self.backend {
             ReaderBackend::InMemoryFallback => 0,
-            ReaderBackend::Pooled { external_epoch, .. } => external_epoch.load(Ordering::Acquire),
+            ReaderBackend::Pooled(pooled) => pooled.external_epoch.load(Ordering::Acquire),
         }
     }
 
-    /// Observe SQLite's `PRAGMA data_version` on a pooled reader connection so external writers
-    /// (such as `stet-cli` writing while `stet-vaultd` is live) immediately bump the cache epoch
-    /// without per-connection cache thrashing across the pooled handles.
+    /// Observe SQLite's per-connection `PRAGMA data_version` on the dedicated read-only probe
+    /// connection so external writers (such as `stet-cli` writing while `stet-vaultd` is live)
+    /// deterministically bump the cache epoch on the very next read.
     pub(crate) fn external_epoch(&self) -> Result<u64, StoreError> {
         match &*self.backend {
             ReaderBackend::InMemoryFallback => Ok(0),
-            ReaderBackend::Pooled {
-                conns,
-                ready,
-                closed,
-                last_seen_dv,
-                external_epoch,
-            } => {
-                let (conn, mut last_dv) = {
-                    let mut guard = conns
-                        .lock()
-                        .map_err(|_| StoreError::Internal("reader pool mutex poisoned".into()))?;
-                    loop {
-                        if closed.load(Ordering::Acquire) {
-                            return Err(StoreError::QueueClosed);
-                        }
-                        if let Some(entry) = guard.pop() {
-                            break entry;
-                        }
-                        guard = ready.wait(guard).map_err(|_| {
-                            StoreError::Internal("reader pool condvar poisoned".into())
-                        })?;
-                    }
-                };
-                let dv_res = conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
-                let epoch_val = match dv_res {
-                    Ok(dv) => {
-                        if dv != last_dv {
-                            last_dv = dv;
-                        }
-                        let mut seen = last_seen_dv.load(Ordering::Acquire);
-                        let mut bumped = false;
-                        while dv > seen {
-                            match last_seen_dv.compare_exchange_weak(
-                                seen,
-                                dv,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            ) {
-                                Ok(_) => {
-                                    bumped = true;
-                                    break;
-                                }
-                                Err(actual) => seen = actual,
-                            }
-                        }
-                        if bumped {
-                            external_epoch.fetch_add(1, Ordering::AcqRel) + 1
-                        } else {
-                            external_epoch.load(Ordering::Acquire)
-                        }
-                    }
-                    Err(err) => {
-                        if !closed.load(Ordering::Acquire) {
-                            if let Ok(mut guard) = conns.lock() {
-                                guard.push((conn, last_dv));
-                                ready.notify_one();
-                            }
-                        }
-                        return Err(StoreError::from(err));
-                    }
-                };
-                if !closed.load(Ordering::Acquire) {
-                    if let Ok(mut guard) = conns.lock() {
-                        guard.push((conn, last_dv));
-                        ready.notify_one();
-                    }
+            ReaderBackend::Pooled(pooled) => {
+                if pooled.closed.load(Ordering::Acquire) {
+                    return Err(StoreError::QueueClosed);
                 }
-                Ok(epoch_val)
+                let mut guard = pooled
+                    .probe
+                    .lock()
+                    .map_err(|_| StoreError::Internal("reader probe mutex poisoned".into()))?;
+                if pooled.closed.load(Ordering::Acquire) {
+                    return Err(StoreError::QueueClosed);
+                }
+                let Some((conn, prev_dv)) = guard.as_mut() else {
+                    return Err(StoreError::QueueClosed);
+                };
+                let dv: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+                if dv != *prev_dv {
+                    *prev_dv = dv;
+                    Ok(pooled.external_epoch.fetch_add(1, Ordering::AcqRel) + 1)
+                } else {
+                    Ok(pooled.external_epoch.load(Ordering::Acquire))
+                }
             }
         }
     }
@@ -370,79 +327,60 @@ impl ReaderPool {
     {
         match &*self.backend {
             ReaderBackend::InMemoryFallback => writer.read(run),
-            ReaderBackend::Pooled {
-                conns,
-                ready,
-                closed,
-                ..
-            } => {
-                let entry = {
-                    let mut guard = conns
+            ReaderBackend::Pooled(pooled) => {
+                let conn = {
+                    let mut guard = pooled
+                        .conns
                         .lock()
                         .map_err(|_| StoreError::Internal("reader pool mutex poisoned".into()))?;
                     loop {
-                        if closed.load(Ordering::Acquire) {
+                        if pooled.closed.load(Ordering::Acquire) {
                             return Err(StoreError::QueueClosed);
                         }
                         if let Some(c) = guard.pop() {
                             break c;
                         }
-                        guard = ready.wait(guard).map_err(|_| {
+                        guard = pooled.ready.wait(guard).map_err(|_| {
                             StoreError::Internal("reader pool condvar poisoned".into())
                         })?;
                     }
                 };
                 struct ReturnGuard<'a> {
-                    backend: &'a ReaderBackend,
-                    entry: Option<(Connection, i64)>,
+                    pooled: &'a PooledReaders,
+                    conn: Option<Connection>,
                 }
                 impl Drop for ReturnGuard<'_> {
                     fn drop(&mut self) {
-                        if let (
-                            Some(c),
-                            ReaderBackend::Pooled {
-                                conns,
-                                ready,
-                                closed,
-                                ..
-                            },
-                        ) = (self.entry.take(), self.backend)
-                        {
-                            if !closed.load(Ordering::Acquire) {
-                                if let Ok(mut guard) = conns.lock() {
+                        if let Some(c) = self.conn.take() {
+                            if !self.pooled.closed.load(Ordering::Acquire) {
+                                if let Ok(mut guard) = self.pooled.conns.lock() {
                                     guard.push(c);
-                                    ready.notify_one();
+                                    self.pooled.ready.notify_one();
                                 }
                             }
                         }
                     }
                 }
                 let guard = ReturnGuard {
-                    backend: &self.backend,
-                    entry: Some(entry),
+                    pooled,
+                    conn: Some(conn),
                 };
-                run(&guard
-                    .entry
-                    .as_ref()
-                    .expect("checked-out reader connection")
-                    .0)
+                run(guard.conn.as_ref().expect("checked-out reader connection"))
             }
         }
     }
 
-    /// Drain and drop all pooled reader connections so WAL checkpointing can truncate cleanly.
+    /// Drain and drop all pooled reader connections and the probe handle so WAL checkpointing can
+    /// truncate cleanly.
     pub(crate) fn close(&self) {
-        if let ReaderBackend::Pooled {
-            conns,
-            ready,
-            closed,
-            ..
-        } = &*self.backend
-        {
-            closed.store(true, Ordering::Release);
-            if let Ok(mut guard) = conns.lock() {
+        if let ReaderBackend::Pooled(pooled) = &*self.backend {
+            pooled.closed.store(true, Ordering::Release);
+            if let Ok(mut guard) = pooled.conns.lock() {
                 guard.clear();
-                ready.notify_all();
+                pooled.ready.notify_all();
+            }
+            if let Ok(mut probe_guard) = pooled.probe.lock() {
+                *probe_guard = None;
             }
         }
     }

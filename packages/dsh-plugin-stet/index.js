@@ -30,7 +30,6 @@ import {
   registerCompositionAgentIntegration,
 } from './host/composition-tools.js'
 import {
-  createStetMemeBridge,
   createV8OntologyCompiler,
 } from './host/v8-ontology.js'
 import { createV8SemanticEmbedder } from './host/v8-embedder.js'
@@ -281,23 +280,6 @@ export function apply(ctx, config = {}) {
           semanticEmbedder,
         })
       : null
-    const memeBridge = v8
-      ? createStetMemeBridge({
-          getHostCall: () => liveV8Route?.hostCall ?? null,
-        })
-      : null
-
-    if (memeBridge && typeof ctx.effect === 'function') {
-      ctx.effect(() => {
-        globalThis.__STET_V8_MEME_BRIDGE__ = memeBridge
-        return () => {
-          if (globalThis.__STET_V8_MEME_BRIDGE__ === memeBridge) {
-            delete globalThis.__STET_V8_MEME_BRIDGE__
-          }
-        }
-      }, 'stet: v8 meme bridge')
-    }
-
     if (compositionBridge) {
       registerCompositionAgentIntegration(ctx, compositionBridge, ontologyCompiler)
     }

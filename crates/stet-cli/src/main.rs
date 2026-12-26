@@ -18,9 +18,14 @@ mod wrap;
 
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -29,8 +34,8 @@ use serve::{run_serve, ServeOptions};
 use setup::{execute_setup, McpHost};
 use stet_vault::store::Key;
 use stet_vault::v8::census::{
-    diff_census_jsonl, find_census_prompt, CensusAnswerMode, CensusAnswerRequest, CensusPreference,
-    CredoFormat,
+    diff_census_jsonl, find_census_prompt, CensusAnswerMode, CensusAnswerOutcome,
+    CensusAnswerRequest, CensusDiffReport, CensusPreference, CensusState, CredoFormat, LivingCredo,
 };
 use stet_vault::v8::daemon::{
     open_configured_vault, resolve_vault_runtime_config, run_with_cli_args,
@@ -38,10 +43,11 @@ use stet_vault::v8::daemon::{
 use stet_vault::v8::nostr::{nostr_to_wire, NostrEvent, RelayServerFrame};
 use stet_vault::v8::privacy::{
     keychain_status_for_key_file, restore_encrypted_snapshot, unwrap_key_file_from_macos_keychain,
-    wrap_key_file_in_macos_keychain, BackupVaultRequest,
+    wrap_key_file_in_macos_keychain, BackupVaultOutcome, BackupVaultRequest,
 };
+use stet_vault::v8::protocol::{ExportJsonlOutcome, PeerImportReport};
 use stet_vault::v8::signing::canonicalize_jcs;
-use stet_vault::v8::Visibility;
+use stet_vault::v8::{CompileOntologyOutcome, Visibility};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -59,6 +65,12 @@ fn print_top_help() {
            wrap      Zero-permission POSIX PTY wrapper for CLI agents (hermes, claude, codex, gemini)\n  \
            compile   Run headless L2.5 self-wiring, optional --llm / --synthesize-memes, and --align sleep\n  \
            analyze   Decompose a single essay into a Thesis -> Premises -> Evidence -> Objections argument graph\n  \
+           doctor    Run deterministic full-graph invariant health audit (and safe --fix repairs)\n  \
+           crawl     Run epigenetic Markov crawlers (pioneer, logician, chiasma, repair, eraser, all)\n  \
+           flag      Set, clear, or inspect chromatin promote/inhibit/insulator/poised binding flags\n  \
+           drone     Inspect and resolve unread subconscious crawler findings (list, ack, promote, dismiss)\n  \
+           memosomes Decompose solo or peer slice into empirical memosomes & Hasse-diagram DAGs\n  \
+           arrow     Mutate or delete edges directly (nodes remain immutable)\n  \
            census    Seed, answer, render Living Credo, and diff Genesis Census v1\n  \
            export    Export verified .stet.jsonl, Nostr NIP-01 events, or Living Credo\n  \
            import    Verify and import a peer .stet.jsonl or Nostr event stream\n  \
@@ -79,6 +91,85 @@ fn emit_json<T: Serialize>(value: &T) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     println!("{text}");
     Ok(())
+}
+
+/// Route a CLI operation over an already-running `stet-vaultd` `vault.sock` whenever live (`T2`).
+/// Returns `None` ONLY when `socket_path` is absent or refuses connection (offline fallback), and
+/// `Some(Err(..))` for any live daemon RPC or protocol error so failures never silently split-brain.
+#[cfg(unix)]
+fn try_daemon_rpc_with_timeout<T: DeserializeOwned>(
+    socket_path: &Path,
+    method: &str,
+    params: Value,
+    read_timeout: Option<Duration>,
+) -> Option<Result<T, String>> {
+    if !socket_path.exists() {
+        return None;
+    }
+    let mut stream = UnixStream::connect(socket_path).ok()?;
+    let _ = stream.set_read_timeout(read_timeout);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let req = json!({
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let mut wire = match serde_json::to_string(&req) {
+        Ok(s) => s,
+        Err(e) => return Some(Err(format!("encode daemon rpc `{method}`: {e}"))),
+    };
+    wire.push('\n');
+    if let Err(e) = stream
+        .write_all(wire.as_bytes())
+        .and_then(|_| stream.flush())
+    {
+        return Some(Err(format!("write daemon rpc `{method}`: {e}")));
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if let Err(e) = reader.read_line(&mut line) {
+        return Some(Err(format!("read daemon rpc `{method}` response: {e}")));
+    }
+    let resp: Value = match serde_json::from_str(line.trim()) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(format!("parse daemon rpc `{method}` response: {e}"))),
+    };
+    if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code = resp
+            .pointer("/error/code")
+            .and_then(Value::as_str)
+            .unwrap_or("daemon_error");
+        let msg = resp
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("daemon RPC failed");
+        return Some(Err(format!("{code}: {msg}")));
+    }
+    let val = resp.get("value").cloned().unwrap_or(Value::Null);
+    match serde_json::from_value::<T>(val) {
+        Ok(parsed) => Some(Ok(parsed)),
+        Err(e) => Some(Err(format!("decode daemon rpc `{method}` value: {e}"))),
+    }
+}
+
+#[cfg(not(unix))]
+fn try_daemon_rpc_with_timeout<T: DeserializeOwned>(
+    _socket_path: &Path,
+    _method: &str,
+    _params: Value,
+    _read_timeout: Option<Duration>,
+) -> Option<Result<T, String>> {
+    None
+}
+
+fn try_daemon_rpc<T: DeserializeOwned>(
+    socket_path: &Path,
+    method: &str,
+    params: Value,
+) -> Option<Result<T, String>> {
+    try_daemon_rpc_with_timeout(socket_path, method, params, Some(Duration::from_secs(120)))
 }
 
 fn read_path_or_stdin(path_or_dash: &str) -> Result<String, String> {
@@ -393,9 +484,15 @@ fn run_census_cmd(
         }
         "seed" => {
             let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-            let vault = open_configured_vault(&cfg)?;
-            let state = vault.seed_genesis_census().map_err(|e| e.to_string())?;
-            vault.close().map_err(|e| e.to_string())?;
+            let state: CensusState =
+                if let Some(res) = try_daemon_rpc(&cfg.socket_path, "seed_census", json!({})) {
+                    res?
+                } else {
+                    let vault = open_configured_vault(&cfg)?;
+                    let st = vault.seed_genesis_census().map_err(|e| e.to_string())?;
+                    vault.close().map_err(|e| e.to_string())?;
+                    st
+                };
             if json_out {
                 emit_json(&state)?;
             } else {
@@ -428,9 +525,15 @@ fn run_census_cmd(
                 }
             }
             let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-            let vault = open_configured_vault(&cfg)?;
-            let mut state = vault.census_state().map_err(|e| e.to_string())?;
-            vault.close().map_err(|e| e.to_string())?;
+            let mut state: CensusState =
+                if let Some(res) = try_daemon_rpc(&cfg.socket_path, "census_state", json!({})) {
+                    res?
+                } else {
+                    let vault = open_configured_vault(&cfg)?;
+                    let st = vault.census_state().map_err(|e| e.to_string())?;
+                    vault.close().map_err(|e| e.to_string())?;
+                    st
+                };
             if let Some(t) = tier_filter {
                 state.prompts.retain(|p| p.tier == t);
             }
@@ -510,20 +613,36 @@ fn run_census_cmd(
                 CensusPreference::Prefers
             };
             let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-            let vault = open_configured_vault(&cfg)?;
-            let outcome = vault
-                .answer_census(CensusAnswerRequest {
-                    prompt_id,
-                    mode: CensusAnswerMode::Vote,
-                    target_id,
-                    preference: Some(preference),
-                    content: None,
-                    visibility,
-                    supersedes_node_id: supersedes,
-                    trace: None,
-                })
-                .map_err(|e| e.to_string())?;
-            vault.close().map_err(|e| e.to_string())?;
+            let outcome: CensusAnswerOutcome = if let Some(res) = try_daemon_rpc(
+                &cfg.socket_path,
+                "answer_census",
+                json!({
+                    "prompt_id": prompt_id,
+                    "mode": CensusAnswerMode::Vote,
+                    "target_id": target_id,
+                    "preference": preference,
+                    "visibility": visibility,
+                    "supersedes_node_id": supersedes,
+                }),
+            ) {
+                res?
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let out = vault
+                    .answer_census(CensusAnswerRequest {
+                        prompt_id,
+                        mode: CensusAnswerMode::Vote,
+                        target_id,
+                        preference: Some(preference),
+                        content: None,
+                        visibility,
+                        supersedes_node_id: supersedes,
+                        trace: None,
+                    })
+                    .map_err(|e| e.to_string())?;
+                vault.close().map_err(|e| e.to_string())?;
+                out
+            };
             if json_out {
                 emit_json(&outcome)?;
             } else {
@@ -589,20 +708,36 @@ fn run_census_cmd(
                 resolve_prompt_and_option(&positionals[0], target_sel.as_deref())?;
             let text = positionals[1..].join(" ");
             let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-            let vault = open_configured_vault(&cfg)?;
-            let outcome = vault
-                .answer_census(CensusAnswerRequest {
-                    prompt_id,
-                    mode,
-                    target_id,
-                    preference: None,
-                    content: Some(text),
-                    visibility,
-                    supersedes_node_id: supersedes,
-                    trace: None,
-                })
-                .map_err(|e| e.to_string())?;
-            vault.close().map_err(|e| e.to_string())?;
+            let outcome: CensusAnswerOutcome = if let Some(res) = try_daemon_rpc(
+                &cfg.socket_path,
+                "answer_census",
+                json!({
+                    "prompt_id": prompt_id,
+                    "mode": mode,
+                    "target_id": target_id,
+                    "content": text,
+                    "visibility": visibility,
+                    "supersedes_node_id": supersedes,
+                }),
+            ) {
+                res?
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let out = vault
+                    .answer_census(CensusAnswerRequest {
+                        prompt_id,
+                        mode,
+                        target_id,
+                        preference: None,
+                        content: Some(text),
+                        visibility,
+                        supersedes_node_id: supersedes,
+                        trace: None,
+                    })
+                    .map_err(|e| e.to_string())?;
+                vault.close().map_err(|e| e.to_string())?;
+                out
+            };
             if json_out {
                 emit_json(&outcome)?;
             } else {
@@ -649,11 +784,23 @@ fn run_census_cmd(
                 }
             }
             let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-            let vault = open_configured_vault(&cfg)?;
-            let credo = vault
-                .render_living_credo(format, include_staged)
-                .map_err(|e| e.to_string())?;
-            vault.close().map_err(|e| e.to_string())?;
+            let credo: LivingCredo = if let Some(res) = try_daemon_rpc(
+                &cfg.socket_path,
+                "render_credo",
+                json!({
+                    "format": format,
+                    "include_staged": include_staged,
+                }),
+            ) {
+                res?
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let out = vault
+                    .render_living_credo(format, include_staged)
+                    .map_err(|e| e.to_string())?;
+                vault.close().map_err(|e| e.to_string())?;
+                out
+            };
 
             if let Some(path) = &out_path {
                 write_out_or_print(Some(path), &credo.content)?;
@@ -698,13 +845,24 @@ fn run_census_cmd(
             let peer_target = peer_path.ok_or("census diff requires <peer.stet.jsonl | ->")?;
             let peer_jsonl = read_path_or_stdin(&peer_target)?;
             let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-            let vault = open_configured_vault(&cfg)?;
-            let local_jsonl = vault
-                .export_jsonl_with_options(include_staged)
-                .map_err(|e| e.to_string())?
-                .jsonl;
-            vault.close().map_err(|e| e.to_string())?;
-            let diff = diff_census_jsonl(&local_jsonl, &peer_jsonl).map_err(|e| e.to_string())?;
+            let diff: CensusDiffReport = if let Some(res) = try_daemon_rpc(
+                &cfg.socket_path,
+                "diff_census",
+                json!({
+                    "peer_jsonl": peer_jsonl,
+                    "include_staged": include_staged,
+                }),
+            ) {
+                res?
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let local_jsonl = vault
+                    .export_jsonl_with_options(include_staged)
+                    .map_err(|e| e.to_string())?
+                    .jsonl;
+                vault.close().map_err(|e| e.to_string())?;
+                diff_census_jsonl(&local_jsonl, &peer_jsonl).map_err(|e| e.to_string())?
+            };
             if json_out {
                 emit_json(&diff)?;
             } else {
@@ -770,13 +928,26 @@ fn run_export_cmd(
     }
 
     let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-    let vault = open_configured_vault(&cfg)?;
 
-    let result = match format.as_str() {
+    match format.as_str() {
         "jsonl" => {
-            let bundle = vault
-                .export_jsonl_full(include_staged, include_obfuscated_ghosts)
-                .map_err(|e| e.to_string())?;
+            let bundle: ExportJsonlOutcome = if let Some(res) = try_daemon_rpc(
+                &cfg.socket_path,
+                "export_jsonl",
+                json!({
+                    "include_staged": include_staged,
+                    "include_obfuscated_ghosts": include_obfuscated_ghosts,
+                }),
+            ) {
+                res?
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let out = vault
+                    .export_jsonl_full(include_staged, include_obfuscated_ghosts)
+                    .map_err(|e| e.to_string())?;
+                let _ = vault.close();
+                out
+            };
             if let Some(p) = &out_path {
                 write_out_or_print(Some(p), &bundle.jsonl)?;
                 if json_out {
@@ -792,9 +963,20 @@ fn run_export_cmd(
             Ok(())
         }
         "nostr" => {
-            let events = vault
-                .export_nostr_events(include_staged)
-                .map_err(|e| e.to_string())?;
+            let events: Vec<NostrEvent> = if let Some(res) = try_daemon_rpc(
+                &cfg.socket_path,
+                "export_nostr",
+                json!({ "include_staged": include_staged }),
+            ) {
+                res?
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let out = vault
+                    .export_nostr_events(include_staged)
+                    .map_err(|e| e.to_string())?;
+                let _ = vault.close();
+                out
+            };
             let serialized = format!(
                 "{}\n",
                 serde_json::to_string_pretty(&events).map_err(|e| e.to_string())?
@@ -812,9 +994,23 @@ fn run_export_cmd(
             Ok(())
         }
         "credo-md" | "markdown" => {
-            let credo = vault
-                .render_living_credo(CredoFormat::Markdown, include_staged)
-                .map_err(|e| e.to_string())?;
+            let credo: LivingCredo = if let Some(res) = try_daemon_rpc(
+                &cfg.socket_path,
+                "render_credo",
+                json!({
+                    "format": CredoFormat::Markdown,
+                    "include_staged": include_staged,
+                }),
+            ) {
+                res?
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let out = vault
+                    .render_living_credo(CredoFormat::Markdown, include_staged)
+                    .map_err(|e| e.to_string())?;
+                let _ = vault.close();
+                out
+            };
             if let Some(p) = &out_path {
                 write_out_or_print(Some(p), &credo.content)?;
             } else if json_out {
@@ -825,9 +1021,23 @@ fn run_export_cmd(
             Ok(())
         }
         "credo-html" | "html" => {
-            let credo = vault
-                .render_living_credo(CredoFormat::Html, include_staged)
-                .map_err(|e| e.to_string())?;
+            let credo: LivingCredo = if let Some(res) = try_daemon_rpc(
+                &cfg.socket_path,
+                "render_credo",
+                json!({
+                    "format": CredoFormat::Html,
+                    "include_staged": include_staged,
+                }),
+            ) {
+                res?
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let out = vault
+                    .render_living_credo(CredoFormat::Html, include_staged)
+                    .map_err(|e| e.to_string())?;
+                let _ = vault.close();
+                out
+            };
             if let Some(p) = &out_path {
                 write_out_or_print(Some(p), &credo.content)?;
             } else if json_out {
@@ -840,9 +1050,7 @@ fn run_export_cmd(
         other => Err(format!(
             "unknown export --format `{other}` (expected jsonl|nostr|credo-md|credo-html)"
         )),
-    };
-    let _ = vault.close();
-    result
+    }
 }
 
 fn run_import_cmd(
@@ -905,11 +1113,23 @@ fn run_import_cmd(
     };
 
     let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-    let vault = open_configured_vault(&cfg)?;
-    let report = vault
-        .import_peer_jsonl(&slice_id, &jsonl)
-        .map_err(|e| e.to_string())?;
-    vault.close().map_err(|e| e.to_string())?;
+    let report: PeerImportReport = if let Some(res) = try_daemon_rpc(
+        &cfg.socket_path,
+        "import_peer_jsonl",
+        json!({
+            "slice_id": slice_id,
+            "jsonl": jsonl,
+        }),
+    ) {
+        res?
+    } else {
+        let vault = open_configured_vault(&cfg)?;
+        let rep = vault
+            .import_peer_jsonl(&slice_id, &jsonl)
+            .map_err(|e| e.to_string())?;
+        vault.close().map_err(|e| e.to_string())?;
+        rep
+    };
 
     if json_out {
         emit_json(&report)?;
@@ -987,24 +1207,54 @@ fn run_compile_cmd(
         }
     }
     let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-    let vault = open_configured_vault(&cfg)?;
     if embed && !llm && !synthesize_memes && !align {
-        let model = vault.embedder_model();
-        let mut total_embedded = 0usize;
-        if !dry_run {
-            let max_total = limit.unwrap_or(usize::MAX);
-            while total_embedded < max_total {
-                let batch = (max_total - total_embedded).min(32);
-                let n = vault
-                    .backfill_semantic_embeddings(Some(batch))
-                    .map_err(|e| e.to_string())?;
-                total_embedded += n;
-                if n == 0 {
-                    break;
+        let (model, total_embedded): (Option<String>, usize) = if let Some(space_res) =
+            try_daemon_rpc::<Value>(&cfg.socket_path, "active_embedding_space", json!({}))
+        {
+            let space_val = space_res?;
+            let model = space_val
+                .get("configured_model")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let mut total = 0usize;
+            if !dry_run {
+                let max_total = limit.unwrap_or(usize::MAX);
+                while total < max_total {
+                    let batch = (max_total - total).min(32);
+                    let res = try_daemon_rpc::<Value>(
+                        &cfg.socket_path,
+                        "backfill_semantic_embeddings",
+                        json!({ "limit": batch }),
+                    )
+                    .ok_or_else(|| "stet-vaultd socket closed mid-backfill".to_owned())??;
+                    let n = res.get("written").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    total += n;
+                    if n == 0 {
+                        break;
+                    }
                 }
             }
-        }
-        let _ = vault.close();
+            (model, total)
+        } else {
+            let vault = open_configured_vault(&cfg)?;
+            let model = vault.embedder_model();
+            let mut total_embedded = 0usize;
+            if !dry_run {
+                let max_total = limit.unwrap_or(usize::MAX);
+                while total_embedded < max_total {
+                    let batch = (max_total - total_embedded).min(32);
+                    let n = vault
+                        .backfill_semantic_embeddings(Some(batch))
+                        .map_err(|e| e.to_string())?;
+                    total_embedded += n;
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = vault.close();
+            (model, total_embedded)
+        };
         if json_out {
             emit_json(&json!({
                 "model": model,
@@ -1019,33 +1269,79 @@ fn run_compile_cmd(
         return Ok(());
     }
 
-    let res = vault
-        .compile_ontology(stet_vault::v8::CompileOntologyRequest {
-            align,
-            dry_run,
-            llm,
-            synthesize_memes,
-            force,
-            limit,
-        })
-        .map_err(|e| e.to_string());
-    let mut embedded_nodes = 0usize;
-    if embed && !dry_run && res.is_ok() {
-        let max_total = limit.unwrap_or(usize::MAX);
-        while embedded_nodes < max_total {
-            let batch = (max_total - embedded_nodes).min(32);
-            let n = vault
-                .backfill_semantic_embeddings(Some(batch))
-                .map_err(|e| e.to_string())?;
-            embedded_nodes += n;
-            if n == 0 {
-                break;
+    let (outcome, embedded_nodes, embed_model): (CompileOntologyOutcome, usize, Option<String>) =
+        if let Some(res) = try_daemon_rpc_with_timeout::<CompileOntologyOutcome>(
+            &cfg.socket_path,
+            "compile_ontology",
+            json!({
+                "align": align,
+                "dry_run": dry_run,
+                "llm": llm,
+                "synthesize_memes": synthesize_memes,
+                "force": force,
+                "limit": limit,
+            }),
+            None,
+        ) {
+            let outcome = res?;
+            let mut embedded_nodes = 0usize;
+            if embed && !dry_run {
+                let max_total = limit.unwrap_or(usize::MAX);
+                while embedded_nodes < max_total {
+                    let batch = (max_total - embedded_nodes).min(32);
+                    let bres = try_daemon_rpc_with_timeout::<Value>(
+                        &cfg.socket_path,
+                        "backfill_semantic_embeddings",
+                        json!({ "limit": batch }),
+                        None,
+                    )
+                    .ok_or_else(|| "stet-vaultd socket closed mid-backfill".to_owned())??;
+                    let n = bres.get("written").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    embedded_nodes += n;
+                    if n == 0 {
+                        break;
+                    }
+                }
             }
-        }
-    }
-    let embed_model = vault.embedder_model();
-    let _ = vault.close();
-    let outcome = res?;
+            let embed_model =
+                try_daemon_rpc::<Value>(&cfg.socket_path, "active_embedding_space", json!({}))
+                    .and_then(Result::ok)
+                    .and_then(|v| {
+                        v.get("configured_model")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    });
+            (outcome, embedded_nodes, embed_model)
+        } else {
+            let vault = open_configured_vault(&cfg)?;
+            let res = vault
+                .compile_ontology(stet_vault::v8::CompileOntologyRequest {
+                    align,
+                    dry_run,
+                    llm,
+                    synthesize_memes,
+                    force,
+                    limit,
+                })
+                .map_err(|e| e.to_string());
+            let mut embedded_nodes = 0usize;
+            if embed && !dry_run && res.is_ok() {
+                let max_total = limit.unwrap_or(usize::MAX);
+                while embedded_nodes < max_total {
+                    let batch = (max_total - embedded_nodes).min(32);
+                    let n = vault
+                        .backfill_semantic_embeddings(Some(batch))
+                        .map_err(|e| e.to_string())?;
+                    embedded_nodes += n;
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+            let embed_model = vault.embedder_model();
+            let _ = vault.close();
+            (res?, embedded_nodes, embed_model)
+        };
     if json_out {
         emit_json(&outcome)?;
     } else {
@@ -1347,9 +1643,16 @@ fn run_models_cmd(
         }
         "status" | "list" => {
             let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-            let vault = open_configured_vault(&cfg)?;
-            let overview = vault.get_model_routing().map_err(|e| e.to_string())?;
-            let _ = vault.close();
+            let overview: stet_vault::v8::ModelRoutingOverview = if let Some(res) =
+                try_daemon_rpc(&cfg.socket_path, "get_model_routing", json!({}))
+            {
+                res?
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let res = vault.get_model_routing().map_err(|e| e.to_string());
+                let _ = vault.close();
+                res?
+            };
             if json_out {
                 emit_json(&overview)?;
             } else {
@@ -1443,10 +1746,17 @@ fn run_models_cmd(
                 ModelRole::Embed => req.embed = Some(slot),
             }
             let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-            let vault = open_configured_vault(&cfg)?;
-            let res = vault.set_model_routing(req).map_err(|e| e.to_string());
-            let _ = vault.close();
-            let overview = res?;
+            let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+            let overview: stet_vault::v8::ModelRoutingOverview = if let Some(res) =
+                try_daemon_rpc(&cfg.socket_path, "set_model_routing", req_json)
+            {
+                res?
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let res = vault.set_model_routing(req).map_err(|e| e.to_string());
+                let _ = vault.close();
+                res?
+            };
             if json_out {
                 emit_json(&overview)?;
             } else {
@@ -1466,15 +1776,21 @@ fn run_models_cmd(
                 })?]
             };
             let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-            let vault = open_configured_vault(&cfg)?;
-            let res = vault
-                .set_model_routing(SetModelRoutingRequest {
-                    clear_roles: roles,
-                    ..SetModelRoutingRequest::default()
-                })
-                .map_err(|e| e.to_string());
-            let _ = vault.close();
-            let overview = res?;
+            let req = SetModelRoutingRequest {
+                clear_roles: roles,
+                ..SetModelRoutingRequest::default()
+            };
+            let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+            let overview: stet_vault::v8::ModelRoutingOverview = if let Some(res) =
+                try_daemon_rpc(&cfg.socket_path, "set_model_routing", req_json)
+            {
+                res?
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let res = vault.set_model_routing(req).map_err(|e| e.to_string());
+                let _ = vault.close();
+                res?
+            };
             if json_out {
                 emit_json(&overview)?;
             } else {
@@ -1492,15 +1808,21 @@ fn run_models_cmd(
                 _ => return Err("models chat-fallback expects `on` or `off`".into()),
             };
             let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-            let vault = open_configured_vault(&cfg)?;
-            let res = vault
-                .set_model_routing(SetModelRoutingRequest {
-                    allow_chat_fallback_for_draft: Some(flag),
-                    ..SetModelRoutingRequest::default()
-                })
-                .map_err(|e| e.to_string());
-            let _ = vault.close();
-            let overview = res?;
+            let req = SetModelRoutingRequest {
+                allow_chat_fallback_for_draft: Some(flag),
+                ..SetModelRoutingRequest::default()
+            };
+            let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+            let overview: stet_vault::v8::ModelRoutingOverview = if let Some(res) =
+                try_daemon_rpc(&cfg.socket_path, "set_model_routing", req_json)
+            {
+                res?
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let res = vault.set_model_routing(req).map_err(|e| e.to_string());
+                let _ = vault.close();
+                res?
+            };
             if json_out {
                 emit_json(&overview)?;
             } else {
@@ -1664,9 +1986,9 @@ fn run_serve_cmd(
     }
 
     let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-    let vault = open_configured_vault(&cfg)?;
+    let vault = Arc::new(open_configured_vault(&cfg)?);
     let res = run_serve(
-        &vault,
+        Arc::clone(&vault),
         ServeOptions {
             host,
             port,
@@ -1677,7 +1999,9 @@ fn run_serve_cmd(
             json_output: json_out,
         },
     );
-    let _ = vault.close();
+    if let Ok(v) = Arc::try_unwrap(vault) {
+        let _ = v.close();
+    }
     res
 }
 
@@ -1711,17 +2035,43 @@ fn run_backup_cmd(
             other => return Err(format!("unknown backup flag `{other}`")),
         }
     }
-    let dest_path = out_path.ok_or("`stet backup` requires `--out <path>`")?;
+    let raw_dest = out_path.ok_or("`stet backup` requires `--out <path>`")?;
+    // Resolve relative paths against the CLI's CWD before forwarding to a live `stet-vaultd`
+    // (which may run with a different working directory).
+    let dest_path = {
+        let p = PathBuf::from(&raw_dest);
+        if p.is_absolute() {
+            raw_dest
+        } else {
+            env::current_dir()
+                .map_err(|e| format!("cannot resolve current directory: {e}"))?
+                .join(p)
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
     let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
-    let vault = open_configured_vault(&cfg)?;
-    let res = vault
-        .backup_encrypted_snapshot(BackupVaultRequest {
-            dest_path,
-            overwrite,
-        })
-        .map_err(|e| e.to_string());
-    let _ = vault.close();
-    let outcome = res?;
+    let outcome: BackupVaultOutcome = if let Some(res) = try_daemon_rpc_with_timeout(
+        &cfg.socket_path,
+        "backup_vault",
+        json!({
+            "dest_path": dest_path,
+            "overwrite": overwrite,
+        }),
+        None,
+    ) {
+        res?
+    } else {
+        let vault = open_configured_vault(&cfg)?;
+        let res = vault
+            .backup_encrypted_snapshot(BackupVaultRequest {
+                dest_path,
+                overwrite,
+            })
+            .map_err(|e| e.to_string());
+        let _ = vault.close();
+        res?
+    };
     if json_out {
         emit_json(&outcome)?;
     } else {
@@ -1823,6 +2173,877 @@ fn run_keychain_cmd(
     Ok(())
 }
 
+fn run_doctor_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let mut fix = false;
+    let mut verify_signatures = false;
+    let mut sample_limit: Option<usize> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("Usage: stet doctor [--fix] [--verify-sigs] [--sample-limit <N>]");
+                return Ok(());
+            }
+            "--fix" => {
+                fix = true;
+                i += 1;
+            }
+            "--verify-sigs" => {
+                verify_signatures = true;
+                i += 1;
+            }
+            "--sample-limit" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--sample-limit requires an integer")?;
+                sample_limit = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --sample-limit `{v}`"))?,
+                );
+                i += 2;
+            }
+            other => return Err(format!("unknown doctor flag `{other}`")),
+        }
+    }
+    let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
+    let req = stet_vault::v8::DoctorRequest {
+        verify_signatures,
+        fix,
+        sample_limit,
+    };
+    let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+    let report: stet_vault::v8::DoctorReport = if let Some(res) =
+        try_daemon_rpc_with_timeout(&cfg.socket_path, "doctor_audit", req_json, None)
+    {
+        res?
+    } else {
+        let vault = open_configured_vault(&cfg)?;
+        let res = vault.doctor_audit(req).map_err(|e| e.to_string());
+        let _ = vault.close();
+        res?
+    };
+    if json_out {
+        emit_json(&report)?;
+    } else {
+        println!(
+            "Stet Doctor: {} ({} nodes [{} readable, {} vault_only], {} arrows [{} active], {} dark-matter, {} unread inbox, {} active flags)",
+            if report.ok { "HEALTHY" } else { "ISSUES FOUND" },
+            report.stats.total_nodes,
+            report.stats.readable_nodes,
+            report.stats.vault_only_nodes,
+            report.stats.total_arrows,
+            report.stats.active_arrows,
+            report.stats.dark_matter_nodes,
+            report.stats.crawler_inbox_arrows,
+            report.stats.active_memome_flags
+        );
+        if let Some(f) = &report.fixes {
+            println!(
+                "Fixes applied: visibility={} purged_vo_vecs={} rebuilt_fts={} rebuilt_vec={} deleted_dangling={} dedup_arrows={} retired_superseded={}",
+                f.visibility_recomputed,
+                f.purged_vault_only_vectors,
+                f.rebuilt_fts_rows,
+                f.rebuilt_vec_rows,
+                f.deleted_dangling_arrows,
+                f.deduplicated_arrows,
+                f.retired_superseded_outgoing
+            );
+        }
+        if report.issues.is_empty() {
+            println!("No structural, privacy, index, or hygiene issues detected.");
+        } else {
+            for issue in &report.issues {
+                let sev = match issue.severity {
+                    stet_vault::v8::DoctorSeverity::Error => "ERROR",
+                    stet_vault::v8::DoctorSeverity::Warning => "WARN",
+                    stet_vault::v8::DoctorSeverity::Info => "INFO",
+                };
+                println!(
+                    "  [{sev}] {} (count={}): {}",
+                    issue.code, issue.count, issue.summary
+                );
+                if !issue.sample_ids.is_empty() {
+                    println!(
+                        "         samples: {}",
+                        issue
+                            .sample_ids
+                            .iter()
+                            .take(5)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_crawl_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let mut req = stet_vault::v8::CrawlRequest::default();
+    let mut loop_secs: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: stet crawl [--species <pioneer|logician|chiasma|repair|eraser|all>] \
+                     [--steps <N>] [--max-findings <N>] [--seed <id>] [--patch-tokens <N>] \
+                     [--patch-nodes <N>] [--peer-slice <id>] [--no-peers] [--no-llm] \
+                     [--dry-run] [--loop-secs <N>]"
+                );
+                return Ok(());
+            }
+            "--species" => {
+                req.species = Some(args.get(i + 1).ok_or("--species requires a value")?.clone());
+                i += 2;
+            }
+            "--steps" => {
+                let v = args.get(i + 1).ok_or("--steps requires an integer")?;
+                req.steps = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --steps `{v}`"))?,
+                );
+                i += 2;
+            }
+            "--max-findings" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--max-findings requires an integer")?;
+                req.max_findings = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --max-findings `{v}`"))?,
+                );
+                i += 2;
+            }
+            "--seed" => {
+                req.seed_ids
+                    .push(args.get(i + 1).ok_or("--seed requires an ID")?.clone());
+                i += 2;
+            }
+            "--patch-tokens" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--patch-tokens requires an integer")?;
+                req.patch_max_tokens = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --patch-tokens `{v}`"))?,
+                );
+                i += 2;
+            }
+            "--patch-nodes" => {
+                let v = args.get(i + 1).ok_or("--patch-nodes requires an integer")?;
+                req.patch_max_nodes = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --patch-nodes `{v}`"))?,
+                );
+                i += 2;
+            }
+            "--peer-slice" => {
+                req.peer_slice_id = Some(
+                    args.get(i + 1)
+                        .ok_or("--peer-slice requires a slice ID")?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--no-peers" => {
+                req.include_peers = Some(false);
+                i += 1;
+            }
+            "--no-llm" => {
+                req.use_llm = Some(false);
+                i += 1;
+            }
+            "--dry-run" => {
+                req.dry_run = true;
+                i += 1;
+            }
+            "--loop-secs" => {
+                let v = args.get(i + 1).ok_or("--loop-secs requires seconds")?;
+                let s: u64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --loop-secs `{v}`"))?;
+                if s == 0 {
+                    return Err("--loop-secs must be >= 1".into());
+                }
+                loop_secs = Some(s);
+                i += 2;
+            }
+            other => return Err(format!("unknown crawl flag `{other}`")),
+        }
+    }
+
+    let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
+    loop {
+        let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+        let report: stet_vault::v8::CrawlReport = if let Some(res) =
+            try_daemon_rpc_with_timeout(&cfg.socket_path, "run_crawler", req_json, None)
+        {
+            res?
+        } else {
+            let vault = open_configured_vault(&cfg)?;
+            let res = vault.run_crawler(req.clone()).map_err(|e| e.to_string());
+            let _ = vault.close();
+            res?
+        };
+        if json_out {
+            emit_json(&report)?;
+        } else {
+            println!(
+                "Crawl{} — +{} findings, +{} epigenetic flags across {} species",
+                if report.dry_run { " (dry-run)" } else { "" },
+                report.total_findings_emitted,
+                report.total_flags_planted,
+                report.species_reports.len()
+            );
+            for sr in &report.species_reports {
+                println!(
+                    "  [{}] steps={} patches={} +findings={} (dedup={}) +flags={} -flags={} +motifs={} llm={}",
+                    sr.species,
+                    sr.steps_executed,
+                    sr.patches_inspected,
+                    sr.findings_emitted,
+                    sr.findings_deduplicated,
+                    sr.flags_planted,
+                    sr.flags_pruned,
+                    sr.motifs_promoted,
+                    sr.llm_calls
+                );
+                for f in &sr.findings {
+                    println!(
+                        "    • ({:.2} · {}{}) {}",
+                        f.salience,
+                        f.finding_kind.as_str(),
+                        f.peer_slice_id
+                            .as_deref()
+                            .map(|p| format!(" · peer:{p}"))
+                            .unwrap_or_default(),
+                        f.summary
+                    );
+                }
+            }
+        }
+        match loop_secs {
+            Some(secs) => std::thread::sleep(std::time::Duration::from_secs(secs)),
+            None => return Ok(()),
+        }
+    }
+}
+
+fn run_flag_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    match sub {
+        "-h" | "--help" | "help" => {
+            println!(
+                "Usage:\n  \
+                   stet flag set <target_id> <promote|inhibit> [--mark <accessibility|affinity|insulator|poised|refractory>] [--species <*|name>] [--strength <0..10>] [--reason <text>] [--half-life-hours <H>] [--ttl-hours <H>]\n  \
+                   stet flag clear <target_id> [--species <sp>] [--mark <mark_kind>]\n  \
+                   stet flag list [--target <id>] [--species <sp>] [--mark <mark_kind>] [--include-expired]"
+            );
+            Ok(())
+        }
+        "set" => {
+            let target_id = rest
+                .first()
+                .ok_or("flag set requires <target_id> <promote|inhibit>")?
+                .clone();
+            let pol_raw = rest.get(1).ok_or("flag set requires <promote|inhibit>")?;
+            let polarity = stet_vault::v8::FlagPolarity::parse(pol_raw).ok_or_else(|| {
+                format!("unknown polarity `{pol_raw}` (expected promote|inhibit)")
+            })?;
+            let mut species = None;
+            let mut mark_kind = None;
+            let mut strength = None;
+            let mut reason = None;
+            let mut half_life_ms = None;
+            let mut ttl_ms = None;
+            let mut i = 2;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--species" => {
+                        species = Some(rest.get(i + 1).ok_or("--species requires value")?.clone());
+                        i += 2;
+                    }
+                    "--mark" => {
+                        let v = rest.get(i + 1).ok_or("--mark requires value")?;
+                        mark_kind = Some(
+                            stet_vault::v8::FlagMarkKind::parse(v)
+                                .ok_or_else(|| format!("unknown --mark `{v}`"))?,
+                        );
+                        i += 2;
+                    }
+                    "--strength" => {
+                        let v = rest.get(i + 1).ok_or("--strength requires a number")?;
+                        strength = Some(
+                            v.parse::<f64>()
+                                .map_err(|_| format!("invalid --strength `{v}`"))?,
+                        );
+                        i += 2;
+                    }
+                    "--reason" => {
+                        reason = Some(rest.get(i + 1).ok_or("--reason requires text")?.clone());
+                        i += 2;
+                    }
+                    "--half-life-hours" => {
+                        let v = rest.get(i + 1).ok_or("--half-life-hours requires hours")?;
+                        let h: f64 = v.parse().map_err(|_| format!("invalid hours `{v}`"))?;
+                        half_life_ms = Some((h * 3_600_000.0).round() as i64);
+                        i += 2;
+                    }
+                    "--ttl-hours" => {
+                        let v = rest.get(i + 1).ok_or("--ttl-hours requires hours")?;
+                        let h: f64 = v.parse().map_err(|_| format!("invalid hours `{v}`"))?;
+                        ttl_ms = Some((h * 3_600_000.0).round() as i64);
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown flag set option `{other}`")),
+                }
+            }
+            let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
+            let req = stet_vault::v8::SetMemomeFlagRequest {
+                target_id,
+                species,
+                mark_kind,
+                polarity,
+                strength,
+                reason,
+                half_life_ms,
+                ttl_ms,
+                source: Some(stet_vault::v8::FlagSource::Human),
+            };
+            let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+            let flag: stet_vault::v8::MemomeFlag =
+                if let Some(res) = try_daemon_rpc(&cfg.socket_path, "set_memome_flag", req_json) {
+                    res?
+                } else {
+                    let vault = open_configured_vault(&cfg)?;
+                    let res = vault.set_memome_flag(req).map_err(|e| e.to_string());
+                    let _ = vault.close();
+                    res?
+                };
+            if json_out {
+                emit_json(&flag)?;
+            } else {
+                println!(
+                    "Flag set: {} [{} · {} · species={} · strength={:.2}]",
+                    flag.target_id,
+                    flag.mark_kind.as_str(),
+                    flag.polarity.as_str(),
+                    flag.species,
+                    flag.strength
+                );
+            }
+            Ok(())
+        }
+        "clear" => {
+            let target_id = rest
+                .first()
+                .ok_or("flag clear requires <target_id>")?
+                .clone();
+            let mut species = None;
+            let mut mark_kind = None;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--species" => {
+                        species = Some(rest.get(i + 1).ok_or("--species requires value")?.clone());
+                        i += 2;
+                    }
+                    "--mark" => {
+                        let v = rest.get(i + 1).ok_or("--mark requires value")?;
+                        mark_kind = Some(
+                            stet_vault::v8::FlagMarkKind::parse(v)
+                                .ok_or_else(|| format!("unknown --mark `{v}`"))?,
+                        );
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown flag clear option `{other}`")),
+                }
+            }
+            let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
+            let req = stet_vault::v8::ClearMemomeFlagRequest {
+                target_id: target_id.clone(),
+                species,
+                mark_kind,
+                source: None,
+            };
+            let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+            let deleted: usize = if let Some(res) =
+                try_daemon_rpc::<Value>(&cfg.socket_path, "clear_memome_flag", req_json)
+            {
+                res?.get("deleted").and_then(Value::as_u64).unwrap_or(0) as usize
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let res = vault.clear_memome_flag(req).map_err(|e| e.to_string());
+                let _ = vault.close();
+                res?
+            };
+            if json_out {
+                emit_json(&json!({ "target_id": target_id, "deleted": deleted }))?;
+            } else {
+                println!("Cleared {deleted} flag(s) on {target_id}");
+            }
+            Ok(())
+        }
+        "list" => {
+            let mut req = stet_vault::v8::ListMemomeFlagsRequest::default();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--target" => {
+                        req.target_id =
+                            Some(rest.get(i + 1).ok_or("--target requires ID")?.clone());
+                        i += 2;
+                    }
+                    "--species" => {
+                        req.species =
+                            Some(rest.get(i + 1).ok_or("--species requires value")?.clone());
+                        i += 2;
+                    }
+                    "--mark" => {
+                        let v = rest.get(i + 1).ok_or("--mark requires value")?;
+                        req.mark_kind = Some(
+                            stet_vault::v8::FlagMarkKind::parse(v)
+                                .ok_or_else(|| format!("unknown --mark `{v}`"))?,
+                        );
+                        i += 2;
+                    }
+                    "--include-expired" => {
+                        req.include_expired = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown flag list option `{other}`")),
+                }
+            }
+            let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
+            let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+            let flags: Vec<stet_vault::v8::MemomeFlag> = if let Some(res) =
+                try_daemon_rpc(&cfg.socket_path, "list_memome_flags", req_json)
+            {
+                res?
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let res = vault
+                    .list_memome_flags(req, false)
+                    .map_err(|e| e.to_string());
+                let _ = vault.close();
+                res?
+            };
+            if json_out {
+                emit_json(&flags)?;
+            } else if flags.is_empty() {
+                println!("No active memome binding flags.");
+            } else {
+                for f in &flags {
+                    println!(
+                        "  {} [{} · {} · sp={} · src={} · str={:.2}] {}",
+                        f.target_id,
+                        f.mark_kind.as_str(),
+                        f.polarity.as_str(),
+                        f.species,
+                        f.source.as_str(),
+                        f.strength,
+                        f.reason
+                    );
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown `stet flag` subcommand `{other}`")),
+    }
+}
+
+fn run_drone_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    match sub {
+        "-h" | "--help" | "help" => {
+            println!(
+                "Usage:\n  \
+                   stet drone list [--species <sp>] [--kind <logic_issue|unexplored_relation|graph_anomaly|forgotten_thread|chinese_gloss|custom>] [--anchor <id>] [--all] [--limit <N>]\n  \
+                   stet drone <ack|promote|dismiss> <finding_node_id_or_arrow_id>"
+            );
+            Ok(())
+        }
+        "list" => {
+            let mut req = stet_vault::v8::ListSubconsciousInboxRequest::default();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--species" => {
+                        req.species =
+                            Some(rest.get(i + 1).ok_or("--species requires value")?.clone());
+                        i += 2;
+                    }
+                    "--kind" => {
+                        let v = rest.get(i + 1).ok_or("--kind requires value")?;
+                        req.finding_kind = Some(
+                            stet_vault::v8::FindingKind::parse(v)
+                                .ok_or_else(|| format!("unknown --kind `{v}`"))?,
+                        );
+                        i += 2;
+                    }
+                    "--anchor" => {
+                        req.anchor_id =
+                            Some(rest.get(i + 1).ok_or("--anchor requires ID")?.clone());
+                        i += 2;
+                    }
+                    "--all" => {
+                        req.include_resolved = true;
+                        i += 1;
+                    }
+                    "--limit" => {
+                        let v = rest.get(i + 1).ok_or("--limit requires integer")?;
+                        req.limit = Some(
+                            v.parse::<usize>()
+                                .map_err(|_| format!("invalid --limit `{v}`"))?,
+                        );
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown drone list option `{other}`")),
+                }
+            }
+            let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
+            let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+            let inbox: stet_vault::v8::SubconsciousInboxResponse = if let Some(res) =
+                try_daemon_rpc(&cfg.socket_path, "list_subconscious_inbox", req_json)
+            {
+                res?
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let res = vault
+                    .list_subconscious_inbox(req)
+                    .map_err(|e| e.to_string());
+                let _ = vault.close();
+                res?
+            };
+            if json_out {
+                emit_json(&inbox)?;
+            } else {
+                println!(
+                    "Subconscious Drone Inbox: {} unread, {} surfaced (showing {})",
+                    inbox.unread_count, inbox.surfaced_count, inbox.total_returned
+                );
+                for item in &inbox.items {
+                    println!(
+                        "  [{} · {} · eff={:.2} · {}] {}\n    finding={} anchor={} ({})",
+                        item.species,
+                        item.finding_kind.as_str(),
+                        item.effective_salience,
+                        item.inbox_state.as_str(),
+                        item.summary,
+                        item.finding_node_id,
+                        item.anchor_id,
+                        item.anchor_excerpt.as_deref().unwrap_or("")
+                    );
+                }
+            }
+            Ok(())
+        }
+        "ack" | "acknowledge" | "promote" | "dismiss" => {
+            let action = stet_vault::v8::InboxAction::parse(sub)
+                .ok_or_else(|| format!("unknown drone action `{sub}`"))?;
+            let id = rest
+                .first()
+                .ok_or("drone resolve requires <finding_node_id_or_arrow_id>")?
+                .clone();
+            let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
+            let by_finding = stet_vault::v8::ResolveInboxItemRequest {
+                arrow_id: None,
+                finding_node_id: Some(id.clone()),
+                action,
+                promote_edge: None,
+                inhibit_ttl_ms: None,
+            };
+            let by_arrow = stet_vault::v8::ResolveInboxItemRequest {
+                arrow_id: Some(id),
+                finding_node_id: None,
+                action,
+                promote_edge: None,
+                inhibit_ttl_ms: None,
+            };
+            let by_finding_json = serde_json::to_value(&by_finding).map_err(|e| e.to_string())?;
+            let out: stet_vault::v8::ResolveInboxItemOutcome = if let Some(res) =
+                try_daemon_rpc(&cfg.socket_path, "resolve_inbox_item", by_finding_json)
+            {
+                match res {
+                    Ok(o) => o,
+                    Err(_) => {
+                        let by_arrow_json =
+                            serde_json::to_value(&by_arrow).map_err(|e| e.to_string())?;
+                        try_daemon_rpc(&cfg.socket_path, "resolve_inbox_item", by_arrow_json)
+                            .ok_or_else(|| "stet-vaultd socket closed".to_owned())??
+                    }
+                }
+            } else {
+                let vault = open_configured_vault(&cfg)?;
+                let try_finding = vault.resolve_inbox_item(by_finding);
+                let res = match try_finding {
+                    Ok(out) => Ok(out),
+                    Err(_) => vault.resolve_inbox_item(by_arrow),
+                }
+                .map_err(|e| e.to_string());
+                let _ = vault.close();
+                res?
+            };
+            if json_out {
+                emit_json(&out)?;
+            } else {
+                println!(
+                    "Resolved finding {} via {} (arrows={}, promoted={:?}, flags_planted={})",
+                    out.finding_node_id,
+                    out.action.as_str(),
+                    out.affected_arrows.len(),
+                    out.promoted_arrow_id,
+                    out.planted_flags.len()
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown `stet drone` subcommand `{other}`")),
+    }
+}
+
+fn run_memosomes_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let mut req = stet_vault::v8::MemomeStrandsRequest::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: stet memosomes [--slice <solo|peer_slice>] [--include-singletons] [--limit <N>]"
+                );
+                return Ok(());
+            }
+            "--slice" => {
+                req.slice_id = Some(args.get(i + 1).ok_or("--slice requires value")?.clone());
+                i += 2;
+            }
+            "--include-singletons" => {
+                req.include_singletons = true;
+                i += 1;
+            }
+            "--limit" => {
+                let v = args.get(i + 1).ok_or("--limit requires integer")?;
+                req.limit_strands = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --limit `{v}`"))?,
+                );
+                i += 2;
+            }
+            other => return Err(format!("unknown memosomes flag `{other}`")),
+        }
+    }
+    let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
+    let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+    let report: stet_vault::v8::MemomeStrandsReport =
+        if let Some(res) = try_daemon_rpc(&cfg.socket_path, "memome_hasse_strands", req_json) {
+            res?
+        } else {
+            let vault = open_configured_vault(&cfg)?;
+            let res = vault.memome_hasse_strands(req).map_err(|e| e.to_string());
+            let _ = vault.close();
+            res?
+        };
+    if json_out {
+        emit_json(&report)?;
+    } else {
+        println!(
+            "Memome Strands (`{}`): {} ({} strands, {} singletons, {} total #memes/motifs)",
+            report.slice_id,
+            if report.unified {
+                "UNIFIED"
+            } else {
+                "MULTI-MEMOSOME"
+            },
+            report.strand_count,
+            report.singleton_count,
+            report.total_meme_and_motif_nodes
+        );
+        for s in &report.strands {
+            println!(
+                "  {} — {} nodes, depth {}, {} Hasse edges ({} redundant pruned), {} roots",
+                s.strand_id,
+                s.size,
+                s.depth,
+                s.hasse_edges.len(),
+                s.redundant_edge_count,
+                s.axiomatic_roots.len()
+            );
+            for n in s.nodes.iter().take(6) {
+                println!("    [L{}] ({}) {}", n.depth_layer, n.kind, n.label);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_arrow_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("help");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    match sub {
+        "-h" | "--help" | "help" => {
+            println!(
+                "Usage:\n  \
+                   stet arrow update <arrow_id> [--source <id>] [--target <id>] [--role <role>] [--type <type>] [--status <proposed|canon|pruned>] [--weight <f>] [--rationale <text>]\n  \
+                   stet arrow delete <arrow_id> [--no-cascade]"
+            );
+            Ok(())
+        }
+        "update" => {
+            let arrow_id = rest
+                .first()
+                .ok_or("arrow update requires <arrow_id>")?
+                .clone();
+            let mut req = stet_vault::v8::UpdateArrowRequest {
+                arrow_id,
+                ..Default::default()
+            };
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--source" => {
+                        req.source_id =
+                            Some(rest.get(i + 1).ok_or("--source requires ID")?.clone());
+                        i += 2;
+                    }
+                    "--target" => {
+                        req.target_id =
+                            Some(rest.get(i + 1).ok_or("--target requires ID")?.clone());
+                        i += 2;
+                    }
+                    "--role" => {
+                        let v = rest.get(i + 1).ok_or("--role requires value")?;
+                        req.role = Some(
+                            stet_vault::v8::ArrowRole::parse(v)
+                                .ok_or_else(|| format!("unknown --role `{v}`"))?,
+                        );
+                        i += 2;
+                    }
+                    "--type" => {
+                        let v = rest.get(i + 1).ok_or("--type requires value")?;
+                        req.arrow_type = Some(
+                            stet_vault::v8::ArrowType::parse(v)
+                                .ok_or_else(|| format!("unknown --type `{v}`"))?,
+                        );
+                        i += 2;
+                    }
+                    "--status" => {
+                        let v = rest.get(i + 1).ok_or("--status requires value")?;
+                        req.status = Some(
+                            stet_vault::v8::ArrowStatus::from_stored(v)
+                                .map_err(|_| format!("unknown --status `{v}`"))?,
+                        );
+                        i += 2;
+                    }
+                    "--weight" => {
+                        let v = rest.get(i + 1).ok_or("--weight requires float")?;
+                        req.weight = Some(
+                            v.parse::<f64>()
+                                .map_err(|_| format!("invalid --weight `{v}`"))?,
+                        );
+                        i += 2;
+                    }
+                    "--rationale" => {
+                        req.rationale =
+                            Some(rest.get(i + 1).ok_or("--rationale requires text")?.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown arrow update flag `{other}`")),
+                }
+            }
+            let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
+            let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+            let arrow: stet_vault::v8::Arrow =
+                if let Some(res) = try_daemon_rpc(&cfg.socket_path, "update_arrow", req_json) {
+                    res?
+                } else {
+                    let vault = open_configured_vault(&cfg)?;
+                    let res = vault.update_arrow(req).map_err(|e| e.to_string());
+                    let _ = vault.close();
+                    res?
+                };
+            if json_out {
+                emit_json(&arrow)?;
+            } else {
+                println!(
+                    "Updated arrow {} ({} --[{}.{}]--> {}, status={}, weight={:.2})",
+                    arrow.id,
+                    arrow.source_id,
+                    arrow.role.as_str(),
+                    arrow.arrow_type.as_str(),
+                    arrow.target_id,
+                    arrow.status.as_str(),
+                    arrow.weight
+                );
+            }
+            Ok(())
+        }
+        "delete" => {
+            let arrow_id = rest
+                .first()
+                .ok_or("arrow delete requires <arrow_id>")?
+                .clone();
+            let cascade = !rest.iter().any(|a| a == "--no-cascade");
+            let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
+            let req = stet_vault::v8::DeleteArrowRequest {
+                arrow_id,
+                actor_pubkey: None,
+                cascade_meta_arrows: Some(cascade),
+            };
+            let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+            let out: stet_vault::v8::DeleteArrowOutcome =
+                if let Some(res) = try_daemon_rpc(&cfg.socket_path, "delete_arrow", req_json) {
+                    res?
+                } else {
+                    let vault = open_configured_vault(&cfg)?;
+                    let res = vault.delete_arrow(req).map_err(|e| e.to_string());
+                    let _ = vault.close();
+                    res?
+                };
+            if json_out {
+                emit_json(&out)?;
+            } else {
+                println!(
+                    "Deleted {} arrow(s), {} witness(es), ratcheted {} vault_only node(s)",
+                    out.deleted_arrow_ids.len(),
+                    out.deleted_witness_count,
+                    out.ratcheted_vault_only_nodes.len()
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown `stet arrow` subcommand `{other}`")),
+    }
+}
+
 fn run() -> i32 {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let mut vault_override: Option<PathBuf> = None;
@@ -1902,6 +3123,12 @@ fn run() -> i32 {
         "wrap" => return wrap::run_wrap_cmd(vault_override.as_deref(), json_out, rest),
         "compile" => run_compile_cmd(vault_override.as_deref(), json_out, rest),
         "analyze" => run_analyze_cmd(vault_override.as_deref(), json_out, rest),
+        "doctor" => run_doctor_cmd(vault_override.as_deref(), json_out, rest),
+        "crawl" => run_crawl_cmd(vault_override.as_deref(), json_out, rest),
+        "flag" => run_flag_cmd(vault_override.as_deref(), json_out, rest),
+        "drone" => run_drone_cmd(vault_override.as_deref(), json_out, rest),
+        "memosomes" => run_memosomes_cmd(vault_override.as_deref(), json_out, rest),
+        "arrow" => run_arrow_cmd(vault_override.as_deref(), json_out, rest),
         "models" => run_models_cmd(vault_override.as_deref(), json_out, rest),
         "census" => run_census_cmd(vault_override.as_deref(), json_out, rest),
         "export" => run_export_cmd(vault_override.as_deref(), json_out, rest),

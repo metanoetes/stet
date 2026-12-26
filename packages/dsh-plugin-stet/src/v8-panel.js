@@ -885,6 +885,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     const [exportData, setExportData] = useState(null)
     const [exportLoading, setExportLoading] = useState(false)
     const [peerJsonl, setPeerJsonl] = useState('')
+    const [peerSliceLabel, setPeerSliceLabel] = useState('')
     const [peerReport, setPeerReport] = useState(null)
     const [importing, setImporting] = useState(false)
     const [postureOverview, setPostureOverview] = useState(() => state?.model_posture || null)
@@ -1039,6 +1040,22 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         const diff = diffPeerImport(state, imported)
         setPeerReport(diff)
         setNotice(`Verified ${diff.verifiedCount} BIP-340 record(s) from peer ${diff.peerPubkey.slice(0, 14)}… (untrusted_peer).`)
+      } catch (err) {
+        setError(errorMessage(err))
+      } finally {
+        setImporting(false)
+      }
+    }
+
+    const loadPeerSlice = async () => {
+      const trimmed = peerJsonl.trim()
+      const sliceId = peerSliceLabel.trim().replace(/^@+/, '')
+      if (!trimmed || !sliceId || importing) return
+      setImporting(true)
+      setError(null)
+      try {
+        const report = await callV8('import_peer_jsonl', { slice_id: sliceId, jsonl: trimmed })
+        setNotice(`Loaded peer slice @${report?.slice_id || sliceId} (${report?.imported_nodes ?? 0} verified node(s), trust="untrusted_peer") into isolated peer_slice_records.`)
       } catch (err) {
         setError(errorMessage(err))
       } finally {
@@ -1351,7 +1368,24 @@ export function createV8FieldPanel(React, panelOptions = {}) {
             'data-stet-v8-import-submit': '',
             disabled: importing || peerJsonl.trim() === '',
             onClick: () => { void verifyPeer() },
-          }, importing ? 'Verifying signatures…' : 'Verify & Diff Peer .stet.jsonl')),
+          }, importing ? 'Verifying signatures…' : 'Verify & Diff Peer .stet.jsonl'),
+          h('input', {
+            type: 'text',
+            className: 'stet-v8-select',
+            'aria-label': 'Peer slice handle',
+            'data-stet-v8-peer-slice-id': '',
+            placeholder: 'Peer handle (e.g. alice)',
+            value: peerSliceLabel,
+            disabled: importing,
+            onChange: (event) => setPeerSliceLabel(event.target.value),
+          }),
+          h('button', {
+            type: 'button',
+            className: 'stet-v8-btn',
+            'data-stet-v8-load-peer-slice': '',
+            disabled: importing || peerJsonl.trim() === '' || peerSliceLabel.trim() === '',
+            onClick: () => { void loadPeerSlice() },
+          }, 'Load Peer Slice')),
 
         peerReport ? h('div', {
           className: 'stet-v8-censusCard',

@@ -36,6 +36,14 @@ mod tests {
         assert_eq!(dispatch(&vault, "ping", json!({})).unwrap()["pong"], true);
         let health = dispatch(&vault, "health", json!({})).unwrap();
         assert_eq!(health["schema_version"], 8);
+        assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+        assert!(
+            health["git_sha"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "health must expose build git_sha"
+        );
+        assert_eq!(health["pid"].as_u64(), Some(u64::from(std::process::id())));
 
         // create_document + update_local_meta
         let doc = dispatch(
@@ -219,5 +227,33 @@ mod tests {
         assert_eq!(state["margin_cards"].as_array().unwrap().len(), 1);
         assert!(!state["delegations"].as_array().unwrap().is_empty());
         assert!(!state["attestations"].as_array().unwrap().is_empty());
+
+        // Scoped palette field_state excludes imported DSH conversation turns while preserving
+        // essays, active essay children, margin cards, and live projections.
+        let palette = dispatch(
+            &vault,
+            "field_state",
+            json!({"scope": "palette", "active_doc_id": doc_id}),
+        )
+        .unwrap();
+        assert_eq!(palette["scoped"], "palette");
+        let palette_nodes = palette["nodes"].as_array().unwrap();
+        assert!(
+            palette_nodes
+                .iter()
+                .any(|n| n["id"].as_str() == Some(doc_id.as_str())),
+            "active doc must be included in palette scope"
+        );
+        assert!(
+            !palette_nodes.iter().any(|n| {
+                matches!(
+                    n["kind"].as_str(),
+                    Some("turn_user") | Some("turn_assistant")
+                )
+            }),
+            "bulk conversation turns must be excluded from palette scope"
+        );
+        assert!(palette["attestations"].as_array().unwrap().is_empty());
+        assert_eq!(palette["margin_cards"].as_array().unwrap().len(), 1);
     }
 }

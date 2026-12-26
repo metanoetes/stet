@@ -104,18 +104,7 @@ fn flatten<T>(outer: Result<Result<T, McpToolError>, StoreError>) -> Result<T, M
 
 // ---- shared gate --------------------------------------------------------------------------
 
-/// The retrieval module's readable predicate, reproduced (that const is private). `vault_only`
-/// through self or an ancestor, a pruned `ui_state`, or a pruned `replies_to` tombstone all hide a
-/// node from every tool in this module.
-const READABLE_PREDICATE: &str = "\
-     ev.effective_visibility <> 'vault_only' \
-     AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-     AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-     AND NOT EXISTS ( \
-       SELECT 1 FROM arrows prune_a \
-       WHERE prune_a.source_id = n.id AND prune_a.role = 'causal' \
-         AND prune_a.type = 'replies_to' AND prune_a.status = 'pruned' \
-     )";
+use super::retrieval::READABLE_PREDICATE;
 const NODE_COLUMNS: &str = "\
      n.id, n.kind, n.author_pubkey, n.author_role, n.parent_id, n.span_start, n.span_end, \
      n.content, n.visibility, n.publish_after, n.meta_json, n.created_at, n.author_sig, \
@@ -435,13 +424,13 @@ fn lineage_in(conn: &Connection, request: &LineageRequest) -> Result<NodeLineage
     // Native v8 lineage entries: `trace_gloss` nodes and high-friction/revision/cut `l2_burst`
     // snapshot nodes attached to `(doc_id, block_id)`.
     if lineage.is_empty() {
-        let mut gloss_stmt = conn.prepare(
+        let mut gloss_stmt = conn.prepare(&format!(
             "SELECT n.id, n.content, n.meta_json, n.created_at \
              FROM nodes n JOIN node_effective_visibility ev ON ev.node_id = n.id \
              WHERE n.parent_id = ?1 AND n.kind = 'trace_gloss' \
-               AND ev.effective_visibility <> 'vault_only' \
-             ORDER BY n.created_at, n.id",
-        )?;
+               AND {READABLE_PREDICATE} \
+             ORDER BY n.created_at, n.id"
+        ))?;
         let gloss_rows = gloss_stmt.query_map(params![request.doc_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -485,14 +474,14 @@ fn lineage_in(conn: &Connection, request: &LineageRequest) -> Result<NodeLineage
             });
         }
 
-        let mut burst_stmt = conn.prepare(
+        let mut burst_stmt = conn.prepare(&format!(
             "SELECT n.id, n.content, n.meta_json, n.created_at \
              FROM nodes n JOIN node_effective_visibility ev ON ev.node_id = n.id \
              WHERE n.parent_id = ?1 AND n.kind = 'snapshot' \
                AND json_extract(n.meta_json, '$.snapshot_role') = 'l2_burst' \
-               AND ev.effective_visibility <> 'vault_only' \
-             ORDER BY CAST(json_extract(n.meta_json, '$.burst.burst_ord') AS INTEGER), n.created_at, n.id",
-        )?;
+               AND {READABLE_PREDICATE} \
+             ORDER BY CAST(json_extract(n.meta_json, '$.burst.burst_ord') AS INTEGER), n.created_at, n.id"
+        ))?;
         let burst_rows = burst_stmt.query_map(params![request.doc_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -756,13 +745,13 @@ fn friction_in(conn: &Connection, request: &FrictionRequest) -> Result<FrictionE
             })?;
             let mut events: Vec<FrictionEvent> = rows.collect::<rusqlite::Result<_>>()?;
             if !events.is_empty() {
-                let mut gloss_stmt = conn.prepare(
+                let mut gloss_stmt = conn.prepare(&format!(
                     "SELECT n.id, n.content, n.meta_json \
                      FROM nodes n JOIN node_effective_visibility ev ON ev.node_id = n.id \
                      WHERE n.parent_id = ?1 AND n.kind = 'trace_gloss' \
-                       AND ev.effective_visibility <> 'vault_only' \
-                     ORDER BY n.created_at, n.id",
-                )?;
+                       AND {READABLE_PREDICATE} \
+                     ORDER BY n.created_at, n.id"
+                ))?;
                 let gloss_rows = gloss_stmt.query_map(params![request.doc_id], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -1831,6 +1820,71 @@ pub struct CrossSliceInterference {
     pub differential_b_minus_a: Vec<String>,
 }
 
+/// Request for read-only `list_peer_slices` over isolated `peer_slice_records`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListPeerSlicesRequest {
+    #[serde(default)]
+    pub slice_id: Option<String>,
+    #[serde(default)]
+    pub include_records: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Verified non-revoked peer node surfaced from `peer_slice_records` (`trust = "untrusted_peer"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerSliceNodeView {
+    pub id: String,
+    pub kind: String,
+    pub author_pubkey: String,
+    pub author_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub content: String,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memes: Vec<String>,
+}
+
+/// Verified non-revoked peer arrow surfaced from `peer_slice_records`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerSliceArrowView {
+    pub id: String,
+    pub source_id: String,
+    pub target_id: String,
+    pub role: String,
+    #[serde(rename = "type")]
+    pub arrow_type: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+}
+
+/// One loaded verified peer slice from `peer_slice_records`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerSliceView {
+    pub slice_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_pubkey: Option<String>,
+    pub trust: String,
+    pub node_count: usize,
+    pub arrow_count: usize,
+    pub truncated: bool,
+    pub memes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<PeerSliceNodeView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arrows: Vec<PeerSliceArrowView>,
+}
+
+/// Result of `list_peer_slices`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListPeerSlicesOutcome {
+    pub slices: Vec<PeerSliceView>,
+}
+
 /// Result of `compute_superposition`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Superposition {
@@ -2077,10 +2131,11 @@ fn load_peer_slice_graph(
             if rec.signer_pubkey != *root_pk {
                 continue;
             }
-            if latest_standing
-                .get(&rec.record_id)
-                .is_some_and(|s| matches!(s.standing.as_str(), "pruned" | "revoked"))
-            {
+            let standing = latest_standing.get(&rec.record_id);
+            if standing.is_some_and(|s| {
+                matches!(s.standing.as_str(), "pruned" | "revoked")
+                    || s.valid_until.is_some_and(|vu| vu <= until)
+            }) {
                 continue;
             }
             let Ok(val) = serde_json::from_str::<Value>(&rec.jcs_json) else {
@@ -2116,10 +2171,16 @@ fn load_peer_slice_graph(
                     None => continue,
                 },
             };
+            let effective_exp = match (expires_at, standing.and_then(|s| s.valid_until)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             valid_delegations
                 .entry(child_pk.to_owned())
                 .or_default()
-                .push((author_role, expires_at));
+                .push((author_role, effective_exp));
         }
     }
 
@@ -2164,6 +2225,21 @@ fn load_peer_slice_graph(
             continue;
         };
         if author_pubkey != rec.signer_pubkey {
+            continue;
+        }
+        let is_root_authored = peer_root_pubkey.as_deref() == Some(author_pubkey);
+        let authorized_signer = if author_role == AuthorRole::Human {
+            is_root_authored
+        } else {
+            !is_root_authored
+                && valid_delegations.get(author_pubkey).is_some_and(|entries| {
+                    entries.iter().any(|(del_role, expires_at)| {
+                        *del_role == author_role
+                            && expires_at.is_none_or(|exp| exp > created_at && exp > until)
+                    })
+                })
+        };
+        if !authorized_signer {
             continue;
         }
         let content = val
@@ -3107,6 +3183,13 @@ fn propose_card_in(
     if max_open_for_author < MAX_OPEN_PROPOSALS_PER_NODE {
         let author_open: usize = match normalized_model {
             Some(target_model) => {
+                let matching_mcp: BTreeSet<String> = super::posture::matching_bot_actor_pubkeys_in(
+                    tx,
+                    author_pubkey,
+                    Some(target_model),
+                )?
+                .into_iter()
+                .collect();
                 let mut stmt = tx.prepare(
                     "SELECT author_pubkey FROM margin_card_proposals \
                      WHERE node_id = ?1 AND status = 'proposed'",
@@ -3115,7 +3198,7 @@ fn propose_card_in(
                 let mut count = 0usize;
                 for row in rows {
                     let pk = row?;
-                    if pk == author_pubkey
+                    if matching_mcp.contains(&pk)
                         || super::posture::model_for_actor_in(tx, &pk)?
                             .as_deref()
                             .is_some_and(|m| super::posture::model_matches(m, target_model))
@@ -3559,6 +3642,165 @@ impl Vault {
             self.writer
                 .read(move |conn| Ok(cognitive_in(conn, scope, &pubkey, model_filter.as_deref()))),
         )
+    }
+
+    /// `list_peer_slices`: strictly read-only enumeration of cryptographically verified peer
+    /// slices stored in isolated `peer_slice_records` under `trust = "untrusted_peer"`.
+    pub fn list_peer_slices(
+        &self,
+        request: ListPeerSlicesRequest,
+    ) -> Result<ListPeerSlicesOutcome, McpToolError> {
+        let filter_slice = request
+            .slice_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let include_records = request.include_records.unwrap_or(true);
+        let max_records = request.limit.unwrap_or(200).clamp(1, 500);
+        let until = now_ms();
+
+        flatten(self.read_only(
+            move |conn| -> Result<Result<ListPeerSlicesOutcome, McpToolError>, StoreError> {
+                if !table_exists(conn, "peer_slice_records")? {
+                    return Ok(Ok(ListPeerSlicesOutcome { slices: Vec::new() }));
+                }
+                let slice_ids: Vec<String> = if let Some(ref only) = filter_slice {
+                    let exists: i64 = conn.query_row(
+                        "SELECT count(*) FROM peer_slice_records WHERE slice_id = ?1",
+                        params![only],
+                        |row| row.get(0),
+                    )?;
+                    if exists > 0 {
+                        vec![only.clone()]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    let mut stmt = conn.prepare(
+                        "SELECT DISTINCT slice_id FROM peer_slice_records ORDER BY slice_id",
+                    )?;
+                    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+
+                let mut slices = Vec::new();
+                for slice_id in slice_ids {
+                    let graph = match load_peer_slice_graph(conn, &slice_id, 0, until, None) {
+                        Ok(g) => g,
+                        Err(McpToolError::SliceUnavailable) => continue,
+                        Err(other) => return Ok(Err(other)),
+                    };
+                    let peer_pubkey = graph
+                        .nodes
+                        .values()
+                        .find(|n| n.author_role == AuthorRole::Human)
+                        .or_else(|| graph.nodes.values().next())
+                        .map(|n| n.author_pubkey.clone())
+                        .or_else(|| {
+                            graph
+                                .arrows
+                                .values()
+                                .next()
+                                .map(|a| a.author_pubkey.clone())
+                        });
+
+                    let mut memes_by_node: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                    for arrow in graph.arrows.values() {
+                        if arrow.role == ArrowRole::Associative
+                            && arrow.arrow_type == ArrowType::TaggedWith
+                        {
+                            if let Some(target) = graph.nodes.get(&arrow.target_id) {
+                                if target.kind == NodeKind::Meme {
+                                    let label = target
+                                        .content
+                                        .trim()
+                                        .trim_start_matches('#')
+                                        .to_ascii_lowercase();
+                                    if !label.is_empty() {
+                                        memes_by_node
+                                            .entry(arrow.source_id.clone())
+                                            .or_default()
+                                            .insert(label);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let node_count = graph.nodes.len();
+                    let arrow_count = graph.arrows.len();
+                    let memes: Vec<String> = graph.memes_by_label.keys().cloned().collect();
+
+                    let mut nodes = Vec::new();
+                    let mut arrows = Vec::new();
+                    if include_records {
+                        let mut ordered_nodes: Vec<&Node> = graph.nodes.values().collect();
+                        ordered_nodes.sort_by(|a, b| {
+                            b.created_at
+                                .cmp(&a.created_at)
+                                .then_with(|| a.id.cmp(&b.id))
+                        });
+                        for n in ordered_nodes.into_iter().take(max_records) {
+                            nodes.push(PeerSliceNodeView {
+                                id: n.id.clone(),
+                                kind: n.kind.as_str().to_owned(),
+                                author_pubkey: n.author_pubkey.clone(),
+                                author_role: n.author_role.as_str().to_owned(),
+                                parent_id: n.parent_id.clone(),
+                                content: n.content.clone(),
+                                created_at: n.created_at,
+                                memes: memes_by_node
+                                    .get(&n.id)
+                                    .map(|s| s.iter().cloned().collect())
+                                    .unwrap_or_default(),
+                            });
+                        }
+                        let mut ordered_arrows: Vec<&Arrow> = graph.arrows.values().collect();
+                        ordered_arrows.sort_by(|a, b| {
+                            b.created_at
+                                .cmp(&a.created_at)
+                                .then_with(|| a.id.cmp(&b.id))
+                        });
+                        for a in ordered_arrows.into_iter().take(max_records) {
+                            let meta = parse_json_object(&a.meta_json);
+                            let rationale = meta
+                                .get("rationale")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            arrows.push(PeerSliceArrowView {
+                                id: a.id.clone(),
+                                source_id: a.source_id.clone(),
+                                target_id: a.target_id.clone(),
+                                role: a.role.as_str().to_owned(),
+                                arrow_type: a.arrow_type.as_str().to_owned(),
+                                status: a.status.as_str().to_owned(),
+                                rationale,
+                            });
+                        }
+                    }
+
+                    slices.push(PeerSliceView {
+                        label: slice_id.trim_start_matches('@').to_owned(),
+                        slice_id,
+                        peer_pubkey,
+                        trust: "untrusted_peer".to_owned(),
+                        node_count,
+                        arrow_count,
+                        truncated: graph.truncated
+                            || node_count > max_records
+                            || arrow_count > max_records,
+                        memes,
+                        nodes,
+                        arrows,
+                    });
+                }
+
+                Ok(Ok(ListPeerSlicesOutcome { slices }))
+            },
+        ))
     }
 
     /// `compute_superposition`: overlay two slice views of the visible graph (`solo` vs `solo`, or

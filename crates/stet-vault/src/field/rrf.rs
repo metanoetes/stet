@@ -126,12 +126,19 @@ fn finite_unit(value: f64) -> f64 {
 
 /// Fuse independent ranked lists with weighted Reciprocal Rank Fusion.
 ///
-/// The score is
+/// The fused ranking score is
 /// `sum(weight_r * similarity_r / (k + rank_r)) / sum(weight_r / (k + 1))`,
 /// where the denominator includes the routes that returned at least one candidate. Thus a
 /// candidate that is first with similarity 1 on a single available route scores 1; agreement across
-/// routes and similarity both raise the result. This only invents a within-query ranking score,
-/// not a cross-query calibrated probability.
+/// routes and similarity both raise the ranking score.
+///
+/// To prevent multi-route denominator inflation from dropping high-confidence single-route hits
+/// (e.g. a rank-#1 pure semantic paraphrase with cosine `0.50` when BM25 and meme routes return
+/// disjoint candidates), the `min_score` abstention gate evaluates
+/// `max(score, best_single_route_score)`, where each route's normalized contribution is
+/// `(weight_r / max_active_weight) * similarity_r * (k + 1) / (k + rank_r)`. When only one route
+/// is active this equals `score` identically; genuinely weak candidates across all routes still
+/// abstain cleanly.
 pub fn fuse(routes: &[RouteList], options: &FuseOptions) -> FuseResult {
     // A route list contributes to the normalization denominator only if it actually returned
     // something. If no route returned anything, there is nothing to normalize and we abstain.
@@ -145,8 +152,13 @@ pub fn fuse(routes: &[RouteList], options: &FuseOptions) -> FuseResult {
         .map(|route| options.weight(*route) / (options.k + 1.0))
         .filter(|value| value.is_finite() && *value > 0.0)
         .sum();
+    let max_active_weight: f64 = active_routes
+        .iter()
+        .map(|route| options.weight(*route))
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .fold(0.0_f64, f64::max);
 
-    if denominator <= 0.0 || !denominator.is_finite() {
+    if denominator <= 0.0 || !denominator.is_finite() || max_active_weight <= 0.0 {
         return FuseResult {
             items: Vec::new(),
             abstained: true,
@@ -193,6 +205,23 @@ pub fn fuse(routes: &[RouteList], options: &FuseOptions) -> FuseResult {
                 .iter()
                 .map(|route| route.similarity)
                 .fold(0.0_f64, f64::max);
+            let best_single_route_score = routes
+                .iter()
+                .map(|route| {
+                    let rel_weight =
+                        (options.weight(route.route) / max_active_weight).clamp(0.0, 1.0);
+                    rel_weight * route.similarity * (options.k + 1.0)
+                        / (options.k + route.rank as f64)
+                })
+                .fold(0.0_f64, f64::max);
+            let gate_score = score.max(best_single_route_score);
+            if !score.is_finite()
+                || !best_single_route_score.is_finite()
+                || !options.min_score.is_finite()
+                || gate_score < options.min_score
+            {
+                return None;
+            }
             Some(FusedCandidate {
                 id,
                 score,
@@ -200,7 +229,6 @@ pub fn fuse(routes: &[RouteList], options: &FuseOptions) -> FuseResult {
                 routes,
             })
         })
-        .filter(|item| item.score >= options.min_score)
         .collect();
 
     items.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));

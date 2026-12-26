@@ -13,17 +13,19 @@
 //! and commits, then turns enforcement back on. Any failure rolls back at v7.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Once;
 use std::time::Duration;
 
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
+use rusqlite::{
+    params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::store::{PragmaState, StoreError};
 
-use super::model::canonical_heads;
+use super::model::{canonical_heads, ArrowRole, ArrowStatus, Visibility};
 
 /// The schema version written to `PRAGMA user_version` by this module.
 pub const SCHEMA_VERSION_V8: i64 = 8;
@@ -132,7 +134,7 @@ CREATE INDEX idx_arrows_type ON arrows(type, valid_until, weight DESC);
 
 CREATE TABLE arrow_witnesses (
   content_node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
-  arrow_id        TEXT NOT NULL REFERENCES arrows(id) ON DELETE RESTRICT,
+  arrow_id        TEXT NOT NULL REFERENCES arrows(id) ON DELETE CASCADE,
   survived        INTEGER NOT NULL DEFAULT 1 CHECK (survived IN (0,1)),
   session_day     TEXT NOT NULL,
   created_at      INTEGER NOT NULL CHECK (created_at >= 0),
@@ -185,14 +187,6 @@ BEGIN SELECT RAISE(ABORT, 'node content and provenance are immutable'); END;
 
 CREATE TRIGGER nodes_no_delete BEFORE DELETE ON nodes
 BEGIN SELECT RAISE(ABORT, 'nodes are immutable and never deleted'); END;
-
-CREATE TRIGGER arrows_identity_immutable
-BEFORE UPDATE OF id, source_id, target_id, role, type,
-  author_pubkey, valid_from, created_at, author_sig ON arrows
-BEGIN SELECT RAISE(ABORT, 'arrow identity and provenance are immutable'); END;
-
-CREATE TRIGGER arrows_no_delete BEFORE DELETE ON arrows
-BEGIN SELECT RAISE(ABORT, 'arrows are retained as tombstones, never deleted'); END;
 "#;
 
 /// Crate-internal objects the proposal leaves implicit. All regular tables are `STRICT`.
@@ -302,43 +296,55 @@ CREATE TABLE v8_bursts (
 ) STRICT;
 CREATE INDEX idx_v8_bursts_doc ON v8_bursts(doc_id, created_at DESC, burst_id DESC);
 
+CREATE TABLE v8_node_effective_visibility (
+  node_id              TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE RESTRICT,
+  effective_visibility TEXT NOT NULL
+                         CHECK (effective_visibility IN ('public','staged','obfuscated','vault_only'))
+) STRICT;
+CREATE INDEX idx_v8_node_eff_vis_vis ON v8_node_effective_visibility(effective_visibility);
+
 CREATE VIEW node_effective_visibility AS
-WITH RECURSIVE
-structural_links(u, v, is_canon) AS (
-  SELECT parent_id, id, 1 FROM nodes WHERE parent_id IS NOT NULL
-  UNION ALL
-  SELECT source_id, target_id, CASE WHEN status = 'canon' THEN 1 ELSE 0 END
-  FROM arrows WHERE role IN ('causal','structural')
-  UNION ALL
-  SELECT target_id, source_id, CASE WHEN status = 'canon' THEN 1 ELSE 0 END
-  FROM arrows WHERE role IN ('causal','structural')
-),
-elevated(node_id, rank) AS (
-  SELECT id,
-         CASE visibility WHEN 'vault_only' THEN 4
-                         WHEN 'obfuscated' THEN 3
-                         ELSE 2 END
-  FROM nodes
-  WHERE visibility IN ('staged','obfuscated','vault_only')
-  UNION
-  SELECT l.v, e.rank
-  FROM elevated e
-  JOIN structural_links l ON l.u = e.node_id
-  WHERE e.rank = 4 OR l.is_canon = 1
-)
-SELECT n.id AS node_id,
-       CASE COALESCE(e.max_rank, 1)
-         WHEN 4 THEN 'vault_only'
-         WHEN 3 THEN 'obfuscated'
-         WHEN 2 THEN 'staged'
-         ELSE 'public'
-       END AS effective_visibility
-FROM nodes n
-LEFT JOIN (
-  SELECT node_id, max(rank) AS max_rank
-  FROM elevated
-  GROUP BY node_id
-) e ON e.node_id = n.id;
+SELECT node_id, effective_visibility FROM v8_node_effective_visibility;
+
+CREATE TABLE v8_memome_flags (
+  id           TEXT PRIMARY KEY CHECK (length(id) > 0),
+  target_id    TEXT NOT NULL CHECK (length(target_id) > 0),
+  species      TEXT NOT NULL DEFAULT '*' CHECK (length(trim(species)) > 0),
+  mark_kind    TEXT NOT NULL DEFAULT 'affinity'
+                 CHECK (mark_kind IN ('accessibility','affinity','insulator','poised','refractory')),
+  polarity     TEXT NOT NULL CHECK (polarity IN ('promote','inhibit')),
+  strength     REAL NOT NULL DEFAULT 1.0 CHECK (strength > 0.0 AND strength <= 10.0),
+  source       TEXT NOT NULL DEFAULT 'human' CHECK (source IN ('human','crawler','system')),
+  reason       TEXT NOT NULL DEFAULT '',
+  half_life_ms INTEGER CHECK (half_life_ms IS NULL OR half_life_ms > 0),
+  expires_at   INTEGER,
+  created_at   INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at   INTEGER NOT NULL CHECK (updated_at >= created_at),
+  UNIQUE (target_id, species, source, mark_kind)
+) STRICT;
+CREATE INDEX idx_v8_memome_flags_target ON v8_memome_flags(target_id, mark_kind, species);
+CREATE INDEX idx_v8_memome_flags_species ON v8_memome_flags(species, mark_kind, polarity, expires_at);
+
+CREATE TABLE v8_inbox_markers (
+  arrow_id         TEXT PRIMARY KEY REFERENCES arrows(id) ON DELETE CASCADE,
+  finding_node_id  TEXT NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
+  anchor_id        TEXT NOT NULL CHECK (length(anchor_id) > 0),
+  species          TEXT NOT NULL CHECK (length(trim(species)) > 0),
+  finding_kind     TEXT NOT NULL
+                     CHECK (length(trim(finding_kind)) BETWEEN 1 AND 64
+                            AND finding_kind NOT LIKE '% %'),
+  inbox_state      TEXT NOT NULL DEFAULT 'unread'
+                     CHECK (inbox_state IN ('unread','surfaced','acknowledged','promoted','dismissed')),
+  salience         REAL NOT NULL DEFAULT 0.5 CHECK (salience >= 0.0 AND salience <= 1.0),
+  evidence_hash    TEXT NOT NULL DEFAULT '',
+  surface_count    INTEGER NOT NULL DEFAULT 0 CHECK (surface_count >= 0),
+  last_surfaced_at INTEGER,
+  created_at       INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at       INTEGER NOT NULL CHECK (updated_at >= created_at)
+) STRICT;
+CREATE INDEX idx_v8_inbox_anchor ON v8_inbox_markers(anchor_id, inbox_state, salience DESC);
+CREATE INDEX idx_v8_inbox_state ON v8_inbox_markers(inbox_state, salience DESC, updated_at DESC);
+CREATE INDEX idx_v8_inbox_finding ON v8_inbox_markers(finding_node_id);
 "#;
 
 /// The complete v8 DDL in creation order: the proposal's §2.1 objects, then the internal ones.
@@ -370,6 +376,9 @@ pub const REQUIRED_TABLES_V8: &[&str] = &[
     "v8_bursts",
     "v8_embedding_meta",
     "nodes_semantic_vec",
+    "v8_node_effective_visibility",
+    "v8_memome_flags",
+    "v8_inbox_markers",
 ];
 
 /// Indexes `verify_schema` requires.
@@ -388,15 +397,16 @@ pub const REQUIRED_INDEXES_V8: &[&str] = &[
     "idx_attestations_target",
     "idx_v8_trace_doc",
     "idx_v8_bursts_doc",
+    "idx_v8_node_eff_vis_vis",
+    "idx_v8_memome_flags_target",
+    "idx_v8_memome_flags_species",
+    "idx_v8_inbox_anchor",
+    "idx_v8_inbox_state",
+    "idx_v8_inbox_finding",
 ];
 
-/// Triggers `verify_schema` requires: the immutability contract is part of the schema.
-pub const REQUIRED_TRIGGERS_V8: &[&str] = &[
-    "nodes_content_immutable",
-    "nodes_no_delete",
-    "arrows_identity_immutable",
-    "arrows_no_delete",
-];
+/// Triggers `verify_schema` requires: nodes remain strictly immutable while arrows are mutable.
+pub const REQUIRED_TRIGGERS_V8: &[&str] = &["nodes_content_immutable", "nodes_no_delete"];
 
 /// Views `verify_schema` requires.
 pub const REQUIRED_VIEWS_V8: &[&str] = &["node_effective_visibility"];
@@ -699,61 +709,499 @@ pub fn ensure_signature_columns(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn refresh_effective_visibility_view(conn: &Connection) -> Result<(), StoreError> {
-    let view_sql: Option<String> = conn
+#[inline]
+pub(crate) fn visibility_rank(vis: &str) -> u8 {
+    match vis {
+        "vault_only" => 4,
+        "obfuscated" => 3,
+        "staged" => 2,
+        _ => 1,
+    }
+}
+
+#[inline]
+pub(crate) fn rank_to_visibility(rank: u8) -> &'static str {
+    match rank {
+        4 => "vault_only",
+        3 => "obfuscated",
+        2 => "staged",
+        _ => "public",
+    }
+}
+
+/// Recompute the entire materialized `v8_node_effective_visibility` table in strictly O(V + E)
+/// time inside `conn` (exact 100% equivalence with the hardened recursive privacy-inheritance rules:
+/// `vault_only` propagates via `parent_id` downward and bidirectional `causal`/`structural` arrows
+/// of ANY status including `pruned`; `obfuscated`/`staged` propagate via `parent_id` downward and
+/// bidirectional `status = 'canon'` `causal`/`structural` arrows only).
+///
+/// When called in autocommit mode, acquires `BEGIN IMMEDIATE` BEFORE reading `nodes`/`arrows` so
+/// reads and writes execute in one atomic snapshot (rolling back cleanly on any read or write error).
+pub(crate) fn recompute_all_effective_visibility_in_conn(
+    conn: &Connection,
+) -> Result<(), StoreError> {
+    let manage_tx = conn.is_autocommit();
+    if manage_tx {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+    }
+    let work = recompute_all_effective_visibility_body(conn);
+    if manage_tx {
+        match work {
+            Ok(()) => {
+                conn.execute_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
+    } else {
+        work
+    }
+}
+
+fn recompute_all_effective_visibility_body(conn: &Connection) -> Result<(), StoreError> {
+    let mut node_ids: Vec<String> = Vec::new();
+    let mut id_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut ranks: Vec<u8> = Vec::new();
+    let mut raw_parents: Vec<(usize, String)> = Vec::new();
+
+    {
+        let mut stmt = conn.prepare("SELECT id, parent_id, visibility FROM nodes")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, parent_id, vis) = row?;
+            let idx = node_ids.len();
+            id_to_idx.insert(id.clone(), idx);
+            node_ids.push(id);
+            ranks.push(visibility_rank(&vis));
+            if let Some(pid) = parent_id {
+                raw_parents.push((idx, pid));
+            }
+        }
+    }
+
+    let num_nodes = node_ids.len();
+    let mut adj_canon: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
+    let mut adj_non_canon: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
+
+    for (child_idx, parent_id) in raw_parents {
+        if let Some(&parent_idx) = id_to_idx.get(&parent_id) {
+            // `parent_id -> child_id` is directed downward with `is_canon = 1`.
+            adj_canon[parent_idx].push(child_idx);
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT source_id, target_id, status FROM arrows WHERE role IN ('causal','structural')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (src, dst, status) = row?;
+            let src_idx = *id_to_idx.entry(src).or_insert_with(|| {
+                let i = ranks.len();
+                ranks.push(1);
+                adj_canon.push(Vec::new());
+                adj_non_canon.push(Vec::new());
+                i
+            });
+            let dst_idx = *id_to_idx.entry(dst).or_insert_with(|| {
+                let i = ranks.len();
+                ranks.push(1);
+                adj_canon.push(Vec::new());
+                adj_non_canon.push(Vec::new());
+                i
+            });
+            if status == "canon" {
+                adj_canon[src_idx].push(dst_idx);
+                adj_canon[dst_idx].push(src_idx);
+            } else {
+                adj_non_canon[src_idx].push(dst_idx);
+                adj_non_canon[dst_idx].push(src_idx);
+            }
+        }
+    }
+
+    // Three strictly O(V + E) descending-rank BFS passes (`4`, `3`, `2`).
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for target_rank in [4u8, 3u8, 2u8] {
+        queue.clear();
+        for (idx, &r) in ranks.iter().enumerate() {
+            if r == target_rank {
+                queue.push_back(idx);
+            }
+        }
+        while let Some(u) = queue.pop_front() {
+            for &v in &adj_canon[u] {
+                if ranks[v] < target_rank {
+                    ranks[v] = target_rank;
+                    queue.push_back(v);
+                }
+            }
+            if target_rank == 4 {
+                for &v in &adj_non_canon[u] {
+                    if ranks[v] < 4 {
+                        ranks[v] = 4;
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+
+    conn.execute("DELETE FROM v8_node_effective_visibility", [])?;
+    let mut ins = conn.prepare(
+        "INSERT INTO v8_node_effective_visibility(node_id, effective_visibility) VALUES (?1, ?2)",
+    )?;
+    let mut any_vault_only = false;
+    for idx in 0..num_nodes {
+        if ranks[idx] == 4 {
+            any_vault_only = true;
+        }
+        ins.execute(params![node_ids[idx], rank_to_visibility(ranks[idx])])?;
+    }
+    drop(ins);
+    if any_vault_only {
+        let _ = purge_vault_only_semantic_vectors_in_conn(conn)?;
+    }
+    Ok(())
+}
+
+fn sqlite_table_exists(conn: &Connection, name: &str) -> Result<bool, StoreError> {
+    let exists: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![name],
+        |r| r.get(0),
+    )?;
+    Ok(exists > 0)
+}
+
+/// Targeted O(|node_ids|) purge of semantic embeddings (`v8_embedding_meta` +
+/// `nodes_semantic_vec`) for the exact set of newly-elevated or shredded node IDs.
+///
+/// Checks table existence once per call, deletes from `v8_embedding_meta` via its PK, and only
+/// touches `nodes_semantic_vec` for IDs where `v8_embedding_meta` actually removed a row.
+pub(crate) fn purge_semantic_vectors_for_ids_in_conn(
+    conn: &Connection,
+    node_ids: &[String],
+) -> Result<usize, StoreError> {
+    if node_ids.is_empty() || !sqlite_table_exists(conn, "v8_embedding_meta")? {
+        return Ok(0);
+    }
+    let has_vec = sqlite_table_exists(conn, "nodes_semantic_vec")?;
+    let mut del_meta = conn.prepare("DELETE FROM v8_embedding_meta WHERE node_id = ?1")?;
+    let mut del_vec = if has_vec {
+        Some(conn.prepare("DELETE FROM nodes_semantic_vec WHERE node_id = ?1")?)
+    } else {
+        None
+    };
+    let mut purged = 0usize;
+    for nid in node_ids {
+        if del_meta.execute(params![nid])? > 0 {
+            if let Some(ref mut vec_stmt) = del_vec {
+                vec_stmt.execute(params![nid])?;
+            }
+            purged += 1;
+        }
+    }
+    Ok(purged)
+}
+
+/// Full-table sweep purging semantic embeddings for every `vault_only` node in
+/// `v8_node_effective_visibility`. Reserved for rare full-graph recomputes (downgrades,
+/// migrations, meta-arrows, and census visibility updates).
+pub(crate) fn purge_vault_only_semantic_vectors_in_conn(
+    conn: &Connection,
+) -> Result<usize, StoreError> {
+    if !sqlite_table_exists(conn, "v8_embedding_meta")?
+        || !sqlite_table_exists(conn, "v8_node_effective_visibility")?
+    {
+        return Ok(0);
+    }
+    let victim_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT em.node_id FROM v8_embedding_meta em \
+             JOIN v8_node_effective_visibility ev ON ev.node_id = em.node_id \
+             WHERE ev.effective_visibility = 'vault_only'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    purge_semantic_vectors_for_ids_in_conn(conn, &victim_ids)
+}
+
+/// Recompute `v8_node_effective_visibility` inside an open SQLite write transaction.
+pub(crate) fn recompute_all_effective_visibility_in_tx(
+    tx: &Transaction<'_>,
+) -> Result<(), StoreError> {
+    recompute_all_effective_visibility_in_conn(tx)
+}
+
+/// Incremental O(1) maintenance when inserting a brand-new node (`nodes` row already inserted).
+pub(crate) fn sync_node_effective_visibility_on_insert_in_tx(
+    tx: &Transaction<'_>,
+    node_id: &str,
+    parent_id: Option<&str>,
+    visibility: Visibility,
+) -> Result<(), StoreError> {
+    let mut rank = visibility_rank(visibility.as_str());
+    if let Some(pid) = parent_id {
+        let parent_vis: Option<String> = tx
+            .query_row(
+                "SELECT effective_visibility FROM v8_node_effective_visibility WHERE node_id = ?1",
+                params![pid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(pvis) = parent_vis {
+            rank = rank.max(visibility_rank(&pvis));
+        }
+    }
+    tx.execute(
+        "INSERT INTO v8_node_effective_visibility(node_id, effective_visibility) \
+         VALUES (?1, ?2) \
+         ON CONFLICT(node_id) DO UPDATE SET effective_visibility = excluded.effective_visibility",
+        params![node_id, rank_to_visibility(rank)],
+    )?;
+    if rank == 4 {
+        let _ = purge_semantic_vectors_for_ids_in_conn(tx, &[node_id.to_owned()])?;
+    }
+    Ok(())
+}
+
+/// Bounded upward BFS propagating `target_rank` (`2`, `3`, or `4`) from `start_node_id` across
+/// `parent_id` downward links and eligible `causal`/`structural` arrows.
+pub(crate) fn propagate_effective_visibility_upward_in_tx(
+    tx: &Transaction<'_>,
+    start_node_id: &str,
+    target_rank: u8,
+) -> Result<(), StoreError> {
+    if target_rank <= 1 {
+        return Ok(());
+    }
+    let target_vis = rank_to_visibility(target_rank);
+    let current: Option<String> = tx
         .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'node_effective_visibility'",
-            [],
+            "SELECT effective_visibility FROM v8_node_effective_visibility WHERE node_id = ?1",
+            params![start_node_id],
             |row| row.get(0),
         )
         .optional()?;
-    if view_sql.as_deref().is_none_or(|s| {
-        s.contains("ancestors(start_id")
-            || !s.contains("visibility IN ('staged','obfuscated','vault_only')")
-            || !s.contains("is_canon")
-    }) {
-        conn.execute_batch(
-            "DROP VIEW IF EXISTS node_effective_visibility;
-             CREATE VIEW node_effective_visibility AS
-             WITH RECURSIVE
-             structural_links(u, v, is_canon) AS (
-               SELECT parent_id, id, 1 FROM nodes WHERE parent_id IS NOT NULL
-               UNION ALL
-               SELECT source_id, target_id, CASE WHEN status = 'canon' THEN 1 ELSE 0 END
-               FROM arrows WHERE role IN ('causal','structural')
-               UNION ALL
-               SELECT target_id, source_id, CASE WHEN status = 'canon' THEN 1 ELSE 0 END
-               FROM arrows WHERE role IN ('causal','structural')
-             ),
-             elevated(node_id, rank) AS (
-               SELECT id,
-                      CASE visibility WHEN 'vault_only' THEN 4
-                                      WHEN 'obfuscated' THEN 3
-                                      ELSE 2 END
-               FROM nodes
-               WHERE visibility IN ('staged','obfuscated','vault_only')
-               UNION
-               SELECT l.v, e.rank
-               FROM elevated e
-               JOIN structural_links l ON l.u = e.node_id
-               WHERE e.rank = 4 OR l.is_canon = 1
-             )
-             SELECT n.id AS node_id,
-                    CASE COALESCE(e.max_rank, 1)
-                      WHEN 4 THEN 'vault_only'
-                      WHEN 3 THEN 'obfuscated'
-                      WHEN 2 THEN 'staged'
-                      ELSE 'public'
-                    END AS effective_visibility
-             FROM nodes n
-             LEFT JOIN (
-               SELECT node_id, max(rank) AS max_rank
-               FROM elevated
-               GROUP BY node_id
-             ) e ON e.node_id = n.id;",
+    let mut to_purge: Vec<String> = Vec::new();
+    if let Some(cur) = current {
+        if visibility_rank(&cur) >= target_rank {
+            if target_rank == 4 {
+                let _ = purge_semantic_vectors_for_ids_in_conn(tx, &[start_node_id.to_owned()])?;
+            }
+            return Ok(());
+        }
+        tx.execute(
+            "UPDATE v8_node_effective_visibility SET effective_visibility = ?1 WHERE node_id = ?2",
+            params![target_vis, start_node_id],
         )?;
+        if target_rank == 4 {
+            to_purge.push(start_node_id.to_owned());
+        }
+    } else {
+        return Ok(());
+    }
+
+    let mut stmt_children = tx.prepare("SELECT id FROM nodes WHERE parent_id = ?1")?;
+    let mut stmt_out = tx.prepare(if target_rank == 4 {
+        "SELECT target_id FROM arrows WHERE source_id = ?1 AND role IN ('causal','structural')"
+    } else {
+        "SELECT target_id FROM arrows WHERE source_id = ?1 AND role IN ('causal','structural') AND status = 'canon'"
+    })?;
+    let mut stmt_in = tx.prepare(if target_rank == 4 {
+        "SELECT source_id FROM arrows WHERE target_id = ?1 AND role IN ('causal','structural')"
+    } else {
+        "SELECT source_id FROM arrows WHERE target_id = ?1 AND role IN ('causal','structural') AND status = 'canon'"
+    })?;
+    let mut stmt_get = tx.prepare(
+        "SELECT effective_visibility FROM v8_node_effective_visibility WHERE node_id = ?1",
+    )?;
+    let mut stmt_set = tx.prepare(
+        "UPDATE v8_node_effective_visibility SET effective_visibility = ?1 WHERE node_id = ?2",
+    )?;
+
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    visited.insert(start_node_id.to_owned());
+    queue.push_back(start_node_id.to_owned());
+
+    while let Some(cur) = queue.pop_front() {
+        let mut neighbors: Vec<String> = Vec::new();
+        for row in stmt_children.query_map(params![cur], |r| r.get::<_, String>(0))? {
+            neighbors.push(row?);
+        }
+        for row in stmt_out.query_map(params![cur], |r| r.get::<_, String>(0))? {
+            neighbors.push(row?);
+        }
+        for row in stmt_in.query_map(params![cur], |r| r.get::<_, String>(0))? {
+            neighbors.push(row?);
+        }
+
+        for nbr in neighbors {
+            if !visited.insert(nbr.clone()) {
+                continue;
+            }
+            let nbr_vis: Option<String> =
+                stmt_get.query_row(params![nbr], |r| r.get(0)).optional()?;
+            match nbr_vis {
+                Some(vis) => {
+                    if visibility_rank(&vis) < target_rank {
+                        stmt_set.execute(params![target_vis, nbr])?;
+                        if target_rank == 4 {
+                            to_purge.push(nbr.clone());
+                        }
+                        queue.push_back(nbr);
+                    }
+                }
+                None => {
+                    // Intermediate meta-arrow endpoint: traverse through it without inserting
+                    // a non-node row into `v8_node_effective_visibility`.
+                    queue.push_back(nbr);
+                }
+            }
+        }
+    }
+    drop(stmt_children);
+    drop(stmt_out);
+    drop(stmt_in);
+    drop(stmt_get);
+    drop(stmt_set);
+    if target_rank == 4 && !to_purge.is_empty() {
+        let _ = purge_semantic_vectors_for_ids_in_conn(tx, &to_purge)?;
     }
     Ok(())
+}
+
+/// Incremental O(1) fast-path maintenance when inserting a new arrow (`arrows` row already inserted).
+pub(crate) fn sync_arrow_effective_visibility_on_insert_in_tx(
+    tx: &Transaction<'_>,
+    role: ArrowRole,
+    status: ArrowStatus,
+    source_id: &str,
+    target_id: &str,
+) -> Result<(), StoreError> {
+    if !matches!(role, ArrowRole::Causal | ArrowRole::Structural) {
+        return Ok(());
+    }
+    let src_vis: Option<String> = tx
+        .query_row(
+            "SELECT effective_visibility FROM v8_node_effective_visibility WHERE node_id = ?1",
+            params![source_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let dst_vis: Option<String> = tx
+        .query_row(
+            "SELECT effective_visibility FROM v8_node_effective_visibility WHERE node_id = ?1",
+            params![target_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match (src_vis, dst_vis) {
+        (Some(s), Some(d)) => {
+            let rs = visibility_rank(&s);
+            let rd = visibility_rank(&d);
+            if rs == rd {
+                return Ok(());
+            }
+            if status == ArrowStatus::Canon {
+                if rs > rd {
+                    propagate_effective_visibility_upward_in_tx(tx, target_id, rs)?;
+                } else {
+                    propagate_effective_visibility_upward_in_tx(tx, source_id, rd)?;
+                }
+            } else if rs == 4 && rd < 4 {
+                propagate_effective_visibility_upward_in_tx(tx, target_id, 4)?;
+            } else if rd == 4 && rs < 4 {
+                propagate_effective_visibility_upward_in_tx(tx, source_id, 4)?;
+            }
+            Ok(())
+        }
+        _ => {
+            // Meta-arrow touching another arrow: run exact O(V+E) recompute.
+            recompute_all_effective_visibility_in_tx(tx)
+        }
+    }
+}
+
+fn refresh_effective_visibility_view(conn: &Connection) -> Result<(), StoreError> {
+    let manage_tx = conn.is_autocommit();
+    if manage_tx {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+    }
+    let upgrade_res: Result<(), StoreError> = (|| {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS v8_node_effective_visibility (
+               node_id              TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE RESTRICT,
+               effective_visibility TEXT NOT NULL
+                                      CHECK (effective_visibility IN ('public','staged','obfuscated','vault_only'))
+             ) STRICT;
+             CREATE INDEX IF NOT EXISTS idx_v8_node_eff_vis_vis
+               ON v8_node_effective_visibility(effective_visibility);",
+        )?;
+        let view_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'node_effective_visibility'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let needs_view_swap = view_sql
+            .as_deref()
+            .is_none_or(|s| !s.contains("v8_node_effective_visibility"));
+        let node_count: i64 = conn.query_row("SELECT count(*) FROM nodes", [], |r| r.get(0))?;
+        let ev_count: i64 = conn.query_row(
+            "SELECT count(*) FROM v8_node_effective_visibility",
+            [],
+            |r| r.get(0),
+        )?;
+        if needs_view_swap || ev_count != node_count {
+            // Populate the materialized table FIRST (inside this same transaction, so
+            // `recompute_all_effective_visibility_in_conn` sees `is_autocommit() == false` and
+            // does not start a nested transaction), then swap the view atomically before COMMIT.
+            recompute_all_effective_visibility_in_conn(conn)?;
+        }
+        if needs_view_swap {
+            conn.execute_batch(
+                "DROP VIEW IF EXISTS node_effective_visibility;
+                 CREATE VIEW node_effective_visibility AS
+                 SELECT node_id, effective_visibility FROM v8_node_effective_visibility;",
+            )?;
+        }
+        Ok(())
+    })();
+    if manage_tx {
+        match upgrade_res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
+    } else {
+        upgrade_res
+    }
 }
 
 /// Additive `ALTER TABLE ... ADD COLUMN` upgrades for v8 files created before the parity
@@ -858,6 +1306,49 @@ CREATE VIRTUAL TABLE IF NOT EXISTS nodes_semantic_vec USING vec0(
   node_id TEXT PRIMARY KEY,
   embedding float[384]
 );
+
+CREATE TABLE IF NOT EXISTS v8_memome_flags (
+  id           TEXT PRIMARY KEY CHECK (length(id) > 0),
+  target_id    TEXT NOT NULL CHECK (length(target_id) > 0),
+  species      TEXT NOT NULL DEFAULT '*' CHECK (length(trim(species)) > 0),
+  mark_kind    TEXT NOT NULL DEFAULT 'affinity'
+                 CHECK (mark_kind IN ('accessibility','affinity','insulator','poised','refractory')),
+  polarity     TEXT NOT NULL CHECK (polarity IN ('promote','inhibit')),
+  strength     REAL NOT NULL DEFAULT 1.0 CHECK (strength > 0.0 AND strength <= 10.0),
+  source       TEXT NOT NULL DEFAULT 'human' CHECK (source IN ('human','crawler','system')),
+  reason       TEXT NOT NULL DEFAULT '',
+  half_life_ms INTEGER CHECK (half_life_ms IS NULL OR half_life_ms > 0),
+  expires_at   INTEGER,
+  created_at   INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at   INTEGER NOT NULL CHECK (updated_at >= created_at),
+  UNIQUE (target_id, species, source, mark_kind)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_v8_memome_flags_target ON v8_memome_flags(target_id, mark_kind, species);
+CREATE INDEX IF NOT EXISTS idx_v8_memome_flags_species ON v8_memome_flags(species, mark_kind, polarity, expires_at);
+
+CREATE TABLE IF NOT EXISTS v8_inbox_markers (
+  arrow_id         TEXT PRIMARY KEY REFERENCES arrows(id) ON DELETE CASCADE,
+  finding_node_id  TEXT NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
+  anchor_id        TEXT NOT NULL CHECK (length(anchor_id) > 0),
+  species          TEXT NOT NULL CHECK (length(trim(species)) > 0),
+  finding_kind     TEXT NOT NULL
+                     CHECK (length(trim(finding_kind)) BETWEEN 1 AND 64
+                            AND finding_kind NOT LIKE '% %'),
+  inbox_state      TEXT NOT NULL DEFAULT 'unread'
+                     CHECK (inbox_state IN ('unread','surfaced','acknowledged','promoted','dismissed')),
+  salience         REAL NOT NULL DEFAULT 0.5 CHECK (salience >= 0.0 AND salience <= 1.0),
+  evidence_hash    TEXT NOT NULL DEFAULT '',
+  surface_count    INTEGER NOT NULL DEFAULT 0 CHECK (surface_count >= 0),
+  last_surfaced_at INTEGER,
+  created_at       INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at       INTEGER NOT NULL CHECK (updated_at >= created_at)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_v8_inbox_anchor ON v8_inbox_markers(anchor_id, inbox_state, salience DESC);
+CREATE INDEX IF NOT EXISTS idx_v8_inbox_state ON v8_inbox_markers(inbox_state, salience DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_v8_inbox_finding ON v8_inbox_markers(finding_node_id);
+
+DROP TRIGGER IF EXISTS arrows_identity_immutable;
+DROP TRIGGER IF EXISTS arrows_no_delete;
 "#;
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
@@ -898,6 +1389,32 @@ pub fn ensure_parity_columns(conn: &Connection) -> Result<(), StoreError> {
         [],
         |row| row.get(0),
     )?;
+    let flags_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'v8_memome_flags'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if flags_sql
+        .as_deref()
+        .is_some_and(|s| !s.contains("mark_kind") || !s.contains("half_life_ms"))
+    {
+        rebuild_memome_flags_for_chromatin_marks(conn)?;
+    }
+    let inbox_sql_pre: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'v8_inbox_markers'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if inbox_sql_pre
+        .as_deref()
+        .is_some_and(|s| s.contains("'forgotten_thread')") || !s.contains("evidence_hash"))
+    {
+        rebuild_inbox_markers_for_custom_kinds(conn)?;
+    }
     conn.execute_batch(PARITY_TABLES_DDL)?;
     reconcile_homogeneous_vector_tables(conn, had_semantic_vec_table == 0)?;
     let actors_sql: Option<String> = conn
@@ -1017,6 +1534,171 @@ fn actors_ddl_as(name: &str) -> String {
         &format!("CREATE TABLE {name} ("),
         1,
     )
+}
+
+/// Upgrade older `v8_memome_flags` tables (which predated `mark_kind`, `half_life_ms`, and the
+/// 4-column uniqueness key) in place inside an atomic transaction.
+fn rebuild_memome_flags_for_chromatin_marks(conn: &Connection) -> Result<(), StoreError> {
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let outcome = (|| -> Result<(), StoreError> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<(), StoreError> {
+            let mark_kind_expr = if column_exists(conn, "v8_memome_flags", "mark_kind")? {
+                "COALESCE(mark_kind, 'affinity')"
+            } else {
+                "'affinity'"
+            };
+            let half_life_expr = if column_exists(conn, "v8_memome_flags", "half_life_ms")? {
+                "half_life_ms"
+            } else {
+                "NULL"
+            };
+            let reason_expr = if column_exists(conn, "v8_memome_flags", "reason")? {
+                "COALESCE(reason, '')"
+            } else {
+                "''"
+            };
+            let source_expr = if column_exists(conn, "v8_memome_flags", "source")? {
+                "COALESCE(source, 'human')"
+            } else {
+                "'human'"
+            };
+            let expires_expr = if column_exists(conn, "v8_memome_flags", "expires_at")? {
+                "expires_at"
+            } else {
+                "NULL"
+            };
+            conn.execute_batch(&format!(
+                "CREATE TABLE v8_memome_flags_rebuilt (
+                   id           TEXT PRIMARY KEY CHECK (length(id) > 0),
+                   target_id    TEXT NOT NULL CHECK (length(target_id) > 0),
+                   species      TEXT NOT NULL DEFAULT '*' CHECK (length(trim(species)) > 0),
+                   mark_kind    TEXT NOT NULL DEFAULT 'affinity'
+                                  CHECK (mark_kind IN ('accessibility','affinity','insulator','poised','refractory')),
+                   polarity     TEXT NOT NULL CHECK (polarity IN ('promote','inhibit')),
+                   strength     REAL NOT NULL DEFAULT 1.0 CHECK (strength > 0.0 AND strength <= 10.0),
+                   source       TEXT NOT NULL DEFAULT 'human' CHECK (source IN ('human','crawler','system')),
+                   reason       TEXT NOT NULL DEFAULT '',
+                   half_life_ms INTEGER CHECK (half_life_ms IS NULL OR half_life_ms > 0),
+                   expires_at   INTEGER,
+                   created_at   INTEGER NOT NULL CHECK (created_at >= 0),
+                   updated_at   INTEGER NOT NULL CHECK (updated_at >= created_at),
+                   UNIQUE (target_id, species, source, mark_kind)
+                 ) STRICT;
+                 INSERT INTO v8_memome_flags_rebuilt
+                   (id, target_id, species, mark_kind, polarity, strength, source, reason,
+                    half_life_ms, expires_at, created_at, updated_at)
+                 SELECT id, target_id, species, {mark_kind_expr}, polarity, strength, {source_expr},
+                        {reason_expr}, {half_life_expr}, {expires_expr}, created_at, updated_at
+                 FROM v8_memome_flags;
+                 DROP TABLE v8_memome_flags;
+                 ALTER TABLE v8_memome_flags_rebuilt RENAME TO v8_memome_flags;
+                 CREATE INDEX idx_v8_memome_flags_target ON v8_memome_flags(target_id, mark_kind, species);
+                 CREATE INDEX idx_v8_memome_flags_species ON v8_memome_flags(species, mark_kind, polarity, expires_at);"
+            ))?;
+            let violations: i64 =
+                conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                    row.get(0)
+                })?;
+            if violations != 0 {
+                return Err(StoreError::SchemaIncomplete(format!(
+                    "{violations} foreign key violations after rebuilding v8_memome_flags"
+                )));
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    })();
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    outcome
+}
+
+/// Upgrade older `v8_inbox_markers` tables (which enforced the original 4-kind CHECK constraint
+/// and/or predated `evidence_hash`) in place inside an atomic transaction.
+fn rebuild_inbox_markers_for_custom_kinds(conn: &Connection) -> Result<(), StoreError> {
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let outcome = (|| -> Result<(), StoreError> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<(), StoreError> {
+            let evidence_expr = if column_exists(conn, "v8_inbox_markers", "evidence_hash")? {
+                "COALESCE(evidence_hash, '')"
+            } else {
+                "''"
+            };
+            let surface_expr = if column_exists(conn, "v8_inbox_markers", "surface_count")? {
+                "COALESCE(surface_count, 0)"
+            } else {
+                "0"
+            };
+            let last_surfaced_expr = if column_exists(conn, "v8_inbox_markers", "last_surfaced_at")?
+            {
+                "last_surfaced_at"
+            } else {
+                "NULL"
+            };
+            conn.execute_batch(&format!(
+                "CREATE TABLE v8_inbox_markers_rebuilt (
+                   arrow_id         TEXT PRIMARY KEY REFERENCES arrows(id) ON DELETE CASCADE,
+                   finding_node_id  TEXT NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
+                   anchor_id        TEXT NOT NULL CHECK (length(anchor_id) > 0),
+                   species          TEXT NOT NULL CHECK (length(trim(species)) > 0),
+                   finding_kind     TEXT NOT NULL
+                                      CHECK (length(trim(finding_kind)) BETWEEN 1 AND 64
+                                             AND finding_kind NOT LIKE '% %'),
+                   inbox_state      TEXT NOT NULL DEFAULT 'unread'
+                                      CHECK (inbox_state IN ('unread','surfaced','acknowledged','promoted','dismissed')),
+                   salience         REAL NOT NULL DEFAULT 0.5 CHECK (salience >= 0.0 AND salience <= 1.0),
+                   evidence_hash    TEXT NOT NULL DEFAULT '',
+                   surface_count    INTEGER NOT NULL DEFAULT 0 CHECK (surface_count >= 0),
+                   last_surfaced_at INTEGER,
+                   created_at       INTEGER NOT NULL CHECK (created_at >= 0),
+                   updated_at       INTEGER NOT NULL CHECK (updated_at >= created_at)
+                 ) STRICT;
+                 INSERT INTO v8_inbox_markers_rebuilt
+                   (arrow_id, finding_node_id, anchor_id, species, finding_kind, inbox_state,
+                    salience, evidence_hash, surface_count, last_surfaced_at, created_at, updated_at)
+                 SELECT arrow_id, finding_node_id, anchor_id, species, finding_kind, inbox_state,
+                        salience, {evidence_expr}, {surface_expr}, {last_surfaced_expr}, created_at, updated_at
+                 FROM v8_inbox_markers;
+                 DROP TABLE v8_inbox_markers;
+                 ALTER TABLE v8_inbox_markers_rebuilt RENAME TO v8_inbox_markers;
+                 CREATE INDEX idx_v8_inbox_anchor ON v8_inbox_markers(anchor_id, inbox_state, salience DESC);
+                 CREATE INDEX idx_v8_inbox_state ON v8_inbox_markers(inbox_state, salience DESC, updated_at DESC);
+                 CREATE INDEX idx_v8_inbox_finding ON v8_inbox_markers(finding_node_id);"
+            ))?;
+            let violations: i64 =
+                conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                    row.get(0)
+                })?;
+            if violations != 0 {
+                return Err(StoreError::SchemaIncomplete(format!(
+                    "{violations} foreign key violations after rebuilding v8_inbox_markers"
+                )));
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    })();
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    outcome
 }
 
 /// A CHECK constraint cannot be altered in place, so admitting `ephemeral_ghost` on an older
@@ -1442,6 +2124,7 @@ fn migrate_in_transaction(
     create_v8_objects(&tx)?;
     tx.execute_batch(V7_COPY_SQL)?;
     tx.execute_batch("DROP TABLE temp._v7_heads;")?;
+    recompute_all_effective_visibility_in_tx(&tx)?;
     let vectors = backfill_migration_vectors(&tx)?;
 
     // Source/destination count agreement: the copy is all-or-nothing.

@@ -20,7 +20,7 @@ use stet_vault::v8::{
     ArrowRole, ArrowStatus, ArrowType, AuthorRole, CognitiveProfileRequest, FrictionRequest,
     LineageRequest, MarginCardAction, McpToolError, NewArrow, NewArrowWitness, NewLiveProjection,
     NewMarginCardProposal, NewNode, NodeKind, ProfileScope, ProjectionKind, RootEntropy,
-    SuperpositionRequest, TimeWindow, Vault, Visibility,
+    SuperpositionRequest, TimeWindow, TopicBriefRequest, Vault, Visibility,
 };
 
 use common::retrieval::Fixture;
@@ -956,4 +956,213 @@ fn migrated_archives_feed_lineage_friction_taste_and_tx_anchors_without_leaking(
         .unwrap()
         .iter()
         .any(|p| p.doc_id == "p1"));
+}
+
+#[test]
+fn topic_brief_multi_hop_superseded_lineage_inline_excerpts_and_trace_gloss_filters() {
+    let vault = fresh_vault();
+    let root = vault.root_actor().unwrap().pubkey;
+
+    // 4-node chain: `node_z` (vault_only) <- `node_a` <- `node_b` <- `node_c` (terminal direct hit).
+    vault
+        .insert_node(NewNode {
+            created_at: 900,
+            ..node(
+                "node_z",
+                NodeKind::Block,
+                &root,
+                None,
+                "PRIVATE_SECRET_ANCESTOR_NEVER_LEAK",
+                Visibility::VaultOnly,
+            )
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            created_at: 1_000,
+            ..node(
+                "node_a",
+                NodeKind::Block,
+                &root,
+                None,
+                "First hypothesis: static trees suffice for version history.",
+                Visibility::Public,
+            )
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            created_at: 2_000,
+            ..node(
+                "node_b",
+                NodeKind::Block,
+                &root,
+                None,
+                "Second revision: directed graphs beat trees when ideas cross-pollinate.",
+                Visibility::Public,
+            )
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            created_at: 3_000,
+            ..node(
+                "node_c",
+                NodeKind::Block,
+                &root,
+                None,
+                "Current meridian synthesis: bi-temporal signed arrows capture non-destructive evolution.",
+                Visibility::Public,
+            )
+        })
+        .unwrap();
+
+    // Supersession arrows: A -> Z, B -> A, C -> B.
+    for (aid, src, dst, vf) in [
+        ("sup_a_z", "node_a", "node_z", 1_000),
+        ("sup_b_a", "node_b", "node_a", 2_000),
+        ("sup_c_b", "node_c", "node_b", 3_000),
+    ] {
+        vault
+            .insert_arrow(NewArrow {
+                id: aid.into(),
+                source_id: src.into(),
+                target_id: dst.into(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::Supersedes,
+                author_pubkey: root.clone(),
+                status: ArrowStatus::Canon,
+                rationale: Some(format!("{src} supersedes {dst}")),
+                meta_json: None,
+                valid_from: vf,
+                valid_until: None,
+                created_at: vf,
+            })
+            .unwrap();
+    }
+
+    // Trace glosses on `node_b`:
+    // - one valid & readable at t=2_500
+    // - one pruned at t=2_900 (newer, MUST be excluded!)
+    // - one future at t=9_000 (after `as_of=5_000`, MUST be excluded!)
+    vault
+        .insert_node(NewNode {
+            created_at: 2_500,
+            ..node(
+                "gloss_valid",
+                NodeKind::TraceGloss,
+                &root,
+                Some("node_b"),
+                "Readable pivot gloss explaining the graph shift.",
+                Visibility::Public,
+            )
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "gloss_pruned".into(),
+            kind: NodeKind::TraceGloss,
+            author_pubkey: root.clone(),
+            parent_id: Some("node_b".into()),
+            span: None,
+            content: "PRUNED_GLOSS_MUST_NOT_APPEAR".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(r#"{"ui_state":"pruned"}"#.into()),
+            created_at: 2_900,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            created_at: 9_000,
+            ..node(
+                "gloss_future",
+                NodeKind::TraceGloss,
+                &root,
+                Some("node_b"),
+                "FUTURE_GLOSS_AFTER_AS_OF",
+                Visibility::Public,
+            )
+        })
+        .unwrap();
+
+    // Query directly matching terminal node `node_c` ("meridian synthesis") at `as_of = 5_000`.
+    let brief = vault
+        .get_topic_brief(TopicBriefRequest {
+            query: "meridian synthesis bi-temporal signed arrows".into(),
+            slice_id: None,
+            peer_slice_id: None,
+            lens: None,
+            as_of: Some(5_000),
+            max_canon: Some(5),
+            model: None,
+        })
+        .unwrap();
+    assert!(!brief.abstained);
+
+    let canon_c = brief
+        .live_canon
+        .iter()
+        .find(|c| c.node_id == "node_c")
+        .expect("terminal node_c must appear in live_canon");
+    assert_eq!(
+        canon_c.superseded_ancestors,
+        vec!["node_b".to_owned(), "node_a".to_owned()],
+        "direct hit on terminal node C must walk ALL transitive readable hops [B, A] and exclude vault_only Z"
+    );
+    assert_eq!(canon_c.superseded_lineage.len(), 2);
+    assert_eq!(canon_c.superseded_lineage[0].node_id, "node_b");
+    assert!(canon_c.superseded_lineage[0]
+        .content
+        .contains("directed graphs beat trees"));
+    assert_eq!(canon_c.superseded_lineage[0].created_at, 2_000);
+    assert_eq!(canon_c.superseded_lineage[1].node_id, "node_a");
+    assert!(canon_c.superseded_lineage[1]
+        .content
+        .contains("static trees suffice"));
+    assert_eq!(canon_c.superseded_lineage[1].created_at, 1_000);
+
+    // `pivot_trail` must include BOTH `C -> B` and `B -> A` with hydrated excerpts, NO `A -> Z`,
+    // and ONLY the readable `as_of`-valid `gloss_valid`!
+    assert_eq!(brief.pivot_trail.len(), 2);
+    let p_ba = brief
+        .pivot_trail
+        .iter()
+        .find(|p| p.newer_node_id == "node_b" && p.superseded_node_id == "node_a")
+        .expect("pivot B -> A present");
+    let p_cb = brief
+        .pivot_trail
+        .iter()
+        .find(|p| p.newer_node_id == "node_c" && p.superseded_node_id == "node_b")
+        .expect("pivot C -> B present");
+    assert!(p_cb
+        .newer_excerpt
+        .as_deref()
+        .unwrap_or("")
+        .contains("Current meridian synthesis"));
+    assert!(p_cb
+        .superseded_excerpt
+        .as_deref()
+        .unwrap_or("")
+        .contains("directed graphs beat trees"));
+    assert!(p_ba
+        .superseded_excerpt
+        .as_deref()
+        .unwrap_or("")
+        .contains("static trees suffice"));
+    assert_eq!(
+        p_cb.gloss_summary.as_deref(),
+        Some("Readable pivot gloss explaining the graph shift.")
+    );
+    assert_eq!(
+        p_ba.gloss_summary.as_deref(),
+        Some("Readable pivot gloss explaining the graph shift.")
+    );
+
+    let wire = serde_json::to_string(&brief).unwrap();
+    assert!(!wire.contains("PRIVATE_SECRET_ANCESTOR_NEVER_LEAK"));
+    assert!(!wire.contains("node_z"));
+    assert!(!wire.contains("PRUNED_GLOSS_MUST_NOT_APPEAR"));
+    assert!(!wire.contains("FUTURE_GLOSS_AFTER_AS_OF"));
 }

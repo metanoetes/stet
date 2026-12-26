@@ -27,11 +27,17 @@ use super::census::{
     diff_census_jsonl, find_census_prompt, CensusAnswerMode, CensusAnswerRequest, CensusPreference,
     CredoFormat,
 };
+use super::crawler::{CrawlRequest, MemomeStrandsRequest};
 use super::credo_prompts::{ChronologyFindingsRequest, MemeWebQueryRequest};
+use super::doctor::DoctorRequest;
 use super::embedding::EmbedderConfig;
 use super::mcp_tools::{
     CognitiveProfileRequest, FrictionRequest, LineageRequest, MarginCardAction, McpToolError,
     NewMarginCardProposal, ProfileScope, ResolveMarginCardRequest, SuperpositionRequest,
+};
+use super::memome::{
+    ClearMemomeFlagRequest, EmitCrawlerFindingRequest, ListMemomeFlagsRequest,
+    ListSubconsciousInboxRequest, ResolveInboxItemRequest, SetMemomeFlagRequest,
 };
 use super::model::{
     ArrowRole, ArrowType, AttestationStanding, NewLiveProjection, NodeKind, ProjectionKind,
@@ -60,7 +66,7 @@ use super::sensor_trace::StageSensorBurstRequest;
 use super::settle_gate::PreviewSettleRequest;
 use super::sleep::AlignMemesRequest;
 use super::trace::TraceCommitment;
-use super::{now_ms, SettleRequest, Vault};
+use super::{now_ms, DeleteArrowRequest, SettleRequest, UpdateArrowRequest, Vault};
 use crate::lineage::ActiveProfile;
 use crate::store::{Key, StoreError};
 
@@ -712,24 +718,113 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                 "schema_version": vault.schema_version()?,
                 "vec_version": vault.vec_version()?,
                 "root_pubkey": root.pubkey,
+                "version": env!("CARGO_PKG_VERSION"),
+                "git_sha": env!("STET_BUILD_GIT_SHA"),
+                "pid": std::process::id(),
             }))
         }
         "field_state" => {
             let root = vault.root_actor()?;
-            Ok(json!({
-                "author_pubkey": root.pubkey,
-                "schema_version": vault.schema_version()?,
-                "active_profile": vault.active_profile().as_str(),
-                "nodes": vault.list_nodes()?,
-                "arrows": vault.list_arrows()?,
-                "live_projections": vault.list_live_projections()?,
-                "margin_cards": vault.list_margin_cards()?,
-                "delegations": vault.list_delegations()?,
-                "attestations": vault.list_attestations()?,
-                "dpo_pairs": vault.list_dpo_pairs()?,
-                "model_posture": vault.get_model_posture_policies()?,
-                "model_routing": vault.get_model_routing()?,
-            }))
+            let scope = params
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if scope == Some("palette") {
+                let active_doc_id = params
+                    .get("active_doc_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let margin_cards = vault.list_margin_cards()?;
+                let card_node_ids: Vec<String> =
+                    margin_cards.iter().map(|c| c.node_id.clone()).collect();
+                let (nodes, arrows) = vault.list_palette_graph(active_doc_id, &card_node_ids)?;
+                Ok(json!({
+                    "author_pubkey": root.pubkey,
+                    "schema_version": vault.schema_version()?,
+                    "active_profile": vault.active_profile().as_str(),
+                    "scoped": "palette",
+                    "nodes": nodes,
+                    "arrows": arrows,
+                    "live_projections": vault.list_live_projections()?,
+                    "margin_cards": margin_cards,
+                    "delegations": vault.list_delegations()?,
+                    "attestations": [],
+                    "dpo_pairs": vault.list_dpo_pairs()?,
+                    "model_posture": vault.get_model_posture_policies()?,
+                    "model_routing": vault.get_model_routing()?,
+                }))
+            } else {
+                Ok(json!({
+                    "author_pubkey": root.pubkey,
+                    "schema_version": vault.schema_version()?,
+                    "active_profile": vault.active_profile().as_str(),
+                    "nodes": vault.list_nodes()?,
+                    "arrows": vault.list_arrows()?,
+                    "live_projections": vault.list_live_projections()?,
+                    "margin_cards": vault.list_margin_cards()?,
+                    "delegations": vault.list_delegations()?,
+                    "attestations": vault.list_attestations()?,
+                    "dpo_pairs": vault.list_dpo_pairs()?,
+                    "model_posture": vault.get_model_posture_policies()?,
+                    "model_routing": vault.get_model_routing()?,
+                }))
+            }
+        }
+        "list_top_memes" => {
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(60);
+            let memes = vault.list_top_memes(limit)?;
+            Ok(json!({ "memes": memes }))
+        }
+        "get_nodes_by_ids" => {
+            let ids: Vec<String> = params
+                .get("ids")
+                .and_then(Value::as_array)
+                .ok_or_else(|| RpcError::new("invalid_params", "params.ids must be an array"))?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            let include_children = params
+                .get("include_children")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let include_arrows = params
+                .get("include_arrows")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let include_live_projections = params
+                .get("include_live_projections")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(vault.get_nodes_by_ids(
+                &ids,
+                include_children,
+                include_arrows,
+                include_live_projections,
+            )?)
+        }
+        "list_compositions_summary" => {
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(64);
+            let compositions = vault.list_compositions_summary(limit)?;
+            Ok(json!({ "compositions": compositions }))
+        }
+        "get_session_turns" => {
+            let session_id = string_param(&params, "session_id")?;
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(200);
+            Ok(vault.get_session_turns(&session_id, limit)?)
         }
         "get_model_routing" | "getModelRouting" => {
             let routing = vault.get_model_routing()?;
@@ -1003,16 +1098,25 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                     format!("unknown arrow type `{type_text}`"),
                 )
             })?;
-            let arrow = vault.propose_arrow_for_model(
-                ProposeArrowRequest {
-                    source_id,
-                    target_id,
-                    role,
-                    arrow_type,
-                    rationale,
-                },
-                model.as_deref(),
-            )?;
+            let arrow = vault
+                .propose_arrow_for_model(
+                    ProposeArrowRequest {
+                        source_id,
+                        target_id,
+                        role,
+                        arrow_type,
+                        rationale,
+                    },
+                    model.as_deref(),
+                )
+                .map_err(|err| match err {
+                    StoreError::InvalidInput(msg)
+                        if msg.starts_with("proposal budget exhausted:") =>
+                    {
+                        RpcError::new("over_budget", msg)
+                    }
+                    other => RpcError::from(other),
+                })?;
             to_rpc_json(arrow, "arrow")
         }
         // ---- Stage 2 local UI write path & protocol operations ------------------------------
@@ -1277,6 +1381,15 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             let report = vault.import_peer_jsonl(slice_id, &input.jsonl)?;
             to_rpc_json(report, "peer import report")
         }
+        "list_peer_slices" => {
+            let request: super::mcp_tools::ListPeerSlicesRequest = if params.is_null() {
+                super::mcp_tools::ListPeerSlicesRequest::default()
+            } else {
+                parse_params(params)?
+            };
+            let outcome = vault.list_peer_slices(request)?;
+            to_rpc_json(outcome, "peer slices")
+        }
         "upsert_live_projection" => {
             let input: UpsertProjectionParams = parse_params(params)?;
             let head_hash = match input.head_hash.as_deref().map(str::trim) {
@@ -1379,6 +1492,108 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             let req: StageSensorBurstRequest = parse_params(params)?;
             let outcome = vault.stage_sensor_burst(req)?;
             to_rpc_json(outcome, "sensor burst")
+        }
+        // ---- Mutable edges, epigenetic memome flags, doctor & Markov crawlers ----------------
+        "update_arrow" => {
+            let req: UpdateArrowRequest = parse_params(params)?;
+            let arrow = vault.update_arrow(req)?;
+            to_rpc_json(arrow, "updated arrow")
+        }
+        "delete_arrow" => {
+            let req: DeleteArrowRequest = parse_params(params)?;
+            let outcome = vault.delete_arrow(req)?;
+            to_rpc_json(outcome, "deleted arrow")
+        }
+        "set_memome_flag" => {
+            let req: SetMemomeFlagRequest = parse_params(params)?;
+            let flag = vault.set_memome_flag(req)?;
+            to_rpc_json(flag, "memome flag")
+        }
+        "set_memome_flag_mcp" => {
+            let req: SetMemomeFlagRequest = parse_params(params)?;
+            let flag = vault.set_memome_flag_mcp(req)?;
+            to_rpc_json(flag, "memome flag")
+        }
+        "clear_memome_flag" => {
+            let req: ClearMemomeFlagRequest = parse_params(params)?;
+            let deleted = vault.clear_memome_flag(req)?;
+            Ok(json!({ "deleted": deleted }))
+        }
+        "list_memome_flags" => {
+            let req: ListMemomeFlagsRequest = if params.is_null() {
+                ListMemomeFlagsRequest::default()
+            } else {
+                parse_params(params)?
+            };
+            let flags = vault.list_memome_flags(req, false)?;
+            to_rpc_json(flags, "memome flags")
+        }
+        "list_memome_flags_mcp" => {
+            let req: ListMemomeFlagsRequest = if params.is_null() {
+                ListMemomeFlagsRequest::default()
+            } else {
+                parse_params(params)?
+            };
+            let flags = vault.list_memome_flags(req, true)?;
+            to_rpc_json(flags, "memome flags")
+        }
+        "emit_crawler_finding" => {
+            let req: EmitCrawlerFindingRequest = parse_params(params)?;
+            let outcome = vault.emit_crawler_finding(req)?;
+            to_rpc_json(outcome, "emit crawler finding")
+        }
+        "get_subconscious_inbox" | "list_subconscious_inbox" => {
+            let req: ListSubconsciousInboxRequest = if params.is_null() {
+                ListSubconsciousInboxRequest::default()
+            } else {
+                parse_params(params)?
+            };
+            let inbox = vault.list_subconscious_inbox(req)?;
+            to_rpc_json(inbox, "subconscious inbox")
+        }
+        "mark_inbox_surfaced" => {
+            let ids: Vec<String> = params
+                .get("arrow_ids")
+                .and_then(Value::as_array)
+                .ok_or_else(|| RpcError::new("invalid_params", "arrow_ids must be an array"))?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect();
+            let updated = vault.mark_inbox_surfaced(ids)?;
+            Ok(json!({ "updated": updated }))
+        }
+        "resolve_inbox_item" => {
+            let req: ResolveInboxItemRequest = parse_params(params)?;
+            let outcome = vault.resolve_inbox_item(req)?;
+            to_rpc_json(outcome, "resolve inbox item")
+        }
+        "get_memome_strands" | "memome_hasse_strands" => {
+            let req: MemomeStrandsRequest = if params.is_null() {
+                MemomeStrandsRequest::default()
+            } else {
+                parse_params(params)?
+            };
+            let report = vault.memome_hasse_strands(req)?;
+            to_rpc_json(report, "memome strands")
+        }
+        "doctor_audit" => {
+            let req: DoctorRequest = if params.is_null() {
+                DoctorRequest::default()
+            } else {
+                parse_params(params)?
+            };
+            let report = vault.doctor_audit(req)?;
+            to_rpc_json(report, "doctor report")
+        }
+        "run_crawler" => {
+            let req: CrawlRequest = if params.is_null() {
+                CrawlRequest::default()
+            } else {
+                parse_params(params)?
+            };
+            let report = vault.run_crawler(req)?;
+            to_rpc_json(report, "crawl report")
         }
         _ => Err(RpcError::new(
             "unknown_method",

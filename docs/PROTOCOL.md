@@ -15,16 +15,16 @@ To stay focused without duplicating an AI harness, Stet ships **one decoupled Ru
 | **1. Interactive Writing Studio & AI Workbench** | **`@stet/dsh-plugin-stet`** (inside DeepSeek Harness + `@stet/bin-<platform>-<arch>`) | Sole GUI head: 2-column Essay Palette (`traced` CM6 + Automerge 3.5.0 + `@stet/trace`), live 2D Burst & Semantic Map, G1–G4 Active Mode, `stet_composition`, **Genesis Census v1**, and `stet-mcp`. *(Any future desktop `.dmg` wraps DSH + `@stet/dsh-plugin-stet` directly rather than maintaining a separate standalone desktop UI.)* |
 | **2. External Agents, CLI & Protocol Builders** *(Claude Code, Cursor, Codex, Antigravity, Obsidian)* | **`stet` Protocol Engine** (headless CLI / daemon / `stet-mcp` binary) + **`stet-core/v1` spec & test vectors** | `stet setup` auto-wires `stet mcp` + `stet ingest` against the same encrypted `vault.db` — or implement the storage-agnostic wire spec directly in any language. |
 
-Every tier shares the same local vault format and wire protocol: a user can start in `Stet.app` and later connect Claude Code via `stet mcp`, or start with `stet mcp` and graduate into `Stet.app` / DSH for `traced` long-form writing with zero migration.
+Every tier shares the same local vault format and wire protocol: a user can start with `stet mcp` in Claude Code / Antigravity / Hermes and graduate into `@stet/dsh-plugin-stet` for `traced` long-form writing with zero migration.
 
 ```text
-  Full Desktop App (Stet.app)      DSH Users                   Everyone Else (Claude Code,
-  Tauri + Pinned DSH + Pulse       @stet/dsh-plugin-stet       Cursor, Obsidian, CLI, Web)
-          │                                │                               │
-     POST /api/stet-v8                POST /api/stet-v8              MCP stdio / stet ingest
-          │                                │                               │
-          └────────────────────────► stet engine ◄─────────────────────────┘
-                            (SQLCipher + Vault + Key + Pulse)
+  DSH Sole GUI Head                     Headless Agents & CLI (Claude Code,
+  @stet/dsh-plugin-stet + @stet/trace   Cursor, Antigravity, Hermes, Codex, Obsidian)
+          │                                                │
+     POST /api/stet-v8                             MCP stdio / stet ingest / stet wrap
+          │                                                │
+          └──────────────────────► stet engine ◄───────────┘
+                           (SQLCipher + Vault + Key + @stet/trace)
                                            │
                     ┌──────────────────────┼──────────────────────┐
                     ▼                      ▼                      ▼
@@ -209,21 +209,25 @@ Consolidate `stet-vaultd`, `stet-mcp`, and CLI tooling into one statically linke
 | Subcommand | Role |
 |---|---|
 | `stet daemon` | Owns the SQLCipher vault (1 serialized `Writer` + read-only WAL `ReaderPool`), root seed, `Arc<TopologySnapshot>`, homogeneous embedder gate (`WP-U1`), IPC socket (`vault.sock`), and idle shutdown |
-| `stet mcp` | Thin stdio MCP gatekeeper exposing 12 fail-closed tools (`search_field`, `walk_arrows` + lenses, `get_node_subgraph`, `get_topic_brief`, `propose_arrow`, `propose_node`, `propose_margin_card`, etc.) — zero DB/key access |
-| `stet ingest` | Deterministic content-addressed JSON/stdin/Markdown ingest with synchronous Rust L2.5 self-wiring (`#tag`, `[[wikilink]]`, `[stet_ref]`, `stet://`, known-`meme` stems; `WP-U3`) |
-| `stet compile` | Headless L3 ontology pass & `align_memes` sleep-cycle consolidation (`stet compile [--align]`; `WP-U3`) |
+| `stet mcp` | Thin stdio MCP gatekeeper exposing 18 fail-closed tools (`search_field`, `walk_arrows` + lenses, `get_node_subgraph`, `get_topic_brief`, `get_meme_web`, `get_chronology_findings`, `get_subconscious_inbox`, `get_memome_strands`, `list_memome_flags`, `set_memome_flag`, `propose_arrow`, `propose_node`, `propose_margin_card`, etc.) — zero DB/key access |
+| `stet models` | Inspect or configure 5-slot role-based model routing (`gate`, `compile`, `audit`, `draft`, `embed`) |
+| `stet ingest` | Deterministic content-addressed JSON/stdin/Markdown/Mermaid/voice ingest (`--prompts-only`, `--min-chars`, `--hook`, `--source hermes|antigravity`) with synchronous Rust L2.5 self-wiring (`WP-U3`) |
+| `stet sensor` / `stet wrap` | Privacy-first character-free prompt keystroke-timing sensor (`macos` / `stdin`) and zero-permission POSIX PTY wrapper for CLI agents (`hermes`, `claude`, `codex`, `gemini`) |
+| `stet compile` / `stet analyze` | Headless L2.5/L3 ontology compilation (`--llm`, `--synthesize-memes`, `--embed`, `--align`) and single-essay argument/chronology decomposition (`--audit`, `--web`) |
+| `stet doctor` / `stet crawl` / `stet flag` / `stet drone` / `stet memosomes` / `stet arrow` | Deterministic full-graph invariant audit/repair, 5-species epigenetic Markov crawlers, chromatin binding flags, unread subconscious inbox triage, Hasse memosome decomposition, and direct mutable-arrow editing |
+| `stet census` | Seed, vote, state, fork, render Living Credo, and diff *Genesis Census v1* |
 | `stet export` / `stet import` | Read/write verified `.stet.jsonl` and NIP-01 Nostr streams (enforcing `visibility = public` and stripping `vault_only` closure) |
-| `stet sync` | Push/pull public subgraphs to configured HTTP feeds, Nostr relays, or P2P peers |
-| `stet setup` | One-command registration of `stet mcp` (and optional `--with-hooks` turn-ingest hooks) into detected hosts (DSH, Claude Code, Cursor, Antigravity, Codex) |
-| `stet serve` | Optional standalone local web UI for browsing/answering the Field without DSH |
+| `stet backup` / `stet restore` / `stet keychain` | Verified SQLCipher `VACUUM INTO` snapshots (live-daemon guarded on restore) and macOS Keychain wrapping via `/usr/bin/security -i` stdin |
+| `stet setup` | One-command registration of `stet mcp` (and optional `--with-hooks` prompt/turn-ingest hooks) into detected hosts (DSH, Claude Code, Cursor, Antigravity, Hermes, Codex) |
+| `stet serve` | Standalone localhost HTTP studio (`Arc<Vault>` bounded worker pool + Host/Origin/Content-Type CSRF guards) for browsing/answering the Field without DSH |
 
 ### 4.2 Distributing `@stet/dsh-plugin-stet` (Tier 2: DSH Users)
 
-`@stet/dsh-plugin-stet` plugs directly into an existing DSH installation with full CodeMirror 6 + Automerge + `@stet/trace` (`traced` composition), Essay mode, and Active Mode. To make it drop-in distributable:
+`@stet/dsh-plugin-stet` plugs directly into an existing DSH installation with full CodeMirror 6 + Automerge + `@stet/trace` (`traced` composition), Essay mode, and Active Mode:
 
-1. **Complete the v7 → v8 composer cutover** so the legacy `stet-vault-host` sidecar is removed and the plugin depends only on `stet` (`daemon` + `mcp`).
-2. **Ship prebuilt native binaries** via platform `optionalDependencies` (`@stet/bin-darwin-arm64`, `@stet/bin-darwin-x64`, `@stet/bin-linux-x64`, `@stet/bin-linux-arm64`, `@stet/bin-win32-x64`), updating binary resolution in [v8-route.js](../packages/dsh-plugin-stet/host/v8-route.js) to resolve the installed platform package first, then `PATH`, then Cargo `target/`.
-3. **Wire MCP in `cordis.patch.yml`** so installing the DSH plugin configures `@deepseek-ai/dsh-mcp-client` against the resolved `stet mcp` entrypoint automatically.
+1. **Pure v8 daemon + MCP runtime:** The legacy v7 `stet-vault-host` sidecar is retired; `@stet/dsh-plugin-stet` depends only on `stet` (`daemon` + `mcp`).
+2. **Binary resolution (`host/binary-resolver.js`):** Resolves installed platform `optionalDependencies` (`@stet/bin-darwin-arm64`, `@stet/bin-darwin-x64`, `@stet/bin-linux-x64`, `@stet/bin-linux-arm64`, `@stet/bin-win32-x64`) first, then `~/.stet/bin/stet`, `PATH`, and Cargo `target/` during local development.
+3. **Wire MCP in `cordis.patch.yml`:** Installing the DSH plugin configures `@deepseek-ai/dsh-mcp-client` against the resolved `stet mcp` entrypoint automatically.
 4. **Publish clean package metadata:** remove `"private": true`, strip dev/build scripts from `"files"`, and ship only runtime Host files, bundled `client.js`, locales, icon, and patch manifest.
 
 ### 4.3 Future Desktop Packaging Note (Wrap DSH Directly, No Separate GUI)
@@ -296,7 +300,7 @@ Completing Tier 1–2 renders a portable, self-owned **Living Credo** (both a ve
 A protocol is real when a second independent implementation can pass its test vectors. Recommended build sequence after Stage 1:
 
 1. **Freeze `stet-core/v1` + `stet-trace/v1` + Test Vectors:** Apply the 3 `signing.rs` fixes (JCS canonicalization + split `local_meta`, signed `Delegation`, signed `Attestation`), define the `stet.trace.v1` commitment hash, and publish a tiny JSON conformance fixture suite (`input → canonical bytes → id → BIP-340 sig → visibility gate`).
-2. **Standalone `stet` Engine + Distributable DSH Plugin + `Stet.app`:** Finish the v8 composer cutover, bundle platform binaries via `optionalDependencies`, ship `stet setup` for MCP hosts, and package the Tauri + pinned DSH desktop installer.
-3. **`.stet.jsonl` Export/Import + Genesis Census v1:** Ship the 30-prompt Census primitive, interactive CLI/DSH/`Stet.app` onboarding, and static HTTP/file import so any two users can exchange and diff signed (and `traced`) Credos immediately.
+2. **Standalone `stet` Engine + Distributable DSH Plugin:** Finish the v8 composer cutover, bundle platform binaries via `optionalDependencies`, and ship `stet setup` for MCP hosts (`@stet/dsh-plugin-stet` is the sole GUI head; legacy `Stet.app`/Tauri is retired).
+3. **`.stet.jsonl` Export/Import + Genesis Census v1:** Ship the 30-prompt Census primitive, interactive CLI/DSH onboarding, and static HTTP/file import so any two users can exchange and diff signed (and `traced`) Credos immediately.
 4. **Nostr Relay Adapter:** Map public `stet-core/v1` records and Census prompt subscriptions onto Nostr relays.
 5. **Direct P2P Sync (Iroh / WebRTC):** Add encrypted multi-device vault sync and selective 1-to-1 sharing for private slices.

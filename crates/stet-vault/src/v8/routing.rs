@@ -1503,25 +1503,29 @@ impl Vault {
 
         let (pending_nodes, existing_memes, prior_pool, root_titles) =
             self.read_only(move |conn| {
-                // Fail-closed `vault_only` boundary: never transmit `vault_only` nodes over any HTTP
-                // compiler socket (even loopback proxies), matching `list_unembedded_nodes`.
-                let vis_clause = "ev.effective_visibility <> 'vault_only'";
+                // Fail-closed `vault_only` boundary: never transmit `vault_only`, pruned,
+                // off-the-record, or reply-pruned nodes over any HTTP compiler socket.
+                let readable_pred = super::retrieval::READABLE_PREDICATE;
                 let sql = format!(
                     "SELECT {NODE_COLUMNS} FROM nodes n \
                      JOIN node_effective_visibility ev ON ev.node_id = n.id \
                      LEFT JOIN v8_compile_meta cm ON cm.node_id = n.id \
-                     WHERE {vis_clause} \
+                     WHERE {readable_pred} \
                        AND n.kind IN ('block','turn_user','turn_assistant') \
                        AND length(trim(n.content)) >= 32 \
-                       AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                       AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
                        AND (n.parent_id IS NULL OR NOT EXISTS ( \
                             SELECT 1 FROM nodes p \
                             WHERE p.id = n.parent_id \
                               AND (COALESCE(json_extract(p.meta_json, '$.ui_state'), '') = 'pruned' \
                                 OR COALESCE(json_extract(p.local_meta_json, '$.ui_state'), '') = 'pruned' \
-                                OR COALESCE(json_extract(p.local_meta_json, '$.off_the_record'), 0) = 1) \
+                                OR COALESCE(json_extract(p.local_meta_json, '$.off_the_record'), 0) <> 0 \
+                                OR EXISTS ( \
+                                  SELECT 1 FROM arrows pa \
+                                  WHERE pa.source_id = p.id AND pa.role = 'causal' \
+                                    AND pa.type = 'replies_to' AND pa.status = 'pruned' \
+                                    AND (pa.author_pubkey = p.author_pubkey \
+                                         OR pa.author_pubkey IN (SELECT pubkey FROM actors WHERE author_role = 'human')) \
+                                )) \
                        )) \
                      ORDER BY n.created_at ASC, n.id ASC"
                 );
@@ -1628,10 +1632,7 @@ impl Vault {
                        WHERE role = 'associative' AND status <> 'pruned' AND valid_until IS NULL \
                        GROUP BY target_id \
                      ) ac ON ac.mid = n.id \
-                     WHERE n.kind = 'meme' AND {vis_clause} \
-                       AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                       AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
+                     WHERE n.kind = 'meme' AND {readable_pred} \
                      ORDER BY COALESCE(ac.cnt, 0) DESC, n.created_at ASC, n.id ASC LIMIT 96"
                 );
                 let mut m_stmt = conn.prepare(&meme_sql)?;
@@ -2206,16 +2207,13 @@ impl Vault {
         }
 
         let (pending_memes, all_meme_labels, label_to_id) = self.read_only(move |conn| {
-            let vis_clause = "ev.effective_visibility <> 'vault_only'";
+            let readable_pred = super::retrieval::READABLE_PREDICATE;
 
             // 1. Load all readable unpruned `#meme` nodes.
             let meme_sql = format!(
                 "SELECT {NODE_COLUMNS} FROM nodes n \
                  JOIN node_effective_visibility ev ON ev.node_id = n.id \
-                 WHERE n.kind = 'meme' AND {vis_clause} \
-                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
+                 WHERE n.kind = 'meme' AND {readable_pred} \
                  ORDER BY n.created_at ASC, n.id ASC"
             );
             let mut m_stmt = conn.prepare(&meme_sql)?;
@@ -2238,17 +2236,21 @@ impl Vault {
             let blk_sql = format!(
                 "SELECT {NODE_COLUMNS} FROM nodes n \
                  JOIN node_effective_visibility ev ON ev.node_id = n.id \
-                 WHERE {vis_clause} \
+                 WHERE {readable_pred} \
                    AND n.kind IN ('block','turn_user') \
-                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
                    AND (n.parent_id IS NULL OR NOT EXISTS ( \
                         SELECT 1 FROM nodes p \
                         WHERE p.id = n.parent_id \
                           AND (COALESCE(json_extract(p.meta_json, '$.ui_state'), '') = 'pruned' \
                             OR COALESCE(json_extract(p.local_meta_json, '$.ui_state'), '') = 'pruned' \
-                            OR COALESCE(json_extract(p.local_meta_json, '$.off_the_record'), 0) = 1) \
+                            OR COALESCE(json_extract(p.local_meta_json, '$.off_the_record'), 0) <> 0 \
+                            OR EXISTS ( \
+                              SELECT 1 FROM arrows pa \
+                              WHERE pa.source_id = p.id AND pa.role = 'causal' \
+                                AND pa.type = 'replies_to' AND pa.status = 'pruned' \
+                                AND (pa.author_pubkey = p.author_pubkey \
+                                     OR pa.author_pubkey IN (SELECT pubkey FROM actors WHERE author_role = 'human')) \
+                            )) \
                    )) \
                  ORDER BY n.created_at ASC, n.id ASC"
             );
@@ -2890,15 +2892,14 @@ impl Vault {
             ordered_blocks,
             glossary_labels,
         ) = self.read_only(move |conn| {
-                // Fail-closed: never analyze or transmit `vault_only` or off-the-record essays over HTTP.
+                // Fail-closed: never analyze or transmit `vault_only`, pruned, off-the-record,
+                // or reply-pruned essays over HTTP.
+                let readable_pred = super::retrieval::READABLE_PREDICATE;
                 let root_sql = format!(
                     "SELECT {NODE_COLUMNS} FROM nodes n \
                      JOIN node_effective_visibility ev ON ev.node_id = n.id \
                      WHERE n.kind = 'block' AND n.parent_id IS NULL \
-                       AND ev.effective_visibility <> 'vault_only' \
-                       AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                       AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
+                       AND {readable_pred} \
                      ORDER BY n.created_at ASC, n.id ASC"
                 );
                 let mut r_stmt = conn.prepare(&root_sql)?;
@@ -3006,16 +3007,13 @@ impl Vault {
                         });
 
                 // Load ordered readable child blocks under `root.id` (excluding any `vault_only`,
-                // pruned, or off-the-record block).
+                // pruned, off-the-record, or reply-pruned block).
                 let blk_sql = format!(
                     "SELECT {NODE_COLUMNS} FROM nodes n \
                      JOIN node_effective_visibility ev ON ev.node_id = n.id \
                      WHERE (n.parent_id = ?1 OR n.id = ?1) \
                        AND n.kind = 'block' \
-                       AND ev.effective_visibility <> 'vault_only' \
-                       AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                       AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
+                       AND {readable_pred} \
                      ORDER BY CASE WHEN n.id = ?1 THEN 0 ELSE 1 END, n.created_at ASC, n.id ASC"
                 );
                 let mut b_stmt = conn.prepare(&blk_sql)?;
@@ -3713,14 +3711,12 @@ impl Vault {
             target_memes,
             prior_memes,
         ) = self.read_only(move |conn| {
+            let readable_pred = super::retrieval::READABLE_PREDICATE;
             let root_sql = format!(
                 "SELECT {NODE_COLUMNS} FROM nodes n \
                      JOIN node_effective_visibility ev ON ev.node_id = n.id \
                      WHERE n.kind = 'block' AND n.parent_id IS NULL \
-                       AND ev.effective_visibility <> 'vault_only' \
-                       AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                       AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
+                       AND {readable_pred} \
                      ORDER BY n.created_at ASC, n.id ASC"
             );
             let mut r_stmt = conn.prepare(&root_sql)?;
@@ -3805,12 +3801,12 @@ impl Vault {
             for r in &roots {
                 block_to_root.insert(r.id.clone(), r.id.clone());
             }
-            let mut b_stmt = conn.prepare(
+            let mut b_stmt = conn.prepare(&format!(
                 "SELECT n.id, n.parent_id FROM nodes n \
                      JOIN node_effective_visibility ev ON ev.node_id = n.id \
                      WHERE n.kind = 'block' AND n.parent_id IS NOT NULL \
-                       AND ev.effective_visibility <> 'vault_only'",
-            )?;
+                       AND {readable_pred}"
+            ))?;
             for row in
                 b_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             {
@@ -3820,13 +3816,11 @@ impl Vault {
                 }
             }
 
-            // Load active non-`vault_only` `#meme` nodes for standalone definitions.
+            // Load active readable `#meme` nodes for standalone definitions.
             let m_sql = format!(
                 "SELECT {NODE_COLUMNS} FROM nodes n \
                      JOIN node_effective_visibility ev ON ev.node_id = n.id \
-                     WHERE n.kind = 'meme' AND ev.effective_visibility <> 'vault_only' \
-                       AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                       AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned'"
+                     WHERE n.kind = 'meme' AND {readable_pred}"
             );
             let mut m_stmt = conn.prepare(&m_sql)?;
             let mut meme_by_id: BTreeMap<String, Node> = BTreeMap::new();
@@ -4343,14 +4337,12 @@ impl Vault {
             .collect();
 
         self.read_only(move |conn| {
+            let readable_pred = super::retrieval::READABLE_PREDICATE;
             let root_sql = format!(
                 "SELECT {NODE_COLUMNS} FROM nodes n \
                  JOIN node_effective_visibility ev ON ev.node_id = n.id \
                  WHERE n.kind = 'block' AND n.parent_id IS NULL \
-                   AND ev.effective_visibility <> 'vault_only' \
-                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
+                   AND {readable_pred} \
                  ORDER BY n.created_at ASC, n.id ASC"
             );
             let mut r_stmt = conn.prepare(&root_sql)?;
@@ -4445,15 +4437,12 @@ impl Vault {
                     block_to_authored.insert(rid.clone(), *dt);
                 }
             }
-            let mut b_stmt = conn.prepare(
+            let mut b_stmt = conn.prepare(&format!(
                 "SELECT n.id, n.parent_id FROM nodes n \
                  JOIN node_effective_visibility ev ON ev.node_id = n.id \
                  WHERE n.kind = 'block' AND n.parent_id IS NOT NULL \
-                   AND ev.effective_visibility <> 'vault_only' \
-                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1",
-            )?;
+                   AND {readable_pred}"
+            ))?;
             let b_rows =
                 b_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in b_rows {
@@ -4568,14 +4557,11 @@ impl Vault {
                 }
             }
 
-            // Load active non-`vault_only` `#meme` nodes.
+            // Load active readable `#meme` nodes.
             let m_sql = format!(
                 "SELECT {NODE_COLUMNS} FROM nodes n \
                  JOIN node_effective_visibility ev ON ev.node_id = n.id \
-                 WHERE n.kind = 'meme' AND ev.effective_visibility <> 'vault_only' \
-                   AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                   AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1"
+                 WHERE n.kind = 'meme' AND {readable_pred}"
             );
             let mut m_stmt = conn.prepare(&m_sql)?;
             let all_meme_nodes: Vec<Node> = m_stmt
@@ -6301,20 +6287,22 @@ pub(crate) fn is_node_hidden_or_pruned_in_conn(
     conn: &Connection,
     node_id: &str,
 ) -> Result<bool, StoreError> {
-    let row: Option<(String, String, String)> = conn
-        .query_row(
-            "SELECT ev.effective_visibility, n.meta_json, n.local_meta_json \
-             FROM nodes n \
-             JOIN node_effective_visibility ev ON ev.node_id = n.id \
-             WHERE n.id = ?1",
-            params![node_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+    let sql = format!(
+        "SELECT ev.effective_visibility, n.meta_json, n.local_meta_json, {} \
+         FROM nodes n \
+         JOIN node_effective_visibility ev ON ev.node_id = n.id \
+         WHERE n.id = ?1",
+        super::retrieval::PRUNED_REPLY_TOMBSTONE_EXISTS
+    );
+    let row: Option<(String, String, String, bool)> = conn
+        .query_row(&sql, params![node_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0))
+        })
         .optional()?;
-    let Some((vis, meta_json, local_meta_json)) = row else {
+    let Some((vis, meta_json, local_meta_json, reply_pruned)) = row else {
         return Ok(false);
     };
-    if vis == "vault_only" {
+    if vis == "vault_only" || reply_pruned {
         return Ok(true);
     }
     let meta_pruned = serde_json::from_str::<Value>(&meta_json)
@@ -6334,10 +6322,7 @@ pub(crate) fn is_node_hidden_or_pruned_in_conn(
                 .map(|s| s == "pruned")
         })
         .unwrap_or(false);
-    let otr = local_val
-        .as_ref()
-        .and_then(|v| v.get("off_the_record").and_then(Value::as_bool))
-        .unwrap_or(false);
+    let otr = super::privacy::is_off_the_record_local_meta(&local_meta_json);
     Ok(meta_pruned || local_pruned || otr)
 }
 

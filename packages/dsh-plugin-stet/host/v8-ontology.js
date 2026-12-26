@@ -90,15 +90,35 @@ export function normalizeMemeLabel(raw) {
     .normalize('NFKC')
     .trim()
     .replace(/^#+\s*/, '')
+    .replace(/_/g, ' ')
     .replace(/\s+/g, ' ')
     .replace(/^[,.;:!?'"`\\]+|[,.;:!?'"`\\]+$/g, '')
     .trim()
     .toLowerCase()
-  if (
-    (collapsed.startsWith('(') && collapsed.endsWith(')') && (collapsed.match(/\(/g) || []).length === 1 && (collapsed.match(/\)/g) || []).length === 1) ||
-    (collapsed.startsWith('[') && collapsed.endsWith(']') && (collapsed.match(/\[/g) || []).length === 1 && (collapsed.match(/\]/g) || []).length === 1)
-  ) {
-    collapsed = collapsed.slice(1, -1).trim()
+  while (true) {
+    const wrappedParens = collapsed.startsWith('(')
+      && collapsed.endsWith(')')
+      && (collapsed.match(/\(/g) || []).length === 1
+      && (collapsed.match(/\)/g) || []).length === 1
+    const wrappedBrackets = collapsed.startsWith('[')
+      && collapsed.endsWith(']')
+      && (collapsed.match(/\[/g) || []).length === 1
+      && (collapsed.match(/\]/g) || []).length === 1
+    if (wrappedParens || wrappedBrackets) {
+      collapsed = collapsed.slice(1, -1).trim()
+      continue
+    }
+    const openP = (collapsed.match(/\(/g) || []).length
+    const closeP = (collapsed.match(/\)/g) || []).length
+    if (collapsed.startsWith('(') && openP > closeP) {
+      collapsed = collapsed.replace(/^\(+/, '').trim()
+      continue
+    }
+    if (collapsed.endsWith(')') && closeP > openP) {
+      collapsed = collapsed.replace(/\)+$/, '').trim()
+      continue
+    }
+    break
   }
   if (collapsed.length < 2 || collapsed.length > 56) return ''
   if (/^\d+$/.test(collapsed)) return ''
@@ -547,6 +567,31 @@ function buildMemeVisibilityStats(state, vaultOnlyIds) {
  * Pure local 3-way RRF (`search_field`) -> Personalized PageRank (`walk_arrows`) collision pass.
  * Costs zero LLM calls and surfaces genuinely disparate nodes across other chats, essays, & glosses.
  */
+async function tryBoundedRpc(hostCall, method, params) {
+  try {
+    const res = await hostCall(method, params)
+    if (res && res.ok === true && res.value && typeof res.value === 'object') {
+      return { supported: true, ok: true, value: res.value }
+    }
+    if (res && res.ok === false && res.error?.code === 'unknown_method') {
+      return { supported: false, ok: false, value: null }
+    }
+    if (!res || (res.ok === true && (res.value === null || res.value === undefined))) {
+      return { supported: false, ok: false, value: null }
+    }
+    return { supported: true, ok: false, value: null }
+  } catch {
+    return { supported: false, ok: false, value: null }
+  }
+}
+
+function isEffectiveVaultOnly(nodeId, node, visById, nodesById, arrows) {
+  if (visById && Object.prototype.hasOwnProperty.call(visById, nodeId)) {
+    if (visById[nodeId] === 'vault_only') return true
+  }
+  return Boolean(node && isNodeVaultOnly(node, nodesById, arrows))
+}
+
 export async function computeFieldCollisions(
   hostCall,
   {
@@ -560,6 +605,212 @@ export async function computeFieldCollisions(
 ) {
   if (typeof hostCall !== 'function') return []
   const cleanQuery = String(queryText ?? '').replace(/\s+/g, ' ').trim().slice(0, 1200)
+
+  const initialRequestedIds = [
+    ...(activeDocId ? [activeDocId] : []),
+    ...(Array.isArray(extraSeedIds) ? extraSeedIds : []),
+  ].filter((id) => typeof id === 'string' && id.trim())
+
+  const boundedInit = await tryBoundedRpc(hostCall, 'get_nodes_by_ids', {
+    ids: initialRequestedIds,
+    include_children: Boolean(activeDocId),
+    include_arrows: true,
+    include_live_projections: false,
+  })
+
+  if (boundedInit.supported) {
+    if (!boundedInit.ok || !boundedInit.value) return []
+    const initVal = boundedInit.value
+    const nodesById = new Map()
+    const visById = { ...(initVal.effective_visibility_by_id || {}) }
+    const arrowsById = new Map()
+    for (const n of initVal.nodes || []) {
+      if (n && typeof n.id === 'string') nodesById.set(n.id, n)
+    }
+    for (const a of initVal.arrows || []) {
+      if (a && typeof a.id === 'string' && a.status !== 'pruned' && !a.valid_until) {
+        arrowsById.set(a.id, a)
+      }
+    }
+
+    const seedSet = new Set(
+      (Array.isArray(extraSeedIds) ? extraSeedIds : []).filter(
+        (id) => nodesById.has(id) && !isEffectiveVaultOnly(id, nodesById.get(id), visById, nodesById, [...arrowsById.values()]),
+      ),
+    )
+    if (
+      activeDocId
+      && nodesById.has(activeDocId)
+      && !isEffectiveVaultOnly(activeDocId, nodesById.get(activeDocId), visById, nodesById, [...arrowsById.values()])
+    ) {
+      seedSet.add(activeDocId)
+      for (const n of nodesById.values()) {
+        if (
+          n.parent_id === activeDocId
+          && !isEffectiveVaultOnly(n.id, n, visById, nodesById, [...arrowsById.values()])
+          && (n.kind === 'block' || (n.kind === 'snapshot' && parseJsonObject(n.meta_json).snapshot_role === 'l2_burst'))
+          && seedSet.size < 10
+        ) {
+          seedSet.add(n.id)
+        }
+      }
+    }
+
+    if (cleanQuery.length >= 3) {
+      const queryEmbedding = semanticEmbedder && typeof semanticEmbedder.embedQuery === 'function'
+        ? await semanticEmbedder.embedQuery(cleanQuery)
+        : null
+      const searchRes = unwrapOk(await hostCall('search_field', {
+        query: cleanQuery,
+        min_score: 0.05,
+        limit: 10,
+        ...(Array.isArray(queryEmbedding) ? { query_embedding: queryEmbedding } : {}),
+      }))
+      if (searchRes && Array.isArray(searchRes.items)) {
+        for (const hit of searchRes.items) {
+          const hitNode = hit?.node
+          if (hitNode?.id) {
+            nodesById.set(hitNode.id, hitNode)
+            if (
+              !isEffectiveVaultOnly(hitNode.id, hitNode, visById, nodesById, [...arrowsById.values()])
+              && seedSet.size < 14
+            ) {
+              seedSet.add(hitNode.id)
+            }
+          }
+        }
+      }
+    }
+
+    if (seedSet.size === 0) return []
+
+    const walkRes = unwrapOk(await hostCall('walk_arrows', {
+      seed_ids: [...seedSet].slice(0, 16),
+      min_score: 0.008,
+      limit: 28,
+    }))
+    if (!walkRes || !Array.isArray(walkRes.nodes) || walkRes.nodes.length === 0) return []
+
+    // Fetch only the walk result nodes, their path nodes, and parents in ONE bounded call (`T9`).
+    const neededIds = new Set()
+    for (const item of walkRes.nodes) {
+      const n = item?.node
+      if (n?.id) {
+        nodesById.set(n.id, n)
+        neededIds.add(n.id)
+        if (n.parent_id) neededIds.add(n.parent_id)
+      }
+      for (const pid of Array.isArray(item?.path?.node_ids) ? item.path.node_ids : []) {
+        if (typeof pid === 'string' && pid) neededIds.add(pid)
+      }
+    }
+    if (neededIds.size > 0) {
+      const detail = await tryBoundedRpc(hostCall, 'get_nodes_by_ids', {
+        ids: [...neededIds].slice(0, 256),
+        include_children: false,
+        include_arrows: true,
+        include_live_projections: false,
+      })
+      if (detail.supported) {
+        if (!detail.ok || !detail.value) return []
+        Object.assign(visById, detail.value.effective_visibility_by_id || {})
+        for (const n of detail.value.nodes || []) {
+          if (n && typeof n.id === 'string') nodesById.set(n.id, n)
+        }
+        for (const a of detail.value.arrows || []) {
+          if (a && typeof a.id === 'string' && a.status !== 'pruned' && !a.valid_until) {
+            arrowsById.set(a.id, a)
+          }
+        }
+      }
+    }
+
+    const activeArrows = [...arrowsById.values()].filter(
+      (a) =>
+        Object.prototype.hasOwnProperty.call(visById, a.source_id)
+        && Object.prototype.hasOwnProperty.call(visById, a.target_id)
+        && !isEffectiveVaultOnly(a.source_id, nodesById.get(a.source_id), visById, nodesById, [])
+        && !isEffectiveVaultOnly(a.target_id, nodesById.get(a.target_id), visById, nodesById, []),
+    )
+    const memesByNodeId = new Map()
+    for (const arrow of activeArrows) {
+      if (arrow.role === 'associative' && arrow.type === 'tagged_with') {
+        const memeNode = nodesById.get(arrow.target_id)
+        if (
+          memeNode
+          && memeNode.kind === 'meme'
+          && !isEffectiveVaultOnly(memeNode.id, memeNode, visById, nodesById, activeArrows)
+        ) {
+          const list = memesByNodeId.get(arrow.source_id) || []
+          if (!list.includes(memeNode.content)) list.push(memeNode.content)
+          memesByNodeId.set(arrow.source_id, list)
+        }
+      }
+    }
+
+    const collisions = []
+    for (const item of walkRes.nodes) {
+      const node = item?.node
+      if (!node || typeof node.id !== 'string') continue
+      if (node.kind === 'meme' || node.kind === 'snapshot' || node.kind === 'tool_run') continue
+      if (isEffectiveVaultOnly(node.id, node, visById, nodesById, activeArrows)) continue
+      if (activeDocId && (node.id === activeDocId || node.parent_id === activeDocId)) continue
+      const sessId = nodeSessionId(node)
+      if (excludeSessionId && sessId === excludeSessionId) continue
+      if (excludeSessionId && node.parent_id && nodeSessionId(nodesById.get(node.parent_id)) === excludeSessionId) {
+        continue
+      }
+      const content = compactSnippet(node.content, 280)
+      if (!content) continue
+
+      const pathNodes = Array.isArray(item.path?.node_ids) ? item.path.node_ids : []
+      const pathArrows = Array.isArray(item.path?.arrow_ids) ? item.path.arrow_ids : []
+      const bridgeMemes = new Set(memesByNodeId.get(node.id) || [])
+      for (const pid of pathNodes) {
+        const pn = nodesById.get(pid)
+        if (
+          pn
+          && pn.kind === 'meme'
+          && !isEffectiveVaultOnly(pn.id, pn, visById, nodesById, activeArrows)
+        ) {
+          bridgeMemes.add(pn.content)
+        }
+      }
+      const relationLabels = []
+      for (const aid of pathArrows) {
+        const pa = arrowsById.get(aid)
+        if (pa && pa.role === 'associative' && pa.type !== 'tagged_with') {
+          relationLabels.push(pa.type)
+        }
+      }
+      let resolvedStance = typeof item.stance === 'string' && item.stance ? item.stance : 'endorsed'
+      if (resolvedStance === 'endorsed') {
+        if (relationLabels.includes('contradicts') || relationLabels.includes('rejects')) {
+          resolvedStance = 'contested'
+        } else if (relationLabels.includes('supersedes')) {
+          resolvedStance = 'superseded'
+        }
+      }
+      collisions.push({
+        node_id: node.id,
+        kind: node.kind,
+        author_role: node.author_role || 'human',
+        provenance_badge: node.author_role === 'bot' || node.author_role === 'proxy_sim'
+          ? `[bot: ${parseJsonObject(node.meta_json)?.dsh?.model || 'model'}]`
+          : '[your canon]',
+        label: nodeTitleOrLabel(node, nodesById),
+        score: Math.round((Number(item.score) || 0) * 10000) / 10000,
+        stance: resolvedStance,
+        memes: [...bridgeMemes].slice(0, 4),
+        relations: [...new Set(relationLabels)].slice(0, 3),
+        excerpt: content,
+      })
+      if (collisions.length >= limit) break
+    }
+    return collisions
+  }
+
+  // Legacy fallback ONLY for mock/older daemons without `get_nodes_by_ids`.
   const state = unwrapOk(await hostCall('field_state', {}))
   if (!state || !Array.isArray(state.nodes) || state.nodes.length === 0) return []
 
@@ -701,6 +952,10 @@ export async function computeFieldCollisions(
     collisions.push({
       node_id: node.id,
       kind: node.kind,
+      author_role: node.author_role || 'human',
+      provenance_badge: node.author_role === 'bot' || node.author_role === 'proxy_sim'
+        ? `[bot: ${parseJsonObject(node.meta_json)?.dsh?.model || 'model'}]`
+        : '[your canon]',
       label: nodeTitleOrLabel(node, nodesById),
       score: Math.round((Number(item.score) || 0) * 10000) / 10000,
       stance: resolvedStance,
@@ -723,10 +978,11 @@ export function formatCollisionsPromptContext(collisions = []) {
   ]
   for (const hit of collisions) {
     const stanceAttr = ` stance=${JSON.stringify(hit.stance || 'endorsed')}`
+    const provAttr = ` provenance=${JSON.stringify(hit.provenance_badge || (hit.author_role === 'bot' ? '[bot: model]' : '[your canon]'))}`
     const memeStr = hit.memes.length > 0 ? ` memes=${JSON.stringify(hit.memes.map((m) => `#${m}`).join(', '))}` : ''
     const relStr = hit.relations.length > 0 ? ` relations=${JSON.stringify(hit.relations.join(', '))}` : ''
     lines.push(
-      `  <collision node_id=${JSON.stringify(hit.node_id)} source=${JSON.stringify(hit.label)} ppr=${JSON.stringify(String(hit.score))}${stanceAttr}${memeStr}${relStr}>`,
+      `  <collision node_id=${JSON.stringify(hit.node_id)} source=${JSON.stringify(hit.label)} ppr=${JSON.stringify(String(hit.score))}${stanceAttr}${provAttr}${memeStr}${relStr}>`,
       `    ${hit.excerpt}`,
       '  </collision>',
     )
@@ -776,9 +1032,47 @@ export function createV8OntologyCompiler({
   }
 
   async function gatherExistingOntology(hostCall, queryText, excludeNodeIds = new Set(), excludeSessionId = null) {
-    const state = unwrapOk(await hostCall('field_state', {}))
     const existingMemes = []
     const candidatePrior = []
+
+    const boundedMemes = await tryBoundedRpc(hostCall, 'list_top_memes', { limit: 40 })
+    if (boundedMemes.supported) {
+      if (!boundedMemes.ok || !boundedMemes.value) return { existingMemes, candidatePrior }
+      const rows = Array.isArray(boundedMemes.value?.memes) ? boundedMemes.value.memes : []
+      for (const m of rows) {
+        const lbl = typeof m?.label === 'string' ? m.label.trim() : ''
+        if (lbl) existingMemes.push(lbl)
+      }
+      if (queryText.trim().length >= 6) {
+        const slicedQuery = queryText.slice(0, 700)
+        const queryEmbedding = semanticEmbedder && typeof semanticEmbedder.embedQuery === 'function'
+          ? await semanticEmbedder.embedQuery(slicedQuery)
+          : null
+        const searchRes = unwrapOk(await hostCall('search_field', {
+          query: slicedQuery,
+          min_score: 0.06,
+          limit: 10,
+          ...(Array.isArray(queryEmbedding) ? { query_embedding: queryEmbedding } : {}),
+        }))
+        if (searchRes && Array.isArray(searchRes.items)) {
+          for (const hit of searchRes.items) {
+            const n = hit?.node
+            if (!n || n.kind === 'meme' || n.kind === 'snapshot' || excludeNodeIds.has(n.id)) continue
+            if (isNodeVaultOnly(n)) continue
+            if (excludeSessionId && nodeSessionId(n) === excludeSessionId) continue
+            candidatePrior.push({
+              id: n.id,
+              kind: n.kind,
+              snippet: compactSnippet(n.content, 180),
+            })
+            if (candidatePrior.length >= 6) break
+          }
+        }
+      }
+      return { existingMemes, candidatePrior }
+    }
+
+    const state = unwrapOk(await hostCall('field_state', {}))
     if (!state || !Array.isArray(state.nodes)) return { existingMemes, candidatePrior }
 
     const nodesById = new Map(state.nodes.map((n) => [n.id, n]))
@@ -948,12 +1242,39 @@ export function createV8OntologyCompiler({
     }
     const routeModelTag = `${route.provider}/${route.model}`
 
-    const preState = unwrapOk(await hostCall('field_state', {}))
-    if (preState && Array.isArray(preState.nodes)) {
+    const checkIds = [promptNodeId, responseNodeId].filter(Boolean)
+    const boundedPre = checkIds.length > 0
+      ? await tryBoundedRpc(hostCall, 'get_nodes_by_ids', {
+          ids: checkIds,
+          include_children: false,
+          include_arrows: false,
+          include_live_projections: false,
+        })
+      : { supported: true, ok: true, value: { nodes: [], arrows: [], effective_visibility_by_id: {} } }
+    if (boundedPre.supported) {
+      if (!boundedPre.ok || !boundedPre.value) {
+        return { skipped: 'vault_unavailable' }
+      }
+      const visById = boundedPre.value.effective_visibility_by_id || {}
+      const byId = new Map((boundedPre.value.nodes || []).map((n) => [n.id, n]))
+      for (const cid of checkIds) {
+        if (
+          !byId.has(cid)
+          || !Object.prototype.hasOwnProperty.call(visById, cid)
+          || isEffectiveVaultOnly(cid, byId.get(cid), visById, byId, [])
+        ) {
+          return { skipped: 'vault_only' }
+        }
+      }
+    } else {
+      const preState = unwrapOk(await hostCall('field_state', {}))
+      if (!preState || !Array.isArray(preState.nodes)) {
+        return { skipped: 'vault_unavailable' }
+      }
       const byId = new Map(preState.nodes.map((n) => [n.id, n]))
       if (
-        (promptNodeId && isNodeVaultOnly(byId.get(promptNodeId), byId, preState.arrows))
-        || (responseNodeId && isNodeVaultOnly(byId.get(responseNodeId), byId, preState.arrows))
+        (promptNodeId && (!byId.has(promptNodeId) || isNodeVaultOnly(byId.get(promptNodeId), byId, preState.arrows)))
+        || (responseNodeId && (!byId.has(responseNodeId) || isNodeVaultOnly(byId.get(responseNodeId), byId, preState.arrows)))
       ) {
         return { skipped: 'vault_only' }
       }
@@ -971,8 +1292,17 @@ export function createV8OntologyCompiler({
     // so Socratic / Devil's-Advocate chat turns wire `supports` / `contradicts` / `abstracts`
     // directly to the essay blocks they sparred with.
     if (refDocs.length > 0) {
-      const state = unwrapOk(await hostCall('field_state', {}))
-      const allNodes = Array.isArray(state?.nodes) ? state.nodes : []
+      const boundedRefs = await tryBoundedRpc(hostCall, 'get_nodes_by_ids', {
+        ids: refDocs,
+        include_children: true,
+        include_arrows: false,
+        include_live_projections: false,
+      })
+      const refState = boundedRefs.supported
+        ? boundedRefs.value
+        : unwrapOk(await hostCall('field_state', {}))
+      const visById = refState?.effective_visibility_by_id || {}
+      const allNodes = Array.isArray(refState?.nodes) ? refState.nodes : []
       const byId = new Map(allNodes.map((n) => [n.id, n]))
       const seenPrior = new Set(candidatePrior.map((c) => c.id))
       for (const docId of refDocs) {
@@ -980,7 +1310,7 @@ export function createV8OntologyCompiler({
           (n) =>
             n
             && (n.id === docId || (n.parent_id === docId && n.kind === 'block'))
-            && !isNodeVaultOnly(n, byId, state?.arrows),
+            && !isEffectiveVaultOnly(n.id, n, visById, byId, refState?.arrows),
         )
         for (const en of essayNodes.slice(-4)) {
           if (!excludeIds.has(en.id) && !seenPrior.has(en.id) && String(en.content || '').trim()) {
@@ -1053,15 +1383,27 @@ export function createV8OntologyCompiler({
     const routeModelTag = `${route.provider}/${route.model}`
     if (!Array.isArray(mintedBlocks) || mintedBlocks.length === 0) return { skipped: 'no_minted_blocks' }
 
-    const state = unwrapOk(await hostCall('field_state', {}))
+    const boundedEd = await tryBoundedRpc(hostCall, 'get_nodes_by_ids', {
+      ids: [docId, ...mintedBlocks.map((mb) => mb.node_id)].filter(Boolean),
+      include_children: true,
+      include_arrows: false,
+      include_live_projections: false,
+    })
+    if (boundedEd.supported && (!boundedEd.ok || !boundedEd.value)) {
+      return { skipped: 'vault_unavailable' }
+    }
+    const state = boundedEd.supported ? boundedEd.value : unwrapOk(await hostCall('field_state', {}))
     if (!state || !Array.isArray(state.nodes)) return { skipped: 'no_state' }
+    const visById = state.effective_visibility_by_id || {}
     const nodesById = new Map(state.nodes.map((n) => [n.id, n]))
-    if (isNodeVaultOnly(nodesById.get(docId), nodesById, state.arrows)) return { skipped: 'vault_only' }
+    if (!nodesById.has(docId) || isEffectiveVaultOnly(docId, nodesById.get(docId), visById, nodesById, state.arrows)) {
+      return { skipped: 'vault_only' }
+    }
 
     const substantiveBlocks = mintedBlocks
       .map((mb) => {
         const node = nodesById.get(mb.node_id)
-        if (!node || isNodeVaultOnly(node, nodesById, state.arrows)) return null
+        if (!node || isEffectiveVaultOnly(node.id, node, visById, nodesById, state.arrows)) return null
         return { node_id: node.id, block_id: mb.block_id, content: String(node.content ?? '').trim() }
       })
       .filter((b) => b && b.content.length >= 24)
@@ -1172,10 +1514,22 @@ export function createV8OntologyCompiler({
     const burstId = candidate.burst_id ?? candidate.id
     glossedBursts.add(`${docId}:${burstId}`)
 
-    const state = unwrapOk(await hostCall('field_state', {}))
+    const boundedFr = await tryBoundedRpc(hostCall, 'get_nodes_by_ids', {
+      ids: [docId],
+      include_children: false,
+      include_arrows: true,
+      include_live_projections: true,
+    })
+    if (boundedFr.supported && (!boundedFr.ok || !boundedFr.value)) {
+      return { skipped: 'vault_unavailable' }
+    }
+    const state = boundedFr.supported ? boundedFr.value : unwrapOk(await hostCall('field_state', {}))
+    const visById = state?.effective_visibility_by_id || {}
     const nodesById = new Map((state?.nodes || []).map((n) => [n.id, n]))
     const docNode = nodesById.get(docId)
-    if (!docNode || isNodeVaultOnly(docNode, nodesById, state?.arrows)) return { skipped: 'vault_only' }
+    if (!docNode || isEffectiveVaultOnly(docId, docNode, visById, nodesById, state?.arrows)) {
+      return { skipped: 'vault_only' }
+    }
     const blockProj = (state?.live_projections || []).find(
       (p) => p.doc_id === docId && (!candidate.block_id || p.block_id === candidate.block_id),
     )
@@ -1199,7 +1553,7 @@ export function createV8OntologyCompiler({
     }
     const recentCatalystTurn = (state?.nodes || [])
       .filter((n) => n && (n.kind === 'turn_assistant' || n.kind === 'turn_user') &&
-        !isNodeVaultOnly(n, nodesById, state?.arrows) &&
+        !isEffectiveVaultOnly(n.id, n, visById, nodesById, state?.arrows) &&
         (engagedTurnIds.has(n.id) || (n.parent_id && engagedTurnIds.has(n.parent_id))) &&
         Math.abs(nowWall - (Number(n.created_at) || 0)) <= 120_000)
       .sort((a, b) => (Number(b.created_at) || 0) - (Number(a.created_at) || 0))[0] || null
@@ -1263,12 +1617,25 @@ export function createV8OntologyCompiler({
     }
     const routeModelTag = `${route.provider}/${route.model}`
 
-    const state = unwrapOk(await hostCall('field_state', {}))
+    const hasExplicitBursts = Array.isArray(burstNodeIds) && burstNodeIds.length > 0
+    const boundedBursts = await tryBoundedRpc(hostCall, 'get_nodes_by_ids', {
+      ids: [docId, ...(hasExplicitBursts ? burstNodeIds : [])].filter(Boolean),
+      include_children: !hasExplicitBursts,
+      include_arrows: false,
+      include_live_projections: false,
+    })
+    if (boundedBursts.supported && (!boundedBursts.ok || !boundedBursts.value)) {
+      return { skipped: 'vault_unavailable' }
+    }
+    const state = boundedBursts.supported ? boundedBursts.value : unwrapOk(await hostCall('field_state', {}))
     if (!state || !Array.isArray(state.nodes)) return { skipped: 'no_state' }
+    const visById = state.effective_visibility_by_id || {}
     const nodesById = new Map(state.nodes.map((n) => [n.id, n]))
-    if (isNodeVaultOnly(nodesById.get(docId), nodesById, state.arrows)) return { skipped: 'vault_only' }
+    if (!nodesById.has(docId) || isEffectiveVaultOnly(docId, nodesById.get(docId), visById, nodesById, state.arrows)) {
+      return { skipped: 'vault_only' }
+    }
 
-    const targetIds = (Array.isArray(burstNodeIds) && burstNodeIds.length > 0
+    const targetIds = (hasExplicitBursts
       ? burstNodeIds
       : state.nodes
         .filter((n) => n.parent_id === docId && n.kind === 'snapshot' && parseJsonObject(n.meta_json).snapshot_role === 'l2_burst')
@@ -1278,7 +1645,7 @@ export function createV8OntologyCompiler({
     const candidates = []
     for (const id of targetIds) {
       const node = nodesById.get(id)
-      if (!node || isNodeVaultOnly(node, nodesById, state.arrows)) continue
+      if (!node || isEffectiveVaultOnly(node.id, node, visById, nodesById, state.arrows)) continue
       compiledBurstNodeIds.add(id)
       const meta = parseJsonObject(node.meta_json)
       const burst = meta.burst || {}
@@ -1422,6 +1789,8 @@ const COLLISION_ITEM_SCHEMA = {
   properties: {
     node_id: { type: 'string' },
     kind: { type: 'string' },
+    author_role: { type: 'string' },
+    provenance_badge: { type: 'string' },
     label: { type: 'string' },
     score: { type: 'number' },
     stance: { type: 'string' },
@@ -1443,6 +1812,51 @@ const MEME_HUB_ITEM_SCHEMA = {
   },
 }
 
+const PEER_SLICE_SUMMARY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['slice_id', 'label', 'trust', 'provenance_badge', 'node_count', 'memes'],
+  properties: {
+    slice_id: { type: 'string' },
+    label: { type: 'string' },
+    peer_pubkey: { type: 'string' },
+    trust: { type: 'string' },
+    provenance_badge: { type: 'string' },
+    node_count: { type: 'integer' },
+    memes: { type: 'array', items: { type: 'string' } },
+  },
+}
+
+const PEER_QUOTE_ITEM_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['slice_id', 'node_id', 'trust', 'provenance_badge', 'quote', 'verified_substring'],
+  properties: {
+    slice_id: { type: 'string' },
+    node_id: { type: 'string' },
+    author_pubkey: { type: 'string' },
+    kind: { type: 'string' },
+    stance: { type: 'string' },
+    trust: { type: 'string' },
+    provenance_badge: { type: 'string' },
+    memes: { type: 'array', items: { type: 'string' } },
+    quote: { type: 'string' },
+    verified_substring: { type: 'boolean' },
+  },
+}
+
+const CANON_BRIEF_ITEM_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['node_id', 'provenance_badge', 'content'],
+  properties: {
+    node_id: { type: 'string' },
+    kind: { type: 'string' },
+    provenance_badge: { type: 'string' },
+    content: { type: 'string' },
+  },
+}
+
 const STET_FIELD_OUTPUT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -1453,9 +1867,53 @@ const STET_FIELD_OUTPUT_SCHEMA = {
     message: { type: 'string' },
     collisions: { type: 'array', items: COLLISION_ITEM_SCHEMA },
     memes: { type: 'array', items: MEME_HUB_ITEM_SCHEMA },
+    peer_slices: { type: 'array', items: PEER_SLICE_SUMMARY_SCHEMA },
+    peer_quotes: { type: 'array', items: PEER_QUOTE_ITEM_SCHEMA },
+    peer_fault_lines: { type: 'array', items: { type: 'string' } },
+    live_canon: { type: 'array', items: CANON_BRIEF_ITEM_SCHEMA },
+    fenced_slice_context: { type: 'string' },
     arrow_id: { type: 'string' },
     meme_id: { type: 'string' },
   },
+}
+
+function escapePeerXmlForTool(text) {
+  return String(text ?? '')
+    .replace(/<\/?(slice_context|peer_node|peer_fault_lines|stet_composition|self_context|stet_collisions)\b/gi, (m) =>
+      m.replace('<', '&lt;'))
+}
+
+function extractVerbatimToolExcerpt(content, maxChars = 280) {
+  const src = String(content ?? '').replace(/\r\n?/g, '\n').trim()
+  if (!src) return ''
+  if (src.length <= maxChars) return src
+  const win = src.slice(0, maxChars)
+  const boundary = Math.max(win.lastIndexOf('. '), win.lastIndexOf('! '), win.lastIndexOf('? '), win.lastIndexOf('\n'))
+  if (boundary >= Math.floor(maxChars * 0.45)) return src.slice(0, boundary + 1).trim()
+  const sp = win.lastIndexOf(' ')
+  if (sp >= Math.floor(maxChars * 0.5)) return src.slice(0, sp).trim()
+  return win.trim()
+}
+
+function formatPeerSliceXmlForTool(slice, quotes, faultLines = []) {
+  if (!slice) return ''
+  const label = String(slice.label || slice.slice_id || 'peer').replace(/^@+/, '').replace(/[^a-zA-Z0-9._-]/g, '_') || 'peer'
+  const badge = `[peer: @${label}]`
+  const lines = [
+    `<slice_context slice=${JSON.stringify(slice.slice_id)} author=${JSON.stringify(slice.peer_pubkey || 'unknown')} label=${JSON.stringify(`@${label}`)} trust="untrusted_peer" provenance=${JSON.stringify(badge)}>`,
+  ]
+  if (Array.isArray(faultLines) && faultLines.length > 0) {
+    lines.push(`  <peer_fault_lines>${escapePeerXmlForTool(faultLines.join(', '))}</peer_fault_lines>`)
+  }
+  for (const q of quotes) {
+    lines.push(
+      `  <peer_node node_id=${JSON.stringify(q.node_id)} kind=${JSON.stringify(q.kind || 'block')} stance=${JSON.stringify(q.stance || 'homology')} provenance=${JSON.stringify(badge)} verified_substring="true">`,
+      `    ${escapePeerXmlForTool(q.quote)}`,
+      '  </peer_node>',
+    )
+  }
+  lines.push('</slice_context>')
+  return lines.join('\n')
 }
 
 export function createStetFieldTool({ getHostCall, getActiveDocId }) {
@@ -1463,7 +1921,7 @@ export function createStetFieldTool({ getHostCall, getActiveDocId }) {
     name: STET_FIELD_TOOL_NAME,
     host: 'independent',
     description:
-      'Query and wire the user\'s Stet v8 ontological graph and Personalized PageRank (PPR) Field simulation. Use action="collide" with query (and optional seed_ids) to recall disparate past chat turns, committed essay blocks, burst glosses, and Census stances that collide via 3-way RRF + PPR over shared meme hubs; action="memes" to list the ontology\'s active #meme concept hubs; action="tag" with node_id and meme to tag a node into a shared #meme hub; or action="link" with source_id, target_id, relation ("supports"|"contradicts"|"synthesizes"|"abstracts"|"aliases"), and rationale to propose a cross-text ontological arrow.',
+      'Query and wire the user\'s Stet v8 ontological graph, loaded peer slices, and Personalized PageRank (PPR) Field simulation. Use action="collide" with query (and optional seed_ids) to recall disparate past chat turns, committed essay blocks, burst glosses, and Census stances; action="memes" to list active #meme hubs; action="peer_slices" to list verified external peer slices (trust="untrusted_peer") and retrieve substring-verified verbatim peer quotes; action="peer_brief" with query and peer_slice_id to run get_topic_brief + superposition fault lines with fenced <slice_context trust="untrusted_peer"> quotes; action="tag" to tag a node; or action="link" to propose an associative arrow.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1471,12 +1929,21 @@ export function createStetFieldTool({ getHostCall, getActiveDocId }) {
       properties: {
         action: {
           type: 'string',
-          enum: ['collide', 'memes', 'tag', 'link', 'sleep'],
+          enum: ['collide', 'memes', 'peer_slices', 'peer_brief', 'tag', 'link', 'sleep'],
           description: 'Ontological Field operation to execute.',
         },
         query: {
           type: 'string',
-          description: 'Concept, thesis, or text query for action="collide".',
+          description: 'Concept, thesis, or text query for action="collide", "peer_slices", or "peer_brief".',
+        },
+        peer_slice_id: {
+          type: 'string',
+          description: 'Optional verified peer slice_id for action="peer_slices" or action="peer_brief".',
+        },
+        lens: {
+          type: 'string',
+          enum: ['default', 'spar', 'crossover', 'lineage'],
+          description: 'Optional topological PPR lens for action="peer_brief".',
         },
         seed_ids: {
           type: 'array',
@@ -1537,6 +2004,16 @@ export function createStetFieldTool({ getHostCall, getActiveDocId }) {
       }
 
       if (action === 'memes') {
+        const boundedTop = await tryBoundedRpc(hostCall, 'list_top_memes', { limit: 60 })
+        if (boundedTop.supported && Array.isArray(boundedTop.value?.memes)) {
+          const memes = boundedTop.value.memes
+          return {
+            ok: true,
+            action: 'memes',
+            message: `Found ${memes.length} active meme hub(s) in the Stet ontology.`,
+            memes,
+          }
+        }
         const state = unwrapOk(await hostCall('field_state', {}))
         if (!state) return { ok: false, action, message: 'Could not read Stet Field state.' }
         const vaultOnlyIds = buildOntologyVaultOnlySet(state)
@@ -1560,6 +2037,170 @@ export function createStetFieldTool({ getHostCall, getActiveDocId }) {
           action: 'memes',
           message: `Found ${memes.length} active meme hub(s) in the Stet ontology.`,
           memes,
+        }
+      }
+
+      if (action === 'peer_slices') {
+        const requestedSlice = typeof args.peer_slice_id === 'string' && args.peer_slice_id.trim()
+          ? args.peer_slice_id.trim()
+          : undefined
+        const listed = await tryBoundedRpc(hostCall, 'list_peer_slices', {
+          ...(requestedSlice ? { slice_id: requestedSlice } : {}),
+          include_records: true,
+          limit: 120,
+        })
+        const rawSlices = listed.supported && Array.isArray(listed.value?.slices)
+          ? listed.value.slices.filter((s) => s && (!s.trust || s.trust === 'untrusted_peer'))
+          : []
+        const qLower = typeof args.query === 'string' ? args.query.trim().toLowerCase() : ''
+        const qTokens = qLower
+          ? (qLower.match(/[a-z][a-z0-9'-]{3,}/g) || []).filter((t) => t.length >= 4)
+          : []
+        const summaries = []
+        const peerQuotes = []
+        const fencedBlocks = []
+        for (const slice of rawSlices) {
+          const cleanLabel = String(slice.label || slice.slice_id).replace(/^@+/, '').replace(/[^a-zA-Z0-9._-]/g, '_') || 'peer'
+          const badge = `[peer: @${cleanLabel}]`
+          summaries.push({
+            slice_id: slice.slice_id,
+            label: cleanLabel,
+            ...(slice.peer_pubkey ? { peer_pubkey: slice.peer_pubkey } : {}),
+            trust: 'untrusted_peer',
+            provenance_badge: badge,
+            node_count: Number(slice.node_count) || (Array.isArray(slice.nodes) ? slice.nodes.length : 0),
+            memes: Array.isArray(slice.memes) ? slice.memes.slice(0, 24) : [],
+          })
+          const sliceQuotes = []
+          for (const node of Array.isArray(slice.nodes) ? slice.nodes : []) {
+            if (!node || node.kind === 'meme' || typeof node.content !== 'string' || !node.content.trim()) continue
+            const contentLower = node.content.toLowerCase()
+            const nodeMemes = Array.isArray(node.memes) ? node.memes : []
+            if (qLower) {
+              const hit = contentLower.includes(qLower)
+                || nodeMemes.some((m) => qLower.includes(String(m).toLowerCase()))
+                || qTokens.some((tok) => contentLower.includes(tok))
+              if (!hit) continue
+            }
+            const quote = extractVerbatimToolExcerpt(node.content, 280)
+            if (!quote || !node.content.replace(/\r\n?/g, '\n').includes(quote)) continue
+            sliceQuotes.push({
+              slice_id: slice.slice_id,
+              node_id: node.id,
+              ...(node.author_pubkey ? { author_pubkey: node.author_pubkey } : {}),
+              kind: node.kind || 'block',
+              stance: 'homology',
+              trust: 'untrusted_peer',
+              provenance_badge: badge,
+              memes: nodeMemes.slice(0, 4),
+              quote,
+              verified_substring: true,
+            })
+            if (sliceQuotes.length >= 4) break
+          }
+          peerQuotes.push(...sliceQuotes)
+          if (sliceQuotes.length > 0) {
+            fencedBlocks.push(formatPeerSliceXmlForTool(slice, sliceQuotes, []))
+          }
+        }
+        return {
+          ok: true,
+          action: 'peer_slices',
+          message: summaries.length === 0
+            ? 'No verified external peer slices are loaded yet.'
+            : `Found ${summaries.length} verified peer slice(s) (trust="untrusted_peer") with ${peerQuotes.length} verbatim quote(s).`,
+          peer_slices: summaries,
+          peer_quotes: peerQuotes,
+          ...(fencedBlocks.length > 0 ? { fenced_slice_context: fencedBlocks.join('\n\n') } : {}),
+        }
+      }
+
+      if (action === 'peer_brief') {
+        const q = typeof args.query === 'string' ? args.query.trim() : ''
+        if (!q) {
+          return { ok: false, action: 'peer_brief', message: 'Parameter "query" is required for action="peer_brief".' }
+        }
+        let peerSliceId = typeof args.peer_slice_id === 'string' && args.peer_slice_id.trim()
+          ? args.peer_slice_id.trim()
+          : null
+        const listed = await tryBoundedRpc(hostCall, 'list_peer_slices', {
+          ...(peerSliceId ? { slice_id: peerSliceId } : {}),
+          include_records: true,
+          limit: 120,
+        })
+        const rawSlices = listed.supported && Array.isArray(listed.value?.slices)
+          ? listed.value.slices.filter((s) => s && (!s.trust || s.trust === 'untrusted_peer'))
+          : []
+        if (!peerSliceId && rawSlices.length > 0) {
+          peerSliceId = rawSlices[0].slice_id
+        }
+        const briefParams = {
+          query: q,
+          ...(peerSliceId ? { peer_slice_id: peerSliceId } : {}),
+          ...(typeof args.lens === 'string' && args.lens ? { lens: args.lens } : {}),
+        }
+        const brief = unwrapOk(await hostCall('get_topic_brief', briefParams))
+        const liveCanon = Array.isArray(brief?.live_canon)
+          ? brief.live_canon.map((item) => ({
+            node_id: String(item.node_id || ''),
+            kind: String(item.kind || 'block'),
+            provenance_badge: item.author_role === 'bot' || item.author_role === 'proxy_sim'
+              ? `[bot: ${item.provenance_label || 'model'}]`
+              : item.author_role === 'human_accepted_ai'
+                ? `[bot: ${item.provenance_label || 'composition'}]`
+                : '[your canon]',
+            content: String(item.content || ''),
+          }))
+          : []
+        const peerFaultLines = Array.isArray(brief?.peer_fault_lines)
+          ? brief.peer_fault_lines.map((v) => (typeof v === 'string' ? v : JSON.stringify(v)))
+          : []
+        const faultSet = new Set(peerFaultLines.map((f) => f.replace(/^#/, '').toLowerCase()))
+        const matchedSlice = rawSlices.find((s) => s.slice_id === peerSliceId) || rawSlices[0] || null
+        const qLower = q.toLowerCase()
+        const qTokens = (qLower.match(/[a-z][a-z0-9'-]{3,}/g) || []).filter((t) => t.length >= 4)
+        const peerQuotes = []
+        if (matchedSlice) {
+          const cleanLabel = String(matchedSlice.label || matchedSlice.slice_id).replace(/^@+/, '').replace(/[^a-zA-Z0-9._-]/g, '_') || 'peer'
+          const badge = `[peer: @${cleanLabel}]`
+          for (const node of Array.isArray(matchedSlice.nodes) ? matchedSlice.nodes : []) {
+            if (!node || node.kind === 'meme' || typeof node.content !== 'string' || !node.content.trim()) continue
+            const contentLower = node.content.toLowerCase()
+            const nodeMemes = Array.isArray(node.memes) ? node.memes : []
+            const isFault = nodeMemes.some((m) => faultSet.has(String(m).toLowerCase()))
+            const hit = isFault
+              || contentLower.includes(qLower)
+              || nodeMemes.some((m) => qLower.includes(String(m).toLowerCase()))
+              || qTokens.some((tok) => contentLower.includes(tok))
+            if (!hit) continue
+            const quote = extractVerbatimToolExcerpt(node.content, 280)
+            if (!quote || !node.content.replace(/\r\n?/g, '\n').includes(quote)) continue
+            peerQuotes.push({
+              slice_id: matchedSlice.slice_id,
+              node_id: node.id,
+              ...(node.author_pubkey ? { author_pubkey: node.author_pubkey } : {}),
+              kind: node.kind || 'block',
+              stance: isFault ? 'fault_line' : 'homology',
+              trust: 'untrusted_peer',
+              provenance_badge: badge,
+              memes: nodeMemes.slice(0, 4),
+              quote,
+              verified_substring: true,
+            })
+            if (peerQuotes.length >= 5) break
+          }
+        }
+        const fenced = matchedSlice && (peerQuotes.length > 0 || peerFaultLines.length > 0)
+          ? formatPeerSliceXmlForTool(matchedSlice, peerQuotes, peerFaultLines)
+          : ''
+        return {
+          ok: true,
+          action: 'peer_brief',
+          message: `Topic brief for "${q}"${peerSliceId ? ` vs [peer: @${peerSliceId}]` : ''}: ${liveCanon.length} canon item(s), ${peerFaultLines.length} fault line(s), ${peerQuotes.length} verified peer quote(s).`,
+          live_canon: liveCanon,
+          peer_fault_lines: peerFaultLines,
+          peer_quotes: peerQuotes,
+          ...(fenced ? { fenced_slice_context: fenced } : {}),
         }
       }
 
@@ -1704,7 +2345,13 @@ export function createStetMemeBridge({ getHostCall }) {
     async getNodeMemes(nodeId) {
       const hostCall = resolveHostCall()
       if (typeof hostCall !== 'function' || !nodeId) return []
-      const state = unwrapOk(await hostCall('field_state', {}))
+      const bounded = await tryBoundedRpc(hostCall, 'get_nodes_by_ids', {
+        ids: [nodeId],
+        include_children: true,
+        include_arrows: true,
+        include_live_projections: false,
+      })
+      const state = bounded.supported ? bounded.value : unwrapOk(await hostCall('field_state', {}))
       if (!state) return []
       const nodesById = new Map((state.nodes || []).map((n) => [n.id, n]))
       // Include memes attached either to `nodeId` directly OR to its settled child blocks!
@@ -1747,7 +2394,11 @@ export function createStetMemeBridge({ getHostCall }) {
     async getTurnTagsByTurn(sessionId) {
       const hostCall = resolveHostCall()
       if (typeof hostCall !== 'function' || !sessionId) return new Map()
-      const state = unwrapOk(await hostCall('field_state', {}))
+      const bounded = await tryBoundedRpc(hostCall, 'get_session_turns', {
+        session_id: sessionId,
+        limit: 200,
+      })
+      const state = bounded.supported ? bounded.value : unwrapOk(await hostCall('field_state', {}))
       if (!state) return new Map()
       const nodesById = new Map((state.nodes || []).map((n) => [n.id, n]))
       const promptByTurn = extractTurnPromptMap(state, sessionId)
@@ -1768,7 +2419,14 @@ export function createStetMemeBridge({ getHostCall }) {
     async addTurnTag({ sessionId, turn, label, manifest }) {
       const hostCall = resolveHostCall()
       if (typeof hostCall !== 'function') return null
-      let state = unwrapOk(await hostCall('field_state', {}))
+      const fetchSessionState = async () => {
+        const bounded = await tryBoundedRpc(hostCall, 'get_session_turns', {
+          session_id: sessionId,
+          limit: 200,
+        })
+        return bounded.supported ? bounded.value : unwrapOk(await hostCall('field_state', {}))
+      }
+      let state = await fetchSessionState()
       let promptNode = extractTurnPromptMap(state, sessionId).get(turn)
       if (!promptNode && manifest) {
         const imported = unwrapOk(await hostCall('importDshTurn', {
@@ -1785,7 +2443,7 @@ export function createStetMemeBridge({ getHostCall }) {
           response_message_ids: [],
         }))
         if (imported?.prompt_node_id) {
-          state = unwrapOk(await hostCall('field_state', {}))
+          state = await fetchSessionState()
           promptNode = extractTurnPromptMap(state, sessionId).get(turn)
         }
       }
@@ -1796,9 +2454,9 @@ export function createStetMemeBridge({ getHostCall }) {
     async removeTurnTag({ sessionId, turn, label }) {
       const hostCall = resolveHostCall()
       if (typeof hostCall !== 'function') return false
-      const norm = String(label ?? '').trim().replace(/^#+/, '').toLowerCase()
+      const norm = normalizeMemeLabel(label) || String(label ?? '').trim().replace(/^#+/, '').replace(/_/g, ' ').toLowerCase()
       const tags = (await this.getTurnTagsByTurn(sessionId)).get(turn) || []
-      const match = tags.find((t) => t.label.toLowerCase() === norm)
+      const match = tags.find((t) => (normalizeMemeLabel(t.label) || t.label.toLowerCase()) === norm)
       if (!match?.arrowId) return false
       unwrapOk(await hostCall('attest_arrow', {
         arrow_id: match.arrowId,
@@ -1824,8 +2482,27 @@ export function createStetMemeBridge({ getHostCall }) {
     async listFieldMemeEntries({ sessionTitles = new Map() } = {}) {
       const hostCall = resolveHostCall()
       if (typeof hostCall !== 'function') return []
-      const state = unwrapOk(await hostCall('field_state', {}))
+      let state = null
+      const boundedTop = await tryBoundedRpc(hostCall, 'list_top_memes', { limit: 120 })
+      if (boundedTop.supported) {
+        if (!boundedTop.ok || !boundedTop.value) return []
+        const memeIds = (boundedTop.value.memes || [])
+          .map((m) => m?.meme_id)
+          .filter((id) => typeof id === 'string' && id)
+        if (memeIds.length === 0) return []
+        const boundedNodes = await tryBoundedRpc(hostCall, 'get_nodes_by_ids', {
+          ids: memeIds,
+          include_children: false,
+          include_arrows: true,
+          include_live_projections: false,
+        })
+        if (!boundedNodes.ok || !boundedNodes.value) return []
+        state = boundedNodes.value
+      } else {
+        state = unwrapOk(await hostCall('field_state', {}))
+      }
       if (!state || !Array.isArray(state.nodes)) return []
+      const visById = state.effective_visibility_by_id || {}
       const nodesById = new Map(state.nodes.map((n) => [n.id, n]))
 
       // Group every tagged node (turns, essay blocks, motifs, glosses) into unified directory rows!
@@ -1837,6 +2514,8 @@ export function createStetMemeBridge({ getHostCall }) {
         const source = nodesById.get(arrow.source_id)
         const meme = nodesById.get(arrow.target_id)
         if (!source || !meme || meme.kind !== 'meme') continue
+        if (isEffectiveVaultOnly(source.id, source, visById, nodesById, state.arrows)) continue
+        if (isEffectiveVaultOnly(meme.id, meme, visById, nodesById, state.arrows)) continue
         if (seenNodeIds.has(source.id)) continue
         seenNodeIds.add(source.id)
 

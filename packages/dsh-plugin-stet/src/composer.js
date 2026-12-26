@@ -637,6 +637,7 @@ export function createV8TraceBridge(callFieldHost, docId, options = {}) {
   let retryTimer = null
   let disposed = false
   let onStats = null
+  let onBurstChange = null
   const editFlushDelayMs = Number.isFinite(options.editFlushDelayMs) && options.editFlushDelayMs >= 0
     ? options.editFlushDelayMs
     : 400
@@ -654,6 +655,7 @@ export function createV8TraceBridge(callFieldHost, docId, options = {}) {
     burstCount: 0,
     burstNodeCount: 0,
     burstMemeCount: 0,
+    burstActive: false,
     traceSummary: null,
     error: null,
   }
@@ -663,6 +665,15 @@ export function createV8TraceBridge(callFieldHost, docId, options = {}) {
     if (typeof onStats === 'function') {
       try { onStats(snapshot()) } catch { /* ignore listener failure */ }
     }
+  }
+  const setBurstActive = (next) => {
+    const flag = Boolean(next)
+    if (stats.burstActive === flag) return
+    stats.burstActive = flag
+    if (typeof onBurstChange === 'function') {
+      try { onBurstChange(flag) } catch { /* ignore listener failure */ }
+    }
+    notify()
   }
 
   function clearEditFlushTimer() {
@@ -775,6 +786,7 @@ export function createV8TraceBridge(callFieldHost, docId, options = {}) {
     if (seal) {
       hasUnsealedActivity = false
       clearSealIdleTimer()
+      setBurstActive(false)
     }
     if (events.length === 0 && !seal) return false
     nextSyntheticBatchSeq += 1
@@ -819,6 +831,7 @@ export function createV8TraceBridge(callFieldHost, docId, options = {}) {
       _order: editOrder,
     })
     hasUnsealedActivity = true
+    setBurstActive(true)
     if (editFlushTimer === null) {
       editFlushTimer = setTimeout(() => {
         editFlushTimer = null
@@ -842,8 +855,10 @@ export function createV8TraceBridge(callFieldHost, docId, options = {}) {
     if (seal) {
       hasUnsealedActivity = false
       clearSealIdleTimer()
+      setBurstActive(false)
     } else if (mergedEvents.length > 0) {
       hasUnsealedActivity = true
+      setBurstActive(true)
       armSealIdleTimer()
     }
     const normalized = {
@@ -909,11 +924,14 @@ export function createV8TraceBridge(callFieldHost, docId, options = {}) {
     flushPendingEdits,
     drain,
     snapshot,
+    isBurstActive: () => stats.burstActive,
     setStatsListener(fn) { onStats = fn },
+    setBurstListener(fn) { onBurstChange = fn },
     dispose() {
       disposed = true
       clearEditFlushTimer()
       clearSealIdleTimer()
+      setBurstActive(false)
       if (retryTimer !== null) {
         clearTimeout(retryTimer)
         retryTimer = null
@@ -1247,6 +1265,7 @@ export async function mountV8EssayEditor({
   onDocChange,
   onSaveShortcut,
   onPulseStats,
+  onBurstActivityChange,
   placeholderText = 'Write your essay in Markdown…',
 }) {
   await ensureReady()
@@ -1274,6 +1293,7 @@ export async function mountV8EssayEditor({
   const docRef = { doc: initialDoc }
   const bridge = createV8TraceBridge(callFieldHost, docId)
   if (typeof onPulseStats === 'function') bridge.setStatsListener(onPulseStats)
+  if (typeof onBurstActivityChange === 'function') bridge.setBurstListener(onBurstActivityChange)
 
   let booting = true
   let applyingExternal = false
@@ -1431,6 +1451,9 @@ export async function mountV8EssayEditor({
     attachment,
     bridge,
     applyFormat,
+    isTypingBurstActive() {
+      return bridge.isBurstActive()
+    },
     getText() {
       return editor.view.state.doc.toString()
     },

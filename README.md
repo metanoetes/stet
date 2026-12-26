@@ -12,11 +12,15 @@ is **core-first, DSH-first**:
 
 The head can be swapped without changing the data layer. `@stet/trace` never uses OS-wide key capture;
 `stet-vault` is the only owner of SQLCipher, the signing key, and the files; the DSH plugin never opens
-the database. Hermes is deferred; the v8 `stet-mcp` stdio gatekeeper is active.
+the database. The unified `stet` engine exposes `stet mcp` (18-tool stdio gatekeeper) and headless
+prompt/voice hooks for DSH, Antigravity, Hermes, Claude Code, Cursor, and Codex.
 
-> **Unified `v8` Engine, DSH Sole GUI Head, Burst-to-Graph Semantic Map & Active Mode (2026-12-23).**
+> **Unified `v8` Engine, 18-Tool MCP, Epigenetic Memome Crawlers & DSH Sole GUI Head (2026-12-25).**
 > `@stet/dsh-plugin-stet` (inside DeepSeek Harness) is now the **sole GUI head**, backed by the
-> decoupled headless Rust protocol engine (`stet-vault`, `stet-mcp`, and `stet-cli`):
+> decoupled headless Rust protocol engine (`stet-vault`, `stet-mcp`, and `stet-cli`) with 18 fail-closed
+> MCP tools, lossless prompt + voice capture (`stet ingest`, `stet sensor`, `stet wrap`), epigenetic
+> chromatin flags & 5-species Markov crawlers (`stet doctor`, `stet crawl`, `stet flag`, `stet drone`,
+> `stet memosomes`, `tools/crawlers/`), and bounded `ReaderPool` / scoped palette IPC:
 > - **Protocol (`stet-core/v1` + `stet-trace/v1`):** NIP-06 (`m/44'/1237'/0'/0/0`) 24-word BIP-39
 >   root identity, RFC 8785 (JCS) content-addressed `Node` / `Arrow` / `Delegation` / `Attestation`
 >   IDs with BIP-340 Schnorr signatures, unsigned `local_meta_json` UI split, Automerge 3.5.0 CRDT
@@ -45,13 +49,9 @@ the database. Hermes is deferred; the v8 `stet-mcp` stdio gatekeeper is active.
 ## Verification commands
 
 ```sh
-cargo test -p stet-vault                              # 249 passed (v8 graph, bursts, taste, active mode, MCP, migration)
-cargo clippy --workspace --all-targets -- -D warnings # 0 warnings across stet-vault, stet-mcp, stet-cli
-cargo fmt --all -- --check                            # rustfmt clean
-node --test contract/verify-stet-core-v1.test.mjs     # 6/6 cross-language JCS + BIP-340 + NIP-06 + Census vectors
-pnpm exec tsc --noEmit                                # TypeScript 7.0.2 clean (@stet/trace)
-pnpm test                                             # Vitest (@stet/trace + dsh-plugin-stet view models)
-node --test packages/dsh-plugin-stet/tests/v8-*.test.mjs
+python3 .agents/skills/verify-stet/scripts/verify_stet.py   # All 4 gates (JCS/BIP-340, probes, TS/Vitest/DSH, security + cargo workspace)
+cargo clippy --workspace --all-targets -- -D warnings       # 0 warnings across stet-vault, stet-mcp, stet-cli
+cargo fmt --all -- --check                                  # rustfmt clean
 ```
 
 The root package is the pnpm workspace root (`packages/trace`, `packages/dsh-plugin-stet`,
@@ -103,8 +103,7 @@ The root package is the pnpm workspace root (`packages/trace`, `packages/dsh-plu
 - Pure logic stays pure: new core behavior takes no DOM/network/wall clock in its deterministic paths.
 - Do not redo npm/Cargo registry research already recorded in `docs/PROPOSAL.md`; Vite 8.4.1 and
   TypeScript 7.0.2 are pinned and pass the current checks.
-- Commit and update `docs/STATUS.md` after every work package. The WP2 and WP3 gates are in
-  `STATUS.md`; WP4 is in progress, with its full gate still to be green.
+- Commit and update `docs/STATUS.md` after every work package; run `verify_stet.py`, `cargo clippy -- -D warnings`, and `cargo fmt --check` before landing.
 - Delegation order: `claude sonnet-5-5` → `agy --model gemini-4-carbon-medium` → `delegate_task` on
   `zai/glm-5.4`; workers must write files/tests in the first 25% of their budget and leave the
   required disk handoff in `docs/STATUS.md`.

@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -26,7 +26,7 @@ use stet_vault::v8::daemon::{
 };
 use stet_vault::v8::{
     normalize_sensor_host_app, now_ms, SensorKeyEvent, SensorKeyKind, StageSensorBurstOutcome,
-    StageSensorBurstRequest,
+    StageSensorBurstRequest, BURST_PAUSE_US,
 };
 
 const DEFAULT_ALLOWLIST: &[&str] = &[
@@ -83,11 +83,33 @@ pub struct StdinSensorSummary {
     pub outcomes: Vec<StageSensorBurstOutcome>,
 }
 
+/// One burst-aligned batch ready to be staged into SQLCipher (`v8_staged_prompt_traces`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedBurstBatch {
+    pub host_app: String,
+    pub events: Vec<SensorKeyEvent>,
+    /// Per-prompt session identifier so burst-idle checkpoints upsert in-place until `Submit`.
+    pub session_id: String,
+}
+
 /// Stateful per-session accumulator for character-free [`SensorKeyEvent`]s.
+///
+/// Throttling model:
+/// - Keystrokes accumulate strictly in RAM (zero IPC/SQLite writes while actively typing).
+/// - A write fires only at a **burst boundary**: `Submit`, app switch (flushing any dirty draft
+///   instead of discarding it), or a `>= 4.1s` (`BURST_PAUSE_US`) idle pause checkpoint.
+/// - Idle checkpoints keep the buffer intact under the same `session_id` so multi-burst prompts
+///   stay unified into a single multi-leaf `TraceCommitment` when `Submit` arrives, while mouse-
+///   submitted or abandoned drafts are never lost.
 pub struct SensorAccumulator {
     allowlist: BTreeSet<String>,
     current_app: String,
     buffer: Vec<SensorKeyEvent>,
+    pid: u32,
+    session_seq: u64,
+    dirty: bool,
+    last_event_us: Option<u64>,
+    last_event_instant: Option<Instant>,
 }
 
 impl SensorAccumulator {
@@ -96,6 +118,11 @@ impl SensorAccumulator {
             allowlist,
             current_app: String::new(),
             buffer: Vec::new(),
+            pid: std::process::id(),
+            session_seq: 1,
+            dirty: false,
+            last_event_us: None,
+            last_event_instant: None,
         }
     }
 
@@ -107,41 +134,87 @@ impl SensorAccumulator {
         norm == "any" || self.allowlist.contains(&norm)
     }
 
+    /// True when buffered events have not yet been checkpointed or submitted.
+    pub fn has_dirty_pending(&self) -> bool {
+        self.dirty && !self.buffer.is_empty()
+    }
+
+    fn current_session_id(&self) -> String {
+        format!("p{}-{}", self.pid, self.session_seq)
+    }
+
+    fn effective_host(&self, norm_app: &str) -> String {
+        if !norm_app.is_empty() && norm_app != "any" {
+            norm_app.to_owned()
+        } else if !self.current_app.is_empty() {
+            self.current_app.clone()
+        } else {
+            "any".to_owned()
+        }
+    }
+
+    fn drain_batch(&mut self, host_app: String) -> StagedBurstBatch {
+        let session_id = self.current_session_id();
+        let events = std::mem::take(&mut self.buffer);
+        self.current_app.clear();
+        self.dirty = false;
+        self.last_event_us = None;
+        self.last_event_instant = None;
+        self.session_seq = self.session_seq.saturating_add(1);
+        StagedBurstBatch {
+            host_app,
+            events,
+            session_id,
+        }
+    }
+
+    /// Discard in-progress timing state without flushing (used for password / Secure Input and
+    /// explicit `Ctrl+C` / `Ctrl+D` cancellation).
     pub fn clear(&mut self) {
         self.buffer.clear();
         self.current_app.clear();
+        self.dirty = false;
+        self.last_event_us = None;
+        self.last_event_instant = None;
+        self.session_seq = self.session_seq.saturating_add(1);
     }
 
-    /// Push one timing event. Returns `Some((host_app, events))` when a `Submit` completes a burst.
-    pub fn push(&mut self, ev: SensorKeyEvent) -> Option<(String, Vec<SensorKeyEvent>)> {
+    /// Push one timing event. Returns `Some(StagedBurstBatch)` when a `Submit` completes a prompt
+    /// or when switching apps flushes a dirty in-progress draft from the previous allowlisted app.
+    pub fn push(&mut self, ev: SensorKeyEvent) -> Option<StagedBurstBatch> {
         let norm_app = normalize_sensor_host_app(&ev.app);
         if !self.is_allowed(&norm_app) {
+            if self.dirty && !self.buffer.is_empty() {
+                let prev_host = self.effective_host("");
+                return Some(self.drain_batch(prev_host));
+            }
+            if !self.buffer.is_empty() {
+                self.clear();
+            }
             return None;
         }
         if ev.kind == SensorKeyKind::Submit {
             if self.buffer.is_empty() {
                 return None;
             }
-            let host = if !norm_app.is_empty() && norm_app != "any" {
-                norm_app
-            } else if !self.current_app.is_empty() {
-                self.current_app.clone()
-            } else {
-                "any".to_owned()
-            };
-            let drained = std::mem::take(&mut self.buffer);
-            self.current_app.clear();
-            return Some((host, drained));
+            let host = self.effective_host(&norm_app);
+            return Some(self.drain_batch(host));
         }
 
-        // Switching to a different allowlisted app starts a fresh prompt buffer so bursts from
-        // two different apps never bleed together.
+        // Switching to a different allowlisted app flushes any dirty draft from the previous app
+        // instead of discarding it, then starts a clean prompt buffer for the new app.
+        let mut flushed_prev = None;
         if !self.current_app.is_empty()
             && self.current_app != "any"
             && norm_app != "any"
             && self.current_app != norm_app
         {
-            self.buffer.clear();
+            if self.dirty && !self.buffer.is_empty() {
+                let prev_host = self.effective_host("");
+                flushed_prev = Some(self.drain_batch(prev_host));
+            } else {
+                self.clear();
+            }
         }
         if norm_app != "any" || self.current_app.is_empty() {
             self.current_app = norm_app;
@@ -150,22 +223,56 @@ impl SensorAccumulator {
             let drain_n = MAX_BUFFER_EVENTS / 4;
             self.buffer.drain(0..drain_n);
         }
+        self.last_event_us = Some(ev.t_us);
+        self.last_event_instant = Some(Instant::now());
+        self.dirty = true;
         self.buffer.push(ev);
-        None
+        flushed_prev
     }
 
-    pub fn flush_remaining(&mut self) -> Option<(String, Vec<SensorKeyEvent>)> {
+    /// Emit at most one throttled burst-idle checkpoint once `now_us - last_event_us >= BURST_PAUSE_US`.
+    /// Preserves the buffer under the same `session_id` so subsequent bursts merge into one trace.
+    pub fn flush_if_burst_idle(&mut self, now_us: u64) -> Option<StagedBurstBatch> {
+        if !self.dirty || self.buffer.is_empty() {
+            return None;
+        }
+        let last = self.last_event_us?;
+        if now_us.saturating_sub(last) < BURST_PAUSE_US {
+            return None;
+        }
+        self.dirty = false;
+        Some(StagedBurstBatch {
+            host_app: self.effective_host(""),
+            events: self.buffer.clone(),
+            session_id: self.current_session_id(),
+        })
+    }
+
+    /// Wall-clock equivalent of [`Self::flush_if_burst_idle`] for OS event-tap worker threads whose
+    /// event timestamps originate from a separate hardware clock domain.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn flush_if_wall_idle(&mut self, now: Instant) -> Option<StagedBurstBatch> {
+        if !self.dirty || self.buffer.is_empty() {
+            return None;
+        }
+        let last = self.last_event_instant?;
+        if now.saturating_duration_since(last) < Duration::from_micros(BURST_PAUSE_US) {
+            return None;
+        }
+        self.dirty = false;
+        Some(StagedBurstBatch {
+            host_app: self.effective_host(""),
+            events: self.buffer.clone(),
+            session_id: self.current_session_id(),
+        })
+    }
+
+    pub fn flush_remaining(&mut self) -> Option<StagedBurstBatch> {
         if self.buffer.is_empty() {
             return None;
         }
-        let host = if self.current_app.is_empty() {
-            "any".to_owned()
-        } else {
-            self.current_app.clone()
-        };
-        let drained = std::mem::take(&mut self.buffer);
-        self.current_app.clear();
-        Some((host, drained))
+        let host = self.effective_host("");
+        Some(self.drain_batch(host))
     }
 }
 
@@ -261,13 +368,14 @@ fn run_stdin_sensor(
         let ev: SensorKeyEvent = serde_json::from_str(trimmed)
             .map_err(|e| format!("invalid sensor event JSON at line {}: {e}", line_idx + 1))?;
         events_processed += 1;
-        if let Some((host_app, events)) = acc.push(ev) {
+        if let Some(batch) = acc.push(ev) {
             let outcome = stage_burst_to_vault(
                 cfg,
                 StageSensorBurstRequest {
-                    host_app,
+                    host_app: batch.host_app,
                     submitted_at_ms: Some(now_ms()),
-                    events,
+                    events: batch.events,
+                    session_id: Some(batch.session_id),
                 },
             )?;
             bursts_evaluated += 1;
@@ -279,13 +387,14 @@ fn run_stdin_sensor(
     }
 
     if flush_on_eof {
-        if let Some((host_app, events)) = acc.flush_remaining() {
+        if let Some(batch) = acc.flush_remaining() {
             let outcome = stage_burst_to_vault(
                 cfg,
                 StageSensorBurstRequest {
-                    host_app,
+                    host_app: batch.host_app,
                     submitted_at_ms: Some(now_ms()),
-                    events,
+                    events: batch.events,
+                    session_id: Some(batch.session_id),
                 },
             )?;
             bursts_evaluated += 1;
@@ -325,14 +434,14 @@ mod macos_backend {
     use std::ffi::{c_char, c_void, CStr};
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use stet_vault::v8::daemon::VaultRuntimeConfig;
     use stet_vault::v8::{
         normalize_sensor_host_app, now_ms, SensorKeyEvent, SensorKeyKind, StageSensorBurstRequest,
     };
 
-    use super::{stage_burst_to_vault, SensorAccumulator};
+    use super::{stage_burst_to_vault, SensorAccumulator, StagedBurstBatch};
 
     type CGEventTapProxy = *mut c_void;
     type CGEventRef = *mut c_void;
@@ -582,37 +691,65 @@ mod macos_backend {
 
         thread::spawn(move || {
             let mut acc = SensorAccumulator::new(allowlist);
-            while let Ok(msg) = rx.recv() {
-                match msg {
-                    TapMessage::SecureInputReset => acc.clear(),
-                    TapMessage::Event(ev) => {
-                        if let Some((host_app, events)) = acc.push(ev) {
-                            match stage_burst_to_vault(
-                                &worker_cfg,
-                                StageSensorBurstRequest {
-                                    host_app: host_app.clone(),
-                                    submitted_at_ms: Some(now_ms()),
-                                    events,
-                                },
-                            ) {
-                                Ok(out) if out.staged => {
-                                    let hash_short = out
-                                        .trace_commitment
-                                        .as_ref()
-                                        .map(|c| &c.trace_root_hash[..12])
-                                        .unwrap_or("-");
-                                    eprintln!(
-                                        "[stet-sensor] staged human_traced burst ({host_app}): typed={} del={} bursts={} friction={} hash={hash_short}…",
-                                        out.typed_chars,
-                                        out.deleted_chars,
-                                        out.burst_count,
-                                        out.high_friction_bursts
-                                    );
-                                }
-                                Ok(_) => {}
-                                Err(err) => {
-                                    eprintln!("[stet-sensor] stage warning: {err}");
-                                }
+            let log_and_stage = |batch: StagedBurstBatch| {
+                let host_app = batch.host_app.clone();
+                match stage_burst_to_vault(
+                    &worker_cfg,
+                    StageSensorBurstRequest {
+                        host_app: batch.host_app,
+                        submitted_at_ms: Some(now_ms()),
+                        events: batch.events,
+                        session_id: Some(batch.session_id),
+                    },
+                ) {
+                    Ok(out) if out.staged => {
+                        let hash_short = out
+                            .trace_commitment
+                            .as_ref()
+                            .map(|c| &c.trace_root_hash[..12])
+                            .unwrap_or("-");
+                        eprintln!(
+                            "[stet-sensor] staged human_traced burst ({host_app}): typed={} del={} bursts={} friction={} hash={hash_short}…",
+                            out.typed_chars,
+                            out.deleted_chars,
+                            out.burst_count,
+                            out.high_friction_bursts
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        eprintln!("[stet-sensor] stage warning: {err}");
+                    }
+                }
+            };
+
+            loop {
+                // Zero-CPU block when idle; wake every 500ms only while a burst is pending so
+                // 4.1s idle checkpoints flush cleanly for mouse-submitted or abandoned drafts.
+                let next_msg = if acc.has_dirty_pending() {
+                    match rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(msg) => Some(msg),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(batch) = acc.flush_if_wall_idle(Instant::now()) {
+                                log_and_stage(batch);
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(msg) => Some(msg),
+                        Err(_) => break,
+                    }
+                };
+
+                if let Some(msg) = next_msg {
+                    match msg {
+                        TapMessage::SecureInputReset => acc.clear(),
+                        TapMessage::Event(ev) => {
+                            if let Some(batch) = acc.push(ev) {
+                                log_and_stage(batch);
                             }
                         }
                     }
@@ -790,5 +927,115 @@ pub fn run_sensor_cmd(
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_ev(t_us: u64, kind: SensorKeyKind, app: &str) -> SensorKeyEvent {
+        SensorKeyEvent {
+            t_us,
+            kind,
+            chars: 1,
+            app: app.to_owned(),
+        }
+    }
+
+    #[test]
+    fn burst_idle_checkpoint_throttles_and_merges_with_submit_under_same_session() {
+        let mut allow = BTreeSet::new();
+        allow.insert("antigravity".to_owned());
+        let mut acc = SensorAccumulator::new(allow);
+
+        // Typing burst 1 ("go" -> 2 keys): zero writes during active typing.
+        assert!(acc
+            .push(key_ev(1_000_000, SensorKeyKind::Insert, "Antigravity"))
+            .is_none());
+        assert!(acc
+            .push(key_ev(1_080_000, SensorKeyKind::Insert, "Antigravity"))
+            .is_none());
+        assert!(acc.has_dirty_pending());
+
+        // Before 4.1s pause: throttled (no checkpoint yet).
+        assert!(acc
+            .flush_if_burst_idle(1_080_000 + BURST_PAUSE_US - 1)
+            .is_none());
+
+        // At 4.1s pause: emits exactly ONE checkpoint while retaining the buffer.
+        let cp1 = acc
+            .flush_if_burst_idle(1_080_000 + BURST_PAUSE_US)
+            .expect("burst idle checkpoint must fire once");
+        assert_eq!(cp1.host_app, "antigravity");
+        assert_eq!(cp1.events.len(), 2);
+        assert!(!acc.has_dirty_pending());
+
+        // Repeated idle ticks without new keys emit nothing (throttled!).
+        assert!(acc
+            .flush_if_burst_idle(1_080_000 + BURST_PAUSE_US * 3)
+            .is_none());
+
+        // Burst 2 resumes, then Submit emits ALL events across both bursts under the SAME session_id
+        // so SQLCipher replaces the checkpoint in-place instead of fragmenting rows.
+        assert!(acc
+            .push(key_ev(6_000_000, SensorKeyKind::Insert, "Antigravity"))
+            .is_none());
+        let submitted = acc
+            .push(key_ev(6_100_000, SensorKeyKind::Submit, "Antigravity"))
+            .expect("submit must drain full multi-burst buffer");
+        assert_eq!(submitted.session_id, cp1.session_id);
+        assert_eq!(submitted.events.len(), 3);
+        assert!(!acc.has_dirty_pending());
+
+        // Next prompt gets a fresh session_id.
+        assert!(acc
+            .push(key_ev(7_000_000, SensorKeyKind::Insert, "Antigravity"))
+            .is_none());
+        let next = acc
+            .push(key_ev(7_050_000, SensorKeyKind::Submit, "Antigravity"))
+            .expect("1-char prompt must emit cleanly");
+        assert_ne!(next.session_id, submitted.session_id);
+        assert_eq!(next.events.len(), 1);
+    }
+
+    #[test]
+    fn app_switch_flushes_dirty_draft_and_clear_suppresses_passwords() {
+        let mut allow = BTreeSet::new();
+        allow.insert("antigravity".to_owned());
+        allow.insert("hermes".to_owned());
+        let mut acc = SensorAccumulator::new(allow);
+
+        // Type short prompt in Antigravity, then switch to Hermes without pressing Enter.
+        assert!(acc
+            .push(key_ev(1_000_000, SensorKeyKind::Insert, "Antigravity"))
+            .is_none());
+        assert!(acc
+            .push(key_ev(1_050_000, SensorKeyKind::Insert, "Antigravity"))
+            .is_none());
+        let flushed = acc
+            .push(key_ev(2_000_000, SensorKeyKind::Insert, "Hermes"))
+            .expect("switching apps must flush dirty previous draft");
+        assert_eq!(flushed.host_app, "antigravity");
+        assert_eq!(flushed.events.len(), 2);
+
+        // Switching to a non-allowlisted app flushes the Hermes draft without recording the disallowed key.
+        let flushed2 = acc
+            .push(key_ev(3_000_000, SensorKeyKind::Insert, "1Password"))
+            .expect("switching to non-allowlisted app flushes previous allowlisted draft");
+        assert_eq!(flushed2.host_app, "hermes");
+        assert_eq!(flushed2.events.len(), 1);
+        assert!(!acc.has_dirty_pending());
+
+        // Secure Input / password `clear()` must discard without flushing.
+        assert!(acc
+            .push(key_ev(4_000_000, SensorKeyKind::Insert, "Hermes"))
+            .is_none());
+        acc.clear();
+        assert!(!acc.has_dirty_pending());
+        assert!(acc
+            .flush_if_burst_idle(4_000_000 + BURST_PAUSE_US * 2)
+            .is_none());
+        assert!(acc.flush_remaining().is_none());
     }
 }

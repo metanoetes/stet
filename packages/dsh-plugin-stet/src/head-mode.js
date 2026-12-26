@@ -52,10 +52,18 @@ export async function probeHeadMode(fetchImpl = globalThis.fetch, apiPath = V8_A
       credentials: 'same-origin',
       body: JSON.stringify({ method: V8_PROBE_METHOD, params: {} }),
     })
+    // Auth handshakes (`/?token=...` redirect) can transiently answer 401/403 before the
+    // owner session cookie settles; leave mode undecided so a subsequent mount can retry.
+    if (response && (response.status === 401 || response.status === 403)) {
+      return HEAD_MODE_UNKNOWN
+    }
     let payload = null
     try { payload = await response.json() } catch { payload = null }
     return isV8ProbeResponse(response, payload) ? HEAD_MODE_V8 : HEAD_MODE_V7
-  } catch {
+  } catch (err) {
+    if (err && typeof err === 'object' && err.name === 'AbortError') {
+      return HEAD_MODE_UNKNOWN
+    }
     return HEAD_MODE_V7
   }
 }

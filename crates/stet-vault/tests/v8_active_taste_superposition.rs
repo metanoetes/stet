@@ -10,12 +10,12 @@ use stet_vault::v8::{
     AddTasteRuleRequest, ArrowRole, ArrowType, AuthorRole, BurstGraphRequest,
     CognitiveProfileRequest, CreateArrowRequest, CreateDocumentRequest, CreateTraceGlossRequest,
     EngagedEssayRef, EnsureMemeRequest, EssayDraftBlockInput, ImportDshTurnEngagement,
-    ImportDshTurnRequest, ImportedToolEvent, LineageRequest, MarginCardAction, MarginCardDecision,
-    MintQuoteSpanRequest, NewMarginCardProposal, NodeKind, ProfileScope, ProposeArrowRequest,
-    ReanalyzeTasteRequest, ResolveMarginCardRequest, RootEntropy, SaveEssayDraftRequest,
-    SetModelPosturePolicyRequest, SettleEditionRequest, StagePromptTraceRequest,
-    SuperpositionRequest, Vault, Visibility, PRED_CATALYZED_BY, PRED_EDITS_DRAFT, PRED_PROMPTS_ON,
-    PRED_QUOTES,
+    ImportDshTurnRequest, ImportedToolEvent, LineageRequest, ListPeerSlicesRequest,
+    MarginCardAction, MarginCardDecision, MintQuoteSpanRequest, NewMarginCardProposal, NodeKind,
+    ProfileScope, ProposeArrowRequest, ReanalyzeTasteRequest, ResolveMarginCardRequest,
+    RootEntropy, SaveEssayDraftRequest, SetModelPosturePolicyRequest, SettleEditionRequest,
+    StagePromptTraceRequest, SuperpositionRequest, Vault, Visibility, PRED_CATALYZED_BY,
+    PRED_EDITS_DRAFT, PRED_PROMPTS_ON, PRED_QUOTES,
 };
 
 fn open_vault(seed_byte: u8) -> Vault {
@@ -896,9 +896,25 @@ fn prompt_to_essay_three_layer_integration_spans_prompt_trace_visibility_and_edi
     assert!(quote_reused.reused);
     assert_eq!(quote_reused.span_node.id, quote.span_node.id);
 
-    // 3. WP-B: Routine short prompt fails the Substance & Friction Gate (`qualifies_for_trace == false`),
-    //    whereas a rewritten prompt (>= 20 deleted chars) stages and produces a `traced` `turn_user`!
-    let trivial_stage = vault
+    // 3. WP-B: Pure pasted prompts fail the Paste-Ratio Gate (`qualifies_for_trace == false`),
+    //    while any genuinely typed short prompt ("fix typo") OR rewritten prompt stages and
+    //    produces a `traced` `turn_user` without arbitrary min-char truncation!
+    let pasted_stage = vault
+        .stage_prompt_trace(StagePromptTraceRequest {
+            draft_id: Some("d0".into()),
+            prompt_text: "pasted prompt text".into(),
+            events: vec![json!({
+                "hw_ts_us": 1_000,
+                "kind": "paste",
+                "payload": { "byte_length": 40, "line_count": 1 }
+            })],
+            batches: vec![],
+        })
+        .unwrap();
+    assert!(!pasted_stage.qualifies_for_trace);
+    assert!(!pasted_stage.staged);
+
+    let short_typed_stage = vault
         .stage_prompt_trace(StagePromptTraceRequest {
             draft_id: Some("d1".into()),
             prompt_text: "fix typo".into(),
@@ -910,8 +926,8 @@ fn prompt_to_essay_three_layer_integration_spans_prompt_trace_visibility_and_edi
             batches: vec![],
         })
         .unwrap();
-    assert!(!trivial_stage.qualifies_for_trace);
-    assert!(!trivial_stage.staged);
+    assert!(short_typed_stage.qualifies_for_trace);
+    assert!(short_typed_stage.staged);
 
     let spar_prompt = format!(
         "[stet_ref kind=quoted_passage doc_id={} block_id=b1 span_id={} anchor_tx_id=101 title=\"Sovereignty Essay\"]\nWhat breaks cognitive sovereignty under convenience pressure?",
@@ -1294,4 +1310,93 @@ fn prompt_to_essay_three_layer_integration_spans_prompt_trace_visibility_and_edi
     .unwrap();
     assert!(!cog.contains(&secret_turn.prompt_node_id));
     assert!(!cog.contains(&secret_turn.response_node_id));
+}
+
+#[test]
+fn list_peer_slices_returns_verified_untrusted_peer_records_without_mutating_canon_or_taste() {
+    let local = open_vault(0x81);
+    let peer = open_vault(0x92);
+    let peer_pk = peer.root_actor().unwrap().pubkey;
+
+    // Empty vault has no peer slices yet.
+    let empty = local
+        .list_peer_slices(ListPeerSlicesRequest::default())
+        .unwrap();
+    assert!(empty.slices.is_empty());
+
+    // Author a public claim + #meme in peer's vault and export .stet.jsonl.
+    let peer_claim = peer
+        .create_document(CreateDocumentRequest {
+            text: "Local-first writing tools must preserve human friction instead of smoothing it away."
+                .into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    let peer_meme = peer
+        .ensure_meme(EnsureMemeRequest {
+            label: "cognitive sovereignty".into(),
+            by_human: true,
+            formula: None,
+        })
+        .unwrap();
+    peer.create_arrow(CreateArrowRequest {
+        source_id: peer_claim.id.clone(),
+        target_id: peer_meme.node.id.clone(),
+        role: ArrowRole::Associative,
+        arrow_type: ArrowType::TaggedWith,
+        rationale: Some("Peer tags cognitive sovereignty".into()),
+        valid_from: None,
+    })
+    .unwrap();
+    let exported = peer.export_jsonl().unwrap();
+
+    // Local vault has one human note before import.
+    local
+        .create_document(CreateDocumentRequest {
+            text: "My own sovereign note on writing tools.".into(),
+            kind: Some(NodeKind::Block),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: None,
+        })
+        .unwrap();
+    let local_nodes_before = local.list_nodes().unwrap().len();
+    let taste_before = local.get_taste_profile().unwrap();
+
+    // Import peer slice into isolated `peer_slice_records`.
+    let report = local.import_peer_jsonl("alice", &exported.jsonl).unwrap();
+    assert_eq!(report.trust, "untrusted_peer");
+    assert!(report.imported_nodes >= 2);
+
+    // `list_peer_slices` returns the verified peer slice with verbatim text, memes, and trust="untrusted_peer".
+    let listed = local
+        .list_peer_slices(ListPeerSlicesRequest::default())
+        .unwrap();
+    assert_eq!(listed.slices.len(), 1);
+    let slice = &listed.slices[0];
+    assert_eq!(slice.slice_id, "alice");
+    assert_eq!(slice.label, "alice");
+    assert_eq!(slice.trust, "untrusted_peer");
+    assert_eq!(slice.peer_pubkey.as_deref(), Some(peer_pk.as_str()));
+    assert!(slice.memes.contains(&"cognitive sovereignty".to_owned()));
+    let found_claim = slice
+        .nodes
+        .iter()
+        .find(|n| n.id == peer_claim.id)
+        .expect("peer claim returned");
+    assert_eq!(
+        found_claim.content,
+        "Local-first writing tools must preserve human friction instead of smoothing it away."
+    );
+    assert!(found_claim
+        .memes
+        .contains(&"cognitive sovereignty".to_owned()));
+
+    // Verify zero mutation of local `nodes` canon or `TASTE` profile!
+    assert_eq!(local.list_nodes().unwrap().len(), local_nodes_before);
+    let taste_after = local.get_taste_profile().unwrap();
+    assert_eq!(taste_after, taste_before);
 }

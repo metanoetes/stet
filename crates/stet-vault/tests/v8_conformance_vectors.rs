@@ -236,6 +236,29 @@ fn generate_and_verify_stet_core_v1_conformance_vectors() {
     let catalog = genesis_census_catalog();
     assert_eq!(catalog.len(), 30);
 
+    let meme_norm_inputs = [
+        "#ai_safety",
+        "  #AI-Safety!  ",
+        "(local_first)",
+        "[epistemic_hygiene]",
+        "consciousness — narrative (essay)",
+        "#chat",
+        "#essay",
+        "#user_prompt",
+        "#12345",
+        "a",
+        "#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a#a",
+    ];
+    let meme_normalization_vectors: Vec<Value> = meme_norm_inputs
+        .iter()
+        .map(|input| {
+            json!({
+                "input": input,
+                "expected": stet_vault::v8::normalize_meme_label(input).unwrap_or_default(),
+            })
+        })
+        .collect();
+
     let bundle = json!({
         "spec": "stet-core/v1",
         "nip06": {
@@ -246,6 +269,7 @@ fn generate_and_verify_stet_core_v1_conformance_vectors() {
             "pubkey_24_word": pk24,
         },
         "jcs_vectors": jcs_vectors,
+        "meme_normalization": meme_normalization_vectors,
         "signed_node": {
             "domain": DOMAIN_NODE_V1,
             "envelope": signed_node_env,

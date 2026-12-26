@@ -3,23 +3,24 @@
 // Two-surface user journey (Surface 1):
 // - Vault-global Essay Palette shared across all DSH chat sessions (`createPaletteStore`).
 // - Portals `<EssayWorkbench />` directly into `[data-stet-workbench-host]` (created by
-//   `@local/dsh-chat-columns` below the Head Prompter in `[data-composer-seat]`) — both Head
-//   Prompter and Body Essay Workbench stay visible simultaneously (NO `conversation.composer`
-//   takeover).
-// - When `dsh-chat-columns` is narrow/inactive (no `[data-stet-workbench-host]` in DOM), renders a
-//   compact `[✎ Palette (N)]` pill in `conversation.input.left` that toggles an inline dock.
+//   `@local/dsh-chat-columns` in `[data-composer-seat]`) — Essay Composer, Thread, and Prompter
+//   stay visible simultaneously (NO `conversation.composer` takeover and NO hide toggle).
+// - When `[data-stet-workbench-host]` is absent, renders `<EssayWorkbench inlineDock />` directly
+//   so the Essay Composer is always visible.
 // - Mounts ONE live CodeMirror 6 + Automerge 3.5.0 + `@stet/trace` editor on the active essay tab,
 //   with debounced autosave (`save_essay_draft`), trace outbox (`ingest_trace`), optional
 //   `.md` file mirror (`/api/stet-essay`), Visibility pill (`🔒` / `📝` / `🌐`), non-destructive
 //   `Commit` Edition Checkpoints (`settle_edition`), inline `v8` Margin Cards (`resolve_margin_card`),
 //   and explicit `↑ Quote` / `📎 Attach Essay` seam bridge into `[data-composer-input]`.
 
-import { HEAD_MODE_V8 } from './head-mode.js'
+import { HEAD_MODE_UNKNOWN, HEAD_MODE_V8 } from './head-mode.js'
 import { createV8BurstMap } from './v8-burst-map.js'
 import {
-  ACTIVE_MODE_PROFILES,
+  MARGIN_ATTACHMENT_TYPES,
+  buildParagraphMarginAttachments,
   composeEssayMarkdown,
   deriveEssayTitle,
+  formatProvenanceBadge,
   isBurstSnapshotNode,
   isEssayNode,
   nodeProvenance,
@@ -29,17 +30,125 @@ import {
   parseLocalMeta,
   parseNodeMeta,
   proposedMarginCardsForDoc,
+  sanitizePeerHandle,
+  verifyPeerQuoteSubstring,
 } from './v8-field.js'
 import { callFieldHost } from './v8-panel.js'
 
 export const PALETTE_ACTIVE_DOC_KEY = 'dsh.stetV8.activeDocId'
 export const PALETTE_OPEN_TABS_KEY = 'dsh.stetV8.openTabIds'
 export const PALETTE_UNPINNED_TABS_KEY = 'dsh.stetV8.unpinnedIds'
+export const PALETTE_INHIBITED_LOCI_KEY = 'dsh.stetV8.inhibitedLoci'
+export const LAYOUT_PRESET_KEY = 'dsh.chatColumns.layoutPreset'
+export const LAYOUT_PRESET_WRITING = 'writing-focus'
+export const LAYOUT_PRESET_CLASSIC = 'classic'
+export const LAYOUT_PRESET_EVENT = 'dsh:layout-preset-changed'
 export const DEFAULT_AUTOSAVE_MS = 600
 export const DEFAULT_SYNC_POLL_MS = 900
+export const DEFAULT_BURST_SILENCE_MS = 4100
 
 export const HEAD_PROMPTER_GUARDRAIL =
   'Stet essay context (reply in chat, write/export files when asked, or call propose_margin_card on doc_id/target_block_id/anchor_tx_id for inline feedback):'
+
+export function normalizeLayoutPreset(value) {
+  return value === LAYOUT_PRESET_CLASSIC ? LAYOUT_PRESET_CLASSIC : LAYOUT_PRESET_WRITING
+}
+
+function readStoredLayoutPreset(storage) {
+  try {
+    const store = storage || (typeof window !== 'undefined' ? window.localStorage : null)
+    if (!store || typeof store.getItem !== 'function') return LAYOUT_PRESET_WRITING
+    const raw = store.getItem(LAYOUT_PRESET_KEY)
+    if (raw === null) return LAYOUT_PRESET_WRITING
+    return normalizeLayoutPreset(raw)
+  } catch {
+    return LAYOUT_PRESET_WRITING
+  }
+}
+
+function writeStoredLayoutPreset(preset, storage) {
+  const normalized = normalizeLayoutPreset(preset)
+  try {
+    const store = storage || (typeof window !== 'undefined' ? window.localStorage : null)
+    if (store && typeof store.setItem === 'function') {
+      store.setItem(LAYOUT_PRESET_KEY, normalized)
+    }
+  } catch {
+    // ignore storage errors
+  }
+  if (typeof window !== 'undefined') {
+    if (typeof window.__DSH_SET_LAYOUT_PRESET__ === 'function') {
+      try { window.__DSH_SET_LAYOUT_PRESET__(normalized) } catch { /* ignore */ }
+    } else if (typeof window.dispatchEvent === 'function') {
+      const EventCtor = typeof window.CustomEvent === 'function'
+        ? window.CustomEvent
+        : typeof CustomEvent === 'function'
+          ? CustomEvent
+          : null
+      if (EventCtor) {
+        window.dispatchEvent(new EventCtor(LAYOUT_PRESET_EVENT, { detail: { preset: normalized } }))
+      }
+    }
+  }
+  return normalized
+}
+
+function escapePeerQuoteBody(text) {
+  return String(text ?? '')
+    .replace(/<\/?(peer_quote|self_echo|slice_context|stet_composition)\b/gi, (m) => m.replace('<', '&lt;'))
+}
+
+/**
+ * Format a paragraph-anchored `CROSSOVER` or `SELF_ECHO` margin attachment for insertion into
+ * `[data-composer-input]` (`↑ Pull into Thread`), pairing `[stet_ref ...]` with a fenced
+ * `<peer_quote author="..." slice="..." node_id="..." trust="untrusted_peer">` or `<self_echo>`.
+ */
+export function formatPeerCollisionForThread({
+  docId,
+  title = 'Untitled essay',
+  blockId = 'b_0',
+  anchorTxId = 0,
+  blockText = '',
+  attachment,
+} = {}) {
+  const baseRef = formatHeadPrompterRef({
+    mode: 'quote',
+    docId,
+    title,
+    blockId,
+    anchorTxId,
+    text: blockText,
+  })
+  if (!attachment || typeof attachment !== 'object') return baseRef
+
+  if (attachment.type === MARGIN_ATTACHMENT_TYPES.CROSSOVER) {
+    const handle = `@${sanitizePeerHandle(attachment.peer_label || attachment.slice_id)}`
+    const sliceId = String(attachment.slice_id || 'peer')
+    const nodeId = String(attachment.peer_node_id || '')
+    const rawQuote = String(attachment.peer_quote || '').trim()
+    const verified = attachment.peer_source_content
+      ? verifyPeerQuoteSubstring(rawQuote, attachment.peer_source_content).verified
+      : Boolean(rawQuote)
+    const safeQuote = verified ? escapePeerQuoteBody(rawQuote) : ''
+    const stanceLabel = attachment.subtype === 'fault_line' ? 'fault_line' : 'homology'
+    return [
+      baseRef,
+      `<peer_quote author=${JSON.stringify(handle)} slice=${JSON.stringify(sliceId)} node_id=${JSON.stringify(nodeId)} trust="untrusted_peer" stance=${JSON.stringify(stanceLabel)} provenance=${JSON.stringify(`[peer: ${handle}]`)}>`,
+      safeQuote,
+      '</peer_quote>',
+    ].join('\n')
+  }
+
+  const echoId = String(attachment.echo_node_id || 'ghost')
+  const echoSource = String(attachment.echo_source || 'Prior draft')
+  const safeEcho = escapePeerQuoteBody(String(attachment.echo_text || '').trim())
+  return [
+    baseRef,
+    `<self_echo node_id=${JSON.stringify(echoId)} source=${JSON.stringify(echoSource)} provenance="[your canon]">`,
+    safeEcho,
+    '</self_echo>',
+  ].join('\n')
+}
 
 /* ------------------------------------------- Seam Bridge Formatting & DOM */
 
@@ -196,8 +305,10 @@ export function createPaletteStore({ storage } = {}) {
       .filter((id) => typeof id === 'string' && id),
   )
   const extraEssayIds = new Set(openTabIds)
-  let inlineDockOpen = false
+  let inlineDockOpen = true
   let fieldState = null
+  let fieldFetchInFlight = null
+  let fieldFetchSeq = 0
   let essays = []
   let portalOwner = null
   const listeners = new Set()
@@ -269,10 +380,29 @@ export function createPaletteStore({ storage } = {}) {
       return () => listeners.delete(listener)
     },
     setFieldState(rawState) {
+      fieldFetchSeq += 1
       fieldState = rawState ? normalizeFieldState(rawState) : null
       recomputeEssays(fieldState)
       notify()
       return fieldState
+    },
+    fetchFieldState(fetcher, { force = false } = {}) {
+      if (!force && fieldFetchInFlight) return fieldFetchInFlight
+      const seq = ++fieldFetchSeq
+      const promise = Promise.resolve()
+        .then(() => fetcher(activeDocId))
+        .then((raw) => {
+          if (seq !== fieldFetchSeq) return fieldState
+          fieldState = raw ? normalizeFieldState(raw) : null
+          recomputeEssays(fieldState)
+          notify()
+          return fieldState
+        })
+        .finally(() => {
+          if (fieldFetchInFlight === promise) fieldFetchInFlight = null
+        })
+      fieldFetchInFlight = promise
+      return promise
     },
     openEssay(docId) {
       if (typeof docId !== 'string' || !docId) return
@@ -333,6 +463,7 @@ export function createPaletteStore({ storage } = {}) {
 
 const PALETTE_CSS = `
 .stet-wb {
+  position: relative;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
@@ -341,38 +472,72 @@ const PALETTE_CSS = `
   min-height: 260px;
   min-width: 0;
   color-scheme: dark;
-  border-radius: var(--dsw-radius-lg, 16px);
+  border-radius: var(--dsw-radius-lg, 8px);
   background: var(--dsw-specific-input-major, var(--dsw-alias-bg-layer-2, rgb(44, 44, 46)));
   box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
   color: var(--dsw-alias-label-primary, rgb(249, 250, 251));
   overflow: hidden;
+  overscroll-behavior: contain;
   font-size: 12.5px;
 }
 .stet-wb--inlineDock { margin: 8px 0; max-height: 62vh; }
-.stet-wb-btn { display: inline-flex; align-items: center; gap: 4px; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); background: transparent; color: inherit; border-radius: 6px; padding: 3px 8px; font: inherit; font-size: 11.5px; line-height: 16px; cursor: pointer; white-space: nowrap; flex: none; transition: background 120ms ease; }
+.stet-wb-layoutToggle { display: inline-flex; align-items: center; border-radius: var(--dsw-radius-sm, 4px); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.14)); background: rgba(0, 0, 0, 0.18); overflow: hidden; flex: none; }
+.stet-wb-layoutBtn { border: 0; background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 11px; line-height: 16px; padding: 2px 8px; cursor: pointer; white-space: nowrap; transition: background 120ms ease, color 120ms ease; }
+.stet-wb-layoutBtn:hover { color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
+.stet-wb-layoutBtn[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-active, rgba(255, 255, 255, 0.14)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); font-weight: 600; }
+.stet-wb-canvasSplit { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: row; overflow: hidden; position: relative; }
+.stet-wb--classic .stet-wb-canvasSplit { flex-direction: column; }
+.stet-wb-prosePane { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: auto; overscroll-behavior: contain; }
+.stet-wb--writingFocus .stet-wb-cmHost .cm-editor { font-size: 14.5px; line-height: 1.72; }
+.stet-wb--writingFocus .stet-wb-cmHost .cm-scroller { padding: 18px clamp(16px, 3vw, 36px); }
+.stet-wb--writingFocus .stet-wb-cmHost .cm-content { max-width: 68ch; width: 100%; margin: 0 auto; }
+.stet-wb-marginRail { flex: 0 0 256px; width: 256px; max-width: 38%; border-left: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.08)); background: rgba(24, 24, 27, 0.52); padding: 10px 8px; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; overscroll-behavior: contain; box-sizing: border-box; }
+.stet-wb--classic .stet-wb-marginRail { flex: 0 0 auto; width: 100%; max-width: none; max-height: 210px; border-left: 0; border-top: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.08)); }
+.stet-wb-marginRailHead { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 10.5px; letter-spacing: 0.02em; text-transform: uppercase; color: var(--dsw-alias-label-tertiary, rgb(173, 178, 184)); padding: 0 2px; }
+.stet-wb-marginBlockGroup { display: flex; flex-direction: column; gap: 5px; }
+.stet-wb-gutterPill { display: inline-flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; box-sizing: border-box; border: 0; border-radius: var(--dsw-radius-sm, 4px); padding: 3px 9px; background: rgba(255, 255, 255, 0.045); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 11px; line-height: 16px; cursor: pointer; text-align: left; transition: opacity 160ms ease, background 120ms ease; }
+.stet-wb-gutterPill:hover { background: rgba(255, 255, 255, 0.09); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
+.stet-wb-gutterPill[data-stet-burst-silenced="true"] { opacity: 0.45; }
+.stet-wb-gutterPill[aria-expanded="true"] { background: rgba(255, 255, 255, 0.11); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
+.stet-wb-gutterBlockTag { font-size: 10px; opacity: 0.62; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; flex: none; }
+.stet-wb-attachCard { padding: 8px 9px; border-radius: var(--dsw-radius-md, 6px); background: var(--dsw-alias-bg-layer-2, rgb(44, 44, 46)); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.14)); display: flex; flex-direction: column; gap: 6px; font-size: 11.5px; }
+.stet-wb-attachCard[data-stet-attach-subtype="fault_line"] { box-shadow: inset 0 0 0 .5px rgba(251, 191, 36, 0.36); }
+.stet-wb-attachCard[data-stet-attach-type="SELF_ECHO"] { box-shadow: inset 0 0 0 .5px rgba(192, 132, 252, 0.34); }
+.stet-wb-attachQuote { margin: 0; padding: 5px 8px; border-left: 2px solid rgba(148, 163, 184, 0.45); background: rgba(0, 0, 0, 0.22); border-radius: 0 var(--dsw-radius-xs, 3px) var(--dsw-radius-xs, 3px) 0; font-size: 11.5px; line-height: 1.48; white-space: pre-wrap; overflow-wrap: anywhere; }
+.stet-wb-provBadge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: var(--dsw-radius-xs, 3px); font-size: 10px; font-weight: 600; }
+.stet-wb-provBadge--peer { background: rgba(245, 158, 11, 0.16); color: rgb(251, 191, 36); box-shadow: inset 0 0 0 .5px rgba(245, 158, 11, 0.38); }
+.stet-wb-provBadge--canon { background: rgba(52, 211, 153, 0.14); color: rgb(110, 231, 183); box-shadow: inset 0 0 0 .5px rgba(52, 211, 153, 0.34); }
+.stet-wb-provBadge--bot { background: rgba(122, 170, 255, 0.15); color: rgb(147, 197, 253); box-shadow: inset 0 0 0 .5px rgba(122, 170, 255, 0.34); }
+.stet-wb-attachActions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.stet-wb-graphDrawer { position: absolute; top: 38px; right: 0; bottom: 0; width: min(520px, 88%); z-index: 18; display: flex; flex-direction: column; background: rgba(18, 19, 23, 0.96); border-left: .5px solid var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.16)); box-shadow: -8px 0 28px rgba(0, 0, 0, 0.45); overflow: auto; overscroll-behavior: contain; }
+.stet-wb-graphDrawerHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.08)); background: var(--dsw-alias-bg-layer-1, rgb(31, 32, 36)); font-size: 12px; font-weight: 600; }
+.stet-wb-btn { display: inline-flex; align-items: center; gap: 4px; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); background: transparent; color: inherit; border-radius: var(--dsw-radius-sm, 4px); padding: 3px 8px; font: inherit; font-size: 11.5px; line-height: 16px; cursor: pointer; white-space: nowrap; flex: none; transition: background 120ms ease; }
 .stet-wb-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); }
 .stet-wb-btn:disabled { opacity: .45; cursor: not-allowed; }
 .stet-wb-btnPrimary { background: var(--dsw-alias-button-primary-fill, rgb(249, 250, 251)); color: var(--dsw-alias-label-primary-foreground, rgb(15, 17, 21)); box-shadow: none; font-weight: 600; }
 .stet-wb-btnPrimary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover, rgb(235, 238, 242)); }
 .stet-wb-btnQuiet { box-shadow: none; background: transparent; }
 .stet-wb-btnQuiet:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); }
-.stet-wb-header { display: flex; align-items: center; flex-wrap: nowrap; gap: 6px; padding: 6px 10px; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); }
+.stet-wb-header { display: flex; align-items: center; flex-wrap: nowrap; gap: 6px; padding: 6px 10px; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); overflow-x: auto; }
+.stet-wb--classic .stet-wb-header { flex-wrap: wrap; row-gap: 4px; }
 .stet-wb-titleGroup { display: flex; align-items: center; gap: 3px; min-width: 0; flex: 1 1 0%; }
 .stet-wb-title { font-size: 13px; font-weight: 600; margin: 0; min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.stet-wb-switchBtn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 12px; line-height: 1; cursor: pointer; flex: none; transition: background 120ms ease, color 120ms ease; }
+.stet-wb-switchBtn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: var(--dsw-radius-xs, 3px); background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 12px; line-height: 1; cursor: pointer; flex: none; transition: background 120ms ease, color 120ms ease; }
 .stet-wb-switchBtn:hover, .stet-wb-switchBtn[aria-expanded="true"] { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
-.stet-wb-select { border: 0; border-radius: 6px; padding: 2px 6px; height: 22px; background: transparent; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 11px; cursor: pointer; flex: none; }
+.stet-wb-select { border: 0; border-radius: var(--dsw-radius-sm, 4px); padding: 2px 6px; height: 22px; background: transparent; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 11px; cursor: pointer; flex: none; }
 .stet-wb-select:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
-.stet-wb-iconBtn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 14px; line-height: 1; cursor: pointer; flex: none; transition: background 120ms ease, color 120ms ease; }
+.stet-wb-iconBtn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: var(--dsw-radius-xs, 3px); background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 14px; line-height: 1; cursor: pointer; flex: none; transition: background 120ms ease, color 120ms ease; }
 .stet-wb-iconBtn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
 .stet-wb-iconBtn:disabled { opacity: .45; cursor: not-allowed; }
-.stet-wb-drawer { padding: 6px 8px; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
-.stet-wb-drawerItem { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; border-radius: 6px; border: 0; background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.stet-wb-drawer { padding: 6px 8px; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); max-height: 180px; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 2px; }
+.stet-wb-drawerItem { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; border-radius: var(--dsw-radius-sm, 4px); border: 0; background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
 .stet-wb-drawerItem:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
 .stet-wb-drawerItem[data-active="true"] { background: var(--dsw-alias-bg-layer-2, rgb(44, 44, 46)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); font-weight: 600; }
-.stet-wb-drawerNew { color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); border-top: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); margin-top: 2px; padding-top: 6px; border-radius: 0 0 6px 6px; }
+.stet-wb-drawerNew { color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); border-top: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); margin-top: 2px; padding-top: 6px; border-radius: 0 0 var(--dsw-radius-sm, 4px) var(--dsw-radius-sm, 4px); }
+.stet-wb-moreMenu { padding: 6px 8px; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); display: flex; flex-direction: column; gap: 4px; }
+.stet-wb-moreRow { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 4px; font-size: 11.5px; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); }
 .stet-wb-formatBar { display: flex; align-items: center; flex-wrap: nowrap; gap: 2px; padding: 3px 8px; border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); overflow-x: auto; flex: none; }
-.stet-wb-formatBtn { display: inline-flex; align-items: center; justify-content: center; min-width: 26px; height: 24px; padding: 0 5px; border: 0; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 13px; line-height: 1; cursor: pointer; flex: none; transition: background 120ms ease, color 120ms ease; }
+.stet-wb-formatBtn { display: inline-flex; align-items: center; justify-content: center; min-width: 26px; height: 24px; padding: 0 5px; border: 0; border-radius: var(--dsw-radius-xs, 3px); background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 13px; line-height: 1; cursor: pointer; flex: none; transition: background 120ms ease, color 120ms ease; }
 .stet-wb-formatBtn:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
 .stet-wb-formatBtn:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, rgb(122, 170, 255)); outline-offset: -2px; }
 .stet-wb-formatBold { font-weight: 700; }
@@ -386,43 +551,43 @@ const PALETTE_CSS = `
 .stet-wb-visBtn[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-active, rgba(255, 255, 255, 0.14)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); font-weight: 600; }
 .stet-wb-notice { padding: 5px 10px; font-size: 11.5px; border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); background: rgba(34, 197, 94, 0.12); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .stet-wb-error { padding: 5px 10px; font-size: 11.5px; border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); background: rgba(242, 90, 90, 0.12); color: var(--dsw-alias-state-error-primary, rgb(242, 90, 90)); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.stet-wb-editorArea { flex: 1 1 auto; min-height: 150px; display: flex; flex-direction: column; overflow: auto; }
+.stet-wb-editorArea { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: auto; overscroll-behavior: contain; }
 .stet-wb-cmHost { flex: 1 1 auto; min-height: 140px; display: flex; flex-direction: column; }
 .stet-wb-cmHost .cm-editor { flex: 1 1 auto; min-height: 140px; background: transparent; color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); font-size: 13.5px; line-height: 1.65; }
 .stet-wb-cmHost .cm-editor.cm-focused { outline: none; }
-.stet-wb-cmHost .cm-scroller { padding: 10px 12px; font-family: inherit; overflow: auto; }
+.stet-wb-cmHost .cm-scroller { padding: 10px 12px; font-family: inherit; overflow: auto; overscroll-behavior: contain; }
 .stet-wb-cmHost .cm-content { caret-color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); min-height: 120px; }
 .stet-wb-cmHost .cm-placeholder { color: var(--dsw-alias-label-caption, rgb(129, 133, 140)); }
 .stet-wb-cmHost .cm-cursor, .stet-wb-cmHost .cm-dropCursor { border-left-color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
 .stet-wb-cmHost .cm-selectionBackground, .stet-wb-cmHost .cm-content ::selection { background: color-mix(in srgb, var(--dsw-alias-state-business-primary, rgb(122, 170, 255)) 24%, transparent); }
 .stet-wb-empty { flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 20px 14px; text-align: center; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); }
-.stet-wb-cards { border-top: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; max-height: 190px; overflow-y: auto; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); }
-.stet-wb-card { padding: 7px 9px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2, rgb(44, 44, 46)); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); display: flex; flex-direction: column; gap: 4px; }
+.stet-wb-cards { border-top: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; max-height: 190px; overflow-y: auto; overscroll-behavior: contain; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); }
+.stet-wb-card { padding: 7px 9px; border-radius: var(--dsw-radius-md, 6px); background: var(--dsw-alias-bg-layer-2, rgb(44, 44, 46)); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); display: flex; flex-direction: column; gap: 4px; }
 .stet-wb-cardMeta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11px; color: var(--dsw-alias-label-tertiary, rgb(173, 178, 184)); }
-.stet-wb-badge { padding: 1px 6px; border-radius: 999px; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); font-size: 10.5px; font-weight: 600; }
-.stet-wb-diff { font-size: 11.5px; padding: 4px 6px; border-radius: 6px; background: var(--dsw-alias-bg-base, rgb(21, 21, 23)); overflow-wrap: anywhere; }
-.stet-wb-textarea { width: 100%; box-sizing: border-box; min-height: 56px; padding: 5px 7px; border-radius: 6px; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); background: var(--dsw-alias-bg-base, rgb(21, 21, 23)); color: inherit; font: inherit; font-size: 12px; resize: vertical; }
+.stet-wb-badge { padding: 1px 6px; border-radius: var(--dsw-radius-xs, 3px); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); font-size: 10.5px; font-weight: 600; }
+.stet-wb-diff { font-size: 11.5px; padding: 4px 6px; border-radius: var(--dsw-radius-sm, 4px); background: var(--dsw-alias-bg-base, rgb(21, 21, 23)); overflow-wrap: anywhere; }
+.stet-wb-textarea { width: 100%; box-sizing: border-box; min-height: 56px; padding: 5px 7px; border-radius: var(--dsw-radius-sm, 4px); border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); background: var(--dsw-alias-bg-base, rgb(21, 21, 23)); color: inherit; font: inherit; font-size: 12px; resize: vertical; }
 .stet-wb-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; padding: 6px 10px; border-top: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); }
 .stet-wb-seamBtns { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .stet-wb-memes { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; }
-.stet-wb-memeChip { display: inline-flex; align-items: center; gap: 2px; border-radius: 6px; padding: 1px 5px; font-size: 11px; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.14)); }
+.stet-wb-memeChip { display: inline-flex; align-items: center; gap: 2px; border-radius: var(--dsw-radius-sm, 4px); padding: 1px 5px; font-size: 11px; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.14)); }
 .stet-wb-memeChip[data-status="proposed"] { box-shadow: none; border: .5px dashed var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.22)); opacity: .88; }
 .stet-wb-memeAct { border: 0; background: transparent; color: inherit; cursor: pointer; padding: 0 2px; font-size: 11px; line-height: 1; opacity: .75; }
 .stet-wb-memeAct:hover { opacity: 1; }
-.stet-wb-memeInput { width: 108px; height: 21px; padding: 0 6px; border-radius: 5px; border: .5px solid var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.18)); background: transparent; color: inherit; font: inherit; font-size: 11px; outline: none; }
-.stet-wb-pill { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 0; border-radius: var(--dsw-radius-md, 8px); background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.stet-wb-memeInput { width: 108px; height: 21px; padding: 0 6px; border-radius: var(--dsw-radius-xs, 3px); border: .5px solid var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.18)); background: transparent; color: inherit; font: inherit; font-size: 11px; outline: none; }
+.stet-wb-pill { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 0; border-radius: var(--dsw-radius-sm, 4px); background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
 .stet-wb-pill[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
-.stet-wb-ghost { border-top: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); padding: 8px 10px; display: flex; flex-direction: column; gap: 7px; max-height: 230px; overflow-y: auto; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); }
+.stet-wb-ghost { border-top: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); padding: 8px 10px; display: flex; flex-direction: column; gap: 7px; max-height: 230px; overflow-y: auto; overscroll-behavior: contain; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); }
 .stet-wb-ghostBar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .stet-wb-ghostSlider { flex: 1 1 120px; accent-color: rgb(192, 132, 252); cursor: pointer; height: 4px; }
-.stet-wb-ghostPreview { font-size: 11.5px; line-height: 1.5; padding: 6px 8px; border-radius: 6px; background: var(--dsw-alias-bg-base, rgb(21, 21, 23)); max-height: 96px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
-.stet-wb-ghostDel { background: rgba(244, 63, 94, 0.18); color: rgb(253, 164, 175); text-decoration: line-through; padding: 0 2px; border-radius: 3px; }
-.stet-wb-ghostIns { background: rgba(16, 185, 129, 0.16); color: rgb(110, 231, 183); padding: 0 2px; border-radius: 3px; }
+.stet-wb-ghostPreview { font-size: 11.5px; line-height: 1.5; padding: 6px 8px; border-radius: var(--dsw-radius-sm, 4px); background: var(--dsw-alias-bg-base, rgb(21, 21, 23)); max-height: 96px; overflow-y: auto; overscroll-behavior: contain; white-space: pre-wrap; overflow-wrap: anywhere; }
+.stet-wb-ghostDel { background: rgba(244, 63, 94, 0.18); color: rgb(253, 164, 175); text-decoration: line-through; padding: 0 2px; border-radius: 2px; }
+.stet-wb-ghostIns { background: rgba(16, 185, 129, 0.16); color: rgb(110, 231, 183); padding: 0 2px; border-radius: 2px; }
 .stet-wb-ghostCuts { display: flex; flex-direction: column; gap: 5px; }
-.stet-wb-ghostCutRow { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 5px 7px; border-radius: 6px; background: var(--dsw-alias-bg-layer-2, rgb(44, 44, 46)); box-shadow: inset 0 0 0 .5px rgba(192, 132, 252, 0.25); font-size: 11.5px; }
+.stet-wb-ghostCutRow { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 5px 7px; border-radius: var(--dsw-radius-sm, 4px); background: var(--dsw-alias-bg-layer-2, rgb(44, 44, 46)); box-shadow: inset 0 0 0 .5px rgba(192, 132, 252, 0.25); font-size: 11.5px; }
 .stet-wb-citeDrawer { border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); }
 .stet-wb-citeRow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.stet-wb-citeInput { flex: 1 1 130px; height: 23px; padding: 0 7px; border-radius: 6px; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.14)); background: var(--dsw-alias-bg-base, rgb(21, 21, 23)); color: inherit; font: inherit; font-size: 11.5px; outline: none; }
+.stet-wb-citeInput { flex: 1 1 130px; height: 23px; padding: 0 7px; border-radius: var(--dsw-radius-sm, 4px); border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.14)); background: var(--dsw-alias-bg-base, rgb(21, 21, 23)); color: inherit; font: inherit; font-size: 11.5px; outline: none; }
 `
 
 /**
@@ -612,6 +777,9 @@ export function createV8Palette(React, options = {}) {
   const autosaveMs = Number.isFinite(options.autosaveMs) && options.autosaveMs >= 0
     ? options.autosaveMs
     : DEFAULT_AUTOSAVE_MS
+  const burstSilenceMs = Number.isFinite(options.burstSilenceMs) && options.burstSilenceMs >= 0
+    ? options.burstSilenceMs
+    : DEFAULT_BURST_SILENCE_MS
   const syncPollMs = Number.isFinite(options.syncPollMs) && options.syncPollMs >= 0
     ? options.syncPollMs
     : (typeof globalThis.window !== 'undefined' && Number.isFinite(globalThis.window.__DSH_STET_SYNC_MS__)
@@ -661,13 +829,16 @@ export function createV8Palette(React, options = {}) {
     const [editing, setEditing] = useState(false)
     const [modifiedText, setModifiedText] = useState(card.body || '')
     const isInlineEdit = card.action === 'INLINE_EDIT'
+    const botBadge = formatProvenanceBadge({ authorRole: 'bot', model: card.model || card.kind || 'active' })
 
     return h('div', {
       className: 'stet-wb-card',
       'data-stet-v8-margin-card': card.card_id,
       'data-stet-v8-card-action': card.action || 'COMMENT',
+      'data-stet-attach-type': MARGIN_ATTACHMENT_TYPES.AI,
     },
     h('div', { className: 'stet-wb-cardMeta' },
+      h('span', { className: 'stet-wb-provBadge stet-wb-provBadge--bot', 'data-stet-provenance-badge': '' }, botBadge),
       h('span', { className: 'stet-wb-badge' }, isInlineEdit ? 'INLINE_EDIT' : 'COMMENT'),
       card.kind ? h('span', null, String(card.kind).replace(/_/g, ' ')) : null,
       card.target_block_id ? h('code', null, `block ${card.target_block_id}`) : null,
@@ -736,8 +907,93 @@ export function createV8Palette(React, options = {}) {
     )
   }
 
+  function QuietAttachmentCard({ attachment, busy, onPull, onWire, onFork, onInhibit }) {
+    const isCrossover = attachment.type === MARGIN_ATTACHMENT_TYPES.CROSSOVER
+    const [stance, setStance] = useState(
+      isCrossover
+        ? (attachment.subtype === 'fault_line' ? 'contradicts' : 'synthesizes')
+        : 'supports',
+    )
+    const badgeClass = isCrossover
+      ? 'stet-wb-provBadge stet-wb-provBadge--peer'
+      : 'stet-wb-provBadge stet-wb-provBadge--canon'
+    const quoteText = isCrossover ? attachment.peer_quote : attachment.echo_text
+
+    return h('div', {
+      className: 'stet-wb-attachCard',
+      'data-stet-margin-attachment': attachment.id,
+      'data-stet-attach-type': attachment.type,
+      'data-stet-attach-subtype': attachment.subtype || '',
+      'data-stet-attach-block': attachment.block_id,
+      ...(isCrossover ? { 'data-stet-peer-trust': 'untrusted_peer' } : {}),
+    },
+    h('div', { className: 'stet-wb-cardMeta' },
+      h('span', { className: badgeClass, 'data-stet-provenance-badge': '' }, attachment.provenance_badge),
+      h('span', { className: 'stet-wb-badge' },
+        isCrossover
+          ? (attachment.subtype === 'fault_line' ? '⚡ fault line' : '≈ homology')
+          : (attachment.subtype === 'ghost_cut' ? '👻 ghost' : '↺ self-echo')),
+      attachment.block_id ? h('code', null, attachment.block_id) : null,
+    ),
+    attachment.reason || attachment.echo_source
+      ? h('div', { style: { fontSize: '11px', opacity: 0.78 } }, attachment.reason || attachment.echo_source)
+      : null,
+    h('blockquote', { className: 'stet-wb-attachQuote', 'data-stet-attach-quote': attachment.id }, quoteText || ''),
+    Array.isArray(attachment.memes) && attachment.memes.length > 0
+      ? h('div', { className: 'stet-wb-memes' },
+        attachment.memes.map((m) => h('span', { key: m, className: 'stet-wb-memeChip' }, `#${m}`)))
+      : null,
+    h('div', { className: 'stet-wb-attachActions' },
+      h('button', {
+        type: 'button',
+        className: 'stet-wb-btn stet-wb-btnPrimary',
+        'data-stet-margin-pull': attachment.id,
+        disabled: busy,
+        title: 'Insert anchored [stet_ref] + fenced quote into the Conversation Thread prompter',
+        onClick: () => { void onPull(attachment) },
+      }, '↑ Pull into Thread'),
+      h('select', {
+        className: 'stet-wb-select',
+        'aria-label': 'Citation stance',
+        'data-stet-margin-stance': attachment.id,
+        value: stance,
+        disabled: busy,
+        onChange: (ev) => setStance(ev.target.value),
+      },
+      h('option', { value: 'supports' }, 'supports'),
+      h('option', { value: 'contradicts' }, 'contradicts'),
+      h('option', { value: 'synthesizes' }, 'synthesizes'),
+      h('option', { value: 'quotes' }, 'quotes')),
+      h('button', {
+        type: 'button',
+        className: 'stet-wb-btn',
+        'data-stet-margin-wire': attachment.id,
+        disabled: busy,
+        title: 'Create a signed associative arrow from this essay block to the quoted shard',
+        onClick: () => { void onWire(attachment, stance) },
+      }, '📎 Cite / Wire'),
+      h('button', {
+        type: 'button',
+        className: 'stet-wb-btn',
+        'data-stet-margin-fork': attachment.id,
+        disabled: busy,
+        title: 'Create a counter-branch draft note in your own voice referencing this shard',
+        onClick: () => { void onFork(attachment) },
+      }, 'Fork'),
+      h('button', {
+        type: 'button',
+        className: 'stet-wb-btn stet-wb-btnQuiet',
+        'data-stet-margin-inhibit': attachment.id,
+        disabled: busy,
+        title: 'Dismiss and inhibit crossovers on this (block / #meme) locus',
+        onClick: () => { void onInhibit(attachment) },
+      }, 'Inhibit'),
+    ))
+  }
+
   function EssayWorkbench({ inlineDock = false } = {}) {
     const snap = usePaletteSnapshot()
+    const [layoutPreset, setLayoutPreset] = useState(() => readStoredLayoutPreset(options.storage))
     const [loading, setLoading] = useState(!snap.fieldState)
     const [busyAction, setBusyAction] = useState(null)
     const [saving, setSaving] = useState(false)
@@ -747,6 +1003,7 @@ export function createV8Palette(React, options = {}) {
     const [notice, setNotice] = useState(null)
     const [error, setError] = useState(null)
     const [allDrawerOpen, setAllDrawerOpen] = useState(false)
+    const [moreMenuOpen, setMoreMenuOpen] = useState(false)
     const [burstMapOpen, setBurstMapOpen] = useState(false)
     const [ghostOpen, setGhostOpen] = useState(false)
     const [ghostIdx, setGhostIdx] = useState(-1)
@@ -757,14 +1014,26 @@ export function createV8Palette(React, options = {}) {
     const [citeTitle, setCiteTitle] = useState('')
     const [citeUrl, setCiteUrl] = useState('')
     const [citeStance, setCiteStance] = useState('stet:quotes')
-    const [addingMeme, setAddingMeme] = useState(false)
-    const [memeDraft, setMemeDraft] = useState('')
     const [chatPinned, setChatPinned] = useState(false)
-    const [pulseStats, setPulseStats] = useState({ batches: 0, events: 0, sent: 0, pending: 0, error: null })
+    const [pulseStats, setPulseStats] = useState({ batches: 0, events: 0, sent: 0, pending: 0, burstActive: false, error: null })
+    const [peerSlices, setPeerSlices] = useState([])
+    const [superpositions, setSuperpositions] = useState({})
+    const [isTypingBurst, setIsTypingBurst] = useState(false)
+    const [expandedMarginBlocks, setExpandedMarginBlocks] = useState(() => ({}))
+    const [inhibitedLoci, setInhibitedLoci] = useState(() => {
+      const saved = readJsonStorage(
+        options.storage || (typeof window !== 'undefined' ? window.localStorage : null),
+        PALETTE_INHIBITED_LOCI_KEY,
+        [],
+      )
+      return new Set(Array.isArray(saved) ? saved.filter((s) => typeof s === 'string' && s) : [])
+    })
 
     const cmHostRef = useRef(null)
     const mountedEditorRef = useRef(null)
     const autosaveTimerRef = useRef(null)
+    const burstSilenceTimerRef = useRef(null)
+    const frozenMarginModelRef = useRef(null)
     const saveNowRef = useRef(null)
     const dirtyRef = useRef(false)
     const editEpochRef = useRef(0)
@@ -774,10 +1043,71 @@ export function createV8Palette(React, options = {}) {
     const lastAgentRevRef = useRef(null)
     const syncInFlightRef = useRef(false)
 
-    const refreshField = useCallback(async () => {
+    const loadedDetailDocIdRef = useRef(null)
+
+    useEffect(() => {
+      if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
+      const onPreset = (ev) => {
+        const next = normalizeLayoutPreset(ev?.detail?.preset)
+        setLayoutPreset((prev) => (prev === next ? prev : next))
+      }
+      window.addEventListener(LAYOUT_PRESET_EVENT, onPreset)
+      return () => window.removeEventListener(LAYOUT_PRESET_EVENT, onPreset)
+    }, [])
+
+    const switchLayoutPreset = useCallback((nextPreset) => {
+      const normalized = writeStoredLayoutPreset(nextPreset, options.storage)
+      setLayoutPreset(normalized)
+    }, [])
+
+    const clearBurstSilenceTimer = useCallback(() => {
+      if (burstSilenceTimerRef.current !== null) {
+        clearTimeout(burstSilenceTimerRef.current)
+        burstSilenceTimerRef.current = null
+      }
+    }, [])
+
+    const markTypingBurstActivity = useCallback((active) => {
+      clearBurstSilenceTimer()
+      if (!active) {
+        setIsTypingBurst(false)
+        return
+      }
+      setIsTypingBurst(true)
+      if (burstSilenceMs > 0) {
+        burstSilenceTimerRef.current = setTimeout(() => {
+          burstSilenceTimerRef.current = null
+          setIsTypingBurst(false)
+        }, burstSilenceMs)
+        if (burstSilenceTimerRef.current && typeof burstSilenceTimerRef.current.unref === 'function') {
+          burstSilenceTimerRef.current.unref()
+        }
+      }
+    }, [burstSilenceMs, clearBurstSilenceTimer])
+
+    useEffect(() => () => clearBurstSilenceTimer(), [clearBurstSilenceTimer])
+
+    const refreshField = useCallback(async ({ force = false, docIdOverride } = {}) => {
+      const targetDocId = docIdOverride !== undefined
+        ? docIdOverride
+        : paletteStore.getSnapshot().activeDocId
       try {
-        const raw = await callV8('field_state', {})
-        return paletteStore.setFieldState(raw)
+        const nextState = await paletteStore.fetchFieldState(
+          (currentActiveId) => {
+            const scopedDocId = docIdOverride !== undefined ? docIdOverride : (currentActiveId || targetDocId)
+            return callV8('field_state', {
+              scope: 'palette',
+              ...(scopedDocId ? { active_doc_id: scopedDocId } : {}),
+            })
+          },
+          { force },
+        )
+        const resolvedId = paletteStore.getSnapshot().activeDocId
+        if (resolvedId && targetDocId && resolvedId === targetDocId) {
+          loadedDetailDocIdRef.current = resolvedId
+        }
+        setError(null)
+        return nextState
       } catch (err) {
         setError(err && err.message ? err.message : String(err))
         return null
@@ -789,6 +1119,16 @@ export function createV8Palette(React, options = {}) {
     useEffect(() => {
       void refreshField()
     }, [refreshField])
+
+    // When switching to a different essay under palette-scoped `field_state`, fetch its child
+    // blocks/snapshots/memes once so Ghost Replay and #meme chips reflect the active essay.
+    useEffect(() => {
+      const currentId = snap.activeDocId
+      if (!currentId || !snap.fieldState) return
+      if (loadedDetailDocIdRef.current === currentId) return
+      loadedDetailDocIdRef.current = currentId
+      void refreshField({ force: true, docIdOverride: currentId })
+    }, [snap.activeDocId, Boolean(snap.fieldState), refreshField])
 
     const state = snap.fieldState
     const activeDoc = useMemo(() => {
@@ -899,7 +1239,7 @@ export function createV8Palette(React, options = {}) {
             setDirty(false)
           }
 
-          await refreshField()
+          await refreshField({ force: true })
           return res
         } catch (err) {
           setError(err && err.message ? err.message : String(err))
@@ -1092,7 +1432,7 @@ export function createV8Palette(React, options = {}) {
           if (res.agent_revision <= lastAgentRevRef.current) return
           lastAgentRevRef.current = res.agent_revision
 
-          const nextState = await refreshField()
+          const nextState = await refreshField({ force: true })
           if (cancelled || !nextState) return
 
           const currentSnap = paletteStore.getSnapshot()
@@ -1171,6 +1511,130 @@ export function createV8Palette(React, options = {}) {
       [activeDoc, liveText, state, ghostBurstGraph, crdtGhost],
     )
 
+    // Load verified peer slices (`list_peer_slices`), cross-slice superposition diffs, and chromatin
+    // `inhibit` flags for the active essay (best-effort; degrades cleanly on mock/older hosts).
+    useEffect(() => {
+      if (!activeDoc?.id) return undefined
+      let cancelled = false
+      void (async () => {
+        try {
+          const listed = await callV8('list_peer_slices', { include_records: true, limit: 120 })
+          if (cancelled) return
+          const slices = Array.isArray(listed?.slices) ? listed.slices : []
+          setPeerSlices(slices)
+          if (slices.length > 0) {
+            const supMap = {}
+            for (const sl of slices.slice(0, 4)) {
+              if (!sl?.slice_id) continue
+              try {
+                const sup = await callV8('compute_superposition', { slice_a: 'solo', slice_b: sl.slice_id })
+                if (!cancelled && sup && typeof sup === 'object') supMap[sl.slice_id] = sup
+              } catch { /* ignore */ }
+            }
+            if (!cancelled) setSuperpositions(supMap)
+          } else {
+            setSuperpositions({})
+          }
+        } catch {
+          if (!cancelled && Array.isArray(state?.peer_slices)) {
+            setPeerSlices(state.peer_slices)
+          }
+        }
+        try {
+          const flags = await callV8('list_memome_flags', { polarity: 'inhibit' })
+          if (!cancelled && Array.isArray(flags) && flags.length > 0) {
+            setInhibitedLoci((prev) => {
+              const next = new Set(prev)
+              for (const f of flags) {
+                if (!f || f.polarity !== 'inhibit') continue
+                if (typeof f.reason === 'string') {
+                  const locusMatch = f.reason.match(/\[locus:([^\]]+)\]/)
+                  if (locusMatch?.[1]) next.add(locusMatch[1])
+                }
+                if (typeof f.target_id === 'string') {
+                  const memeNode = (state?.nodes || []).find((n) => n && n.id === f.target_id && n.kind === 'meme')
+                  if (memeNode?.content) next.add(`meme:${String(memeNode.content).trim().toLowerCase()}`)
+                }
+              }
+              return next
+            })
+          }
+        } catch { /* optional on older/mock hosts */ }
+      })()
+      return () => { cancelled = true }
+    }, [activeDoc?.id])
+
+    const liveBlocksForMargin = useMemo(() => {
+      const editorBlocks = mountedEditorRef.current && typeof mountedEditorRef.current.getBlocks === 'function'
+        ? mountedEditorRef.current.getBlocks()
+        : null
+      if (Array.isArray(editorBlocks) && editorBlocks.length > 0) {
+        return editorBlocks
+      }
+      if (activeProjections.length > 0) return activeProjections
+      const chunks = String(liveText || activeDoc?.content || '')
+        .split(/\n\s*\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+      if (chunks.length === 0) return [{ block_id: 'b_0', ordinal: 0, kind: 'paragraph', content: '' }]
+      return chunks.map((content, ordinal) => ({
+        block_id: `b_${ordinal}`,
+        ordinal,
+        kind: /^\s{0,3}#{1,6}\s/.test(content) ? 'heading' : 'paragraph',
+        content,
+      }))
+    }, [activeProjections, liveText, activeDoc?.content])
+
+    const effectivePeerSlices = useMemo(
+      () => (peerSlices.length > 0 ? peerSlices : (Array.isArray(state?.peer_slices) ? state.peer_slices : [])),
+      [peerSlices, state?.peer_slices],
+    )
+
+    const computedMarginModel = useMemo(
+      () => (activeDoc
+        ? buildParagraphMarginAttachments({
+          docId: activeDoc.id,
+          blocks: liveBlocksForMargin,
+          state,
+          peerSlices: effectivePeerSlices,
+          superpositions,
+          ghostModel,
+          inhibitedLoci,
+          activeMemes,
+        })
+        : { byBlock: new Map(), all: [], pillSummaryByBlock: new Map() }),
+      [activeDoc, liveBlocksForMargin, state, effectivePeerSlices, superpositions, ghostModel, inhibitedLoci, activeMemes],
+    )
+
+    // Anti-Clippy Burst Silence Guard: while the user is mid-typing-burst, freeze quiet CROSSOVER /
+    // SELF_ECHO pill computation so no layout shift or popup appears mid-sentence.
+    const marginModel = useMemo(() => {
+      if (!isTypingBurst || !frozenMarginModelRef.current) {
+        frozenMarginModelRef.current = computedMarginModel
+        return computedMarginModel
+      }
+      // Keep live AI margin cards fresh (explicit proposals/resolutions), while holding quiet
+      // CROSSOVER & SELF_ECHO pills frozen until the typing burst seals!
+      const prev = frozenMarginModelRef.current
+      const mergedByBlock = new Map()
+      const mergedAll = []
+      const blockIds = new Set([...prev.byBlock.keys(), ...computedMarginModel.byBlock.keys()])
+      for (const bid of blockIds) {
+        const liveAi = (computedMarginModel.byBlock.get(bid) || [])
+          .filter((a) => a.type === MARGIN_ATTACHMENT_TYPES.AI)
+        const frozenQuiet = (prev.byBlock.get(bid) || [])
+          .filter((a) => a.type !== MARGIN_ATTACHMENT_TYPES.AI)
+        const combined = [...liveAi, ...frozenQuiet]
+        mergedByBlock.set(bid, combined)
+        mergedAll.push(...combined)
+      }
+      return {
+        byBlock: mergedByBlock,
+        all: mergedAll,
+        pillSummaryByBlock: prev.pillSummaryByBlock,
+      }
+    }, [isTypingBurst, computedMarginModel])
+
     // Mount ONE live CM6 + Automerge + @stet/trace instance for `activeDoc.id`.
     useEffect(() => {
       if (!activeDoc || !cmHostRef.current) return undefined
@@ -1211,10 +1675,12 @@ export function createV8Palette(React, options = {}) {
           initialAutomergeBase64,
           callFieldHost: callV8,
           onPulseStats: (stats) => { if (!cancelled) setPulseStats(stats) },
+          onBurstActivityChange: (active) => { if (!cancelled) markTypingBurstActivity(active) },
           onSaveShortcut: () => { void saveNowRef.current?.() },
           onDocChange: (nextText) => {
             if (cancelled) return
             editEpochRef.current += 1
+            markTypingBurstActivity(true)
             setLiveText(nextText)
             dirtyRef.current = true
             setDirty(true)
@@ -1272,7 +1738,7 @@ export function createV8Palette(React, options = {}) {
           ],
           local_meta: initialMeta,
         })
-        await refreshField()
+        await refreshField({ force: true, docIdOverride: created.id })
         paletteStore.openEssay(created.id)
         setAllDrawerOpen(false)
       } catch (err) {
@@ -1305,9 +1771,9 @@ export function createV8Palette(React, options = {}) {
           : Boolean(pulseStats.sent > 0 || nodeProvenance(activeDoc) === 'traced')
         setEditionBadge(edition)
         setNotice(`Committed Edition ${edition} · ${totalBlocks} block${totalBlocks === 1 ? '' : 's'}${traced ? ' · traced' : ' · signed'}`)
-        await refreshField()
+        await refreshField({ force: true })
         // Refresh once after background ontological compilation attaches `#meme` hubs to committed blocks.
-        setTimeout(() => { void refreshField() }, 3200)
+        setTimeout(() => { void refreshField({ force: true }) }, 3200)
       } catch (err) {
         setError(err && err.message ? err.message : String(err))
       } finally {
@@ -1400,7 +1866,7 @@ export function createV8Palette(React, options = {}) {
             await saveNowRef.current?.()
           }
         }
-        await refreshField()
+        await refreshField({ force: true })
         return true
       } catch (err) {
         setError(err && err.message ? err.message : String(err))
@@ -1408,6 +1874,193 @@ export function createV8Palette(React, options = {}) {
       } finally {
         setBusyAction(null)
       }
+    }
+
+    const pullAttachmentIntoThread = async (attachment) => {
+      if (!activeDoc || !attachment) return
+      setError(null)
+      if (dirtyRef.current) {
+        await saveNowRef.current?.()
+      }
+      const blockId = attachment.block_id || activeProjections[0]?.block_id || 'b_0'
+      const byBlock = projectionsMapRef.current
+      const targetProj = byBlock.get(blockId) || activeProjections.find((p) => p.block_id === blockId) || null
+      const blockText = targetProj?.content
+        || liveBlocksForMargin.find((b) => b.block_id === blockId)?.content
+        || liveText
+      const anchorTxId = targetProj?.updated_at ?? activeDoc.created_at ?? 0
+      const title = deriveEssayTitle(liveText || activeDoc.content, activeLocalMeta.title || 'Untitled essay')
+      const formatted = formatPeerCollisionForThread({
+        docId: activeDoc.id,
+        title,
+        blockId,
+        anchorTxId,
+        blockText,
+        attachment,
+      })
+      const inserted = insertIntoHeadPrompter(formatted)
+      if (inserted.ok) {
+        setNotice(attachment.type === MARGIN_ATTACHMENT_TYPES.CROSSOVER
+          ? `Pulled ${attachment.provenance_badge} collision on ${blockId} into Thread.`
+          : `Pulled self-echo on ${blockId} into Thread.`)
+      } else {
+        setNotice('Copied collision context to clipboard (Thread prompter is not mounted here).')
+      }
+    }
+
+    const wireAttachment = async (attachment, stance = 'quotes') => {
+      if (!activeDoc || !attachment || busyAction) return
+      setBusyAction(`wire:${attachment.id}`)
+      setError(null)
+      try {
+        if (attachment.type === MARGIN_ATTACHMENT_TYPES.CROSSOVER) {
+          await callV8('cite_external_source', {
+            doc_id: activeDoc.id,
+            block_id: attachment.block_id,
+            quote_text: attachment.peer_quote,
+            source_title: `peer:${attachment.slice_id}`,
+            source_url: `stet://peer/${attachment.slice_id}/${attachment.peer_node_id}`,
+            author_label: `@${sanitizePeerHandle(attachment.peer_label || attachment.slice_id)}`,
+            stance,
+          })
+          setNotice(`Wired signed ${stance} arrow from ${attachment.block_id} to ${attachment.provenance_badge} (isolated from Taste Profile).`)
+        } else if (attachment.echo_node_id) {
+          await callV8('create_arrow', {
+            source_id: activeDoc.id,
+            target_id: attachment.echo_node_id,
+            role: 'associative',
+            type: stance === 'quotes' ? 'stet:quotes' : stance,
+            rationale: `Wired ${stance} to self-echo from block ${attachment.block_id}`,
+          })
+          setNotice(`Wired signed ${stance} arrow to prior canon node.`)
+        } else {
+          await callV8('cite_external_source', {
+            doc_id: activeDoc.id,
+            block_id: attachment.block_id,
+            quote_text: attachment.echo_text,
+            source_title: attachment.echo_source || 'Self-echo ghost cut',
+            stance,
+          })
+          setNotice(`Wired signed ${stance} arrow to ghost cut.`)
+        }
+        await refreshField({ force: true })
+      } catch (err) {
+        setError(err?.message || String(err))
+      } finally {
+        setBusyAction(null)
+      }
+    }
+
+    const forkAttachment = async (attachment) => {
+      if (!activeDoc || !attachment || busyAction) return
+      setBusyAction(`fork:${attachment.id}`)
+      setError(null)
+      try {
+        if (dirtyRef.current) await saveNowRef.current?.()
+        const isPeer = attachment.type === MARGIN_ATTACHMENT_TYPES.CROSSOVER
+        const topicTag = attachment.memes?.[0] ? ` on #${attachment.memes[0]}` : ''
+        const handle = isPeer ? `@${sanitizePeerHandle(attachment.peer_label || attachment.slice_id)}` : 'prior draft'
+        const heading = isPeer
+          ? `# Counter-branch to ${handle}${topicTag}`
+          : `# Fork from ${attachment.echo_source || 'prior draft'}${topicTag}`
+        const rawQuote = isPeer ? attachment.peer_quote : attachment.echo_text
+        const quoteBlock = `> ${String(rawQuote || '').replace(/\n/g, '\n> ')}\n> — ${isPeer ? `${handle} (peer:${attachment.slice_id})` : '[your canon]'}`
+        const forkMarkdown = `${heading}\n\n${quoteBlock}\n\n`
+        const localMeta = {
+          essay: true,
+          pinned: true,
+          title: heading.replace(/^#\s*/, ''),
+          ...(isPeer
+            ? { forked_from_peer: { slice_id: attachment.slice_id, peer_label: handle, node_id: attachment.peer_node_id } }
+            : { forked_from_node: attachment.echo_node_id || activeDoc.id }),
+        }
+        const created = await callV8('create_document', {
+          text: forkMarkdown,
+          kind: 'motif',
+          visibility: 'public',
+          local_meta: localMeta,
+        })
+        if (!created || typeof created.id !== 'string') {
+          throw new Error('Could not create forked counter-branch document.')
+        }
+        await callV8('save_essay_draft', {
+          doc_id: created.id,
+          blocks: [
+            { block_id: 'b_0', ordinal: 0, kind: 'heading', content: heading },
+            { block_id: 'b_1', ordinal: 1, kind: 'paragraph', content: quoteBlock },
+            { block_id: 'b_2', ordinal: 2, kind: 'paragraph', content: '' },
+          ],
+          local_meta: localMeta,
+        })
+        if (isPeer) {
+          await callV8('cite_external_source', {
+            doc_id: created.id,
+            block_id: 'b_1',
+            quote_text: rawQuote,
+            source_title: `peer:${attachment.slice_id}`,
+            source_url: `stet://peer/${attachment.slice_id}/${attachment.peer_node_id}`,
+            author_label: handle,
+            stance: attachment.subtype === 'fault_line' ? 'contradicts' : 'synthesizes',
+          }).catch(() => {})
+        } else {
+          await callV8('create_arrow', {
+            source_id: created.id,
+            target_id: attachment.echo_node_id || activeDoc.id,
+            role: 'causal',
+            type: 'forks_from',
+            rationale: `Counter-branch forked from ${attachment.block_id}`,
+          }).catch(() => {})
+        }
+        await refreshField({ force: true, docIdOverride: created.id })
+        paletteStore.openEssay(created.id)
+        setNotice(`Opened counter-branch fork referencing ${isPeer ? attachment.provenance_badge : '[your canon]'}.`)
+      } catch (err) {
+        setError(err?.message || String(err))
+      } finally {
+        setBusyAction(null)
+      }
+    }
+
+    const inhibitAttachment = async (attachment) => {
+      if (!activeDoc || !attachment) return
+      const keysToAdd = [attachment.locus_key]
+      if (attachment.memes?.[0]) {
+        keysToAdd.push(`${attachment.block_id}::${attachment.memes[0]}`)
+      }
+      if (attachment.peer_node_id) {
+        keysToAdd.push(`${attachment.block_id}::peer:${attachment.peer_node_id}`)
+      }
+      frozenMarginModelRef.current = null
+      setInhibitedLoci((prev) => {
+        const next = new Set(prev)
+        for (const k of keysToAdd) {
+          if (k) next.add(k)
+        }
+        writeJsonStorage(
+          options.storage || (typeof window !== 'undefined' ? window.localStorage : null),
+          PALETTE_INHIBITED_LOCI_KEY,
+          [...next],
+        )
+        return next
+      })
+      // Best-effort epigenetic chromatin inhibit flag in stet-vaultd when supported.
+      const matchedMeme = attachment.memes?.[0]
+        ? activeMemes.find((m) => m.label.toLowerCase() === attachment.memes[0].toLowerCase())
+        : null
+      const flagTargetId = matchedMeme?.memeId || activeDoc.id
+      try {
+        await callV8('set_memome_flag', {
+          target_id: flagTargetId,
+          species: 'chiasma',
+          mark_kind: 'accessibility',
+          polarity: 'inhibit',
+          strength: 5.0,
+          reason: `Inhibited margin crossover on ${attachment.block_id} [locus:${attachment.locus_key}]`,
+        })
+      } catch {
+        // Local UI locus inhibit is already persisted.
+      }
+      setNotice(`Inhibited crossovers on ${attachment.memes?.[0] ? `${attachment.block_id} / #${attachment.memes[0]}` : attachment.block_id}.`)
     }
 
     const derivedTitle = activeDoc
@@ -1422,14 +2075,18 @@ export function createV8Palette(React, options = {}) {
     const statusTooltip = `${editionNum ? `Edition ${editionNum} · ` : ''}${isTraced ? 'traced' : 'signed'} · ${dirty ? 'unsaved changes' : 'autosaved'}`
 
     return h('section', {
-      className: 'stet-wb' + (inlineDock ? ' stet-wb--inlineDock' : ''),
+      className: 'stet-wb'
+        + (inlineDock ? ' stet-wb--inlineDock' : '')
+        + (layoutPreset === LAYOUT_PRESET_WRITING ? ' stet-wb--writingFocus' : ' stet-wb--classic'),
       'aria-label': 'Stet Essay Palette',
       'data-stet-v8-workbench': '',
+      'data-stet-layout-preset': layoutPreset,
+      'data-stet-burst-active': isTypingBurst ? 'true' : 'false',
       'data-stet-active-doc': activeDoc ? activeDoc.id : '',
     },
     h('style', null, PALETTE_CSS),
 
-    // Single Streamlined Title + Essay Switcher Header (no tab bar)
+    // Minimal Writing-First Header: Title + switcher, status dot, +, Commit, and ⋯ overflow menu.
     h('div', { className: 'stet-wb-header' },
       h('div', { className: 'stet-wb-titleGroup' },
         h('h3', { className: 'stet-wb-title', title: headerTitle }, headerTitle),
@@ -1441,7 +2098,10 @@ export function createV8Palette(React, options = {}) {
           'aria-haspopup': 'menu',
           'data-stet-palette-all-toggle': '',
           title: snap.essayCount > 0 ? `Change essay (${snap.essayCount})` : 'Change essay',
-          onClick: () => setAllDrawerOpen((open) => !open),
+          onClick: () => {
+            setMoreMenuOpen(false)
+            setAllDrawerOpen((open) => !open)
+          },
         }, allDrawerOpen ? '▴' : '▾'),
       ),
       activeDoc ? h('span', {
@@ -1461,50 +2121,6 @@ export function createV8Palette(React, options = {}) {
         disabled: Boolean(busyAction),
         onClick: () => { void createNewEssay() },
       }, '+'),
-      activeDoc ? h('select', {
-        className: 'stet-wb-select',
-        'aria-label': 'Active Mode profile',
-        'data-stet-v8-active-profile': '',
-        title: 'Active Mode profile (Summoned: manual only · Drafting: stall/loop help · Revising: undo/cut/voice checks)',
-        value: state?.active_profile || 'summoned',
-        disabled: Boolean(busyAction),
-        onChange: async (ev) => {
-          const nextProfile = ev.target.value
-          try {
-            await callV8('set_active_profile', { profile: nextProfile })
-            await refreshField()
-          } catch (err) {
-            setError(err && err.message ? err.message : String(err))
-          }
-        },
-      }, ACTIVE_MODE_PROFILES.map((opt) => h('option', { key: opt.value, value: opt.value }, opt.label))) : null,
-      activeDoc ? h('button', {
-        type: 'button',
-        className: 'stet-wb-btn',
-        'aria-pressed': isOffTheRecord ? 'true' : 'false',
-        'data-stet-palette-scratch-toggle': '',
-        disabled: Boolean(busyAction),
-        title: isOffTheRecord
-          ? 'Off-the-Record Scratch Mode ON — no keystroke traces, bursts, or editions are recorded. Click to resume normal tracing.'
-          : 'Enable Off-the-Record Scratch Mode (suppresses permanent L0–L2 trace/burst logging; allows instant shredding)',
-        onClick: async () => {
-          if (!activeDoc || busyAction) return
-          setBusyAction('scratch')
-          setError(null)
-          try {
-            const nextEnabled = !isOffTheRecord
-            await callV8('set_off_the_record', { doc_id: activeDoc.id, enabled: nextEnabled })
-            setNotice(nextEnabled
-              ? 'Off-the-Record Scratch Mode enabled — traces & bursts paused; draft can be shredded cleanly.'
-              : 'Off-the-Record Scratch Mode disabled — essay returned to traced Field mode.')
-            await refreshField()
-          } catch (err) {
-            setError(err?.message || String(err))
-          } finally {
-            setBusyAction(null)
-          }
-        },
-      }, isOffTheRecord ? '🕶 Scratch ON' : '🕶 Scratch') : null,
       activeDoc && isOffTheRecord ? h('button', {
         type: 'button',
         className: 'stet-wb-btn',
@@ -1529,8 +2145,9 @@ export function createV8Palette(React, options = {}) {
             }
             await callV8('shred_scratchpad', { doc_id: shreddedId })
             paletteStore.unpinTab(shreddedId)
+            setMoreMenuOpen(false)
             setNotice('Shredded Off-the-Record scratchpad and wiped local buffers.')
-            await refreshField()
+            await refreshField({ force: true })
           } catch (err) {
             if (shreddingDocIdRef.current === shreddedId) {
               shreddingDocIdRef.current = null
@@ -1543,28 +2160,6 @@ export function createV8Palette(React, options = {}) {
       }, '🔥 Shred') : null,
       activeDoc ? h('button', {
         type: 'button',
-        className: 'stet-wb-btn',
-        'aria-pressed': ghostOpen ? 'true' : 'false',
-        'data-stet-palette-ghost-toggle': '',
-        title: 'Toggle inline Ghost Replay Scrubber & One-Click Negative-Space Resurrect',
-        onClick: () => {
-          setGhostOpen((open) => {
-            const next = !open
-            if (next) setGhostIdx(-1)
-            return next
-          })
-        },
-      }, `👻 Ghost${ghostModel.cuts.length > 0 ? ` (${ghostModel.cuts.length})` : ''}`) : null,
-      activeDoc ? h('button', {
-        type: 'button',
-        className: 'stet-wb-btn',
-        'aria-pressed': burstMapOpen ? 'true' : 'false',
-        'data-stet-palette-burst-map-toggle': '',
-        title: 'Toggle live 2D Burst Trajectory & Semantic Meme Graph for this essay',
-        onClick: () => setBurstMapOpen((open) => !open),
-      }, `◈ Map${activeBurstCount > 0 ? ` (${activeBurstCount})` : ''}`) : null,
-      activeDoc ? h('button', {
-        type: 'button',
         className: 'stet-wb-btn stet-wb-btnPrimary',
         'data-stet-palette-settle': '',
         disabled: Boolean(busyAction) || isOffTheRecord,
@@ -1573,12 +2168,121 @@ export function createV8Palette(React, options = {}) {
           : 'Commit a signed, immutable Edition snapshot to your Stet Field without closing the editor',
         onClick: () => { void settleEditionNow() },
       }, busyAction === 'settle' ? 'Committing…' : 'Commit') : null,
-      inlineDock ? h('button', {
+      h('button', {
         type: 'button',
-        className: 'stet-wb-btn stet-wb-btnQuiet',
-        onClick: () => paletteStore.setInlineDockOpen(false),
-      }, 'Hide') : null,
+        className: 'stet-wb-iconBtn',
+        'aria-label': 'More essay tools',
+        'aria-expanded': moreMenuOpen ? 'true' : 'false',
+        'aria-haspopup': 'menu',
+        'data-stet-palette-more-toggle': '',
+        title: 'Layout, Ghost Replay, Burst Map & Off-the-Record Scratch',
+        onClick: () => {
+          setAllDrawerOpen(false)
+          setMoreMenuOpen((open) => !open)
+        },
+      }, '⋯'),
     ),
+
+    // Overflow Tools Menu (`⋯`): Layout preset, Ghost Replay, Burst Map, and Off-the-Record Scratch
+    moreMenuOpen ? h('div', {
+      className: 'stet-wb-moreMenu',
+      role: 'menu',
+      'aria-label': 'Essay tools',
+      'data-stet-palette-more-menu': '',
+      onKeyDown: (ev) => {
+        if (ev.key === 'Escape') setMoreMenuOpen(false)
+      },
+    },
+    h('div', { className: 'stet-wb-moreRow' },
+      h('span', null, 'Layout'),
+      h('div', {
+        className: 'stet-wb-layoutToggle',
+        role: 'group',
+        'aria-label': 'Workspace layout mode',
+        'data-stet-layout-toggle': '',
+      },
+      h('button', {
+        type: 'button',
+        className: 'stet-wb-layoutBtn',
+        'aria-pressed': layoutPreset === LAYOUT_PRESET_WRITING ? 'true' : 'false',
+        'data-stet-layout-mode': LAYOUT_PRESET_WRITING,
+        title: 'Writing Focus: wide ~62% full-height Essay + Margin Rail beside slimmer Thread + Prompter rail',
+        onClick: () => switchLayoutPreset(LAYOUT_PRESET_WRITING),
+      }, '✎ Writing Focus'),
+      h('button', {
+        type: 'button',
+        className: 'stet-wb-layoutBtn',
+        'aria-pressed': layoutPreset === LAYOUT_PRESET_CLASSIC ? 'true' : 'false',
+        'data-stet-layout-mode': LAYOUT_PRESET_CLASSIC,
+        title: 'Classic Split: stacked Essay + Prompter on left beside full-width Thread readout',
+        onClick: () => switchLayoutPreset(LAYOUT_PRESET_CLASSIC),
+      }, '◫ Classic Split'))),
+    activeDoc ? h('button', {
+      type: 'button',
+      role: 'menuitem',
+      className: 'stet-wb-drawerItem',
+      'data-active': ghostOpen ? 'true' : 'false',
+      'aria-pressed': ghostOpen ? 'true' : 'false',
+      'data-stet-palette-ghost-toggle': '',
+      title: 'Toggle inline Ghost Replay Scrubber & One-Click Negative-Space Resurrect',
+      onClick: () => {
+        setGhostOpen((open) => {
+          const next = !open
+          if (next) setGhostIdx(-1)
+          return next
+        })
+        setMoreMenuOpen(false)
+      },
+    },
+    h('span', null, `👻 Ghost Replay${ghostModel.cuts.length > 0 ? ` (${ghostModel.cuts.length})` : ''}`),
+    h('span', { style: { opacity: 0.6, fontSize: '11px' } }, ghostOpen ? 'On' : 'Off')) : null,
+    activeDoc ? h('button', {
+      type: 'button',
+      role: 'menuitem',
+      className: 'stet-wb-drawerItem',
+      'data-active': burstMapOpen ? 'true' : 'false',
+      'aria-pressed': burstMapOpen ? 'true' : 'false',
+      'data-stet-palette-burst-map-toggle': '',
+      title: 'Toggle live 2D Burst Trajectory & Semantic Meme Graph for this essay',
+      onClick: () => {
+        setBurstMapOpen((open) => !open)
+        setMoreMenuOpen(false)
+      },
+    },
+    h('span', null, `◈ Burst & Meme Map${activeBurstCount > 0 ? ` (${activeBurstCount})` : ''}`),
+    h('span', { style: { opacity: 0.6, fontSize: '11px' } }, burstMapOpen ? 'On' : 'Off')) : null,
+    activeDoc ? h('button', {
+      type: 'button',
+      role: 'menuitem',
+      className: 'stet-wb-drawerItem',
+      'data-active': isOffTheRecord ? 'true' : 'false',
+      'aria-pressed': isOffTheRecord ? 'true' : 'false',
+      'data-stet-palette-scratch-toggle': '',
+      disabled: Boolean(busyAction),
+      title: isOffTheRecord
+        ? 'Off-the-Record Scratch Mode ON — no keystroke traces, bursts, or editions are recorded. Click to resume normal tracing.'
+        : 'Enable Off-the-Record Scratch Mode (suppresses permanent L0–L2 trace/burst logging; allows instant shredding)',
+      onClick: async () => {
+        if (!activeDoc || busyAction) return
+        setBusyAction('scratch')
+        setError(null)
+        try {
+          const nextEnabled = !isOffTheRecord
+          await callV8('set_off_the_record', { doc_id: activeDoc.id, enabled: nextEnabled })
+          setNotice(nextEnabled
+            ? 'Off-the-Record Scratch Mode enabled — traces & bursts paused; draft can be shredded cleanly.'
+            : 'Off-the-Record Scratch Mode disabled — essay returned to traced Field mode.')
+          setMoreMenuOpen(false)
+          await refreshField({ force: true })
+        } catch (err) {
+          setError(err?.message || String(err))
+        } finally {
+          setBusyAction(null)
+        }
+      },
+    },
+    h('span', null, isOffTheRecord ? '🕶 Off-the-Record Scratch (ON)' : '🕶 Off-the-Record Scratch'),
+    h('span', { style: { opacity: 0.6, fontSize: '11px' } }, isOffTheRecord ? 'On' : 'Off')) : null) : null,
 
     // Essay Switcher Dropdown (opened by clicking the button next to the title)
     allDrawerOpen ? h('div', {
@@ -1634,12 +2338,25 @@ export function createV8Palette(React, options = {}) {
     // Active Essay Body or Empty Prompt
     !activeDoc
       ? h('div', { className: 'stet-wb-empty' },
-        h('div', null, loading ? 'Loading vault essays…' : 'Vault-global Essay Palette — stays with you across chat sessions.'),
-        !loading ? h('button', {
-          type: 'button',
-          className: 'stet-wb-btn stet-wb-btnPrimary',
-          onClick: () => { void createNewEssay() },
-        }, '+ New Essay') : null)
+        h('div', null, loading
+          ? 'Loading vault essays…'
+          : (error ? 'Could not load vault essays.' : 'Vault-global Essay Palette — stays with you across chat sessions.')),
+        !loading ? h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
+          error ? h('button', {
+            type: 'button',
+            className: 'stet-wb-btn',
+            'data-stet-palette-retry': '',
+            onClick: () => {
+              setLoading(true)
+              setError(null)
+              void refreshField({ force: true })
+            },
+          }, 'Retry') : null,
+          h('button', {
+            type: 'button',
+            className: 'stet-wb-btn stet-wb-btnPrimary',
+            onClick: () => { void createNewEssay() },
+          }, '+ New Essay')) : null)
       : h(React.Fragment, null,
         // Markdown Formatting Toolbar (attached directly to the Composition editor)
         h('div', {
@@ -1741,7 +2458,7 @@ export function createV8Palette(React, options = {}) {
               setCiteUrl('')
               setCiteOpen(false)
               setNotice(`Cited external source (${citeStance}) without affecting paste_ratio.`)
-              await refreshField()
+              await refreshField({ force: true })
             } catch (err) {
               setError(err?.message || String(err))
             } finally {
@@ -1799,17 +2516,86 @@ export function createV8Palette(React, options = {}) {
             onClick: () => setCiteOpen(false),
           }, 'Cancel'))) : null,
 
-        // Live CM6 + Automerge + @stet/trace Host
-        h('div', { className: 'stet-wb-editorArea' },
-          h('div', {
-            className: 'stet-wb-cmHost',
-            ref: cmHostRef,
-            'data-stet-v8-editor-host': activeDoc.id,
-            onBlur: () => {
-              if (shreddingDocIdRef.current === activeDoc?.id) return
-              if (dirtyRef.current) void saveNowRef.current?.()
+        // Prose Canvas (68ch reading/writing measure in Writing Focus) + Unified Paragraph-Anchored Margin Attachment Rail
+        h('div', { className: 'stet-wb-canvasSplit' },
+          h('div', { className: 'stet-wb-prosePane' },
+            h('div', { className: 'stet-wb-editorArea' },
+              h('div', {
+                className: 'stet-wb-cmHost',
+                ref: cmHostRef,
+                'data-stet-v8-editor-host': activeDoc.id,
+                onBlur: () => {
+                  markTypingBurstActivity(false)
+                  if (shreddingDocIdRef.current === activeDoc?.id) return
+                  if (dirtyRef.current) void saveNowRef.current?.()
+                },
+              }))),
+
+          marginModel.all.length > 0 ? h('aside', {
+            className: 'stet-wb-marginRail',
+            'aria-label': 'Paragraph-anchored margin attachments',
+            'data-stet-v8-margin-rail': marginModel.all.length,
+            'data-stet-burst-active': isTypingBurst ? 'true' : 'false',
+            ...(activeCards.length > 0 ? { 'data-stet-v8-margin-cards': activeCards.length } : {}),
+          },
+          h('div', { className: 'stet-wb-marginRailHead' },
+            h('span', null, 'Margin Rail'),
+            isTypingBurst
+              ? h('span', { 'data-stet-margin-burst-quiet': 'true' }, 'quiet · typing')
+              : h('span', null, `${marginModel.all.length} anchored`)),
+          [...marginModel.byBlock.entries()].map(([blockId, items]) => {
+            if (!items || items.length === 0) return null
+            const aiItems = items.filter((a) => a.type === MARGIN_ATTACHMENT_TYPES.AI)
+            const quietItems = items.filter((a) => a.type !== MARGIN_ATTACHMENT_TYPES.AI)
+            const summary = marginModel.pillSummaryByBlock.get(blockId)
+            const isExpanded = Boolean(expandedMarginBlocks[blockId])
+            const blockProj = activeProjections.find((b) => b.block_id === blockId)
+
+            return h('div', {
+              key: blockId,
+              className: 'stet-wb-marginBlockGroup',
+              'data-stet-margin-block': blockId,
             },
-          })),
+            // Quiet gutter pill for CROSSOVER + SELF_ECHO (never auto-expands during typing burst!)
+            quietItems.length > 0 ? h('button', {
+              type: 'button',
+              className: 'stet-wb-gutterPill',
+              'aria-expanded': isExpanded ? 'true' : 'false',
+              'data-stet-margin-pill': blockId,
+              'data-stet-burst-silenced': isTypingBurst ? 'true' : 'false',
+              title: isTypingBurst
+                ? 'Quiet while typing burst is active — click to inspect anchored collisions'
+                : 'Click to expand anchored peer crossovers & self-echoes',
+              onClick: () => {
+                setExpandedMarginBlocks((prev) => ({ ...prev, [blockId]: !prev[blockId] }))
+              },
+            },
+            h('span', null, summary?.pillLabel || `${quietItems.length} note${quietItems.length === 1 ? '' : 's'}`),
+            h('span', { className: 'stet-wb-gutterBlockTag' }, `${blockId} ${isExpanded ? '▴' : '▾'}`)) : null,
+
+            // Expanded CROSSOVER & SELF_ECHO cards (only when user explicitly clicked the gutter pill)
+            isExpanded && quietItems.length > 0
+              ? quietItems.map((att) => h(QuietAttachmentCard, {
+                key: att.id,
+                attachment: att,
+                busy: Boolean(busyAction),
+                onPull: pullAttachmentIntoThread,
+                onWire: wireAttachment,
+                onFork: forkAttachment,
+                onInhibit: inhibitAttachment,
+              }))
+              : null,
+
+            // AI Margin Cards (existing explicit proposal/resolve flow preserved)
+            aiItems.map((att) => h(MarginCardRow, {
+              key: att.card.card_id,
+              card: att.card,
+              currentBlockText: blockProj ? blockProj.content : '',
+              busy: Boolean(busyAction),
+              onResolve: resolveCard,
+            })))
+          })) : null,
+        ),
 
         // Inline Ghost Replay Scrubber & One-Click Negative-Space Resurrect Panel
         ghostOpen ? (() => {
@@ -1911,30 +2697,27 @@ export function createV8Palette(React, options = {}) {
           )
         })() : null,
 
-        // Live 2D Burst Trajectory & Semantic Meme Graph Drawer
-        burstMapOpen && state ? h(BurstSemanticMap, {
+        // One-Click Docked Sidebar Graph Drawer (Burst Trajectory & Semantic Meme Graph — never squeezes prose canvas)
+        burstMapOpen && state ? h('aside', {
+          className: 'stet-wb-graphDrawer',
+          'aria-label': 'Burst and Semantic Map sidebar drawer',
+          'data-stet-v8-graph-drawer': '',
+        },
+        h('div', { className: 'stet-wb-graphDrawerHead' },
+          h('span', null, '◈ Burst & Semantic Map'),
+          h('button', {
+            type: 'button',
+            className: 'stet-wb-btn stet-wb-btnQuiet',
+            'aria-label': 'Close graph sidebar drawer',
+            'data-stet-graph-drawer-close': '',
+            onClick: () => setBurstMapOpen(false),
+          }, '×')),
+        h(BurstSemanticMap, {
           state,
           callV8,
           activeDocId: activeDoc.id,
           compact: true,
-          onGraphMutated: refreshField,
-        }) : null,
-
-        // Inline v8 Margin Cards
-        activeCards.length > 0 ? h('div', {
-          className: 'stet-wb-cards',
-          'aria-label': 'Proposed margin cards',
-          'data-stet-v8-margin-cards': activeCards.length,
-        },
-        activeCards.map((card) => {
-          const block = activeProjections.find((b) => b.block_id === card.target_block_id)
-          return h(MarginCardRow, {
-            key: card.card_id,
-            card,
-            currentBlockText: block ? block.content : '',
-            busy: Boolean(busyAction),
-            onResolve: resolveCard,
-          })
+          onGraphMutated: () => refreshField({ force: true }),
         })) : null,
 
         // Explicit Seam Bridge + Stet Ontological Meme Hubs Footer
@@ -1971,78 +2754,7 @@ export function createV8Palette(React, options = {}) {
                     : 'Unpinned automatic chat-turn linking for this essay.')
                 } catch { /* ignore */ }
               },
-            }, chatPinned ? '🔗 Chat pinned' : '🔗 Pin chat')),
-          h('div', { className: 'stet-wb-memes', 'data-stet-palette-memes': '' },
-            activeMemes.map((m) => h('span', {
-              key: m.arrowId,
-              className: 'stet-wb-memeChip',
-              'data-status': m.status,
-              title: m.status === 'proposed' ? 'Proposed Stet meme hub (weight 0.25)' : 'Canon Stet meme hub (weight 1.0)',
-            },
-            h('span', null, `#${m.label}`),
-            m.status === 'proposed' ? h('button', {
-              type: 'button',
-              className: 'stet-wb-memeAct',
-              title: `Confirm #${m.label} as canon`,
-              onClick: async () => {
-                try {
-                  await callV8('attest_arrow', { arrow_id: m.arrowId, standing: 'canon' })
-                  await refreshField()
-                } catch { /* ignore */ }
-              },
-            }, '✓') : null,
-            h('button', {
-              type: 'button',
-              className: 'stet-wb-memeAct',
-              title: `Prune #${m.label}`,
-              onClick: async () => {
-                try {
-                  await callV8('attest_arrow', { arrow_id: m.arrowId, standing: 'pruned' })
-                  await refreshField()
-                } catch { /* ignore */ }
-              },
-            }, '×'))),
-            addingMeme
-              ? h('form', {
-                style: { display: 'inline-flex', alignItems: 'center', gap: '3px' },
-                onSubmit: async (ev) => {
-                  ev.preventDefault()
-                  const lbl = memeDraft.trim().replace(/^#+/, '').trim()
-                  if (!lbl || !activeDoc) { setAddingMeme(false); setMemeDraft(''); return }
-                  try {
-                    const ensured = await callV8('ensure_meme', { label: lbl, by_human: true })
-                    if (ensured?.node?.id) {
-                      await callV8('create_arrow', {
-                        source_id: activeDoc.id,
-                        target_id: ensured.node.id,
-                        role: 'associative',
-                        type: 'tagged_with',
-                        rationale: `Tagged composition with #${ensured.node.content}`,
-                      })
-                    }
-                    setMemeDraft('')
-                    setAddingMeme(false)
-                    await refreshField()
-                  } catch (err) {
-                    setError(err?.message || String(err))
-                  }
-                },
-              },
-              h('input', {
-                className: 'stet-wb-memeInput',
-                type: 'text',
-                value: memeDraft,
-                autoFocus: true,
-                placeholder: 'concept…',
-                onChange: (ev) => setMemeDraft(ev.target.value),
-                onKeyDown: (ev) => { if (ev.key === 'Escape') { setAddingMeme(false); setMemeDraft('') } },
-              }))
-              : h('button', {
-                type: 'button',
-                className: 'stet-wb-btn stet-wb-btnQuiet',
-                title: 'Link a Stet #meme ontology hub so related chats and essays collide with this composition',
-                onClick: () => setAddingMeme(true),
-              }, '+ #meme'))),
+            }, chatPinned ? '🔗 Chat pinned' : '🔗 Pin chat'))),
       ),
     )
   }
@@ -2080,11 +2792,9 @@ export function createV8Palette(React, options = {}) {
    * Smart `conversation.input.left` slot wrapper:
    * - In `v7` or `unknown` mode: renders the legacy `LegacyEssayButton` (`id="stet-essay"`).
    * - In `v8` mode:
-   *   - If `[data-stet-workbench-host]` IS present in DOM, claims the portal (if not already claimed
-   *     by `WorkbenchPortalAnchor`) and portals `<EssayWorkbench />` into `[data-stet-workbench-host]`
-   *     while rendering a compact `[✎ Palette (N)]` status pill in the Head Prompter bar!
-   *   - If `[data-stet-workbench-host]` is NOT present (narrow window / `dsh-chat-columns` inactive),
-   *     renders `[✎ Palette (N)]` toggling an inline `<EssayWorkbench inlineDock />` dock!
+   *   - Always keeps `<EssayWorkbench />` displayed with no toggle/hide pill in the Prompter bar:
+   *     portals into `[data-stet-workbench-host]` when present, or renders inline unconditionally
+   *     when `[data-stet-workbench-host]` is absent.
    */
   function createInputLeftSlot({ headMode, LegacyEssayButton }) {
     return function StetInputLeftSlot(props) {
@@ -2096,15 +2806,30 @@ export function createV8Palette(React, options = {}) {
 
       useEffect(() => {
         const unsub = headMode.subscribe(setMode)
-        void headMode.decide(typeof fetch === 'function' ? fetch : undefined)
-        return unsub
+        let cancelled = false
+        let retryTimer = null
+        let attempts = 0
+        const probe = () => {
+          void headMode.decide(typeof fetch === 'function' ? fetch : undefined).then((resolved) => {
+            if (cancelled || resolved !== HEAD_MODE_UNKNOWN || attempts >= 5) return
+            attempts += 1
+            retryTimer = setTimeout(probe, 350)
+          })
+        }
+        probe()
+        return () => {
+          cancelled = true
+          if (retryTimer !== null) clearTimeout(retryTimer)
+          unsub()
+        }
       }, [])
 
       useEffect(() => {
         if (mode === HEAD_MODE_V8 && !snap.fieldState) {
-          void callV8('field_state', {})
-            .then((raw) => paletteStore.setFieldState(raw))
-            .catch(() => {})
+          void paletteStore.fetchFieldState((currentActiveId) => callV8('field_state', {
+            scope: 'palette',
+            ...(currentActiveId ? { active_doc_id: currentActiveId } : {}),
+          })).catch(() => {})
         }
       }, [mode, snap.fieldState])
 
@@ -2130,25 +2855,8 @@ export function createV8Palette(React, options = {}) {
 
       return h(React.Fragment, null,
         h('style', null, PALETTE_CSS),
-        h('button', {
-          type: 'button',
-          className: 'stet-wb-pill',
-          'data-stet-v8-palette-pill': '',
-          'aria-pressed': hasWorkbenchHost ? 'true' : (snap.inlineDockOpen ? 'true' : 'false'),
-          title: hasWorkbenchHost
-            ? 'Essay Palette is active below in the Left Workbench'
-            : 'Toggle inline Essay Palette dock',
-          onClick: () => {
-            if (hasWorkbenchHost) {
-              const cmContent = hostEl.querySelector?.('.cm-content')
-              cmContent?.focus?.()
-            } else {
-              paletteStore.toggleInlineDock()
-            }
-          },
-        }, `✎ Palette (${snap.essayCount})`),
         portal && hostEl ? portal(h(EssayWorkbench, { key: 'stet-v8-workbench' }), hostEl) : null,
-        !hasWorkbenchHost && snap.inlineDockOpen
+        !hasWorkbenchHost
           ? h(EssayWorkbench, { key: 'stet-v8-inline-dock', inlineDock: true })
           : null,
       )

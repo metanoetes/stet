@@ -41,11 +41,37 @@ pub const KEYCHAIN_SENTINEL_PREFIX: &str = "keychain:";
 pub const KEYCHAIN_SERVICE: &str = "stet-vault-v8";
 const MS_PER_UTC_DAY: i64 = 86_400_000;
 
-/// True when `local_meta_json` enables Off-the-Record scratch mode (`off_the_record: true`).
+/// Interpret a JSON boolean/numeric flag with exact SQLite `COALESCE(json_extract(...), 0) <> 0`
+/// fail-closed parity: `null`, `false`, and numeric `0` are false; `true`, non-zero numbers, and
+/// unexpected non-null JSON values fail closed as true.
+fn json_flag_truthy(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n
+            .as_i64()
+            .map(|v| v != 0)
+            .or_else(|| n.as_u64().map(|v| v != 0))
+            .or_else(|| n.as_f64().map(|v| v != 0.0 && !v.is_nan()))
+            .unwrap_or(true),
+        _ => true,
+    }
+}
+
+/// True when `local_meta_json` enables Off-the-Record scratch mode (`off_the_record` truthy,
+/// matching SQLite's `COALESCE(json_extract(..., '$.off_the_record'), 0) <> 0`).
 pub(crate) fn is_off_the_record_local_meta(raw_json: &str) -> bool {
     serde_json::from_str::<Value>(raw_json)
         .ok()
-        .and_then(|v| v.get("off_the_record").and_then(Value::as_bool))
+        .and_then(|v| v.get("off_the_record").map(json_flag_truthy))
+        .unwrap_or(false)
+}
+
+/// True when `local_meta_json` marks a scratchpad permanently shredded (`shredded` truthy).
+pub(crate) fn is_shredded_local_meta(raw_json: &str) -> bool {
+    serde_json::from_str::<Value>(raw_json)
+        .ok()
+        .and_then(|v| v.get("shredded").map(json_flag_truthy))
         .unwrap_or(false)
 }
 
@@ -123,7 +149,7 @@ fn generate_unlinked_ghost_secret_key() -> Result<SecretKey, StoreError> {
 pub(crate) fn export_obfuscated_ghost_records_in_conn(
     conn: &Connection,
 ) -> Result<(Vec<String>, Vec<Value>, usize), StoreError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT n.id, n.kind, n.author_pubkey, n.author_role, n.parent_id, n.span_start, \
                 n.span_end, n.content, n.visibility, n.publish_after, n.meta_json, n.created_at, \
                 n.author_sig, n.local_meta_json \
@@ -131,16 +157,10 @@ pub(crate) fn export_obfuscated_ghost_records_in_conn(
          JOIN node_effective_visibility ev ON ev.node_id = n.id \
          WHERE ev.effective_visibility = 'obfuscated' \
            AND COALESCE(json_extract(n.meta_json, '$.snapshot_role'), '') <> 'l2_burst' \
-           AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-           AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-           AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
-           AND NOT EXISTS ( \
-             SELECT 1 FROM arrows prune_a \
-             WHERE prune_a.source_id = n.id AND prune_a.role = 'causal' \
-               AND prune_a.type = 'replies_to' AND prune_a.status = 'pruned' \
-           ) \
+           AND {} \
          ORDER BY n.created_at, n.id",
-    )?;
+        super::retrieval::READABLE_PREDICATE
+    ))?;
     let rows = stmt.query_map([], row_to_node)?;
     let mut obf_nodes: Vec<Node> = Vec::new();
     let mut by_id: BTreeMap<String, Node> = BTreeMap::new();
@@ -551,6 +571,11 @@ impl Vault {
             let Some(local_raw) = local_raw else {
                 return Err(StoreError::PostNotFound(doc_id));
             };
+            if is_shredded_local_meta(&local_raw) {
+                return Err(StoreError::InvalidInput(
+                    "cannot toggle Off-the-Record on a shredded scratchpad".into(),
+                ));
+            }
             let mut map = match serde_json::from_str::<Value>(&local_raw) {
                 Ok(Value::Object(m)) => m,
                 _ => Map::new(),
@@ -577,32 +602,12 @@ impl Vault {
                     "UPDATE nodes SET visibility = 'vault_only' WHERE id = ?1",
                     params![doc_id],
                 )?;
+                super::schema::propagate_effective_visibility_upward_in_tx(tx, &doc_id, 4)?;
+                super::memome::silence_crawler_findings_for_private_anchors_in_tx(tx)?;
                 tx.execute(
                     "UPDATE live_projections SET visibility = 'vault_only' WHERE doc_id = ?1",
                     params![doc_id],
                 )?;
-                let purge_ids: Vec<String> = {
-                    let mut stmt = tx.prepare(
-                        "WITH RECURSIVE sub(id) AS ( \
-                           SELECT ?1 \
-                           UNION \
-                           SELECT n.id FROM nodes n JOIN sub s ON n.parent_id = s.id \
-                         ) \
-                         SELECT id FROM sub",
-                    )?;
-                    let rows = stmt.query_map(params![doc_id], |r| r.get::<_, String>(0))?;
-                    rows.collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                for nid in &purge_ids {
-                    tx.execute(
-                        "DELETE FROM nodes_semantic_vec WHERE node_id = ?1",
-                        params![nid],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM v8_embedding_meta WHERE node_id = ?1",
-                        params![nid],
-                    )?;
-                }
             }
             Ok(SetOffTheRecordOutcome {
                 doc_id,
@@ -660,6 +665,8 @@ impl Vault {
                 "UPDATE nodes SET visibility = 'vault_only', local_meta_json = ?1 WHERE id = ?2",
                 params![shredded_meta, doc_id],
             )?;
+            super::schema::propagate_effective_visibility_upward_in_tx(tx, &doc_id, 4)?;
+            super::memome::silence_crawler_findings_for_private_anchors_in_tx(tx)?;
             Ok(ShredScratchpadOutcome {
                 doc_id,
                 wiped_blocks,

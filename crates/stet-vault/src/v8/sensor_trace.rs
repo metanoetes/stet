@@ -21,10 +21,13 @@ const STAGED_SENSOR_TTL_MS: i64 = 5 * 60 * 1_000;
 const MATCH_LOOKBACK_MS: i64 = 30_000;
 const MATCH_LOOKAHEAD_MS: i64 = 5_000;
 const MAX_STAGED_SENSOR_ROWS: i64 = 64;
-const BURST_PAUSE_US: u64 = 4_100_000;
-const MIN_SENSOR_TYPED_CHARS: u32 = 12;
+/// Pause boundary (4.1 seconds) separating keystroke bursts and driving throttled checkpoints.
+pub const BURST_PAUSE_US: u64 = 4_100_000;
+/// Lossless keystroke floor: any non-empty genuinely typed burst (`>= 1` char, `paste_ratio <= 0.50`)
+/// qualifies for a `stet.trace.v1` commitment, while bare `Enter` presses with 0 keys never stage.
+const MIN_SENSOR_TYPED_CHARS: u32 = 1;
 const MAX_SENSOR_PASTE_RATIO: f64 = 0.50;
-const MIN_SENSOR_DELETED_CHARS: u32 = 6;
+const MIN_SENSOR_DELETED_CHARS: u32 = 1;
 
 const STAGED_SENSOR_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS v8_staged_prompt_traces (
@@ -74,7 +77,7 @@ pub struct SensorKeyEvent {
     pub app: String,
 }
 
-/// Request to evaluate and stage one completed prompt-typing session into SQLCipher.
+/// Request to evaluate and stage one completed or burst-checkpointed prompt-typing session into SQLCipher.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageSensorBurstRequest {
@@ -83,6 +86,10 @@ pub struct StageSensorBurstRequest {
     #[serde(default)]
     pub submitted_at_ms: Option<i64>,
     pub events: Vec<SensorKeyEvent>,
+    /// Optional per-prompt session identifier used to upsert burst-idle checkpoints in-place when
+    /// subsequent bursts or final `Submit` complete the same prompt.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// Result of evaluating and optionally staging a sensor prompt burst.
@@ -540,13 +547,23 @@ impl Vault {
         };
         let commitment_json =
             serde_json::to_string(commitment).map_err(|e| StoreError::Internal(e.to_string()))?;
-        let id = sha256_hex(
-            format!(
-                "staged_sensor:{}:{}:{}",
-                outcome.host_app, outcome.submitted_at_ms, commitment.trace_root_hash
-            )
-            .as_bytes(),
-        );
+        let id = match request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sid) => {
+                sha256_hex(format!("staged_sensor_session:{}:{sid}", outcome.host_app).as_bytes())
+            }
+            None => sha256_hex(
+                format!(
+                    "staged_sensor:{}:{}:{}",
+                    outcome.host_app, outcome.submitted_at_ms, commitment.trace_root_hash
+                )
+                .as_bytes(),
+            ),
+        };
         let host_app = outcome.host_app.clone();
         let typed_chars = outcome.typed_chars;
         let paste_chars = outcome.paste_chars;

@@ -436,11 +436,11 @@ fn collect_v8_taste_corpus(
     let mut readable_docs: BTreeMap<String, (String, String, String, String, i64)> =
         BTreeMap::new();
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT n.id, n.kind, n.content, n.meta_json, n.local_meta_json, n.created_at \
              FROM nodes n \
              JOIN node_effective_visibility ev ON ev.node_id = n.id \
-             WHERE ev.effective_visibility <> 'vault_only' \
+             WHERE {} \
                AND n.author_role = 'human' \
                AND n.kind IN ('block', 'turn_user') \
                AND lower(COALESCE(json_extract(n.meta_json, '$.provenance_role'), '')) \
@@ -449,16 +449,9 @@ fn collect_v8_taste_corpus(
                    NOT IN ('unverified', 'bot', 'external', 'human_accepted_ai') \
                AND json_extract(n.meta_json, '$.external_source') IS NULL \
                AND COALESCE(json_extract(n.meta_json, '$.settled_from.quoted'), 0) <> 1 \
-               AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1 \
-               AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-               AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-               AND NOT EXISTS ( \
-                 SELECT 1 FROM arrows pa \
-                 WHERE pa.source_id = n.id AND pa.role = 'causal' \
-                   AND pa.type = 'replies_to' AND pa.status = 'pruned' \
-               ) \
              ORDER BY n.created_at, n.id",
-        )?;
+            super::retrieval::READABLE_PREDICATE
+        ))?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -565,7 +558,10 @@ fn collect_v8_taste_corpus(
             }
         }
         let board = doc_board_from_meta(meta_json, local_meta_json);
-        if scope == "global" && board == "dsh" && kind == "turn_user" && content.len() < 24 {
+        if kind == "turn_user"
+            && (super::credo_prompts::is_micro_prompt_text(content)
+                || (scope == "global" && board == "dsh" && content.len() < 24))
+        {
             continue;
         }
         let authored_text = super::protocol::strip_markdown_blockquotes(content);
@@ -961,31 +957,18 @@ fn map_gloss_kind_to_lineage_kind(raw: &str) -> LineageKind {
 }
 
 fn ensure_doc_readable_in_conn(conn: &Connection, doc_id: &str) -> Result<String, StoreError> {
-    let row: Option<(String, String, String)> = conn
-        .query_row(
-            "SELECT ev.effective_visibility, n.meta_json, n.local_meta_json \
-             FROM nodes n JOIN node_effective_visibility ev ON ev.node_id = n.id \
-             WHERE n.id = ?1",
-            params![doc_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+    let sql = format!(
+        "SELECT n.meta_json, n.local_meta_json \
+         FROM nodes n JOIN node_effective_visibility ev ON ev.node_id = n.id \
+         WHERE n.id = ?1 AND {}",
+        super::retrieval::READABLE_PREDICATE
+    );
+    let row: Option<(String, String)> = conn
+        .query_row(&sql, params![doc_id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
-    let Some((eff_vis, meta_json, local_meta_json)) = row else {
+    let Some((meta_json, local_meta_json)) = row else {
         return Err(StoreError::PostNotFound(doc_id.to_owned()));
     };
-    if eff_vis == "vault_only" {
-        return Err(StoreError::PostNotFound(doc_id.to_owned()));
-    }
-    for raw in [&meta_json, &local_meta_json] {
-        if serde_json::from_str::<Value>(raw)
-            .ok()
-            .and_then(|v| v.get("ui_state").and_then(Value::as_str).map(str::to_owned))
-            .as_deref()
-            == Some("pruned")
-        {
-            return Err(StoreError::PostNotFound(doc_id.to_owned()));
-        }
-    }
     Ok(doc_board_from_meta(&meta_json, &local_meta_json))
 }
 
@@ -1116,13 +1099,14 @@ fn build_v8_recipe_context(
     // Build `LineageNode` evidence from `v8` `trace_gloss` nodes and high-friction/cut `l2_burst` nodes.
     let mut lineage: Vec<LineageNode> = Vec::new();
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT n.id, n.content, n.meta_json, n.created_at \
              FROM nodes n JOIN node_effective_visibility ev ON ev.node_id = n.id \
              WHERE n.parent_id = ?1 AND n.kind = 'trace_gloss' \
-               AND ev.effective_visibility <> 'vault_only' \
+               AND {} \
              ORDER BY n.created_at, n.id",
-        )?;
+            super::retrieval::READABLE_PREDICATE
+        ))?;
         let rows = stmt.query_map(params![doc_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -1166,14 +1150,15 @@ fn build_v8_recipe_context(
 
     // Synthesize lineage evidence from high-friction/undo/cut `l2_burst` snapshot nodes on this doc.
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT n.id, n.content, n.meta_json, n.created_at \
              FROM nodes n JOIN node_effective_visibility ev ON ev.node_id = n.id \
              WHERE n.parent_id = ?1 AND n.kind = 'snapshot' \
                AND json_extract(n.meta_json, '$.snapshot_role') = 'l2_burst' \
-               AND ev.effective_visibility <> 'vault_only' \
+               AND {} \
              ORDER BY CAST(json_extract(n.meta_json, '$.burst.burst_ord') AS INTEGER), n.created_at, n.id",
-        )?;
+            super::retrieval::READABLE_PREDICATE
+        ))?;
         let rows = stmt.query_map(params![doc_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,

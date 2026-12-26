@@ -1,6 +1,7 @@
 //! `stet ingest` — deterministic, idempotent RFC 8785 JCS content-addressed ingestion for harness
 //! turns, Markdown documents, and raw text streams.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::{self, Read};
@@ -12,16 +13,18 @@ use serde_json::{json, Value};
 
 use stet_vault::v8::{
     extract_inline_quote_attribution, extract_markdown_authored_at_ms, extract_markdown_provenance,
-    extract_mermaid_flowchart_block, is_credo_frontmatter, now_ms, parse_mermaid_credo,
-    read_hermes_user_prompts_readonly, AuthorRole, NewNode, NodeKind, PreparedTurnNode,
-    QuoteProvenance, Vault, Visibility,
+    extract_mermaid_flowchart_block, is_credo_frontmatter, is_micro_prompt_text, now_ms,
+    parse_mermaid_credo, prompt_signal_class, read_hermes_user_prompts_readonly, AuthorRole,
+    NewNode, NodeKind, PreparedTurnNode, QuoteProvenance, Vault, Visibility,
 };
 
 /// Fixed deterministic epoch for idempotent content-addressed ingestion when input carries no
 /// explicit timestamp (`2026-12-22T00:00:00Z`).
 const INGEST_BASE_EPOCH_MS: i64 = 1_766_361_600_000;
-/// Default minimum character length when `--prompts-only` filters operational chatter.
-const DEFAULT_PROMPTS_ONLY_MIN_CHARS: usize = 10;
+/// Default minimum character length when `--prompts-only` captures prompts (`0` = lossless recall;
+/// short/ack turns are tagged `local_meta_json.prompt_signal = "micro"` and filtered at read/taste/
+/// embed time instead of dropped at capture time). Pass `--min-chars <N>` to opt into a floor.
+const DEFAULT_PROMPTS_ONLY_MIN_CHARS: usize = 0;
 /// Upper character bound for `--prompts-only` to skip accidental giant log/JSON pastes.
 const MAX_PROMPT_QUOTE_CHARS: usize = 16_000;
 
@@ -118,6 +121,8 @@ struct TurnRecord {
     created_at: Option<Value>,
     #[serde(default)]
     host: Option<String>,
+    #[serde(default)]
+    modality: Option<String>,
     // Native Antigravity PreInvocation / Stop hook fields (camelCase protojson)
     #[serde(default, rename = "conversationId")]
     conversation_id: Option<String>,
@@ -148,6 +153,30 @@ struct NormalizedTurn {
     response: Option<String>,
     timestamp_ms: Option<i64>,
     host: Option<String>,
+    modality: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AntigravityVoiceChatFile {
+    chats: Vec<AntigravityVoiceChat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AntigravityVoiceChat {
+    #[serde(default, rename = "startedAt")]
+    started_at: Option<Value>,
+    #[serde(default)]
+    lines: Vec<AntigravityVoiceLine>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AntigravityVoiceLine {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    time: Option<Value>,
 }
 
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -254,6 +283,195 @@ fn extract_antigravity_user_request(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+fn parse_voice_role(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "role_user" | "user" | "human" => Some(true),
+        "role_voice" | "talker" | "voice" | "assistant" | "model" | "role_model" | "bot" => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+fn unquote_voice_utterance(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        if let Ok(unquoted) = serde_json::from_str::<String>(trimmed) {
+            let clean = unquoted.trim();
+            return if clean.is_empty() {
+                None
+            } else {
+                Some(clean.to_owned())
+            };
+        }
+        let inner = trimmed[1..trimmed.len() - 1].trim();
+        return if inner.is_empty() {
+            None
+        } else {
+            Some(inner.to_owned())
+        };
+    }
+    Some(trimmed.to_owned())
+}
+
+fn pair_voice_utterances(
+    session_id: &str,
+    host: &str,
+    lines: &[(bool, String, Option<i64>)],
+    start_idx: usize,
+) -> Vec<NormalizedTurn> {
+    let mut out = Vec::new();
+    let mut pending_user: Option<(String, Option<i64>)> = None;
+    let mut idx = start_idx;
+
+    for (is_user, text, ts_ms) in lines {
+        if *is_user {
+            if let Some((prev_prompt, prev_ts)) = pending_user.take() {
+                out.push(NormalizedTurn {
+                    session_id: session_id.to_owned(),
+                    turn_index: idx,
+                    prompt: Some(prev_prompt),
+                    response: None,
+                    timestamp_ms: prev_ts,
+                    host: Some(host.to_owned()),
+                    modality: Some("voice".to_owned()),
+                });
+                idx += 1;
+            }
+            pending_user = Some((text.clone(), *ts_ms));
+        } else if let Some((prev_prompt, prev_ts)) = pending_user.take() {
+            out.push(NormalizedTurn {
+                session_id: session_id.to_owned(),
+                turn_index: idx,
+                prompt: Some(prev_prompt),
+                response: Some(text.clone()),
+                timestamp_ms: prev_ts.or(*ts_ms),
+                host: Some(host.to_owned()),
+                modality: Some("voice".to_owned()),
+            });
+            idx += 1;
+        } else {
+            out.push(NormalizedTurn {
+                session_id: session_id.to_owned(),
+                turn_index: idx,
+                prompt: None,
+                response: Some(text.clone()),
+                timestamp_ms: *ts_ms,
+                host: Some(host.to_owned()),
+                modality: Some("voice".to_owned()),
+            });
+            idx += 1;
+        }
+    }
+
+    if let Some((prev_prompt, prev_ts)) = pending_user.take() {
+        out.push(NormalizedTurn {
+            session_id: session_id.to_owned(),
+            turn_index: idx,
+            prompt: Some(prev_prompt),
+            response: None,
+            timestamp_ms: prev_ts,
+            host: Some(host.to_owned()),
+            modality: Some("voice".to_owned()),
+        });
+    }
+
+    out
+}
+
+fn parse_antigravity_voice_chat_file(raw: &str, session_id: &str) -> Option<Vec<NormalizedTurn>> {
+    let parsed: AntigravityVoiceChatFile = serde_json::from_str(raw.trim()).ok()?;
+    let mut utterances = Vec::new();
+    for chat in &parsed.chats {
+        let fallback_ts = parse_flexible_timestamp_ms(chat.started_at.as_ref());
+        for line in &chat.lines {
+            let Some(is_user) = line.role.as_deref().and_then(parse_voice_role) else {
+                continue;
+            };
+            let Some(text) = line
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let ts_ms = parse_flexible_timestamp_ms(line.time.as_ref()).or(fallback_ts);
+            utterances.push((is_user, text.to_owned(), ts_ms));
+        }
+    }
+    Some(pair_voice_utterances(
+        session_id,
+        "antigravity",
+        &utterances,
+        0,
+    ))
+}
+
+/// Strictly extract `<voice_call_context>` spoken lines from a real Antigravity system delivery
+/// (`sender=system ... content=<voice_call_context>` on the first `[Message]` header line, or a
+/// raw `<voice_call_context>` payload). Background-task notifications or echoed tool logs that
+/// quote `<voice_call_context>` fail closed and return empty.
+fn extract_antigravity_voice_call_context(raw: &str) -> Vec<(bool, String, Option<i64>)> {
+    let trimmed = raw.trim();
+    let body_start = if trimmed.starts_with("<voice_call_context>") {
+        Some(0usize)
+    } else {
+        let mut found = None;
+        for line in trimmed.lines() {
+            let lt = line.trim();
+            if lt.starts_with("[Message]") {
+                if lt.split_whitespace().any(|tok| tok == "sender=system")
+                    && lt.contains("content=<voice_call_context>")
+                {
+                    found = trimmed.find("<voice_call_context>");
+                }
+                // Inspect only the first `[Message]` envelope header so echoed task logs never match.
+                break;
+            }
+        }
+        found
+    };
+    let Some(start_pos) = body_start else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut cursor = &trimmed[start_pos..];
+    while let Some(open) = cursor.find("<voice_call_context>") {
+        let after = &cursor[open + "<voice_call_context>".len()..];
+        let (block, rest) = match after.find("</voice_call_context>") {
+            Some(end) => (&after[..end], &after[end + "</voice_call_context>".len()..]),
+            None => (after, ""),
+        };
+        for line in block.lines() {
+            let lt = line.trim();
+            if !lt.starts_with('[') {
+                continue;
+            }
+            let Some(close_bracket) = lt.find(']') else {
+                continue;
+            };
+            let ts_ms = parse_iso8601_ms(&lt[1..close_bracket]);
+            let after_bracket = lt[close_bracket + 1..].trim_start();
+            let Some((speaker, utterance_raw)) = after_bracket.split_once(':') else {
+                continue;
+            };
+            let Some(is_user) = parse_voice_role(speaker) else {
+                continue;
+            };
+            if let Some(utterance) = unquote_voice_utterance(utterance_raw) {
+                out.push((is_user, utterance, ts_ms));
+            }
+        }
+        cursor = rest;
+    }
+    out
+}
+
 fn is_substantive_prompt(text: &str, min_chars: usize) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -272,37 +490,7 @@ fn is_substantive_prompt(text: &str, min_chars: usize) -> bool {
     if char_count < min_chars {
         return false;
     }
-    if trimmed.starts_with('/') && !trimmed.contains(' ') {
-        return false;
-    }
-    let low = trimmed
-        .to_ascii_lowercase()
-        .trim_end_matches(['.', '!', '?'])
-        .to_owned();
-    if matches!(
-        low.as_str(),
-        "ok" | "okay"
-            | "yes"
-            | "no"
-            | "y"
-            | "n"
-            | "sure"
-            | "proceed"
-            | "continue"
-            | "go"
-            | "status"
-            | "stuats"
-            | "commit"
-            | "commit, then proceed"
-            | "thanks"
-            | "thank you"
-            | "all 3"
-            | "actually 3"
-            | "act ually 3"
-    ) {
-        return false;
-    }
-    true
+    !is_micro_prompt_text(trimmed)
 }
 
 fn read_input_text(target: Option<&str>) -> Result<(String, String), String> {
@@ -380,10 +568,27 @@ fn detect_format(target: Option<&str>, sample_content: Option<&str>) -> IngestFo
     IngestFormat::Text
 }
 
+struct PendingRolePrompt {
+    session_id: String,
+    prompt: String,
+    timestamp_ms: Option<i64>,
+    host: Option<String>,
+    modality: Option<String>,
+}
+
 fn parse_turns(
     raw: &str,
     default_session: &str,
     allow_empty_hook: bool,
+) -> Result<Vec<NormalizedTurn>, String> {
+    parse_turns_with_options(raw, default_session, allow_empty_hook, true)
+}
+
+fn parse_turns_with_options(
+    raw: &str,
+    default_session: &str,
+    allow_empty_hook: bool,
+    include_voice_call_context: bool,
 ) -> Result<Vec<NormalizedTurn>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -391,6 +596,15 @@ fn parse_turns(
             return Ok(Vec::new());
         }
         return Err("turns input is empty".into());
+    }
+
+    if trimmed.starts_with('{') {
+        if let Some(voice_turns) = parse_antigravity_voice_chat_file(trimmed, default_session) {
+            if voice_turns.is_empty() && !allow_empty_hook {
+                return Err("no non-empty turns found to ingest".into());
+            }
+            return Ok(voice_turns);
+        }
     }
 
     let records: Vec<TurnRecord> = if trimmed.starts_with('[') {
@@ -412,12 +626,18 @@ fn parse_turns(
     };
 
     let mut out = Vec::new();
-    let mut pending_role_prompt: Option<(String, String, Option<i64>, Option<String>)> = None;
+    let mut pending_role_prompt: Option<PendingRolePrompt> = None;
     let mut auto_idx = 0usize;
 
     for rec in records {
         let ts_ms = parse_flexible_timestamp_ms(rec.timestamp.as_ref())
             .or_else(|| parse_flexible_timestamp_ms(rec.created_at.as_ref()));
+        let norm_modality = rec
+            .modality
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
 
         // 1. Native Antigravity PreInvocation / Stop hook JSON payload
         if rec.hook_event_name_camel.is_some() || rec.last_user_input.is_some() {
@@ -447,6 +667,7 @@ fn parse_turns(
                     response: None,
                     timestamp_ms: Some(ts_ms.unwrap_or_else(now_ms)),
                     host: Some("antigravity".to_owned()),
+                    modality: norm_modality,
                 });
             }
             continue;
@@ -485,12 +706,13 @@ fn parse_turns(
                     response: assistant_resp,
                     timestamp_ms: Some(ts_ms.unwrap_or_else(now_ms)),
                     host: Some("hermes".to_owned()),
+                    modality: norm_modality,
                 });
             }
             continue;
         }
 
-        // 3. Antigravity transcript.jsonl entry (`type == "USER_INPUT"`)
+        // 3. Antigravity transcript.jsonl entry (`USER_INPUT` + `<voice_call_context>` `SYSTEM_MESSAGE`)
         if let Some(ref etype) = rec.entry_type {
             if etype == "USER_INPUT"
                 && rec
@@ -512,7 +734,26 @@ fn parse_turns(
                         response: None,
                         timestamp_ms: ts_ms,
                         host: Some("antigravity".to_owned()),
+                        modality: norm_modality,
                     });
+                }
+            } else if include_voice_call_context
+                && etype == "SYSTEM_MESSAGE"
+                && rec.source.as_deref().is_none_or(|s| s == "SYSTEM")
+            {
+                if let Some(raw_content) = rec.content.as_deref() {
+                    let voice_lines = extract_antigravity_voice_call_context(raw_content);
+                    if !voice_lines.is_empty() {
+                        let start = auto_idx;
+                        let mut voice_turns = pair_voice_utterances(
+                            default_session,
+                            "antigravity",
+                            &voice_lines,
+                            start,
+                        );
+                        auto_idx = start + voice_turns.len();
+                        out.append(&mut voice_turns);
+                    }
                 }
             }
             continue;
@@ -527,14 +768,15 @@ fn parse_turns(
             .to_owned();
 
         if rec.prompt.is_some() || rec.response.is_some() {
-            if let Some((prev_sess, prev_prompt, prev_ts, prev_host)) = pending_role_prompt.take() {
+            if let Some(prev) = pending_role_prompt.take() {
                 out.push(NormalizedTurn {
-                    session_id: prev_sess,
+                    session_id: prev.session_id,
                     turn_index: auto_idx,
-                    prompt: Some(prev_prompt),
+                    prompt: Some(prev.prompt),
                     response: None,
-                    timestamp_ms: prev_ts,
-                    host: prev_host,
+                    timestamp_ms: prev.timestamp_ms,
+                    host: prev.host,
+                    modality: prev.modality,
                 });
                 auto_idx += 1;
             }
@@ -547,6 +789,7 @@ fn parse_turns(
                 response: rec.response.filter(|s| !s.trim().is_empty()),
                 timestamp_ms: ts_ms,
                 host: rec.host,
+                modality: norm_modality,
             });
             continue;
         }
@@ -564,32 +807,36 @@ fn parse_turns(
 
         match role {
             "user" | "human" => {
-                if let Some((prev_sess, prev_prompt, prev_ts, prev_host)) =
-                    pending_role_prompt.take()
-                {
+                if let Some(prev) = pending_role_prompt.take() {
                     out.push(NormalizedTurn {
-                        session_id: prev_sess,
+                        session_id: prev.session_id,
                         turn_index: auto_idx,
-                        prompt: Some(prev_prompt),
+                        prompt: Some(prev.prompt),
                         response: None,
-                        timestamp_ms: prev_ts,
-                        host: prev_host,
+                        timestamp_ms: prev.timestamp_ms,
+                        host: prev.host,
+                        modality: prev.modality,
                     });
                     auto_idx += 1;
                 }
-                pending_role_prompt = Some((session, text, ts_ms, rec.host));
+                pending_role_prompt = Some(PendingRolePrompt {
+                    session_id: session,
+                    prompt: text,
+                    timestamp_ms: ts_ms,
+                    host: rec.host,
+                    modality: norm_modality,
+                });
             }
             "assistant" | "bot" | "model" => {
-                if let Some((prev_sess, prev_prompt, prev_ts, prev_host)) =
-                    pending_role_prompt.take()
-                {
+                if let Some(prev) = pending_role_prompt.take() {
                     out.push(NormalizedTurn {
-                        session_id: prev_sess,
+                        session_id: prev.session_id,
                         turn_index: auto_idx,
-                        prompt: Some(prev_prompt),
+                        prompt: Some(prev.prompt),
                         response: Some(text),
-                        timestamp_ms: prev_ts.or(ts_ms),
-                        host: prev_host.or(rec.host),
+                        timestamp_ms: prev.timestamp_ms.or(ts_ms),
+                        host: prev.host.or(rec.host),
+                        modality: prev.modality.or(norm_modality),
                     });
                 } else {
                     out.push(NormalizedTurn {
@@ -599,6 +846,7 @@ fn parse_turns(
                         response: Some(text),
                         timestamp_ms: ts_ms,
                         host: rec.host,
+                        modality: norm_modality,
                     });
                 }
                 auto_idx += 1;
@@ -607,14 +855,15 @@ fn parse_turns(
         }
     }
 
-    if let Some((prev_sess, prev_prompt, prev_ts, prev_host)) = pending_role_prompt.take() {
+    if let Some(prev) = pending_role_prompt.take() {
         out.push(NormalizedTurn {
-            session_id: prev_sess,
+            session_id: prev.session_id,
             turn_index: auto_idx,
-            prompt: Some(prev_prompt),
+            prompt: Some(prev.prompt),
             response: None,
-            timestamp_ms: prev_ts,
-            host: prev_host,
+            timestamp_ms: prev.timestamp_ms,
+            host: prev.host,
+            modality: prev.modality,
         });
     }
 
@@ -713,7 +962,12 @@ fn collect_antigravity_transcripts(root: &Path, out: &mut Vec<(String, PathBuf)>
         out.push((conv, root.to_path_buf()));
         return;
     }
-    let Ok(entries) = fs::read_dir(root) else {
+    let scan_root = if root.join("brain").is_dir() {
+        root.join("brain")
+    } else {
+        root.to_path_buf()
+    };
+    let Ok(entries) = fs::read_dir(&scan_root) else {
         return;
     };
     let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
@@ -734,6 +988,63 @@ fn collect_antigravity_transcripts(root: &Path, out: &mut Vec<(String, PathBuf)>
                 .to_owned();
             out.push((conv_id, transcript));
         }
+    }
+}
+
+fn collect_antigravity_voice_chats(root: &Path, out: &mut Vec<(String, PathBuf)>) {
+    if root.is_file() {
+        if root
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            if let Ok(raw) = fs::read_to_string(root) {
+                if serde_json::from_str::<AntigravityVoiceChatFile>(raw.trim()).is_ok() {
+                    let conv_id = root
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("antigravity")
+                        .to_owned();
+                    out.push((conv_id, root.to_path_buf()));
+                }
+            }
+        }
+        return;
+    }
+    let candidate = if root.file_name().and_then(|s| s.to_str()) == Some("voice_chats") {
+        Some(root.to_path_buf())
+    } else if root.join("voice_chats").is_dir() {
+        Some(root.join("voice_chats"))
+    } else {
+        root.parent()
+            .map(|p| p.join("voice_chats"))
+            .filter(|p| p.is_dir())
+    };
+    let Some(voice_dir) = candidate else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(voice_dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    files.sort();
+    for path in files {
+        if !path.is_file() {
+            continue;
+        }
+        if !path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            continue;
+        }
+        let conv_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("antigravity")
+            .to_owned();
+        out.push((conv_id, path));
     }
 }
 
@@ -788,23 +1099,42 @@ fn ingest_normalized_turns_batch(
                 None
             }
         });
-        let session_key = turn.session_id.clone();
+        let is_voice = turn.modality.as_deref() == Some("voice");
+        let session_key = if is_voice {
+            format!("{}:voice", turn.session_id)
+        } else {
+            turn.session_id.clone()
+        };
 
         if let Some(prompt_text) = turn.prompt {
             if options.prompts_only && !is_substantive_prompt(&prompt_text, min_chars) {
                 report.filtered_noise += 1;
             } else {
+                let provenance_source = if is_voice {
+                    "voice_transcript"
+                } else {
+                    "prompt_capture"
+                };
                 let mut meta_obj = json!({
                     "source_ref": source_ref,
                     "session_id": turn.session_id,
                     "turn_index": turn.turn_index,
                     "provenance_role": "human",
                     "provenance_label": author_label,
-                    "provenance_source": "prompt_capture",
+                    "provenance_source": provenance_source,
                 });
+                if let Some(ref m) = turn.modality {
+                    meta_obj["modality"] = json!(m);
+                }
                 if let Some(ref h) = effective_host {
                     meta_obj["host"] = json!(h);
                 }
+                let prompt_signal = prompt_signal_class(&prompt_text);
+                let local_meta_json = json!({
+                    "ui_state": "canon",
+                    "prompt_signal": prompt_signal,
+                })
+                .to_string();
                 prepared.push(PreparedTurnNode {
                     node: NewNode {
                         id: String::new(),
@@ -819,7 +1149,7 @@ fn ingest_normalized_turns_batch(
                         meta_json: Some(meta_obj.to_string()),
                         created_at: base_ts,
                     },
-                    local_meta_json: r#"{"ui_state":"canon"}"#.to_owned(),
+                    local_meta_json,
                     replies_to_prev_in_session: !options.prompts_only,
                     session_key: session_key.clone(),
                 });
@@ -836,6 +1166,9 @@ fn ingest_normalized_turns_batch(
                     "provenance_label": "stet-ingest",
                     "provenance_source": "actor_signature",
                 });
+                if let Some(ref m) = turn.modality {
+                    meta_obj["modality"] = json!(m);
+                }
                 if let Some(ref h) = turn.host {
                     meta_obj["host"] = json!(h);
                 }
@@ -923,6 +1256,7 @@ pub fn execute_ingest(
                         response: None,
                         timestamp_ms: Some(r.timestamp_ms),
                         host: Some("hermes".to_owned()),
+                        modality: None,
                     })
                     .collect();
                 ingest_normalized_turns_batch(
@@ -939,11 +1273,15 @@ pub fn execute_ingest(
                 let brain_dir = target
                     .map(PathBuf::from)
                     .unwrap_or_else(|| home.join(".gemini").join("antigravity").join("brain"));
+                let mut voice_files = Vec::new();
+                collect_antigravity_voice_chats(&brain_dir, &mut voice_files);
                 let mut transcripts = Vec::new();
-                collect_antigravity_transcripts(&brain_dir, &mut transcripts);
-                if transcripts.is_empty() {
+                if !brain_dir.is_file() || voice_files.is_empty() {
+                    collect_antigravity_transcripts(&brain_dir, &mut transcripts);
+                }
+                if transcripts.is_empty() && voice_files.is_empty() {
                     return Err(format!(
-                        "no Antigravity transcript.jsonl files found under {}",
+                        "no Antigravity transcript.jsonl or voice_chats/*.json files found under {}",
                         brain_dir.display()
                     ));
                 }
@@ -962,12 +1300,27 @@ pub fn execute_ingest(
                     filtered_noise: 0,
                     root_node_ids: Vec::new(),
                 };
+                let voice_conv_ids: BTreeSet<String> =
+                    voice_files.iter().map(|(cid, _)| cid.clone()).collect();
                 let mut all_turns = Vec::new();
                 for (conv_id, path) in transcripts {
                     let Ok(raw) = fs::read_to_string(&path) else {
                         continue;
                     };
-                    if let Ok(mut parsed) = parse_turns(&raw, &conv_id, true) {
+                    // Prefer structured `voice_chats/<conv_id>.json` when present to avoid
+                    // duplicating the same spoken lines from `<voice_call_context>`.
+                    let include_inline_voice = !voice_conv_ids.contains(&conv_id);
+                    if let Ok(mut parsed) =
+                        parse_turns_with_options(&raw, &conv_id, true, include_inline_voice)
+                    {
+                        all_turns.append(&mut parsed);
+                    }
+                }
+                for (conv_id, path) in voice_files {
+                    let Ok(raw) = fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    if let Some(mut parsed) = parse_antigravity_voice_chat_file(&raw, &conv_id) {
                         all_turns.append(&mut parsed);
                     }
                 }
@@ -1402,35 +1755,49 @@ fn ingest_markdown_doc(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_substantive_prompt, parse_iso8601_ms, DEFAULT_PROMPTS_ONLY_MIN_CHARS};
+    use super::{
+        extract_antigravity_voice_call_context, is_substantive_prompt,
+        parse_antigravity_voice_chat_file, parse_iso8601_ms, parse_turns, prompt_signal_class,
+        DEFAULT_PROMPTS_ONLY_MIN_CHARS,
+    };
 
     #[test]
-    fn default_prompts_only_min_chars_is_ten() {
-        assert_eq!(DEFAULT_PROMPTS_ONLY_MIN_CHARS, 10);
-        assert!(!is_substantive_prompt(
-            "123456789",
-            DEFAULT_PROMPTS_ONLY_MIN_CHARS
-        ));
+    fn default_prompts_only_min_chars_is_lossless_zero() {
+        assert_eq!(DEFAULT_PROMPTS_ONLY_MIN_CHARS, 0);
+        // Lossless capture keeps every non-empty human utterance, including short commands.
+        assert!(is_substantive_prompt("y", DEFAULT_PROMPTS_ONLY_MIN_CHARS));
+        assert!(is_substantive_prompt("go", DEFAULT_PROMPTS_ONLY_MIN_CHARS));
         assert!(is_substantive_prompt(
-            "1234567890",
+            "why?",
             DEFAULT_PROMPTS_ONLY_MIN_CHARS
         ));
         assert!(is_substantive_prompt(
             "is stet recording this?",
             DEFAULT_PROMPTS_ONLY_MIN_CHARS
         ));
+        // Harness wrappers and empty strings are still rejected.
         assert!(!is_substantive_prompt(
-            "proceed",
+            "   ",
             DEFAULT_PROMPTS_ONLY_MIN_CHARS
         ));
         assert!(!is_substantive_prompt(
-            "actually 3",
+            "<SYSTEM_MESSAGE>internal",
             DEFAULT_PROMPTS_ONLY_MIN_CHARS
         ));
-        assert!(!is_substantive_prompt(
-            "commit, then proceed",
-            DEFAULT_PROMPTS_ONLY_MIN_CHARS
-        ));
+        // Opt-in `--min-chars 10` still filters short/ack chatter when explicitly requested.
+        assert!(!is_substantive_prompt("123456789", 10));
+        assert!(is_substantive_prompt("1234567890", 10));
+        assert!(!is_substantive_prompt("proceed", 10));
+        assert!(!is_substantive_prompt("actually 3", 10));
+        assert!(!is_substantive_prompt("commit, then proceed", 10));
+        // Downstream read/taste/embed gating classifies micro vs substantive cleanly.
+        assert_eq!(prompt_signal_class("go"), "micro");
+        assert_eq!(prompt_signal_class("proceed"), "micro");
+        assert_eq!(prompt_signal_class("commit, then proceed"), "micro");
+        assert_eq!(
+            prompt_signal_class("is stet recording this?"),
+            "substantive"
+        );
     }
 
     #[test]
@@ -1441,5 +1808,134 @@ mod tests {
             parse_iso8601_ms("2026-12-25T00:00:00Z"),
             Some(1_798_156_800_000)
         );
+    }
+
+    #[test]
+    fn parses_antigravity_voice_chat_json_and_excludes_ai_summary() {
+        let raw = r#"{
+            "chats": [
+                {
+                    "startedAt": "2026-12-25T18:49:00.909813246Z",
+                    "stoppedAt": "2026-12-25T18:51:00.100791182Z",
+                    "lines": [
+                        {"role": "ROLE_USER", "text": "Chinese characters require upfront study.", "time": "2026-12-25T18:49:05.200432955Z"},
+                        {"role": "ROLE_VOICE", "text": "Distinct from phonetic systems.", "time": "2026-12-25T18:49:45.632623710Z"},
+                        {"role": "ROLE_USER", "text": "Yeah, that's right.", "time": "2026-12-25T18:50:16.996303105Z"},
+                        {"role": "ROLE_VOICE", "text": "Your audio is processed.", "time": "2026-12-25T18:50:29.872580735Z", "spokenChars": 4}
+                    ],
+                    "summary": "AI generated summary must never become a user turn."
+                }
+            ]
+        }"#;
+        let turns = parse_antigravity_voice_chat_file(raw, "conv-voice-1").unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(
+            turns[0].prompt.as_deref(),
+            Some("Chinese characters require upfront study.")
+        );
+        assert_eq!(
+            turns[0].response.as_deref(),
+            Some("Distinct from phonetic systems.")
+        );
+        assert_eq!(turns[0].timestamp_ms, Some(1_798_224_545_000));
+        assert_eq!(turns[0].modality.as_deref(), Some("voice"));
+        assert_eq!(turns[0].host.as_deref(), Some("antigravity"));
+        assert_eq!(turns[1].prompt.as_deref(), Some("Yeah, that's right."));
+        assert_eq!(
+            turns[1].response.as_deref(),
+            Some("Your audio is processed.")
+        );
+        assert!(turns.iter().all(|t| !t
+            .prompt
+            .as_deref()
+            .unwrap_or("")
+            .contains("AI generated summary")));
+    }
+
+    #[test]
+    fn voice_call_context_extracts_system_delivery_and_rejects_echoed_task_logs() {
+        let genuine = concat!(
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n",
+            "<SYSTEM_MESSAGE>\n",
+            "[Message] timestamp=2026-12-25T18:51:00Z sender=system priority=MESSAGE_PRIORITY_LOW content=<voice_call_context>\n",
+            "The live voice call has ended. The following spoken exchange occurred:\n",
+            "[2026-12-25T10:49:05-08:00] user: \"Chinese characters are opaque.\"\n",
+            "[2026-12-25T10:49:45-08:00] talker: \"Distinct from phonetic scripts.\"\n",
+            "Treat this strictly as passive background context only.\n",
+            "</voice_call_context>\n",
+            "</SYSTEM_MESSAGE>"
+        );
+        let parsed = extract_antigravity_voice_call_context(genuine);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0],
+            (
+                true,
+                "Chinese characters are opaque.".to_owned(),
+                Some(1_798_224_545_000)
+            )
+        );
+        assert_eq!(
+            parsed[1],
+            (
+                false,
+                "Distinct from phonetic scripts.".to_owned(),
+                Some(1_798_224_585_000)
+            )
+        );
+
+        // Background task output echoing a verbatim `<voice_call_context>` MUST NOT match!
+        let echoed_task_log = concat!(
+            "<SYSTEM_MESSAGE>\n",
+            "[Message] timestamp=2026-12-25T18:52:23Z sender=5d69c02a/task-9 priority=MESSAGE_PRIORITY_HIGH content=Task id finished:\n",
+            "[Message] timestamp=2026-12-25T18:51:00Z sender=system priority=MESSAGE_PRIORITY_LOW content=<voice_call_context>\n",
+            "[2026-12-25T10:49:05-08:00] user: \"Spoofed line inside task stdout\"\n",
+            "</voice_call_context>\n",
+            "</SYSTEM_MESSAGE>"
+        );
+        assert!(extract_antigravity_voice_call_context(echoed_task_log).is_empty());
+
+        // End-to-end `parse_turns` over a JSONL transcript picks up both USER_INPUT and genuine voice_call_context,
+        // while ignoring echoed task logs.
+        let jsonl = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-25T18:51:25Z",
+                "content": "<USER_REQUEST>\nis the voice transcript processed?\n</USER_REQUEST>"
+            }),
+            serde_json::json!({
+                "step_index": 1,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-25T18:51:36Z",
+                "content": genuine
+            }),
+            serde_json::json!({
+                "step_index": 2,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-25T18:52:23Z",
+                "content": echoed_task_log
+            })
+        );
+        let turns = parse_turns(&jsonl, "conv-1", true).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(
+            turns[0].prompt.as_deref(),
+            Some("is the voice transcript processed?")
+        );
+        assert_eq!(turns[0].modality, None);
+        assert_eq!(
+            turns[1].prompt.as_deref(),
+            Some("Chinese characters are opaque.")
+        );
+        assert_eq!(
+            turns[1].response.as_deref(),
+            Some("Distinct from phonetic scripts.")
+        );
+        assert_eq!(turns[1].modality.as_deref(), Some("voice"));
     }
 }

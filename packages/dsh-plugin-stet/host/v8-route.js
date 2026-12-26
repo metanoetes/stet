@@ -56,6 +56,8 @@ export const STET_V8_METHODS = Object.freeze([
   'resolve_margin_card',
   'export_jsonl',
   'import_jsonl',
+  'import_peer_jsonl',
+  'list_peer_slices',
   'ensure_meme',
   'set_active_composition',
   'composition_sync',
@@ -74,6 +76,10 @@ export const STET_V8_METHODS = Object.freeze([
   'compute_superposition',
   'replay_node_lineage',
   'get_recent_friction_events',
+  'set_memome_flag',
+  'clear_memome_flag',
+  'list_memome_flags',
+  'get_subconscious_inbox',
   'promote_motifs',
   'align_memes',
   'set_off_the_record',
@@ -83,6 +89,191 @@ export const STET_V8_METHODS = Object.freeze([
 const HOST_METHOD_ALIASES = Object.freeze({
   importDshTurn: 'import_dsh_turn',
 })
+
+const READ_ONLY_V8_METHODS = new Set([
+  'ping',
+  'health',
+  'field_state',
+  'burst_graph',
+  'search_field',
+  'walk_arrows',
+  'get_node_subgraph',
+  'get_topic_brief',
+  'composition_sync',
+  'active_profile',
+  'activeProfile',
+  'get_model_posture_policies',
+  'getModelPosturePolicies',
+  'get_model_routing',
+  'getModelRouting',
+  'get_taste_profile',
+  'get_cognitive_profile',
+  'compute_superposition',
+  'list_peer_slices',
+  'list_memome_flags',
+  'get_subconscious_inbox',
+  'get_meme_web',
+  'get_chronology_findings',
+  'get_memome_strands',
+  'list_top_memes',
+  'get_nodes_by_ids',
+  'list_compositions_summary',
+  'get_session_turns',
+  'replay_node_lineage',
+  'get_recent_friction_events',
+  'load_essay_automerge',
+  'export_jsonl',
+  'list_unembedded_nodes',
+  'preview_settle_edition',
+  'active_embedding_space',
+])
+
+function parseJsonObjectSafe(raw) {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw
+  if (typeof raw !== 'string' || !raw) return {}
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function isPaletteEssayRoot(node) {
+  if (!node || typeof node !== 'object' || typeof node.id !== 'string' || node.parent_id) return false
+  if (node.kind === 'motif') return true
+  const local = parseJsonObjectSafe(node.local_meta_json !== undefined ? node.local_meta_json : node.local_meta)
+  if (local.essay === true) return true
+  if (local.essay === false) return false
+  const meta = parseJsonObjectSafe(node.meta_json)
+  return meta.essay === true
+}
+
+function isVaultOnlyOrPrivateNode(node) {
+  if (!node || typeof node !== 'object') return false
+  if (node.visibility === 'vault_only') return true
+  const local = parseJsonObjectSafe(node.local_meta_json !== undefined ? node.local_meta_json : node.local_meta)
+  if (local.off_the_record === true || local.shredded === true) return true
+  const meta = parseJsonObjectSafe(node.meta_json)
+  return meta.off_the_record === true || meta.shredded === true
+}
+
+/**
+ * Host-side fallback projection for `field_state({ scope: 'palette', active_doc_id })` when
+ * talking to an older `stet-vaultd` binary that ignores `params.scope` and returns the full
+ * vault graph. Preserves every essay root, live projection doc, `#meme` hub, active essay child
+ * node, fail-closed `vault_only` closure touching kept essays, and all connecting arrows.
+ */
+export function projectPaletteFieldState(raw, activeDocId = null) {
+  if (!isRecord(raw) || !Array.isArray(raw.nodes) || raw.scoped === 'palette') {
+    return raw
+  }
+  const nodes = raw.nodes
+  const arrows = Array.isArray(raw.arrows) ? raw.arrows : []
+  const liveProjections = Array.isArray(raw.live_projections) ? raw.live_projections : []
+  const marginCards = Array.isArray(raw.margin_cards) ? raw.margin_cards : []
+  const normalizedActiveId = typeof activeDocId === 'string' && activeDocId.trim()
+    ? activeDocId.trim()
+    : null
+
+  const nodesById = new Map()
+  const seedIds = new Set()
+  const essayIds = new Set()
+  for (const node of nodes) {
+    if (!node || typeof node.id !== 'string') continue
+    nodesById.set(node.id, node)
+    if (isPaletteEssayRoot(node)) {
+      essayIds.add(node.id)
+      seedIds.add(node.id)
+    } else if (node.kind === 'meme') {
+      seedIds.add(node.id)
+    }
+  }
+  for (const lp of liveProjections) {
+    if (lp && typeof lp.doc_id === 'string' && nodesById.has(lp.doc_id)) {
+      seedIds.add(lp.doc_id)
+    }
+  }
+  for (const card of marginCards) {
+    if (card && typeof card.node_id === 'string' && nodesById.has(card.node_id)) {
+      seedIds.add(card.node_id)
+    }
+  }
+  if (normalizedActiveId && nodesById.has(normalizedActiveId)) {
+    seedIds.add(normalizedActiveId)
+  }
+
+  // Include child nodes of the active essay (or snapshots/glosses of essays when no active doc is pinned).
+  for (const node of nodes) {
+    if (!node || typeof node.id !== 'string' || !node.parent_id) continue
+    if (normalizedActiveId && node.parent_id === normalizedActiveId) {
+      seedIds.add(node.id)
+    } else if (
+      !normalizedActiveId
+      && essayIds.has(node.parent_id)
+      && (node.kind === 'snapshot' || node.kind === 'trace_gloss')
+    ) {
+      seedIds.add(node.id)
+    }
+  }
+
+  // Preserve fail-closed `vault_only` / `off_the_record` / `shredded` causal+structural closure
+  // for any kept node so `buildVaultOnlyIdSet` on the projected state matches full `field_state`.
+  const causalAdj = new Map()
+  const addLink = (u, v) => {
+    let list = causalAdj.get(u)
+    if (!list) { list = []; causalAdj.set(u, list) }
+    list.push(v)
+  }
+  for (const node of nodes) {
+    if (node && typeof node.id === 'string' && typeof node.parent_id === 'string' && node.parent_id) {
+      addLink(node.parent_id, node.id)
+      addLink(node.id, node.parent_id)
+    }
+  }
+  for (const arrow of arrows) {
+    if (!arrow || (arrow.role !== 'causal' && arrow.role !== 'structural')) continue
+    if (typeof arrow.source_id === 'string' && typeof arrow.target_id === 'string') {
+      addLink(arrow.source_id, arrow.target_id)
+      addLink(arrow.target_id, arrow.source_id)
+    }
+  }
+  const privQueue = []
+  const privVisited = new Set()
+  for (const node of nodes) {
+    if (node && typeof node.id === 'string' && isVaultOnlyOrPrivateNode(node)) {
+      privVisited.add(node.id)
+      privQueue.push(node.id)
+    }
+  }
+  for (let i = 0; i < privQueue.length; i += 1) {
+    const cur = privQueue[i]
+    const neighbors = causalAdj.get(cur)
+    if (!neighbors) continue
+    for (const next of neighbors) {
+      if (!privVisited.has(next)) {
+        privVisited.add(next)
+        privQueue.push(next)
+      }
+    }
+  }
+  for (const id of privVisited) {
+    if (nodesById.has(id)) seedIds.add(id)
+  }
+
+  const keptNodes = nodes.filter((node) => node && seedIds.has(node.id))
+  const keptArrows = arrows.filter(
+    (arrow) => arrow && seedIds.has(arrow.source_id) && seedIds.has(arrow.target_id),
+  )
+
+  return {
+    ...raw,
+    nodes: keptNodes,
+    arrows: keptArrows,
+    attestations: [],
+    scoped: 'palette',
+  }
+}
 
 const METHOD_SET = new Set(STET_V8_METHODS)
 const VALID_ENV_VAR_RE = /^[A-Z_][A-Z0-9_]*$/
@@ -184,7 +375,7 @@ class V8SocketClient {
     this.logger = logger
     this.timeoutMs = timeoutMs
     this.socket = null
-    this.buffer = ''
+    this.chunks = []
     this.nextId = 1
     this.pending = new Map()
     this.disposed = false
@@ -214,7 +405,6 @@ class V8SocketClient {
           return
         }
         this.socket = socket
-        socket.setEncoding('utf8')
         socket.on('data', (chunk) => this.#onData(chunk))
         socket.on('close', () => this.#onClose())
         socket.on('error', (error) => this.logger?.warn?.('[stet-v8] daemon socket:', error.message))
@@ -226,32 +416,49 @@ class V8SocketClient {
   }
 
   #onData(chunk) {
-    this.buffer += chunk
-    let at
-    while ((at = this.buffer.indexOf('\n')) !== -1) {
-      const line = this.buffer.slice(0, at)
-      this.buffer = this.buffer.slice(at + 1)
-      if (!line.trim()) continue
-      let message
-      try { message = JSON.parse(line) } catch (error) {
-        this.logger?.warn?.('[stet-v8] invalid JSON from daemon:', error.message)
-        continue
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    let offset = 0
+    while (offset < buf.length) {
+      const nl = buf.indexOf(0x0a, offset)
+      if (nl === -1) {
+        this.chunks.push(offset === 0 ? buf : buf.subarray(offset))
+        break
       }
-      const pending = this.pending.get(message.id)
-      if (pending === undefined) continue
-      this.pending.delete(message.id)
-      clearTimeout(pending.timer)
-      if (message.ok === true) pending.resolve(message.value)
-      else pending.reject(Object.assign(
-        new Error(message.error?.message || 'stet-vaultd refused the request'),
-        { code: message.error?.code || 'internal' },
-      ))
+      const tail = buf.subarray(offset, nl)
+      let line
+      if (this.chunks.length === 0) {
+        line = tail.toString('utf8')
+      } else {
+        if (tail.length > 0) this.chunks.push(tail)
+        line = Buffer.concat(this.chunks).toString('utf8')
+        this.chunks = []
+      }
+      offset = nl + 1
+      this.#handleLine(line)
     }
+  }
+
+  #handleLine(line) {
+    if (!line.trim()) return
+    let message
+    try { message = JSON.parse(line) } catch (error) {
+      this.logger?.warn?.('[stet-v8] invalid JSON from daemon:', error.message)
+      return
+    }
+    const pending = this.pending.get(message.id)
+    if (pending === undefined) return
+    this.pending.delete(message.id)
+    clearTimeout(pending.timer)
+    if (message.ok === true) pending.resolve(message.value)
+    else pending.reject(Object.assign(
+      new Error(message.error?.message || 'stet-vaultd refused the request'),
+      { code: message.error?.code || 'internal' },
+    ))
   }
 
   #onClose() {
     this.socket = null
-    this.buffer = ''
+    this.chunks = []
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer)
       pending.reject(Object.assign(new Error('stet-vaultd closed the connection'), { code: 'vault_unavailable' }))
@@ -302,7 +509,7 @@ class V8SocketClient {
 
   dispose() {
     this.disposed = true
-    this.buffer = ''
+    this.chunks = []
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer)
       pending.reject(Object.assign(new Error('The v8 Field client is disposed.'), { code: 'vault_unavailable' }))
@@ -416,10 +623,50 @@ export function createStetV8Route({
   }
 
   let client = null
-  let baseRequest = request
-  if (typeof baseRequest !== 'function') {
+  let rawBaseRequest = request
+  if (typeof rawBaseRequest !== 'function') {
     client = new V8SocketClient({ socketPath, spawnDaemon, logger })
-    baseRequest = (method, params) => client.request(method, params)
+    rawBaseRequest = (method, params) => client.request(method, params)
+  }
+
+  let writeEpoch = 0
+  const inFlightFieldState = new Map()
+
+  const baseRequest = async (method, params = {}) => {
+    if (method !== 'field_state') {
+      const isReadOnly = READ_ONLY_V8_METHODS.has(method)
+      if (!isReadOnly) {
+        writeEpoch += 1
+        inFlightFieldState.clear()
+      }
+      try {
+        return await rawBaseRequest(method, params)
+      } finally {
+        if (!isReadOnly) {
+          writeEpoch += 1
+          inFlightFieldState.clear()
+        }
+      }
+    }
+    const scope = typeof params?.scope === 'string' && params.scope.trim() ? params.scope.trim() : null
+    const activeDocId = typeof params?.active_doc_id === 'string' && params.active_doc_id.trim()
+      ? params.active_doc_id.trim()
+      : null
+    const key = `${scope || 'full'}\0${activeDocId || ''}`
+    const existing = inFlightFieldState.get(key)
+    if (existing && existing.epoch === writeEpoch) {
+      return existing.promise
+    }
+    const epochAtStart = writeEpoch
+    const promise = Promise.resolve()
+      .then(() => rawBaseRequest(method, params))
+      .then((res) => (scope === 'palette' ? projectPaletteFieldState(res, activeDocId) : res))
+      .finally(() => {
+        const cur = inFlightFieldState.get(key)
+        if (cur && cur.promise === promise) inFlightFieldState.delete(key)
+      })
+    inFlightFieldState.set(key, { epoch: epochAtStart, promise })
+    return promise
   }
   const performRequest = async (method, params) => {
     if (method === 'composition_sync') {

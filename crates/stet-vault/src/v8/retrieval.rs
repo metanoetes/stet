@@ -47,14 +47,32 @@ pub const DEFAULT_RETRIEVAL_KINDS: &[NodeKind] = &[
 ];
 
 const READABLE_JOIN: &str = "JOIN node_effective_visibility ev ON ev.node_id = n.id";
-const READABLE_PREDICATE: &str = "\
+
+/// Scoped SQLite `EXISTS (...)` predicate matching a pruned human-or-self-authored
+/// `causal.replies_to` tombstone for node alias `n`.
+pub(crate) const PRUNED_REPLY_TOMBSTONE_EXISTS: &str = "\
+     EXISTS ( \
+       SELECT 1 FROM arrows prune_a \
+       WHERE prune_a.source_id = n.id AND prune_a.role = 'causal' \
+         AND prune_a.type = 'replies_to' AND prune_a.status = 'pruned' \
+         AND (prune_a.author_pubkey = n.author_pubkey \
+              OR prune_a.author_pubkey IN (SELECT pubkey FROM actors WHERE author_role = 'human')) \
+     )";
+
+/// Canonical fail-closed SQLite readability predicate for node alias `n` joined with
+/// `node_effective_visibility ev`. Excludes `vault_only`, `ui_state = 'pruned'`, truthy
+/// `off_the_record`, and human/self-pruned `causal.replies_to` tombstones.
+pub(crate) const READABLE_PREDICATE: &str = "\
      ev.effective_visibility <> 'vault_only' \
      AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
      AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+     AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) = 0 \
      AND NOT EXISTS ( \
        SELECT 1 FROM arrows prune_a \
        WHERE prune_a.source_id = n.id AND prune_a.role = 'causal' \
          AND prune_a.type = 'replies_to' AND prune_a.status = 'pruned' \
+         AND (prune_a.author_pubkey = n.author_pubkey \
+              OR prune_a.author_pubkey IN (SELECT pubkey FROM actors WHERE author_role = 'human')) \
      )";
 
 const NODE_READ_COLUMNS: &str = "\
@@ -259,6 +277,9 @@ pub struct WalkArrowsResult {
     /// incoming `supports` arrow ("unbacked load-bearing claims").
     #[serde(default)]
     pub unbacked_claims: Vec<String>,
+    /// Unread/surfaced salient crawler findings anchored directly to the walked region.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subconscious_inbox: Vec<super::memome::RegionInboxItem>,
 }
 
 /// One arrow in a node's local graph.
@@ -281,6 +302,9 @@ pub struct NodeSubgraph {
     pub arrows: Vec<SubgraphArrow>,
     /// Distinct UTC session days present in the returned witnesses.
     pub session_days: Vec<String>,
+    /// Unread/surfaced salient crawler findings anchored to this node or its incident arrows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subconscious_inbox: Vec<super::memome::RegionInboxItem>,
 }
 
 /// Request to upsert a 384-d embedding vector (`upsert_embedding` RPC).
@@ -328,6 +352,7 @@ pub(crate) struct CompactNodeMeta {
     pub created_at: i64,
     pub readable: bool,
     pub is_l2_burst: bool,
+    pub is_crawler_finding: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -407,8 +432,11 @@ impl TopologySnapshot {
 
         let pruned_reply_sources: BTreeSet<String> = {
             let mut stmt = conn.prepare(
-                "SELECT source_id FROM arrows \
-                 WHERE role = 'causal' AND type = 'replies_to' AND status = 'pruned'",
+                "SELECT a.source_id FROM arrows a \
+                 JOIN nodes n ON n.id = a.source_id \
+                 WHERE a.role = 'causal' AND a.type = 'replies_to' AND a.status = 'pruned' \
+                   AND (a.author_pubkey = n.author_pubkey \
+                        OR a.author_pubkey IN (SELECT pubkey FROM actors WHERE author_role = 'human'))",
             )?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<BTreeSet<_>>>()?
@@ -422,7 +450,9 @@ impl TopologySnapshot {
                         ev.effective_visibility, \
                         COALESCE(json_extract(n.meta_json, '$.ui_state'), ''), \
                         COALESCE(json_extract(n.local_meta_json, '$.ui_state'), ''), \
-                        COALESCE(json_extract(n.meta_json, '$.snapshot_role'), '') \
+                        COALESCE(json_extract(n.meta_json, '$.snapshot_role'), ''), \
+                        (COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 0), \
+                        (COALESCE(json_extract(n.meta_json, '$.crawler_finding'), 0) <> 0) \
                  FROM nodes n \
                  JOIN node_effective_visibility ev ON ev.node_id = n.id \
                  ORDER BY n.created_at, n.id",
@@ -439,6 +469,8 @@ impl TopologySnapshot {
                 let meta_ui: String = row.get(6)?;
                 let local_ui: String = row.get(7)?;
                 let snap_role: String = row.get(8)?;
+                let is_otr: bool = row.get::<_, i64>(9)? != 0;
+                let is_crawler_finding: bool = row.get::<_, i64>(10)? != 0;
                 Ok((
                     id,
                     kind,
@@ -449,6 +481,8 @@ impl TopologySnapshot {
                     meta_ui,
                     local_ui,
                     snap_role,
+                    is_otr,
+                    is_crawler_finding,
                 ))
             })?;
             for row in rows {
@@ -462,10 +496,13 @@ impl TopologySnapshot {
                     meta_ui,
                     local_ui,
                     snap_role,
+                    is_otr,
+                    is_crawler_finding,
                 ) = row?;
                 let readable = eff_vis != "vault_only"
                     && meta_ui != "pruned"
                     && local_ui != "pruned"
+                    && !is_otr
                     && !pruned_reply_sources.contains(&id);
                 let is_l2_burst = kind == NodeKind::Snapshot && snap_role == "l2_burst";
                 let idx = nodes.len() as u32;
@@ -478,6 +515,7 @@ impl TopologySnapshot {
                     created_at,
                     readable,
                     is_l2_burst,
+                    is_crawler_finding,
                 });
             }
         }
@@ -1089,7 +1127,7 @@ impl Vault {
         let limit = request.limit.unwrap_or(16).clamp(1, 128);
         self.read_only(move |conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT n.id, n.kind, n.content, em.model, em.content_hash \
+                "SELECT n.id, n.kind, n.content, n.meta_json, n.local_meta_json, em.model, em.content_hash \
                  FROM nodes n {READABLE_JOIN} \
                  LEFT JOIN v8_embedding_meta em ON em.node_id = n.id \
                  WHERE {READABLE_PREDICATE} \
@@ -1104,13 +1142,34 @@ impl Vault {
                     row.get::<_, String>(0)?,
                     NodeKind::from_stored(&row.get::<_, String>(1)?).map_err(super::stored_err)?,
                     row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             })?;
             let mut items = Vec::new();
             for row in rows {
-                let (node_id, kind, content, existing_model, existing_hash) = row?;
+                let (
+                    node_id,
+                    kind,
+                    content,
+                    meta_json,
+                    local_meta_json,
+                    existing_model,
+                    existing_hash,
+                ) = row?;
+                // Low-entropy micro turns without composition friction (`"go"`, `"ok"`, `"y"`) stay
+                // losslessly stored and FTS5-searchable without burning neural embedding calls.
+                if kind == NodeKind::TurnUser
+                    && super::credo_prompts::is_micro_turn_node(
+                        &content,
+                        &meta_json,
+                        &local_meta_json,
+                    )
+                {
+                    continue;
+                }
                 let c_hash = super::schema::sha256_hex(content.as_bytes());
                 let normalized_existing_model = existing_model
                     .as_deref()
@@ -1166,6 +1225,10 @@ impl Vault {
 
         let as_of = request.as_of.unwrap_or_else(super::now_ms);
         let terms = query_terms(&request.query);
+        let explicit_trace_gloss = request
+            .kinds
+            .as_ref()
+            .is_some_and(|ks| ks.contains(&NodeKind::TraceGloss));
         let allowed_kinds = effective_search_kinds(&request.kinds);
         let snapshot = self.topology_snapshot()?;
 
@@ -1213,7 +1276,9 @@ impl Vault {
                 for row in rows {
                     let (id, bm) = row?;
                     if let Some(meta) = snapshot.readable_node_at(&id, as_of) {
-                        if allowed_kinds.contains(meta.kind.as_str()) {
+                        if allowed_kinds.contains(meta.kind.as_str())
+                            && (explicit_trace_gloss || !meta.is_crawler_finding)
+                        {
                             bm25_list.push((id, bm25_similarity(bm)));
                         }
                     }
@@ -1231,7 +1296,9 @@ impl Vault {
                 let Some(meta) = snapshot.readable_node_at(&id, as_of) else {
                     continue;
                 };
-                if !allowed_kinds.contains(meta.kind.as_str()) {
+                if !allowed_kinds.contains(meta.kind.as_str())
+                    || (!explicit_trace_gloss && meta.is_crawler_finding)
+                {
                     continue;
                 }
                 let entry = vec_best.entry(id).or_insert(0.0);
@@ -1393,6 +1460,9 @@ impl Vault {
             .into_iter()
             .filter(|arrow| {
                 if !visible_arrow_ids.contains(&arrow.id) {
+                    return false;
+                }
+                if super::memome::is_crawler_anchor_type(&arrow.arrow_type) {
                     return false;
                 }
                 if !include_snapshots_and_tools {
@@ -1583,6 +1653,11 @@ impl Vault {
             let arrows = hydrate_arrows_by_ids(conn, &used_arrows_for_hydration)?;
             let arrow_id_set: BTreeSet<String> = arrows.iter().map(|a| a.id.clone()).collect();
             let witnesses = load_witnesses_indexed(conn, &arrow_id_set)?;
+            let mut region_ids: BTreeSet<String> =
+                node_items.iter().map(|wn| wn.node.id.clone()).collect();
+            region_ids.extend(arrow_id_set.iter().cloned());
+            let subconscious_inbox =
+                super::memome::surface_region_inbox_in_conn(conn, &region_ids, 8)?;
             Ok(WalkArrowsResult {
                 abstained: node_items.is_empty(),
                 as_of,
@@ -1595,6 +1670,7 @@ impl Vault {
                 delta,
                 lens: lens.as_str().to_owned(),
                 unbacked_claims,
+                subconscious_inbox,
             })
         })
     }
@@ -1702,10 +1778,16 @@ impl Vault {
                     witnesses,
                 });
             }
+            let mut region_ids: BTreeSet<String> = BTreeSet::new();
+            region_ids.insert(node.id.clone());
+            region_ids.extend(out.iter().map(|sa| sa.arrow.id.clone()));
+            let subconscious_inbox =
+                super::memome::surface_region_inbox_in_conn(conn, &region_ids, 8)?;
             Ok(Some(NodeSubgraph {
                 node,
                 arrows: out,
                 session_days: session_days.into_iter().collect(),
+                subconscious_inbox,
             }))
         })
     }
@@ -1754,6 +1836,7 @@ fn empty_walk(
         delta: 0.0,
         lens: lens.as_str().to_owned(),
         unbacked_claims: Vec::new(),
+        subconscious_inbox: Vec::new(),
     }
 }
 
@@ -1826,11 +1909,9 @@ fn load_witnesses_indexed(
         "SELECT w.content_node_id, w.arrow_id, w.survived, w.session_day, w.created_at \
          FROM arrow_witnesses w \
          JOIN nodes n ON n.id = w.content_node_id \
-         JOIN node_effective_visibility ev ON ev.node_id = n.id \
+         {READABLE_JOIN} \
          WHERE w.arrow_id IN ({placeholders}) \
-           AND ev.effective_visibility <> 'vault_only' \
-           AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-           AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+           AND {READABLE_PREDICATE} \
          ORDER BY w.arrow_id, w.content_node_id"
     );
     let mut stmt = conn.prepare(&sql)?;

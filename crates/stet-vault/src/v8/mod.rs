@@ -24,6 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::store::{DurableAck, Key, PragmaState, StoreError};
 
@@ -31,11 +32,14 @@ pub mod active;
 pub mod autowire;
 pub mod brief;
 pub mod census;
+pub mod crawler;
 pub mod credo_prompts;
 pub mod daemon;
+pub mod doctor;
 pub mod embedding;
 pub mod identity;
 pub mod mcp_tools;
+pub mod memome;
 pub mod model;
 pub mod nostr;
 pub mod posture;
@@ -66,15 +70,24 @@ pub use autowire::{
 };
 pub use brief::{
     BriefCanonItem, BriefDpoContrast, BriefGhostMeme, BriefMemeItem, BriefMemeRelation,
-    BriefNegativeSpace, BriefPivotItem, BriefTensionItem, BriefVoiceAndPosture, CachedDistillation,
-    TopicBrief, TopicBriefRequest,
+    BriefNegativeSpace, BriefPivotItem, BriefSupersededItem, BriefTensionItem,
+    BriefVoiceAndPosture, CachedDistillation, TopicBrief, TopicBriefRequest,
+};
+pub use crawler::{
+    CrawlReport, CrawlRequest, CrawlerFindingSummary, CrawlerSpecies, HasseEdgeView,
+    MemomeStrandsReport, MemomeStrandsRequest, MemosomeNodeView, MemosomeStrand, PatchBudget,
+    PatchNode, PauseReleaseGate, ReceptivePatch, SpeciesCrawlReport,
 };
 pub use credo_prompts::{
-    extract_mermaid_flowchart_block, is_credo_frontmatter, parse_mermaid_credo,
+    extract_mermaid_flowchart_block, is_credo_frontmatter, is_micro_prompt_text,
+    is_micro_turn_node, meta_has_prompt_friction, parse_mermaid_credo, prompt_signal_class,
     read_hermes_user_prompts_readonly, ChronologyFindingsRequest, ChronologyFindingsResponse,
     HermesPromptRow, MemeWebQueryRequest, MemeWebQueryResponse, MermaidCredoEdge,
     MermaidCredoIngestOutcome, MermaidCredoNode, ParsedMermaidCredo, PreparedTurnNode,
-    PromptQuoteHit,
+    PromptQuoteHit, MICRO_PROMPT_MAX_CHARS,
+};
+pub use doctor::{
+    DoctorFixSummary, DoctorIssue, DoctorReport, DoctorRequest, DoctorSeverity, DoctorStats,
 };
 pub use embedding::{
     EmbedderConfig, EmbedderGate, HttpQueryEmbedder, QueryEmbedder, ACTIVE_EMBEDDING_SPACE_KEY,
@@ -83,9 +96,18 @@ pub use embedding::{
 pub use identity::RootEntropy;
 pub use mcp_tools::{
     ensure_mcp_tables, CognitiveProfile, CognitiveProfileRequest, FrictionEvents, FrictionRequest,
-    LineageRequest, MarginCardAction, MarginCardDecision, MarginCardOutcome, MarginCardProposal,
-    McpToolError, NewMarginCardProposal, NodeLineage, ProfileScope, ResolveMarginCardOutcome,
-    ResolveMarginCardRequest, Superposition, SuperpositionRequest, TasteProfile, TimeWindow,
+    LineageRequest, ListPeerSlicesOutcome, ListPeerSlicesRequest, MarginCardAction,
+    MarginCardDecision, MarginCardOutcome, MarginCardProposal, McpToolError, NewMarginCardProposal,
+    NodeLineage, PeerSliceArrowView, PeerSliceNodeView, PeerSliceView, ProfileScope,
+    ResolveMarginCardOutcome, ResolveMarginCardRequest, Superposition, SuperpositionRequest,
+    TasteProfile, TimeWindow,
+};
+pub use memome::{
+    ClearMemomeFlagRequest, EmitCrawlerFindingOutcome, EmitCrawlerFindingRequest, FindingKind,
+    FlagMarkKind, FlagPolarity, FlagSource, InboxAction, InboxState, ListMemomeFlagsRequest,
+    ListSubconsciousInboxRequest, MemomeFlag, RegionInboxItem, ResolveInboxItemOutcome,
+    ResolveInboxItemRequest, ResolvedBindingProfile, SetMemomeFlagRequest,
+    SubconsciousInboxResponse, SuggestedEdge,
 };
 pub use model::{
     Actor, Arrow, ArrowRole, ArrowStatus, ArrowType, ArrowWitness, Attestation,
@@ -141,10 +163,12 @@ pub use schema::{MigrationReport, SCHEMA_VERSION_V7, SCHEMA_VERSION_V8};
 pub use sensor_trace::{
     evaluate_sensor_burst, normalize_sensor_host_app, sensor_host_matches, ConsumedSensorTrace,
     SensorKeyEvent, SensorKeyKind, StageSensorBurstOutcome, StageSensorBurstRequest,
+    BURST_PAUSE_US,
 };
 pub use settle_gate::{
-    evaluate_pinned_rule_on_block, CanonCollisionWarning, PendingAgentBlock, PreviewSettleOutcome,
-    PreviewSettleRequest, TasteRuleViolation, VaultOnlyCollision,
+    evaluate_pinned_rule_on_block, is_rule_deterministically_lintable, CanonCollisionWarning,
+    PendingAgentBlock, PreviewSettleOutcome, PreviewSettleRequest, TasteRuleViolation,
+    VaultOnlyCollision,
 };
 pub use sleep::{AlignMemesOutcome, AlignMemesRequest, AlignedMemePair};
 
@@ -634,6 +658,649 @@ impl Vault {
         })
     }
 
+    /// Scoped graph read for the DSH Essay Palette and `<stet_composition>` bridge.
+    ///
+    /// Omits bulk imported conversation turns (`turn_user` / `turn_assistant`) and unrelated child
+    /// blocks so `field_state({ scope: "palette", active_doc_id })` stays sub-megabyte and fast
+    /// even when the vault holds tens of thousands of captured prompts. Preserves every essay root,
+    /// `#meme` hub, `live_projections` / `margin_cards` target, child nodes of `active_doc_id`,
+    /// and any `vault_only` / `off_the_record` / `shredded` causal+structural links touching kept
+    /// nodes, plus all connecting arrows.
+    pub fn list_palette_graph(
+        &self,
+        active_doc_id: Option<&str>,
+        extra_node_ids: &[String],
+    ) -> Result<(Vec<Node>, Vec<Arrow>), StoreError> {
+        let active_id = active_doc_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let extras: Vec<String> = extra_node_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+
+        self.read_only(move |conn| {
+            let mut nodes = Vec::new();
+            let mut seen_ids = std::collections::HashSet::new();
+
+            {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes \
+                     WHERE ( \
+                         parent_id IS NULL AND ( \
+                           kind = 'motif' \
+                           OR COALESCE(json_extract(local_meta_json, '$.essay'), json_extract(meta_json, '$.essay'), 0) = 1 \
+                         ) \
+                       ) \
+                       OR kind = 'meme' \
+                       OR id IN (SELECT DISTINCT doc_id FROM live_projections) \
+                       OR (?1 IS NOT NULL AND (id = ?1 OR parent_id = ?1)) \
+                       OR (?1 IS NULL AND kind IN ('snapshot', 'trace_gloss') AND parent_id IS NOT NULL) \
+                       OR ( \
+                         kind NOT IN ('turn_user', 'turn_assistant') \
+                         AND ( \
+                           visibility = 'vault_only' \
+                           OR COALESCE(json_extract(local_meta_json, '$.off_the_record'), 0) = 1 \
+                           OR COALESCE(json_extract(local_meta_json, '$.shredded'), 0) = 1 \
+                         ) \
+                       ) \
+                     ORDER BY created_at, id"
+                ))?;
+                let rows = stmt.query_map(params![active_id.as_deref()], row_to_node)?;
+                for row in rows {
+                    let node = row?;
+                    if seen_ids.insert(node.id.clone()) {
+                        nodes.push(node);
+                    }
+                }
+            }
+
+            for extra_id in &extras {
+                if seen_ids.contains(extra_id) {
+                    continue;
+                }
+                if let Some(node) = conn
+                    .query_row(NODE_SELECT, params![extra_id], row_to_node)
+                    .optional()?
+                {
+                    if seen_ids.insert(node.id.clone()) {
+                        nodes.push(node);
+                    }
+                }
+            }
+
+            // Preserve fail-closed `vault_only` causal/structural closure for any kept node that
+            // inherited `vault_only` from an omitted node (e.g. a `vault_only` parent or causal
+            // ancestor), walking ONLY connected causal/structural ancestors rather than dumping
+            // unrelated bulk `vault_only` conversation turns.
+            let mut closure_queue = std::collections::VecDeque::new();
+            let mut closure_visited = std::collections::BTreeSet::new();
+            {
+                let mut vis_stmt = conn.prepare(
+                    "SELECT effective_visibility FROM node_effective_visibility WHERE node_id = ?1",
+                )?;
+                for node in &nodes {
+                    if node.visibility == Visibility::VaultOnly {
+                        continue;
+                    }
+                    let eff: Option<String> = vis_stmt
+                        .query_row(params![&node.id], |row| row.get(0))
+                        .optional()?;
+                    if eff.as_deref() == Some("vault_only") && closure_visited.insert(node.id.clone()) {
+                        closure_queue.push_back(node.id.clone());
+                    }
+                }
+            }
+            if !closure_queue.is_empty() {
+                const MAX_CLOSURE_NODES: usize = 512;
+                let mut parent_stmt = conn.prepare("SELECT parent_id FROM nodes WHERE id = ?1")?;
+                let mut link_stmt = conn.prepare(
+                    "SELECT source_id, target_id FROM arrows \
+                     WHERE (source_id = ?1 OR target_id = ?1) \
+                       AND role IN ('causal', 'structural')",
+                )?;
+                let mut node_stmt = conn.prepare(NODE_SELECT)?;
+                let mut added_closure = 0usize;
+                while let Some(cur) = closure_queue.pop_front() {
+                    if added_closure >= MAX_CLOSURE_NODES {
+                        break;
+                    }
+                    let mut neighbors = Vec::new();
+                    if let Some(Some(pid)) = parent_stmt
+                        .query_row(params![&cur], |r| r.get::<_, Option<String>>(0))
+                        .optional()?
+                    {
+                        neighbors.push(pid);
+                    }
+                    let rows = link_stmt.query_map(params![&cur], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    for row in rows {
+                        let (s, t) = row?;
+                        if s != cur {
+                            neighbors.push(s);
+                        }
+                        if t != cur {
+                            neighbors.push(t);
+                        }
+                    }
+                    for nb in neighbors {
+                        if !closure_visited.insert(nb.clone()) {
+                            continue;
+                        }
+                        if let Some(node) =
+                            node_stmt.query_row(params![&nb], row_to_node).optional()?
+                        {
+                            let is_root_vo = node.visibility == Visibility::VaultOnly;
+                            if seen_ids.insert(node.id.clone()) {
+                                nodes.push(node);
+                                added_closure += 1;
+                                if added_closure >= MAX_CLOSURE_NODES {
+                                    break;
+                                }
+                            }
+                            if !is_root_vo {
+                                closure_queue.push_back(nb);
+                            }
+                        }
+                    }
+                }
+            }
+
+            nodes.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+
+            // Query only arrows incident to kept `seen_ids` (avoiding a full-vault scan of bulk
+            // conversation-turn arrows), retaining edges whose both endpoints are in `seen_ids`.
+            let mut arrows = Vec::new();
+            let mut seen_arrows = std::collections::HashSet::new();
+            let kept_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+            for chunk in kept_ids.chunks(200) {
+                let placeholders = (0..chunk.len())
+                    .map(|idx| format!("?{}", idx + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT {ARROW_COLUMNS} FROM arrows \
+                     WHERE source_id IN ({placeholders}) AND target_id IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), row_to_arrow)?;
+                for row in rows {
+                    let arrow = row?;
+                    if seen_arrows.insert(arrow.id.clone()) {
+                        arrows.push(arrow);
+                    }
+                }
+                // Also capture cross-chunk edges whose source is in this chunk and target is in
+                // `seen_ids` (checked in Rust without scanning the full arrows table).
+                if kept_ids.len() > 200 {
+                    let sql_src = format!(
+                        "SELECT {ARROW_COLUMNS} FROM arrows WHERE source_id IN ({placeholders})"
+                    );
+                    let mut stmt_src = conn.prepare(&sql_src)?;
+                    let rows_src =
+                        stmt_src.query_map(rusqlite::params_from_iter(chunk.iter()), row_to_arrow)?;
+                    for row in rows_src {
+                        let arrow = row?;
+                        if seen_ids.contains(&arrow.target_id)
+                            && seen_arrows.insert(arrow.id.clone())
+                        {
+                            arrows.push(arrow);
+                        }
+                    }
+                }
+            }
+            arrows.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+
+            Ok((nodes, arrows))
+        })
+    }
+
+    /// Bounded `ReaderPool` summary of top non-pruned, non-`vault_only`-exclusive `#meme` hubs
+    /// ordered by visible incoming `tagged_with` degree (`T9`/`R9`).
+    pub fn list_top_memes(&self, limit: usize) -> Result<Vec<Value>, StoreError> {
+        let cap = limit.clamp(1, 200) as i64;
+        self.read_only(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.content, \
+                   COALESCE(SUM(CASE \
+                     WHEN a.id IS NOT NULL AND s.id IS NOT NULL \
+                      AND sev.effective_visibility <> 'vault_only' \
+                      AND COALESCE(json_extract(s.meta_json, '$.ui_state'), '') <> 'pruned' \
+                      AND COALESCE(json_extract(s.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                      AND COALESCE(json_extract(s.local_meta_json, '$.off_the_record'), 0) = 0 \
+                      AND COALESCE(json_extract(s.local_meta_json, '$.shredded'), 0) = 0 \
+                     THEN 1 ELSE 0 END), 0) AS vis_cnt, \
+                   COALESCE(SUM(CASE \
+                     WHEN a.id IS NOT NULL AND s.id IS NOT NULL \
+                      AND sev.effective_visibility <> 'vault_only' \
+                      AND COALESCE(json_extract(s.meta_json, '$.ui_state'), '') <> 'pruned' \
+                      AND COALESCE(json_extract(s.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                      AND COALESCE(json_extract(s.local_meta_json, '$.off_the_record'), 0) = 0 \
+                      AND COALESCE(json_extract(s.local_meta_json, '$.shredded'), 0) = 0 \
+                      AND a.status = 'canon' \
+                     THEN 1 ELSE 0 END), 0) AS canon_cnt, \
+                   COALESCE(SUM(CASE \
+                     WHEN a.id IS NOT NULL AND s.id IS NOT NULL \
+                      AND (sev.effective_visibility = 'vault_only' \
+                           OR COALESCE(json_extract(s.local_meta_json, '$.off_the_record'), 0) <> 0) \
+                     THEN 1 ELSE 0 END), 0) AS priv_cnt \
+                 FROM nodes m \
+                 JOIN node_effective_visibility mev ON mev.node_id = m.id \
+                 LEFT JOIN arrows a \
+                   ON a.target_id = m.id \
+                  AND a.role = 'associative' AND a.type = 'tagged_with' \
+                  AND a.status <> 'pruned' AND a.valid_until IS NULL \
+                 LEFT JOIN nodes s ON s.id = a.source_id \
+                 LEFT JOIN node_effective_visibility sev ON sev.node_id = a.source_id \
+                 WHERE m.kind = 'meme' \
+                   AND mev.effective_visibility <> 'vault_only' \
+                   AND COALESCE(json_extract(m.meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(m.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                   AND COALESCE(json_extract(m.local_meta_json, '$.off_the_record'), 0) = 0 \
+                   AND COALESCE(json_extract(m.local_meta_json, '$.shredded'), 0) = 0 \
+                 GROUP BY m.id, m.content \
+                 HAVING NOT (priv_cnt > 0 AND vis_cnt = 0) \
+                 ORDER BY vis_cnt DESC, LOWER(m.content) ASC, m.id ASC \
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![cap], |r| {
+                Ok(json!({
+                    "meme_id": r.get::<_, String>(0)?,
+                    "label": r.get::<_, String>(1)?,
+                    "count": r.get::<_, i64>(2)?,
+                    "canon_count": r.get::<_, i64>(3)?,
+                }))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// Bounded `ReaderPool` lookup of specific node IDs (plus optional direct child blocks/bursts,
+    /// incident non-pruned readable arrows, live projections, and `node_effective_visibility` map)
+    /// so the DSH ontology host never dumps the full vault via `field_state` (`T9`/`R9`).
+    ///
+    /// Fail-closed privacy: never expands children or arrows of `vault_only`/`off_the_record`
+    /// nodes, never hydrates `vault_only`/`off_the_record` neighbors, enforces global caps, and
+    /// retains only arrows whose both endpoints were hydrated cleanly.
+    pub fn get_nodes_by_ids(
+        &self,
+        ids: &[String],
+        include_children: bool,
+        include_arrows: bool,
+        include_live_projections: bool,
+    ) -> Result<Value, StoreError> {
+        const MAX_HYDRATED_NODES: usize = 512;
+        const MAX_HYDRATED_ARROWS: usize = 512;
+        const MAX_LIVE_PROJECTIONS: usize = 256;
+
+        let requested: Vec<String> = ids
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .take(256)
+            .collect();
+        self.read_only(move |conn| {
+            let mut nodes: Vec<Node> = Vec::new();
+            let mut seen_ids = std::collections::HashSet::<String>::new();
+            let mut expandable_seeds: Vec<String> = Vec::new();
+            let mut readable_requested: Vec<String> = Vec::new();
+            let mut vis_by_id = serde_json::Map::new();
+
+            let mut node_stmt = conn.prepare(NODE_SELECT)?;
+            let mut vis_stmt = conn.prepare(
+                "SELECT effective_visibility FROM node_effective_visibility WHERE node_id = ?1",
+            )?;
+
+            let is_node_readable = |node: &Node, eff: &str| -> bool {
+                eff != "vault_only"
+                    && !privacy::is_off_the_record_local_meta(&node.local_meta_json)
+                    && !privacy::is_shredded_local_meta(&node.local_meta_json)
+            };
+
+            for id in &requested {
+                if !seen_ids.insert(id.clone()) {
+                    continue;
+                }
+                if let Some(node) = node_stmt.query_row(params![id], row_to_node).optional()? {
+                    let eff = vis_stmt
+                        .query_row(params![&node.id], |r| r.get::<_, String>(0))
+                        .optional()?
+                        .unwrap_or_else(|| node.visibility.as_str().to_owned());
+                    let readable = is_node_readable(&node, &eff);
+                    vis_by_id.insert(node.id.clone(), Value::String(eff));
+                    if readable {
+                        readable_requested.push(node.id.clone());
+                        expandable_seeds.push(node.id.clone());
+                    }
+                    nodes.push(node);
+                }
+            }
+
+            if include_children && !readable_requested.is_empty() {
+                // Separate per-kind caps (`block` vs non-`block`) so >64 `l2_burst` `snapshot`
+                // children never evict settled `kind = 'block'` children of an essay.
+                let mut block_child_stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.parent_id = ?1 AND n.kind = 'block' \
+                       AND ev.effective_visibility <> 'vault_only' \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) = 0 \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.shredded'), 0) = 0 \
+                     ORDER BY n.created_at DESC, n.id DESC LIMIT 64"
+                ))?;
+                let mut other_child_stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.parent_id = ?1 AND n.kind <> 'block' \
+                       AND ev.effective_visibility <> 'vault_only' \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) = 0 \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.shredded'), 0) = 0 \
+                     ORDER BY n.created_at DESC, n.id DESC LIMIT 64"
+                ))?;
+                'children: for pid in &readable_requested {
+                    for stmt in [&mut block_child_stmt, &mut other_child_stmt] {
+                        let rows = stmt.query_map(params![pid], row_to_node)?;
+                        for row in rows {
+                            if nodes.len() >= MAX_HYDRATED_NODES {
+                                break 'children;
+                            }
+                            let child = row?;
+                            if seen_ids.insert(child.id.clone()) {
+                                let eff = vis_stmt
+                                    .query_row(params![&child.id], |r| r.get::<_, String>(0))
+                                    .optional()?
+                                    .unwrap_or_else(|| child.visibility.as_str().to_owned());
+                                if is_node_readable(&child, &eff) {
+                                    vis_by_id.insert(child.id.clone(), Value::String(eff));
+                                    expandable_seeds.push(child.id.clone());
+                                    nodes.push(child);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut arrows: Vec<Arrow> = Vec::new();
+            if include_arrows && !expandable_seeds.is_empty() {
+                let mut seen_arrows = std::collections::HashSet::<String>::new();
+                let mut extra_neighbor_ids = std::collections::BTreeSet::<String>::new();
+                let mut arr_stmt = conn.prepare(&format!(
+                    "SELECT {ARROW_COLUMNS} FROM arrows \
+                     WHERE (source_id = ?1 OR target_id = ?1) \
+                       AND status <> 'pruned' AND valid_until IS NULL \
+                     ORDER BY created_at DESC, id DESC LIMIT 128"
+                ))?;
+                'arrows: for sid in &expandable_seeds {
+                    let rows = arr_stmt.query_map(params![sid], row_to_arrow)?;
+                    for row in rows {
+                        if arrows.len() >= MAX_HYDRATED_ARROWS {
+                            break 'arrows;
+                        }
+                        let arrow = row?;
+                        if !seen_arrows.insert(arrow.id.clone()) {
+                            continue;
+                        }
+                        // Fail-closed: never emit arrows touching `vault_only` or `off_the_record`
+                        // endpoints, and never hydrate private neighbors.
+                        if !endpoint_is_non_vault_only_in(conn, &arrow.source_id, false)?
+                            || !endpoint_is_non_vault_only_in(conn, &arrow.target_id, false)?
+                        {
+                            continue;
+                        }
+                        if !seen_ids.contains(&arrow.source_id) {
+                            extra_neighbor_ids.insert(arrow.source_id.clone());
+                        }
+                        if !seen_ids.contains(&arrow.target_id) {
+                            extra_neighbor_ids.insert(arrow.target_id.clone());
+                        }
+                        arrows.push(arrow);
+                    }
+                }
+                // Hydrate deduplicated readable neighbor nodes up to `MAX_HYDRATED_NODES` so
+                // callers have deterministic endpoint metadata & `effective_visibility_by_id`.
+                for nid in extra_neighbor_ids {
+                    if nodes.len() >= MAX_HYDRATED_NODES {
+                        break;
+                    }
+                    if !seen_ids.insert(nid.clone()) {
+                        continue;
+                    }
+                    if let Some(node) =
+                        node_stmt.query_row(params![&nid], row_to_node).optional()?
+                    {
+                        let eff = vis_stmt
+                            .query_row(params![&node.id], |r| r.get::<_, String>(0))
+                            .optional()?
+                            .unwrap_or_else(|| node.visibility.as_str().to_owned());
+                        if is_node_readable(&node, &eff) {
+                            vis_by_id.insert(node.id.clone(), Value::String(eff));
+                            nodes.push(node);
+                        }
+                    }
+                }
+                // Retain only arrows whose node endpoints are hydrated in `vis_by_id` (or are
+                // higher-order arrow IDs already validated as non-`vault_only`).
+                arrows.retain(|a| {
+                    (vis_by_id.contains_key(&a.source_id) || seen_arrows.contains(&a.source_id))
+                        && (vis_by_id.contains_key(&a.target_id)
+                            || seen_arrows.contains(&a.target_id))
+                });
+            }
+
+            let mut live_projections: Vec<LiveProjection> = Vec::new();
+            if include_live_projections && !readable_requested.is_empty() {
+                let mut lp_stmt = conn.prepare(
+                    "SELECT doc_id, block_id, ordinal, kind, content, head_hash, updated_at \
+                     FROM live_projections WHERE doc_id = ?1 ORDER BY ordinal, block_id LIMIT 256",
+                )?;
+                'lp: for did in &readable_requested {
+                    let rows = lp_stmt.query_map(params![did], |r| {
+                        Ok(LiveProjection {
+                            doc_id: r.get(0)?,
+                            block_id: r.get(1)?,
+                            ordinal: r.get(2)?,
+                            kind: ProjectionKind::from_stored(&r.get::<_, String>(3)?)
+                                .map_err(stored_err)?,
+                            content: r.get(4)?,
+                            head_hash: r.get(5)?,
+                            updated_at: r.get(6)?,
+                        })
+                    })?;
+                    for row in rows {
+                        if live_projections.len() >= MAX_LIVE_PROJECTIONS {
+                            break 'lp;
+                        }
+                        live_projections.push(row?);
+                    }
+                }
+            }
+
+            Ok(json!({
+                "nodes": nodes,
+                "arrows": arrows,
+                "effective_visibility_by_id": Value::Object(vis_by_id),
+                "live_projections": live_projections,
+            }))
+        })
+    }
+
+    /// Bounded `ReaderPool` summary of composition/essay roots (`T9`/`R9`).
+    pub fn list_compositions_summary(&self, limit: usize) -> Result<Vec<Value>, StoreError> {
+        let cap = limit.clamp(1, 256) as i64;
+        self.read_only(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT n.id, n.kind, n.content, n.visibility, ev.effective_visibility, \
+                        n.created_at, n.meta_json, n.local_meta_json, \
+                        (SELECT COUNT(*) FROM live_projections lp WHERE lp.doc_id = n.id) AS lp_count \
+                 FROM nodes n \
+                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                 WHERE ( \
+                   n.parent_id IS NULL AND ( \
+                     n.kind = 'motif' \
+                     OR COALESCE(json_extract(n.local_meta_json, '$.essay'), json_extract(n.meta_json, '$.essay'), 0) = 1 \
+                   ) \
+                 ) OR EXISTS (SELECT 1 FROM live_projections lp2 WHERE lp2.doc_id = n.id) \
+                 ORDER BY n.created_at DESC, n.id DESC \
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![cap], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "kind": r.get::<_, String>(1)?,
+                    "content": r.get::<_, String>(2)?,
+                    "visibility": r.get::<_, String>(3)?,
+                    "effective_visibility": r.get::<_, String>(4)?,
+                    "created_at": r.get::<_, i64>(5)?,
+                    "meta_json": r.get::<_, String>(6)?,
+                    "local_meta_json": r.get::<_, String>(7)?,
+                    "live_projection_count": r.get::<_, i64>(8)?,
+                }))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// Bounded `ReaderPool` lookup of readable DSH turns for one `session_id` together with their
+    /// attached readable `#meme` tags (`T9`/`R9`). Fail-closed: excludes `vault_only`,
+    /// `off_the_record`, `shredded`, and pruned turns/memes and returns `effective_visibility_by_id`.
+    pub fn get_session_turns(&self, session_id: &str, limit: usize) -> Result<Value, StoreError> {
+        let sid = session_id.trim().to_owned();
+        if sid.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "session_id must not be empty".into(),
+            ));
+        }
+        let cap = limit.clamp(1, 500) as i64;
+        self.read_only(move |conn| {
+            let mut nodes = Vec::<Node>::new();
+            let mut seen_ids = std::collections::HashSet::<String>::new();
+            let mut turn_ids = Vec::<String>::new();
+            let mut vis_by_id = serde_json::Map::new();
+            let mut vis_stmt = conn.prepare(
+                "SELECT effective_visibility FROM node_effective_visibility WHERE node_id = ?1",
+            )?;
+            {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.kind = 'turn_user' \
+                       AND (json_extract(n.meta_json, '$.dsh.session_id') = ?1 \
+                            OR json_extract(n.meta_json, '$.session_id') = ?1) \
+                       AND ev.effective_visibility <> 'vault_only' \
+                       AND {} \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) = 0 \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.shredded'), 0) = 0 \
+                     ORDER BY n.created_at ASC, n.id ASC LIMIT ?2",
+                    retrieval::READABLE_PREDICATE
+                ))?;
+                let rows = stmt.query_map(params![&sid, cap], row_to_node)?;
+                for row in rows {
+                    let n = row?;
+                    if seen_ids.insert(n.id.clone()) {
+                        let eff = vis_stmt
+                            .query_row(params![&n.id], |r| r.get::<_, String>(0))
+                            .optional()?
+                            .unwrap_or_else(|| n.visibility.as_str().to_owned());
+                        vis_by_id.insert(n.id.clone(), Value::String(eff));
+                        turn_ids.push(n.id.clone());
+                        nodes.push(n);
+                    }
+                }
+            }
+            let prompt_ids = turn_ids.clone();
+            if !prompt_ids.is_empty() {
+                let mut reply_stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.kind = 'turn_assistant' AND n.parent_id = ?1 \
+                       AND ev.effective_visibility <> 'vault_only' \
+                       AND {} \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) = 0 \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.shredded'), 0) = 0 \
+                     ORDER BY n.created_at ASC, n.id ASC LIMIT 16",
+                    retrieval::READABLE_PREDICATE
+                ))?;
+                for pid in &prompt_ids {
+                    let rows = reply_stmt.query_map(params![pid], row_to_node)?;
+                    for row in rows {
+                        let n = row?;
+                        if seen_ids.insert(n.id.clone()) {
+                            let eff = vis_stmt
+                                .query_row(params![&n.id], |r| r.get::<_, String>(0))
+                                .optional()?
+                                .unwrap_or_else(|| n.visibility.as_str().to_owned());
+                            vis_by_id.insert(n.id.clone(), Value::String(eff));
+                            turn_ids.push(n.id.clone());
+                            nodes.push(n);
+                        }
+                    }
+                }
+            }
+            let mut arrows = Vec::<Arrow>::new();
+            let mut meme_ids = std::collections::BTreeSet::<String>::new();
+            if !turn_ids.is_empty() {
+                let mut arr_stmt = conn.prepare(&format!(
+                    "SELECT {ARROW_COLUMNS} FROM arrows \
+                     WHERE source_id = ?1 \
+                       AND role = 'associative' AND type = 'tagged_with' \
+                       AND status <> 'pruned' AND valid_until IS NULL \
+                     ORDER BY created_at DESC, id DESC LIMIT 64"
+                ))?;
+                for tid in &turn_ids {
+                    let rows = arr_stmt.query_map(params![tid], row_to_arrow)?;
+                    for row in rows {
+                        let a = row?;
+                        if !endpoint_is_non_vault_only_in(conn, &a.target_id, true)? {
+                            continue;
+                        }
+                        if !seen_ids.contains(&a.target_id) {
+                            meme_ids.insert(a.target_id.clone());
+                        }
+                        arrows.push(a);
+                    }
+                }
+                let mut readable_meme_stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.id = ?1 \
+                       AND ev.effective_visibility <> 'vault_only' \
+                       AND {} \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) = 0 \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.shredded'), 0) = 0",
+                    retrieval::READABLE_PREDICATE
+                ))?;
+                for mid in meme_ids {
+                    if !seen_ids.insert(mid.clone()) {
+                        continue;
+                    }
+                    if let Some(m) = readable_meme_stmt
+                        .query_row(params![&mid], row_to_node)
+                        .optional()?
+                    {
+                        let eff = vis_stmt
+                            .query_row(params![&m.id], |r| r.get::<_, String>(0))
+                            .optional()?
+                            .unwrap_or_else(|| m.visibility.as_str().to_owned());
+                        vis_by_id.insert(m.id.clone(), Value::String(eff));
+                        nodes.push(m);
+                    }
+                }
+                arrows.retain(|a| vis_by_id.contains_key(&a.target_id));
+            }
+            Ok(json!({
+                "session_id": sid,
+                "nodes": nodes,
+                "arrows": arrows,
+                "effective_visibility_by_id": Value::Object(vis_by_id),
+            }))
+        })
+    }
+
     pub fn arrow(&self, id: &str) -> Result<Option<Arrow>, StoreError> {
         let id = id.to_owned();
         self.writer.read(move |conn| {
@@ -727,34 +1394,73 @@ impl Vault {
         self.writer.write(move |tx| insert_arrow_in_tx(tx, &input))
     }
 
-    /// Upsert one live projection block (`(doc_id, block_id)`); `doc_id` must be a node.
+    /// Mutate an existing Arrow in place while keeping `nodes` strictly immutable.
+    ///
+    /// Enforces role/type validity, acyclic-role DAG constraints, fail-closed `vault_only`
+    /// ratcheting (so rewiring a `causal`/`structural` arrow can never declassify a `vault_only`
+    /// node), and the human vs. bot authorship boundary (non-human actors may only mutate their
+    /// own `proposed` edges and may never promote to `canon` or touch `vault_only` endpoints).
+    pub fn update_arrow(&self, req: UpdateArrowRequest) -> Result<Arrow, StoreError> {
+        self.writer
+            .write_value(move |tx| update_arrow_in_tx(tx, &req))
+    }
+
+    /// Delete an existing Arrow (and optionally any higher-order arrows pointing to it),
+    /// cleaning up `arrow_witnesses`, `v8_inbox_markers`, and arrow-targeted `v8_memome_flags`.
+    ///
+    /// Preserves fail-closed privacy via a `vault_only` ratchet before/after removing any
+    /// `causal`/`structural` arrow, and enforces the human vs. bot authorship boundary.
+    pub fn delete_arrow(&self, req: DeleteArrowRequest) -> Result<DeleteArrowOutcome, StoreError> {
+        self.writer
+            .write_value(move |tx| delete_arrow_in_tx(tx, &req))
+    }
+
+    /// Upsert one live projection block (`(doc_id, block_id)`); `doc_id` must be a non-shredded node.
     pub fn upsert_live_projection(
         &self,
         input: NewLiveProjection,
     ) -> Result<DurableAck, StoreError> {
         self.writer.write(move |tx| {
-            let doc: Option<String> = tx
-                .query_row("SELECT id FROM nodes WHERE id = ?1", params![input.doc_id], |row| row.get(0))
+            let doc: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT n.local_meta_json, ev.effective_visibility \
+                     FROM nodes n JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.id = ?1",
+                    params![input.doc_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
                 .optional()?;
-            if doc.is_none() {
+            let Some((local_meta_json, eff_vis)) = doc else {
                 return Err(StoreError::PostNotFound(input.doc_id.clone()));
+            };
+            if privacy::is_shredded_local_meta(&local_meta_json) {
+                return Err(StoreError::InvalidInput(
+                    "cannot upsert live projection into a shredded scratchpad".into(),
+                ));
             }
             if input.block_id.trim().is_empty() {
                 return Err(StoreError::InvalidInput("block_id must not be empty".into()));
             }
+            let effective_vis = if privacy::is_off_the_record_local_meta(&local_meta_json) {
+                Visibility::VaultOnly.as_str().to_owned()
+            } else {
+                eff_vis
+            };
             tx.execute(
-                "INSERT INTO live_projections(doc_id, block_id, kind, content, head_hash, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                "INSERT INTO live_projections(doc_id, block_id, kind, content, head_hash, updated_at, visibility) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
                  ON CONFLICT(doc_id, block_id) DO UPDATE SET \
                    kind = excluded.kind, content = excluded.content, \
-                   head_hash = excluded.head_hash, updated_at = excluded.updated_at",
+                   head_hash = excluded.head_hash, updated_at = excluded.updated_at, \
+                   visibility = excluded.visibility",
                 params![
                     input.doc_id,
                     input.block_id,
                     input.kind.as_str(),
                     input.content,
                     input.head_hash,
-                    input.updated_at
+                    input.updated_at,
+                    effective_vis
                 ],
             )?;
             Ok(())
@@ -1153,6 +1859,12 @@ pub(crate) fn insert_node_with_local_meta_in_tx(
         "INSERT INTO nodes_fts(id, content) VALUES (?1, ?2)",
         params![node_id, input.content],
     )?;
+    schema::sync_node_effective_visibility_on_insert_in_tx(
+        tx,
+        &node_id,
+        input.parent_id.as_deref(),
+        input.visibility,
+    )?;
     let _ = retrieval::index_node_vector_if_eligible(
         tx,
         &node_id,
@@ -1241,6 +1953,11 @@ fn settle_in_tx(
     let Some(doc_local_meta) = doc_local_meta else {
         return Err(StoreError::PostNotFound(doc_id.to_owned()));
     };
+    if privacy::is_shredded_local_meta(&doc_local_meta) {
+        return Err(StoreError::InvalidInput(
+            "cannot settle a shredded scratchpad".into(),
+        ));
+    }
     if privacy::is_off_the_record_local_meta(&doc_local_meta) {
         return Err(StoreError::InvalidInput(
             "cannot settle an Off-the-Record scratchpad; disable Scratch mode first".into(),
@@ -1369,7 +2086,9 @@ fn settle_in_tx(
 }
 
 /// True when adding or re-activating `source -> target` (under an acyclic role) would make a cycle
-/// among non-pruned acyclic-role arrows (excluding `exclude_arrow_id` if provided).
+/// among acyclic-role arrows (excluding `exclude_arrow_id` if provided).
+/// When `canon_only` is `true`, only `status = 'canon'` arrows constrain the new edge so
+/// bot-proposed arrows can never block human `canon` writes.
 /// A cycle exists exactly when `source` is already reachable from `target`.
 pub(crate) fn arrow_would_cycle(
     conn: &Connection,
@@ -1377,6 +2096,7 @@ pub(crate) fn arrow_would_cycle(
     source: &str,
     target: &str,
     exclude_arrow_id: Option<&str>,
+    canon_only: bool,
 ) -> Result<bool, StoreError> {
     if !matches!(
         role,
@@ -1387,10 +2107,14 @@ pub(crate) fn arrow_would_cycle(
     if source == target {
         return Ok(true);
     }
-    let mut stmt = conn.prepare(
+    let sql = if canon_only {
         "SELECT id, source_id, target_id FROM arrows \
-         WHERE status <> 'pruned' AND role IN ('causal','structural','compilation')",
-    )?;
+         WHERE status = 'canon' AND role IN ('causal','structural','compilation')"
+    } else {
+        "SELECT id, source_id, target_id FROM arrows \
+         WHERE status <> 'pruned' AND role IN ('causal','structural','compilation')"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -1426,6 +2150,93 @@ pub(crate) fn arrow_would_cycle(
     Ok(false)
 }
 
+/// Auto-prune any `status = 'proposed'` acyclic-role arrows that would form a cycle with a human
+/// `status = 'canon'` arrow `source -> target`, ensuring bot proposals can never DoS human canon
+/// writes while keeping the surviving non-pruned acyclic graph cycle-free.
+pub(crate) fn prune_conflicting_proposed_acyclic_arrows_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    role: ArrowRole,
+    source: &str,
+    target: &str,
+    exclude_arrow_id: Option<&str>,
+) -> Result<usize, StoreError> {
+    if !matches!(
+        role,
+        ArrowRole::Causal | ArrowRole::Structural | ArrowRole::Compilation
+    ) || source == target
+    {
+        return Ok(0);
+    }
+    let edges: Vec<(String, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, source_id, target_id, status FROM arrows \
+             WHERE status <> 'pruned' AND role IN ('causal','structural','compilation')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut forward: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut reverse: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (id, from, to, _) in &edges {
+        if exclude_arrow_id == Some(id.as_str()) {
+            continue;
+        }
+        forward.entry(from.clone()).or_default().push(to.clone());
+        reverse.entry(to.clone()).or_default().push(from.clone());
+    }
+    let mut from_target = std::collections::BTreeSet::new();
+    let mut q = std::collections::VecDeque::new();
+    from_target.insert(target.to_owned());
+    q.push_back(target.to_owned());
+    while let Some(cur) = q.pop_front() {
+        if let Some(nexts) = forward.get(&cur) {
+            for nxt in nexts {
+                if from_target.insert(nxt.clone()) {
+                    q.push_back(nxt.clone());
+                }
+            }
+        }
+    }
+    if !from_target.contains(source) {
+        return Ok(0);
+    }
+    let mut to_source = std::collections::BTreeSet::new();
+    to_source.insert(source.to_owned());
+    q.push_back(source.to_owned());
+    while let Some(cur) = q.pop_front() {
+        if let Some(prevs) = reverse.get(&cur) {
+            for prv in prevs {
+                if to_source.insert(prv.clone()) {
+                    q.push_back(prv.clone());
+                }
+            }
+        }
+    }
+    let mut pruned = 0usize;
+    for (id, from, to, status) in &edges {
+        if exclude_arrow_id == Some(id.as_str()) || status != "proposed" {
+            continue;
+        }
+        if from_target.contains(from) && to_source.contains(to) {
+            pruned += tx.execute(
+                "UPDATE arrows SET status = 'pruned', weight = -1.0 \
+                 WHERE id = ?1 AND status = 'proposed'",
+                params![id],
+            )?;
+        }
+    }
+    Ok(pruned)
+}
+
 /// Verify that `endpoint_id` (a node or an arrow, walking referenced arrow endpoints transitively
 /// up to depth 32) exists, has no cycles or excessive nesting, and reaches no `vault_only` or
 /// `off_the_record` node. When `reject_pruned` is `true`, also rejects pruned nodes (`ui_state =
@@ -1454,24 +2265,25 @@ pub(crate) fn endpoint_is_non_vault_only_in(
         if !on_stack.insert(id.to_owned()) {
             return Ok(false);
         }
+        let node_sql = format!(
+            "SELECT ev.effective_visibility, \
+                    (COALESCE(json_extract(n.meta_json, '$.ui_state'), '') = 'pruned' \
+                     OR COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') = 'pruned' \
+                     OR {}), \
+                    (COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 0) \
+             FROM nodes n \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.id = ?1",
+            retrieval::PRUNED_REPLY_TOMBSTONE_EXISTS
+        );
         let node_row: Option<(String, bool, bool)> = conn
-            .query_row(
-                "SELECT ev.effective_visibility, \
-                        (COALESCE(json_extract(n.meta_json, '$.ui_state'), '') = 'pruned' \
-                         OR COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') = 'pruned'), \
-                        (COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) = 1) \
-                 FROM nodes n \
-                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
-                 WHERE n.id = ?1",
-                params![id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get::<_, i64>(1)? != 0,
-                        row.get::<_, i64>(2)? != 0,
-                    ))
-                },
-            )
+            .query_row(&node_sql, params![id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, i64>(1)? != 0,
+                    row.get::<_, i64>(2)? != 0,
+                ))
+            })
             .optional()?;
         if let Some((eff_vis, is_pruned, is_otr)) = node_row {
             on_stack.remove(id);
@@ -1551,14 +2363,25 @@ pub(crate) fn insert_arrow_returning_id_in_tx(
             input.arrow_type, input.role
         )));
     }
-    // Causal, structural and compilation arrows are DAGs. All three classes share one acyclicity
-    // rule here: proposed/active (non-pruned) arrows constrain the new edge, and endpoints may be
-    // nodes or other arrows because the whole id namespace is one graph.
-    if arrow_would_cycle(tx, input.role, &input.source_id, &input.target_id, None)? {
-        return Err(StoreError::EdgeConflict(format!(
-            "arrow {} -> {} would create a cycle in the acyclic Arrow roles",
-            input.source_id, input.target_id
-        )));
+    // Causal, structural and compilation arrows are DAGs. Human `canon` writes are constrained
+    // strictly by existing `status = 'canon'` arrows (auto-pruning any conflicting `proposed`
+    // edges below) so bot proposals can never DoS human writes; new `proposed` arrows are checked
+    // against all non-pruned acyclic arrows.
+    if input.status != ArrowStatus::Pruned {
+        let canon_only = input.status == ArrowStatus::Canon;
+        if arrow_would_cycle(
+            tx,
+            input.role,
+            &input.source_id,
+            &input.target_id,
+            None,
+            canon_only,
+        )? {
+            return Err(StoreError::EdgeConflict(format!(
+                "arrow {} -> {} would create a cycle in the acyclic Arrow roles",
+                input.source_id, input.target_id
+            )));
+        }
     }
     // Either endpoint may name a node or an arrow; a pointer to nothing is rejected.
     for endpoint in [&input.source_id, &input.target_id] {
@@ -1600,6 +2423,15 @@ pub(crate) fn insert_arrow_returning_id_in_tx(
                 ArrowStatus::Proposed => "proposed",
             },
         });
+    }
+    if input.status == ArrowStatus::Canon {
+        prune_conflicting_proposed_acyclic_arrows_in_tx(
+            tx,
+            input.role,
+            &input.source_id,
+            &input.target_id,
+            None,
+        )?;
     }
     let weight = if input.status == ArrowStatus::Pruned {
         -1.0
@@ -1658,9 +2490,526 @@ pub(crate) fn insert_arrow_returning_id_in_tx(
             params![input.valid_from, input.target_id, arrow_id],
         )?;
     }
+    schema::sync_arrow_effective_visibility_on_insert_in_tx(
+        tx,
+        input.role,
+        input.status,
+        &input.source_id,
+        &input.target_id,
+    )?;
     Ok(arrow_id)
 }
 
 fn insert_arrow_in_tx(tx: &rusqlite::Transaction<'_>, input: &NewArrow) -> Result<(), StoreError> {
     insert_arrow_returning_id_in_tx(tx, input).map(|_| ())
+}
+
+/// Request to mutate an existing [`Arrow`] in place.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateArrowRequest {
+    pub arrow_id: String,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub role: Option<ArrowRole>,
+    #[serde(default)]
+    pub arrow_type: Option<ArrowType>,
+    #[serde(default)]
+    pub status: Option<ArrowStatus>,
+    #[serde(default)]
+    pub weight: Option<f64>,
+    #[serde(default)]
+    pub votes: Option<i64>,
+    #[serde(default)]
+    pub valid_from: Option<i64>,
+    /// `Some(None)` clears `valid_until`; `Some(Some(ts))` sets it; `None` leaves it unchanged.
+    #[serde(default)]
+    pub valid_until: Option<Option<i64>>,
+    #[serde(default)]
+    pub rationale: Option<String>,
+    #[serde(default)]
+    pub meta_json: Option<String>,
+    /// Optional acting actor pubkey (defaults to the human root actor). Non-human actors may only
+    /// mutate their own `proposed` arrows and cannot change status to `canon` or `pruned`.
+    #[serde(default)]
+    pub actor_pubkey: Option<String>,
+}
+
+/// Request to delete an existing [`Arrow`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteArrowRequest {
+    pub arrow_id: String,
+    /// Optional acting actor pubkey (defaults to the human root actor). Non-human actors may only
+    /// delete their own `proposed` arrows.
+    #[serde(default)]
+    pub actor_pubkey: Option<String>,
+    /// When `true` (default), transitively cascade-delete higher-order arrows referencing this
+    /// arrow. When `false`, refuse with [`StoreError::EdgeConflict`] if any higher-order arrow
+    /// references `arrow_id`.
+    #[serde(default)]
+    pub cascade_meta_arrows: Option<bool>,
+}
+
+/// Outcome of [`Vault::delete_arrow`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteArrowOutcome {
+    pub deleted_arrow_ids: Vec<String>,
+    pub deleted_witness_count: usize,
+    pub ratcheted_vault_only_nodes: Vec<String>,
+}
+
+fn snapshot_vault_only_nodes_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<std::collections::BTreeSet<String>, StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT node_id FROM v8_node_effective_visibility WHERE effective_visibility = 'vault_only'",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?)
+}
+
+/// Recompute `v8_node_effective_visibility` and, if any node that was previously `vault_only`
+/// dropped below `vault_only` (e.g. because a taint-carrying `causal`/`structural` arrow was
+/// deleted or rewired), fail-closed ratchet `nodes.visibility = 'vault_only'` on those nodes so
+/// edge mutability can never declassify private material.
+fn recompute_and_ratchet_vault_only_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    prior_vault_only: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Vec<String>, StoreError> {
+    schema::recompute_all_effective_visibility_in_tx(tx)?;
+    let Some(prior) = prior_vault_only else {
+        return Ok(Vec::new());
+    };
+    if prior.is_empty() {
+        return Ok(Vec::new());
+    }
+    let after = snapshot_vault_only_nodes_in_tx(tx)?;
+    let mut ratcheted = Vec::new();
+    for nid in prior {
+        if !after.contains(nid) {
+            tx.execute(
+                "UPDATE nodes SET visibility = 'vault_only' WHERE id = ?1",
+                params![nid],
+            )?;
+            ratcheted.push(nid.clone());
+        }
+    }
+    if !ratcheted.is_empty() {
+        schema::recompute_all_effective_visibility_in_tx(tx)?;
+        let _ = schema::purge_vault_only_semantic_vectors_in_conn(tx)?;
+    }
+    Ok(ratcheted)
+}
+
+pub(crate) fn arrow_endpoint_exists_in_tx(
+    tx: &Connection,
+    endpoint: &str,
+) -> Result<bool, StoreError> {
+    let in_nodes: bool = tx
+        .query_row(
+            "SELECT 1 FROM nodes WHERE id = ?1",
+            params![endpoint],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if in_nodes {
+        return Ok(true);
+    }
+    let in_arrows: bool = tx
+        .query_row(
+            "SELECT 1 FROM arrows WHERE id = ?1",
+            params![endpoint],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    Ok(in_arrows)
+}
+
+fn arrow_references_arrow_cycle_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    arrow_id: &str,
+    new_src: &str,
+    new_dst: &str,
+) -> Result<bool, StoreError> {
+    if new_src == arrow_id || new_dst == arrow_id {
+        return Ok(true);
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    for start in [new_src, new_dst] {
+        if visited.insert(start.to_owned()) {
+            queue.push_back(start.to_owned());
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        if cur == arrow_id {
+            return Ok(true);
+        }
+        let pair: Option<(String, String)> = tx
+            .query_row(
+                "SELECT source_id, target_id FROM arrows WHERE id = ?1",
+                params![cur],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((s, t)) = pair {
+            if visited.insert(s.clone()) {
+                queue.push_back(s);
+            }
+            if visited.insert(t.clone()) {
+                queue.push_back(t);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn update_arrow_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    req: &UpdateArrowRequest,
+) -> Result<Arrow, StoreError> {
+    let arrow_id = req.arrow_id.trim();
+    if arrow_id.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "arrow_id must not be empty".into(),
+        ));
+    }
+    let existing =
+        arrow_in_tx(tx, arrow_id)?.ok_or_else(|| StoreError::EdgeNotFound(arrow_id.to_owned()))?;
+
+    let (root_pubkey, _) = root_seed(tx)?;
+    let actor_pubkey = req
+        .actor_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&root_pubkey);
+    let actor_role = author_role_in_tx(tx, actor_pubkey)?;
+
+    let new_source = req
+        .source_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&existing.source_id)
+        .to_owned();
+    let new_target = req
+        .target_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&existing.target_id)
+        .to_owned();
+    let new_role = req.role.unwrap_or(existing.role);
+    let new_type = req
+        .arrow_type
+        .clone()
+        .unwrap_or_else(|| existing.arrow_type.clone());
+    let new_status = req.status.unwrap_or(existing.status);
+    let new_weight = req.weight.unwrap_or(existing.weight);
+    let new_votes = req.votes.unwrap_or(existing.votes);
+    let new_valid_from = req.valid_from.unwrap_or(existing.valid_from);
+    let new_valid_until = match req.valid_until {
+        Some(v) => v,
+        None => existing.valid_until,
+    };
+
+    if new_source.is_empty() || new_target.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "arrow endpoints must not be empty".into(),
+        ));
+    }
+    if new_source == new_target {
+        return Err(StoreError::InvalidInput(
+            "an arrow may not point at itself".into(),
+        ));
+    }
+    if !new_weight.is_finite() {
+        return Err(StoreError::InvalidInput(
+            "arrow weight must be finite".into(),
+        ));
+    }
+    if new_valid_until.is_some_and(|u| u <= new_valid_from) {
+        return Err(StoreError::InvalidInput(
+            "valid_until must be > valid_from".into(),
+        ));
+    }
+    if new_type.role() != Some(new_role) {
+        return Err(StoreError::EdgeConflict(format!(
+            "type `{new_type}` is not valid under role `{new_role}`"
+        )));
+    }
+
+    if actor_role != AuthorRole::Human {
+        if existing.author_pubkey != actor_pubkey || existing.status != ArrowStatus::Proposed {
+            return Err(StoreError::BotCannotChangeEdgeStatus);
+        }
+        if new_status != ArrowStatus::Proposed {
+            return Err(StoreError::BotEdgeStatusForbidden {
+                requested: new_status.as_str(),
+            });
+        }
+        if new_role == ArrowRole::Structural
+            || (new_role == ArrowRole::Causal && new_type == ArrowType::RepliesTo)
+        {
+            return Err(StoreError::BotCannotChangeEdgeStatus);
+        }
+        for ep in [&new_source, &new_target] {
+            if !endpoint_is_non_vault_only_in(tx, ep, false)? {
+                return Err(StoreError::VaultOnly(ep.clone()));
+            }
+        }
+    }
+
+    for ep in [&new_source, &new_target] {
+        if !arrow_endpoint_exists_in_tx(tx, ep)? {
+            return Err(StoreError::InvalidInput(format!(
+                "endpoint `{ep}` names neither a node nor an arrow"
+            )));
+        }
+    }
+    if arrow_references_arrow_cycle_in_tx(tx, arrow_id, &new_source, &new_target)? {
+        return Err(StoreError::EdgeConflict(format!(
+            "mutating arrow `{arrow_id}` to `{new_source} -> {new_target}` would create a meta-arrow reference cycle"
+        )));
+    }
+
+    if new_status != ArrowStatus::Pruned {
+        let canon_only = new_status == ArrowStatus::Canon;
+        if arrow_would_cycle(
+            tx,
+            new_role,
+            &new_source,
+            &new_target,
+            Some(arrow_id),
+            canon_only,
+        )? {
+            return Err(StoreError::EdgeConflict(format!(
+                "arrow {new_source} -> {new_target} would create a cycle in the acyclic Arrow roles"
+            )));
+        }
+    }
+
+    let mut base_meta: serde_json::Value =
+        serde_json::from_str(&existing.meta_json).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(rationale) = &req.rationale {
+        if let serde_json::Value::Object(ref mut map) = base_meta {
+            map.insert(
+                "rationale".into(),
+                serde_json::Value::String(rationale.clone()),
+            );
+        }
+    }
+    let new_meta_json = merge_meta(base_meta, req.meta_json.as_deref())?;
+
+    let touches_visibility = matches!(existing.role, ArrowRole::Causal | ArrowRole::Structural)
+        || matches!(new_role, ArrowRole::Causal | ArrowRole::Structural);
+    let prior_vault_only = if touches_visibility {
+        Some(snapshot_vault_only_nodes_in_tx(tx)?)
+    } else {
+        None
+    };
+
+    if new_status == ArrowStatus::Canon {
+        prune_conflicting_proposed_acyclic_arrows_in_tx(
+            tx,
+            new_role,
+            &new_source,
+            &new_target,
+            Some(arrow_id),
+        )?;
+    }
+
+    let candidate_arrow = Arrow {
+        id: existing.id.clone(),
+        source_id: new_source.clone(),
+        target_id: new_target.clone(),
+        role: new_role,
+        arrow_type: new_type.clone(),
+        votes: new_votes,
+        weight: new_weight,
+        canon_hits: existing.canon_hits,
+        ghost_hits: existing.ghost_hits,
+        author_pubkey: existing.author_pubkey.clone(),
+        status: new_status,
+        valid_from: new_valid_from,
+        valid_until: new_valid_until,
+        meta_json: new_meta_json.clone(),
+        created_at: existing.created_at,
+        author_sig: existing.author_sig.clone(),
+    };
+    let digest = signing::arrow_digest(&candidate_arrow);
+    let new_sig_blob: Option<Vec<u8>> =
+        match signing::secret_key_for_local_actor(tx, &existing.author_pubkey)? {
+            Some(secret) => Some(identity::sign_bip340(&secret, &digest).to_vec()),
+            None => existing
+                .author_sig
+                .as_deref()
+                .and_then(|h| hex::decode(h).ok()),
+        };
+
+    tx.execute(
+        "UPDATE arrows \
+         SET source_id = ?1, target_id = ?2, role = ?3, type = ?4, status = ?5, \
+             weight = ?6, votes = ?7, valid_from = ?8, valid_until = ?9, \
+             meta_json = ?10, author_sig = ?11 \
+         WHERE id = ?12",
+        params![
+            new_source,
+            new_target,
+            new_role.as_str(),
+            new_type.as_str(),
+            new_status.as_str(),
+            new_weight,
+            new_votes,
+            new_valid_from,
+            new_valid_until,
+            new_meta_json,
+            new_sig_blob,
+            arrow_id
+        ],
+    )?;
+
+    if actor_role == AuthorRole::Human && new_status != existing.status {
+        let orig_role: Option<String> = tx
+            .query_row(
+                "SELECT author_role FROM actors WHERE pubkey = ?1",
+                params![existing.author_pubkey],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if matches!(orig_role.as_deref(), Some("bot" | "proxy_sim")) {
+            let standing = match new_status {
+                ArrowStatus::Canon => Some(AttestationStanding::Canon),
+                ArrowStatus::Pruned => Some(AttestationStanding::Pruned),
+                ArrowStatus::Proposed => None,
+            };
+            if let Some(st) = standing {
+                protocol::insert_root_attestation_in_tx(
+                    tx,
+                    arrow_id,
+                    st,
+                    new_valid_until,
+                    now_ms(),
+                )?;
+            }
+        }
+    }
+
+    if new_type == ArrowType::Supersedes && new_status == ArrowStatus::Canon {
+        tx.execute(
+            "UPDATE arrows SET valid_until = ?1 \
+             WHERE source_id = ?2 AND id <> ?3 AND status <> 'pruned' \
+               AND valid_from < ?1 AND (valid_until IS NULL OR valid_until > ?1)",
+            params![new_valid_from, new_target, arrow_id],
+        )?;
+    }
+
+    if touches_visibility {
+        recompute_and_ratchet_vault_only_in_tx(tx, prior_vault_only.as_ref())?;
+    }
+
+    arrow_in_tx(tx, arrow_id)?.ok_or_else(|| StoreError::EdgeNotFound(arrow_id.to_owned()))
+}
+
+pub(crate) fn delete_arrow_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    req: &DeleteArrowRequest,
+) -> Result<DeleteArrowOutcome, StoreError> {
+    let arrow_id = req.arrow_id.trim();
+    if arrow_id.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "arrow_id must not be empty".into(),
+        ));
+    }
+    let existing =
+        arrow_in_tx(tx, arrow_id)?.ok_or_else(|| StoreError::EdgeNotFound(arrow_id.to_owned()))?;
+
+    let (root_pubkey, _) = root_seed(tx)?;
+    let actor_pubkey = req
+        .actor_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&root_pubkey);
+    let actor_role = author_role_in_tx(tx, actor_pubkey)?;
+    let cascade = req.cascade_meta_arrows.unwrap_or(true);
+
+    let mut to_delete: Vec<Arrow> = vec![existing.clone()];
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    seen.insert(existing.id.clone());
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(existing.id.clone());
+    while let Some(cur) = queue.pop_front() {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {ARROW_COLUMNS} FROM arrows WHERE source_id = ?1 OR target_id = ?1 ORDER BY id"
+        ))?;
+        let dependents = stmt
+            .query_map(params![cur], row_to_arrow)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for dep in dependents {
+            if !cascade {
+                return Err(StoreError::EdgeConflict(format!(
+                    "arrow `{}` is referenced by higher-order arrow `{}` (set cascade_meta_arrows=true to delete both)",
+                    arrow_id, dep.id
+                )));
+            }
+            if seen.insert(dep.id.clone()) {
+                queue.push_back(dep.id.clone());
+                to_delete.push(dep);
+            }
+        }
+    }
+
+    if actor_role != AuthorRole::Human {
+        for a in &to_delete {
+            if a.author_pubkey != actor_pubkey || a.status != ArrowStatus::Proposed {
+                return Err(StoreError::BotCannotChangeEdgeStatus);
+            }
+        }
+    }
+
+    let touches_visibility = to_delete
+        .iter()
+        .any(|a| matches!(a.role, ArrowRole::Causal | ArrowRole::Structural));
+    let prior_vault_only = if touches_visibility {
+        Some(snapshot_vault_only_nodes_in_tx(tx)?)
+    } else {
+        None
+    };
+
+    let mut deleted_arrow_ids = Vec::with_capacity(to_delete.len());
+    let mut deleted_witness_count = 0usize;
+    for a in &to_delete {
+        tx.execute(
+            "DELETE FROM v8_inbox_markers WHERE arrow_id = ?1",
+            params![a.id],
+        )?;
+        tx.execute(
+            "DELETE FROM v8_memome_flags WHERE target_id = ?1",
+            params![a.id],
+        )?;
+        deleted_witness_count += tx.execute(
+            "DELETE FROM arrow_witnesses WHERE arrow_id = ?1",
+            params![a.id],
+        )?;
+        tx.execute("DELETE FROM arrows WHERE id = ?1", params![a.id])?;
+        deleted_arrow_ids.push(a.id.clone());
+    }
+
+    let ratcheted_vault_only_nodes = if touches_visibility {
+        recompute_and_ratchet_vault_only_in_tx(tx, prior_vault_only.as_ref())?
+    } else {
+        Vec::new()
+    };
+
+    Ok(DeleteArrowOutcome {
+        deleted_arrow_ids,
+        deleted_witness_count,
+        ratcheted_vault_only_nodes,
+    })
 }

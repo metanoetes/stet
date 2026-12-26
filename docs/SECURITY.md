@@ -25,7 +25,11 @@ This document defines **what Stet protects**, **where the trust boundaries sit**
 ## 2. Four Hard Trust Boundaries
 
 ### B1 — Local Storage, Memory & Logging (`stet-vault` / `stet daemon`)
-- **At-rest encryption:** `vault.db` is encrypted via bundled SQLCipher. Never create sidecar SQLite databases, JSON caches, or temporary files containing unencrypted `vault_only` prose, raw keystrokes, BIP-39 mnemonics, or SQLCipher passphrases.
+- **At-rest encryption & Keychain hygiene:** `vault.db` is encrypted via bundled SQLCipher. Never create sidecar SQLite databases, JSON caches, or temporary files containing unencrypted `vault_only` prose, raw keystrokes, BIP-39 mnemonics, or SQLCipher passphrases. macOS Keychain wrapping pipes secrets strictly over `/usr/bin/security -i` `stdin` (never `-w` in `argv`); `STET_VAULT_KEY_HEX` is scrubbed from `stet-vaultd` process env after vault open; model routing `api_key_env` validation blocks `STET_VAULT_KEY_*`, `STET_VAULT_DB`, `STET_IPC_SOCKET`, and raw secret prefixes.
+- **Off-the-record & mutable-edge `vault_only` ratchet:** `off_the_record` scratchpads suppress permanent L0–L2 logging and fail closed against settlement/quoting/visibility widening. Direct mutable-arrow updates/deletes (`stet arrow`) enforce a strict `vault_only` ratchet (never widening effective visibility of private closure) and preserve **Human Epistasis** (human-pinned chromatin flags and canon attestations cannot be overridden by crawlers or bots).
+- **Zero-keystroke-content sensors (`stet sensor` / `stet wrap`):** `stet wrap` suppresses capture whenever the child PTY sets `ICANON && !ECHO` (password/secret prompts), and `stet sensor` hard-disables on macOS `IsSecureEventInputEnabled()`.
+- **Localhost HTTP studio (`stet serve`) CSRF & concurrency boundary:** Enforces loopback `Host` (anti-DNS-rebinding), same-origin `Origin` / `Sec-Fetch-Site`, and `Content-Type: application/json` on `POST /api/stet-v8`, scrubs `?token=` via `history.replaceState`, and dispatches requests across a bounded `Arc<Vault>` worker pool (`<= 16` threads, `2s` initial header read timeout).
+- **Single-writer daemon routing & live-restore guard:** CLI commands (`census`, `export`, `import`, `compile`, `backup`) route over `vault.sock` when `stet-vaultd` is active; `TopologySnapshot` pairs `(writer.epoch, PRAGMA data_version)` for cross-process coherence; `stet restore` refuses to overwrite a vault while `vault.sock` is live.
 - **Log & error hygiene:** Never emit mnemonics, passphrases, `root_secret_key` bytes, or `vault_only` node content in `stdout`/`stderr`, panic strings, RPC error payloads, or debug traces.
 - **Signature-preserving local state:** Mutable UI metadata (`ui_state`, `pinned`, `linked_path`, collapsed state) must stay in unsigned `nodes.local_meta_json`, never inside signed `meta`, so local UI edits cannot corrupt BIP-340 signatures.
 
@@ -40,7 +44,8 @@ This document defines **what Stet protects**, **where the trust boundaries sit**
 
 ### B4 — MCP & Agent Gatekeeper (`stet-mcp`)
 - **Zero-key stdio boundary:** `stet-mcp` is a thin gatekeeper with zero direct filesystem access to `vault.db` or root key material.
-- **Proposal-only agent standing:** MCP tools (`propose_node`, `propose_arrow`, `propose_margin_card`) emit records attributed to a delegated child actor (`bot`) with `proposed` standing. Only an explicit human action signed by the root key produces a `canon` or `pruned` `Attestation`.
+- **Proposal-only agent standing:** MCP tools (`propose_node`, `propose_arrow`, `propose_margin_card`) emit records attributed to a delegated child actor (`bot`) with `proposed` standing, and `set_memome_flag` respects Human Epistasis and `vault_only` refusal (total 18 fail-closed tools). Only an explicit human action signed by the root key produces a `canon` or `pruned` `Attestation`.
+- **Fail-closed remote query embedding:** Both `stet-vault` (`EmbedderGate`) and DSH Host (`host/v8-embedder.js`) block sending user query strings to non-loopback `https://` endpoints unless `allow_remote_query_embed` / `allowRemoteQueryEmbed` is explicitly enabled.
 
 ---
 

@@ -793,11 +793,12 @@ mod unix_pty {
                                 match action {
                                     PtyParseAction::CancelLine => acc.clear(),
                                     PtyParseAction::Event(ev) => {
-                                        if let Some((burst_host, events)) = acc.push(ev) {
+                                        if let Some(batch) = acc.push(ev) {
                                             let _ = tx.try_send(StageSensorBurstRequest {
-                                                host_app: burst_host,
+                                                host_app: batch.host_app,
                                                 submitted_at_ms: Some(now_ms()),
-                                                events,
+                                                events: batch.events,
+                                                session_id: Some(batch.session_id),
                                             });
                                         }
                                     }
@@ -824,6 +825,24 @@ mod unix_pty {
             }
 
             if poll_rc == 0 {
+                // Burst-aligned throttled checkpoint: if typing paused >= 4.1s outside password
+                // mode, stage one snapshot in-place (keeping buffer intact for subsequent bursts).
+                if acc.has_dirty_pending() {
+                    if is_pty_password_mode(master_raw) {
+                        parser.reset();
+                        acc.clear();
+                    } else {
+                        let now_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                        if let Some(batch) = acc.flush_if_burst_idle(now_us) {
+                            let _ = tx.try_send(StageSensorBurstRequest {
+                                host_app: batch.host_app,
+                                submitted_at_ms: Some(now_ms()),
+                                events: batch.events,
+                                session_id: Some(batch.session_id),
+                            });
+                        }
+                    }
+                }
                 if let Ok(Some(_)) = child.try_wait() {
                     // Drain any final bytes buffered in master PTY before exiting.
                     loop {

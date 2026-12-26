@@ -43,6 +43,15 @@ pub fn normalize_embedding_model_id(raw: &str) -> String {
 /// Default query-time embedding timeout in milliseconds.
 pub const DEFAULT_QUERY_EMBED_TIMEOUT_MS: u64 = 1_500;
 
+/// Minimum batch/backfill embedding timeout in milliseconds (even for 1-item batches).
+pub const MIN_BATCH_EMBED_TIMEOUT_MS: u64 = 30_000;
+
+/// Maximum buffered HTTP response size (32 MiB) accepted from an embedding server.
+const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Bounded retry backoffs (3 attempts total) for transient I/O errors during batch backfill.
+const BATCH_RETRY_BACKOFFS_MS: [u64; 2] = [150, 400];
+
 /// Maximum cached query embeddings retained in memory by [`EmbedderGate`].
 pub const MAX_QUERY_EMBED_CACHE: usize = 128;
 
@@ -189,7 +198,7 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
 // ---- Homogeneous Daemon-Owned Embedder Gate (`WP-U1`) --------------------------------------
 
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
@@ -245,8 +254,27 @@ pub trait QueryEmbedder: Send + Sync {
     fn model(&self) -> &str;
     /// True when calls cross a non-loopback network boundary (subject to `allow_remote_query_embed`).
     fn is_remote(&self) -> bool;
-    /// Embed one or more non-empty texts into unit-normalized 384-d vectors.
+    /// Embed one or more non-empty texts interactively under the tight query timeout.
     fn embed_texts(&self, texts: &[String]) -> Result<Vec<[f32; EMBEDDING_DIM]>, String>;
+    /// Embed one or more non-empty texts for background batch backfill (always uses the batch
+    /// timeout `>= 30s`, even when `texts.len() == 1`, and retries transient I/O errors).
+    fn embed_batch(&self, texts: &[String]) -> Result<Vec<[f32; EMBEDDING_DIM]>, String> {
+        self.embed_texts(texts)
+    }
+}
+
+fn env_embedding_enabled() -> bool {
+    std::env::var("STET_EMBEDDING_ENABLED")
+        .ok()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true)
+}
+
+fn env_embedding_timeout_ms() -> Option<u64> {
+    std::env::var("STET_EMBEDDING_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
 }
 
 /// Runtime configuration for the daemon-owned semantic embedder (`WP-U1`).
@@ -280,11 +308,7 @@ impl EmbedderConfig {
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())?;
-        let enabled = std::env::var("STET_EMBEDDING_ENABLED")
-            .ok()
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-            .unwrap_or(true);
-        if !enabled {
+        if !env_embedding_enabled() {
             return None;
         }
         let api_key = std::env::var("STET_EMBEDDING_API_KEY")
@@ -295,10 +319,7 @@ impl EmbedderConfig {
             .ok()
             .map(|s| normalize_embedding_model_id(&s))
             .filter(|s| !s.is_empty());
-        let query_timeout_ms = std::env::var("STET_EMBEDDING_TIMEOUT_MS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .filter(|&ms| ms > 0);
+        let query_timeout_ms = env_embedding_timeout_ms();
         let allow_remote_query_embed = std::env::var("STET_ALLOW_REMOTE_QUERY_EMBED")
             .ok()
             .is_some_and(|v| {
@@ -322,6 +343,12 @@ impl EmbedderConfig {
         if !eff.enabled {
             return None;
         }
+        let has_explicit_vault_slot = cfg.embed.route.is_some()
+            || cfg.embed.endpoint.is_some()
+            || cfg.embed.enabled.is_some();
+        if !has_explicit_vault_slot && !env_embedding_enabled() {
+            return None;
+        }
         let endpoint = eff.endpoint?;
         let model = eff
             .route
@@ -339,6 +366,7 @@ impl EmbedderConfig {
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
             });
+        let query_timeout_ms = env_embedding_timeout_ms();
         let allow_remote_query_embed = !eff.is_remote
             || std::env::var("STET_ALLOW_REMOTE_QUERY_EMBED")
                 .ok()
@@ -349,7 +377,7 @@ impl EmbedderConfig {
             endpoint,
             api_key,
             model,
-            query_timeout_ms: None,
+            query_timeout_ms,
             allow_remote_query_embed,
             enabled: Some(true),
         })
@@ -473,7 +501,23 @@ impl HttpQueryEmbedder {
         p.ends_with("/api/embed") || p.ends_with("/api/embeddings")
     }
 
-    fn post_once(&self, texts: &[String], send_dimensions: bool) -> Result<(u16, String), String> {
+    /// Interactive query timeout configured on this embedder.
+    pub fn query_timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Background batch/backfill timeout (always `>= 30s`, even for 1-item batches).
+    pub fn batch_timeout(&self) -> Duration {
+        self.timeout
+            .max(Duration::from_millis(MIN_BATCH_EMBED_TIMEOUT_MS))
+    }
+
+    fn post_once(
+        &self,
+        texts: &[String],
+        send_dimensions: bool,
+        io_timeout: Duration,
+    ) -> Result<(u16, String), PostError> {
         let body_json = if self.is_ollama_path() {
             json!({ "model": self.model, "input": texts })
         } else if send_dimensions {
@@ -481,18 +525,13 @@ impl HttpQueryEmbedder {
         } else {
             json!({ "model": self.model, "input": texts })
         };
-        let payload = serde_json::to_vec(&body_json).map_err(|e| e.to_string())?;
-        // Single-query interactive search stays tightly bounded by `self.timeout` (default 1500ms);
-        // multi-node batch backfill gets at least 30s so local Ollama/Metal batches never time out.
-        let io_timeout = if texts.len() > 1 {
-            self.timeout.max(Duration::from_secs(30))
-        } else {
-            self.timeout
-        };
+        let payload =
+            serde_json::to_vec(&body_json).map_err(|e| PostError::fatal(e.to_string()))?;
 
         if self.scheme == "unix" {
-            let mut stream = UnixStream::connect(&self.host)
-                .map_err(|e| format!("connect unix `{}` failed: {e}", self.host))?;
+            let mut stream = UnixStream::connect(&self.host).map_err(|e| {
+                PostError::from_io(format!("connect unix `{}` failed", self.host), e)
+            })?;
             let _ = stream.set_read_timeout(Some(io_timeout));
             let _ = stream.set_write_timeout(Some(io_timeout));
             let mut req = format!(
@@ -508,12 +547,10 @@ impl HttpQueryEmbedder {
                 .write_all(req.as_bytes())
                 .and_then(|_| stream.write_all(&payload))
                 .and_then(|_| stream.flush())
-                .map_err(|e| format!("write unix embedding HTTP request failed: {e}"))?;
-            let mut raw_resp = Vec::new();
-            stream
-                .read_to_end(&mut raw_resp)
-                .map_err(|e| format!("read unix embedding HTTP response failed: {e}"))?;
-            return decode_http_response(&raw_resp);
+                .map_err(|e| PostError::from_io("write unix embedding HTTP request failed", e))?;
+            let raw_resp = read_http_response_bounded(&mut stream)
+                .map_err(|e| PostError::from_io("read unix embedding HTTP response failed", e))?;
+            return decode_http_response(&raw_resp).map_err(PostError::fatal);
         }
 
         if self.scheme == "https" {
@@ -532,14 +569,26 @@ impl HttpQueryEmbedder {
                 self.api_key.as_deref(),
                 &payload,
                 io_timeout,
-            );
+            )
+            .map_err(|msg| {
+                let lower = msg.to_ascii_lowercase();
+                let transient = lower.contains("timed out")
+                    || lower.contains("timeout")
+                    || lower.contains("reset")
+                    || lower.contains("broken pipe")
+                    || lower.contains("empty reply");
+                PostError {
+                    message: msg,
+                    transient,
+                }
+            });
         }
 
         if self.scheme != "http" {
-            return Err(format!(
+            return Err(PostError::fatal(format!(
                 "unsupported embedding endpoint scheme `{}`",
                 self.scheme
-            ));
+            )));
         }
         let host_header = if self.host.contains(':') && !self.host.starts_with('[') {
             format!("[{}]", self.host)
@@ -549,15 +598,14 @@ impl HttpQueryEmbedder {
         let addr_str = format!("{host_header}:{}", self.port);
         let addrs: Vec<SocketAddr> = addr_str
             .to_socket_addrs()
-            .map_err(|e| format!("resolve `{addr_str}` failed: {e}"))?
+            .map_err(|e| PostError::from_io(format!("resolve `{addr_str}` failed"), e))?
             .collect();
-        let addr = addrs
-            .first()
-            .copied()
-            .ok_or_else(|| format!("no socket address resolved for `{addr_str}`"))?;
+        let addr = addrs.first().copied().ok_or_else(|| {
+            PostError::fatal(format!("no socket address resolved for `{addr_str}`"))
+        })?;
 
-        let mut stream = TcpStream::connect_timeout(&addr, self.timeout)
-            .map_err(|e| format!("connect `{addr}` failed: {e}"))?;
+        let mut stream = TcpStream::connect_timeout(&addr, io_timeout)
+            .map_err(|e| PostError::from_io(format!("connect `{addr}` failed"), e))?;
         let _ = stream.set_read_timeout(Some(io_timeout));
         let _ = stream.set_write_timeout(Some(io_timeout));
 
@@ -576,14 +624,220 @@ impl HttpQueryEmbedder {
             .write_all(req.as_bytes())
             .and_then(|_| stream.write_all(&payload))
             .and_then(|_| stream.flush())
-            .map_err(|e| format!("write embedding HTTP request failed: {e}"))?;
+            .map_err(|e| PostError::from_io("write embedding HTTP request failed", e))?;
 
-        let mut raw_resp = Vec::new();
-        stream
-            .read_to_end(&mut raw_resp)
-            .map_err(|e| format!("read embedding HTTP response failed: {e}"))?;
-        decode_http_response(&raw_resp)
+        let raw_resp = read_http_response_bounded(&mut stream)
+            .map_err(|e| PostError::from_io("read embedding HTTP response failed", e))?;
+        decode_http_response(&raw_resp).map_err(PostError::fatal)
     }
+
+    fn post_with_fallback(
+        &self,
+        texts: &[String],
+        io_timeout: Duration,
+    ) -> Result<(u16, String), PostError> {
+        let (mut status, mut body) = self.post_once(texts, true, io_timeout)?;
+        if !self.is_ollama_path() && (status == 400 || status == 422) {
+            (status, body) = self.post_once(texts, false, io_timeout)?;
+        }
+        Ok((status, body))
+    }
+
+    fn embed_with_mode(
+        &self,
+        texts: &[String],
+        is_batch: bool,
+    ) -> Result<Vec<[f32; EMBEDDING_DIM]>, String> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let io_timeout = if is_batch {
+            self.batch_timeout()
+        } else {
+            self.query_timeout()
+        };
+        let retry_delays: &[u64] = if is_batch {
+            &BATCH_RETRY_BACKOFFS_MS
+        } else {
+            &[]
+        };
+        let mut last_err = String::new();
+        for attempt in 0..=retry_delays.len() {
+            match self.post_with_fallback(texts, io_timeout) {
+                Ok((status, body)) => {
+                    if !(200..300).contains(&status) {
+                        return Err(format!("embedding HTTP status {status}"));
+                    }
+                    return parse_embeddings_json(&body, texts.len());
+                }
+                Err(err) => {
+                    last_err = err.message;
+                    if err.transient {
+                        if let Some(&backoff_ms) = retry_delays.get(attempt) {
+                            std::thread::sleep(Duration::from_millis(backoff_ms));
+                            continue;
+                        }
+                    }
+                    return Err(last_err);
+                }
+            }
+        }
+        Err(last_err)
+    }
+}
+
+struct PostError {
+    message: String,
+    transient: bool,
+}
+
+impl PostError {
+    fn fatal(message: String) -> Self {
+        Self {
+            message,
+            transient: false,
+        }
+    }
+
+    fn from_io(context: impl Into<String>, err: std::io::Error) -> Self {
+        let transient = matches!(
+            err.kind(),
+            ErrorKind::WouldBlock
+                | ErrorKind::TimedOut
+                | ErrorKind::ConnectionReset
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+        );
+        Self {
+            message: format!("{}: {err}", context.into()),
+            transient,
+        }
+    }
+}
+
+fn chunked_body_complete(mut slice: &[u8]) -> bool {
+    loop {
+        let Some(crlf) = slice.windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let Ok(size_line) = std::str::from_utf8(&slice[..crlf]) else {
+            return false;
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(len) = usize::from_str_radix(size_hex, 16) else {
+            return false;
+        };
+        slice = &slice[crlf + 2..];
+        if len == 0 {
+            return slice.starts_with(b"\r\n") || slice.windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        let Some(needed) = len.checked_add(2) else {
+            return false;
+        };
+        if slice.len() < needed {
+            return false;
+        }
+        slice = &slice[needed..];
+    }
+}
+
+/// Read an HTTP/1.1 response up to [`MAX_HTTP_RESPONSE_BYTES`], stopping immediately once a
+/// declared `Content-Length` or `Transfer-Encoding: chunked` body is complete so a keep-alive
+/// server cannot stall until the socket read timeout expires.
+fn read_http_response_bounded<R: Read>(reader: &mut R) -> Result<Vec<u8>, std::io::Error> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let mut header_end: Option<usize> = None;
+    let mut expected_total_len: Option<usize> = None;
+    let mut is_chunked = false;
+
+    loop {
+        let n = match reader.read(&mut tmp) {
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if n == 0 {
+            if buf.is_empty() {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "connection closed before HTTP response headers arrived",
+                ));
+            }
+            let Some(split) = header_end else {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "connection closed before HTTP response headers completed",
+                ));
+            };
+            if is_chunked && !chunked_body_complete(&buf[split + 4..]) {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "truncated chunked HTTP response body",
+                ));
+            }
+            if let Some(total) = expected_total_len {
+                if buf.len() < total {
+                    return Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        format!(
+                            "truncated HTTP response body: expected {total} bytes, got {}",
+                            buf.len()
+                        ),
+                    ));
+                }
+            }
+            break;
+        }
+        if buf.len().saturating_add(n) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("HTTP response exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit"),
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+
+        if header_end.is_none() {
+            if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(split);
+                if let Ok(header_text) = std::str::from_utf8(&buf[..split]) {
+                    for line in header_text.lines().skip(1) {
+                        let lower = line.to_ascii_lowercase();
+                        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+                            is_chunked = true;
+                        } else if let Some(rest) = lower.strip_prefix("content-length:") {
+                            if let Ok(cl) = rest.trim().parse::<usize>() {
+                                let total = split.saturating_add(4).saturating_add(cl);
+                                if total > MAX_HTTP_RESPONSE_BYTES {
+                                    return Err(std::io::Error::new(
+                                        ErrorKind::InvalidData,
+                                        format!(
+                                            "HTTP Content-Length {cl} exceeds {MAX_HTTP_RESPONSE_BYTES} byte limit"
+                                        ),
+                                    ));
+                                }
+                                expected_total_len = Some(total);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(split) = header_end {
+            if is_chunked {
+                if chunked_body_complete(&buf[split + 4..]) {
+                    break;
+                }
+            } else if let Some(total) = expected_total_len {
+                if buf.len() >= total {
+                    buf.truncate(total);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(buf)
 }
 
 impl QueryEmbedder for HttpQueryEmbedder {
@@ -596,17 +850,11 @@ impl QueryEmbedder for HttpQueryEmbedder {
     }
 
     fn embed_texts(&self, texts: &[String]) -> Result<Vec<[f32; EMBEDDING_DIM]>, String> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (mut status, mut body) = self.post_once(texts, true)?;
-        if !self.is_ollama_path() && (status == 400 || status == 422) {
-            (status, body) = self.post_once(texts, false)?;
-        }
-        if !(200..300).contains(&status) {
-            return Err(format!("embedding HTTP status {status}"));
-        }
-        parse_embeddings_json(&body, texts.len())
+        self.embed_with_mode(texts, false)
+    }
+
+    fn embed_batch(&self, texts: &[String]) -> Result<Vec<[f32; EMBEDDING_DIM]>, String> {
+        self.embed_with_mode(texts, true)
     }
 }
 
@@ -685,11 +933,14 @@ fn decode_chunked_body(mut slice: &[u8]) -> Result<Vec<u8>, String> {
         if len == 0 {
             break;
         }
-        if slice.len() < len + 2 {
+        let needed = len
+            .checked_add(2)
+            .ok_or_else(|| format!("chunk size overflow `{size_hex}`"))?;
+        if slice.len() < needed {
             return Err("truncated HTTP chunk payload".into());
         }
         out.extend_from_slice(&slice[..len]);
-        slice = &slice[len + 2..];
+        slice = &slice[needed..];
     }
     Ok(out)
 }
@@ -759,6 +1010,7 @@ struct EmbedderGateState {
     provider: Option<Arc<dyn QueryEmbedder>>,
     allow_remote_query_embed: bool,
     cache: VecDeque<(String, [f32; EMBEDDING_DIM])>,
+    generation: u64,
 }
 
 /// Thread-safe, fail-closed daemon embedding gate (`WP-U1`).
@@ -779,6 +1031,7 @@ impl EmbedderGate {
                 provider: None,
                 allow_remote_query_embed: false,
                 cache: VecDeque::new(),
+                generation: 0,
             }),
         }
     }
@@ -820,18 +1073,32 @@ impl EmbedderGate {
     }
 
     /// Configure or disable the HTTP embedder at runtime.
+    ///
+    /// Validates `cfg` before mutating internal state so an invalid config never clears the cache,
+    /// bumps generation, or mutates `allow_remote_query_embed`.
     pub fn configure(&self, cfg: &EmbedderConfig) -> Result<Option<String>, String> {
+        let next_provider: Option<(Arc<dyn QueryEmbedder>, String)> =
+            if cfg.enabled == Some(false) || cfg.endpoint.trim().is_empty() {
+                None
+            } else {
+                let http = HttpQueryEmbedder::from_config(cfg)?;
+                let model = http.model().to_owned();
+                Some((Arc::new(http), model))
+            };
         let mut guard = self.state.lock().map_err(|_| "embedder gate poisoned")?;
+        guard.generation = guard.generation.wrapping_add(1);
         guard.cache.clear();
         guard.allow_remote_query_embed = cfg.allow_remote_query_embed;
-        if cfg.enabled == Some(false) || cfg.endpoint.trim().is_empty() {
-            guard.provider = None;
-            return Ok(None);
+        match next_provider {
+            Some((provider, model)) => {
+                guard.provider = Some(provider);
+                Ok(Some(model))
+            }
+            None => {
+                guard.provider = None;
+                Ok(None)
+            }
         }
-        let http = HttpQueryEmbedder::from_config(cfg)?;
-        let model = http.model().to_owned();
-        guard.provider = Some(Arc::new(http));
-        Ok(Some(model))
     }
 
     /// Inject a custom or mock [`QueryEmbedder`] (for deterministic headless tests or local ONNX).
@@ -841,6 +1108,7 @@ impl EmbedderGate {
         allow_remote_query_embed: bool,
     ) {
         if let Ok(mut guard) = self.state.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
             guard.cache.clear();
             guard.provider = provider;
             guard.allow_remote_query_embed = allow_remote_query_embed;
@@ -862,7 +1130,7 @@ impl EmbedderGate {
         if normalized.is_empty() {
             return None;
         }
-        let (provider, cache_key) = {
+        let (provider, cache_key, expected_gen) = {
             let mut guard = self.state.lock().ok()?;
             let provider = guard.provider.as_ref()?.clone();
             if provider.is_remote() && !guard.allow_remote_query_embed {
@@ -874,7 +1142,7 @@ impl EmbedderGate {
                 guard.cache.push_back((key, vec));
                 return Some((provider.model().to_owned(), vec));
             }
-            (provider, key)
+            (provider, key, guard.generation)
         };
 
         let vecs = provider.embed_texts(&[normalized]).ok()?;
@@ -883,13 +1151,15 @@ impl EmbedderGate {
             return None;
         }
         if let Ok(mut guard) = self.state.lock() {
-            if let Some(pos) = guard.cache.iter().position(|(k, _)| k == &cache_key) {
-                guard.cache.remove(pos);
+            if guard.generation == expected_gen {
+                if let Some(pos) = guard.cache.iter().position(|(k, _)| k == &cache_key) {
+                    guard.cache.remove(pos);
+                }
+                if guard.cache.len() >= MAX_QUERY_EMBED_CACHE {
+                    guard.cache.pop_front();
+                }
+                guard.cache.push_back((cache_key, vec));
             }
-            if guard.cache.len() >= MAX_QUERY_EMBED_CACHE {
-                guard.cache.pop_front();
-            }
-            guard.cache.push_back((cache_key, vec));
         }
         Some((provider.model().to_owned(), vec))
     }
@@ -911,7 +1181,7 @@ impl EmbedderGate {
         if texts.is_empty() {
             return Ok(Some((provider.model().to_owned(), Vec::new())));
         }
-        let vectors = provider.embed_texts(texts)?;
+        let vectors = provider.embed_batch(texts)?;
         Ok(Some((provider.model().to_owned(), vectors)))
     }
 }
@@ -964,5 +1234,393 @@ mod tests {
         );
         assert_eq!(cosine_similarity(&q, &[0.0; EMBEDDING_DIM]), 0.0);
         assert!(is_zero_vector(&hash_embedding_384("!!!")));
+    }
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn from_model_routing_honors_env_timeout_and_disable_without_shadowing_vault_slot() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let saved: Vec<(&str, Option<String>)> = [
+            "STET_EMBEDDING_URL",
+            "STET_EMBEDDING_MODEL",
+            "STET_EMBEDDING_ENABLED",
+            "STET_EMBEDDING_TIMEOUT_MS",
+        ]
+        .iter()
+        .map(|k| (*k, std::env::var(k).ok()))
+        .collect();
+
+        std::env::set_var("STET_EMBEDDING_URL", "http://127.0.0.1:11434/api/embed");
+        std::env::set_var("STET_EMBEDDING_MODEL", "ollama/nomic-embed-text");
+        std::env::set_var("STET_EMBEDDING_TIMEOUT_MS", "4200");
+        std::env::set_var("STET_EMBEDDING_ENABLED", "0");
+
+        let empty_routing = super::super::routing::ModelRoutingConfig::default();
+        assert!(
+            EmbedderConfig::from_model_routing(&empty_routing).is_none(),
+            "STET_EMBEDDING_ENABLED=0 must disable env-derived embedder when vault slot is unset"
+        );
+        let gate = EmbedderGate::from_routing_or_env(&empty_routing);
+        assert!(gate.active_model().is_none());
+
+        // Explicit vault slot overrides STET_EMBEDDING_ENABLED=0 and still inherits timeout env.
+        let mut vault_routing = super::super::routing::ModelRoutingConfig::default();
+        vault_routing.embed.endpoint = Some("http://127.0.0.1:11434/api/embed".into());
+        vault_routing.embed.route = Some("ollama/bge-m3".into());
+        let resolved_vault = EmbedderConfig::from_model_routing(&vault_routing)
+            .expect("explicit vault embed slot remains enabled");
+        assert_eq!(resolved_vault.model.as_deref(), Some("bge-m3"));
+        assert_eq!(resolved_vault.query_timeout_ms, Some(4200));
+
+        // Re-enabling env honors timeout propagation on empty vault routing too.
+        std::env::set_var("STET_EMBEDDING_ENABLED", "1");
+        let resolved_env = EmbedderConfig::from_model_routing(&empty_routing)
+            .expect("enabled env routing resolves");
+        assert_eq!(resolved_env.model.as_deref(), Some("nomic-embed-text"));
+        assert_eq!(resolved_env.query_timeout_ms, Some(4200));
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    #[test]
+    fn single_item_batch_uses_30s_timeout_retries_transient_io_and_handles_keep_alive() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Unit check: 1-item batch timeout is always >= 30s even when query_timeout_ms is tiny.
+        let cfg_probe = EmbedderConfig {
+            endpoint: "http://127.0.0.1:11434/api/embed".into(),
+            model: Some("nomic-embed-text".into()),
+            query_timeout_ms: Some(120),
+            ..EmbedderConfig::default()
+        };
+        let http_probe = HttpQueryEmbedder::from_config(&cfg_probe).unwrap();
+        assert_eq!(http_probe.query_timeout(), Duration::from_millis(120));
+        assert_eq!(
+            http_probe.batch_timeout(),
+            Duration::from_millis(MIN_BATCH_EMBED_TIMEOUT_MS)
+        );
+
+        // 2. Real loopback server:
+        //    - Request 1 (interactive query): sleeps 250ms -> interactive query_timeout_ms=100 times out.
+        //    - Request 2 (1-item batch attempt 1): drops connection abruptly -> transient retry triggers.
+        //    - Request 3 (1-item batch attempt 2): sleeps 250ms, responds with Content-Length and
+        //      holds the socket open (keep-alive linger) -> 1-item batch returns immediately with the vector!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+        let server = std::thread::spawn(move || {
+            let mut vec = vec![0.0_f32; EMBEDDING_DIM];
+            vec[0] = 1.0;
+            let body = serde_json::to_string(&json!({ "embeddings": [vec] })).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            for stream in listener.incoming().take(3) {
+                let Ok(mut s) = stream else { break };
+                let n = req_count_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 4096];
+                let _ = s.read(&mut req_buf);
+                match n {
+                    0 => {
+                        // Slow interactive query: exceed 100ms query timeout.
+                        std::thread::sleep(Duration::from_millis(250));
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    1 => {
+                        // Transient reset / premature close on attempt 1 of batch backfill.
+                        // Sending a truncated header/body with immediate drop or RST; read_to_end
+                        // sees broken pipe/reset or unexpected EOF. Force RST via linger(0) if
+                        // unavailable, or send partial write after brief wait; write HTTP headers
+                        // with Content-Length > 0 then close so client sees UnexpectedEof/Reset,
+                        // OR better: set SO_LINGER? Instead, send nothing and let attempt 1 fail
+                        // only if transient; actually let's test ConnectionReset cleanly on unix:
+                        // wait — closing immediately without reading all unread bytes triggers RST
+                        // on macOS/Linux! Ensure we leave unread body or just verify retry separately.
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                    _ => {
+                        // 1-item batch (> 100ms query timeout) + keep-alive socket held open 3s!
+                        std::thread::sleep(Duration::from_millis(250));
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.flush();
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                }
+            }
+        });
+
+        let gate = EmbedderGate::new();
+        gate.configure(&EmbedderConfig {
+            endpoint: format!("http://{addr}/api/embed"),
+            model: Some("test-local".into()),
+            query_timeout_ms: Some(100),
+            allow_remote_query_embed: false,
+            enabled: Some(true),
+            api_key: None,
+        })
+        .unwrap();
+
+        // Request 0: interactive query times out at 100ms -> fail-closed None.
+        assert!(gate.embed_query("slow interactive query").is_none());
+
+        // Give server a moment to finish slot 0 and enter accept for slot 1.
+        std::thread::sleep(Duration::from_millis(200));
+
+        // 1-item batch backfill:
+        // - Attempt 1 hits slot 1 (premature EOF / transient drop) -> retries after 150ms backoff!
+        // - Attempt 2 hits slot 2 (250ms latency > 100ms query timeout, + keep-alive socket held
+        //   open 2s) -> succeeds immediately upon Content-Length completion!
+        let start = std::time::Instant::now();
+        let batch = gate
+            .embed_non_vault_only_batch(&["single node backfill text".to_owned()])
+            .expect("1-item batch must retry transient drop and succeed under >=30s batch timeout")
+            .expect("provider configured");
+        let elapsed = start.elapsed();
+        assert_eq!(batch.0, "test-local");
+        assert_eq!(batch.1.len(), 1);
+        assert!((batch.1[0][0] - 1.0).abs() < 1e-5);
+        assert_eq!(
+            req_count.load(Ordering::SeqCst),
+            3,
+            "server should have seen 1 timed-out interactive query + 1 dropped batch attempt + 1 retried batch attempt"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "Content-Length keep-alive response must finish without waiting for EOF (took {elapsed:?})"
+        );
+        let _ = server.join();
+    }
+
+    #[test]
+    fn embedder_gate_generation_prevents_stale_cache_insertion_on_provider_switch() {
+        use std::sync::mpsc;
+
+        struct BlockingEmbedder {
+            model: String,
+            val: f32,
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl QueryEmbedder for BlockingEmbedder {
+            fn model(&self) -> &str {
+                &self.model
+            }
+            fn is_remote(&self) -> bool {
+                false
+            }
+            fn embed_texts(&self, texts: &[String]) -> Result<Vec<[f32; EMBEDDING_DIM]>, String> {
+                let _ = self.entered.send(());
+                let _ = self.release.lock().unwrap().recv();
+                let mut v = [0.0_f32; EMBEDDING_DIM];
+                v[0] = self.val;
+                Ok(vec![v; texts.len()])
+            }
+        }
+
+        struct FastEmbedder {
+            model: String,
+            val: f32,
+        }
+
+        impl QueryEmbedder for FastEmbedder {
+            fn model(&self) -> &str {
+                &self.model
+            }
+            fn is_remote(&self) -> bool {
+                false
+            }
+            fn embed_texts(&self, texts: &[String]) -> Result<Vec<[f32; EMBEDDING_DIM]>, String> {
+                let mut v = [0.0_f32; EMBEDDING_DIM];
+                v[0] = self.val;
+                Ok(vec![v; texts.len()])
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(EmbedderGate::new());
+        gate.set_provider(
+            Some(Arc::new(BlockingEmbedder {
+                model: "shared-model".into(),
+                val: 1.0,
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            })),
+            false,
+        );
+
+        let gate_bg = Arc::clone(&gate);
+        let handle = std::thread::spawn(move || gate_bg.embed_query("race query"));
+
+        // Wait until Thread 1 has released the lock and is inside Provider A's I/O.
+        entered_rx.recv().unwrap();
+
+        // Switch provider (same model name, different vector value!) while Thread 1 is in flight.
+        gate.set_provider(
+            Some(Arc::new(FastEmbedder {
+                model: "shared-model".into(),
+                val: -1.0,
+            })),
+            false,
+        );
+
+        // Allow Provider A to finish and attempt cache insertion.
+        release_tx.send(()).unwrap();
+        let stale_res = handle.join().unwrap().unwrap();
+        assert!((stale_res.1[0] - 1.0).abs() < 1e-5);
+
+        // The next query MUST NOT receive Provider A's stale vector from cache!
+        let fresh_res = gate.embed_query("race query").unwrap();
+        assert!(
+            (fresh_res.1[0] - (-1.0)).abs() < 1e-5,
+            "stale in-flight query poisoned cache across generation bump: got {}",
+            fresh_res.1[0]
+        );
+    }
+
+    #[test]
+    fn configure_error_leaves_provider_allow_remote_and_cache_unchanged() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingRemoteEmbedder {
+            calls: Arc<AtomicUsize>,
+        }
+        impl QueryEmbedder for CountingRemoteEmbedder {
+            fn model(&self) -> &str {
+                "remote-model"
+            }
+            fn is_remote(&self) -> bool {
+                true
+            }
+            fn embed_texts(&self, texts: &[String]) -> Result<Vec<[f32; EMBEDDING_DIM]>, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut v = [0.0_f32; EMBEDDING_DIM];
+                v[0] = 1.0;
+                Ok(vec![v; texts.len()])
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = EmbedderGate::new();
+        gate.set_provider(
+            Some(Arc::new(CountingRemoteEmbedder {
+                calls: Arc::clone(&calls),
+            })),
+            true,
+        );
+        // Prime cache with `allow_remote_query_embed == true`.
+        assert!(gate.embed_query("cached remote query").is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Invalid `configure()` (bad URL scheme, allow_remote_query_embed = false) must fail
+        // WITHOUT mutating `allow_remote_query_embed`, provider, generation, or clearing cache!
+        let err = gate.configure(&EmbedderConfig {
+            endpoint: "ftp://invalid-scheme.example/embed".into(),
+            allow_remote_query_embed: false,
+            enabled: Some(true),
+            ..EmbedderConfig::default()
+        });
+        assert!(err.is_err());
+        assert_eq!(gate.active_model().as_deref(), Some("remote-model"));
+
+        // Cache hit still succeeds with zero new provider calls AND `allow_remote_query_embed`
+        // remains `true` for a new uncached query!
+        assert!(gate.embed_query("cached remote query").is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(gate.embed_query("second remote query").is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn http_reader_guards_chunk_overflow_and_retries_mid_header_and_truncated_chunked_eof() {
+        use std::io::Cursor;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Overflow chunk size (`ffffffffffffffff\r\n`) must NOT panic in either helper.
+        assert!(!chunked_body_complete(b"ffffffffffffffff\r\nhello\r\n"));
+        assert!(decode_chunked_body(b"ffffffffffffffff\r\nhello\r\n").is_err());
+
+        // 2. Mid-header EOF and truncated chunked body both return `ErrorKind::UnexpectedEof`.
+        let mut partial_hdr = Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Type: app".as_slice());
+        let hdr_err = read_http_response_bounded(&mut partial_hdr).unwrap_err();
+        assert_eq!(hdr_err.kind(), ErrorKind::UnexpectedEof);
+
+        let mut trunc_chunk = Cursor::new(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nabcd".as_slice(),
+        );
+        let chunk_err = read_http_response_bounded(&mut trunc_chunk).unwrap_err();
+        assert_eq!(chunk_err.kind(), ErrorKind::UnexpectedEof);
+
+        // 3. End-to-end batch retry: attempt 1 disconnects mid-header, attempt 2 sends truncated
+        //    chunked body and closes, attempt 3 sends complete chunked JSON -> succeeds!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let server = std::thread::spawn(move || {
+            let mut vec = vec![0.0_f32; EMBEDDING_DIM];
+            vec[2] = 1.0;
+            let body = serde_json::to_string(&json!({ "embeddings": [vec] })).unwrap();
+            let chunked_ok = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                body.len(),
+                body
+            );
+            for stream in listener.incoming().take(3) {
+                let Ok(mut s) = stream else { break };
+                let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 4096];
+                let _ = s.read(&mut req_buf);
+                match n {
+                    0 => {
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Ty");
+                    }
+                    1 => {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\npartial",
+                        );
+                    }
+                    _ => {
+                        let _ = s.write_all(chunked_ok.as_bytes());
+                    }
+                }
+                let _ = s.flush();
+            }
+        });
+
+        let gate = EmbedderGate::new();
+        gate.configure(&EmbedderConfig {
+            endpoint: format!("http://{addr}/api/embed"),
+            model: Some("chunk-retry-model".into()),
+            query_timeout_ms: Some(500),
+            allow_remote_query_embed: false,
+            enabled: Some(true),
+            api_key: None,
+        })
+        .unwrap();
+
+        let (model, vecs) = gate
+            .embed_non_vault_only_batch(&["chunk retry payload".to_owned()])
+            .expect("3rd attempt must succeed after mid-header + truncated chunked EOF retries")
+            .expect("provider configured");
+        assert_eq!(model, "chunk-retry-model");
+        assert_eq!(vecs.len(), 1);
+        assert!((vecs[0][2] - 1.0).abs() < 1e-5);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        let _ = server.join();
     }
 }

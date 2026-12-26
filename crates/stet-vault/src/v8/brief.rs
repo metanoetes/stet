@@ -49,6 +49,14 @@ pub struct CachedDistillation {
     pub created_at: i64,
 }
 
+/// One concise hydrated ancestor entry in [`BriefCanonItem::superseded_lineage`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefSupersededItem {
+    pub node_id: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
 /// One active canon claim in [`TopicBrief::live_canon`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BriefCanonItem {
@@ -65,6 +73,8 @@ pub struct BriefCanonItem {
     pub content: String,
     pub score: f64,
     pub superseded_ancestors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded_lineage: Vec<BriefSupersededItem>,
     pub created_at: i64,
 }
 
@@ -152,6 +162,10 @@ pub struct BriefPivotItem {
     pub arrow_id: String,
     pub newer_node_id: String,
     pub superseded_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newer_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_excerpt: Option<String>,
     pub valid_from: i64,
     pub gloss_summary: Option<String>,
 }
@@ -187,6 +201,9 @@ pub struct TopicBrief {
     pub chronology_findings: Vec<super::routing::ChronologyFinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_quotes: Vec<super::credo_prompts::PromptQuoteHit>,
+    /// Unread/surfaced salient crawler findings anchored to nodes/memes in this topic region.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subconscious_inbox: Vec<super::memome::RegionInboxItem>,
     pub voice_and_posture: BriefVoiceAndPosture,
 }
 
@@ -216,6 +233,41 @@ fn resolve_terminal_successor(
         cur = newer.clone();
     }
     (cur, ancestors)
+}
+
+const MAX_SUPERSEDES_WALK_DEPTH: usize = 16;
+
+type SupersedesTargetEntry = (String, i64, String);
+type PivotEdgeTuple = (i64, String, String, String);
+
+/// Walk `supersedes` pointers backward from `terminal_id` (`newer -> older`) via cycle-safe
+/// depth-bounded BFS so direct hits on terminal node `C` in `A <- B <- C` collect ALL transitive
+/// readable ancestors `[B, A]` and pivots `C -> B`, `B -> A`.
+fn collect_superseded_ancestors_bfs(
+    terminal_id: &str,
+    supersedes_targets: &BTreeMap<String, Vec<SupersedesTargetEntry>>,
+) -> (Vec<String>, Vec<PivotEdgeTuple>) {
+    let mut ancestors: Vec<String> = Vec::new();
+    let mut pivots: Vec<PivotEdgeTuple> = Vec::new();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    visited.insert(terminal_id.to_owned());
+    queue.push_back((terminal_id.to_owned(), 0));
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= MAX_SUPERSEDES_WALK_DEPTH {
+            continue;
+        }
+        if let Some(children) = supersedes_targets.get(&cur) {
+            for (old_id, vf, aid) in children {
+                pivots.push((*vf, aid.clone(), cur.clone(), old_id.clone()));
+                if visited.insert(old_id.clone()) {
+                    ancestors.push(old_id.clone());
+                    queue.push_back((old_id.clone(), depth + 1));
+                }
+            }
+        }
+    }
+    (ancestors, pivots)
 }
 
 fn load_voice_and_posture_in_conn(
@@ -456,6 +508,7 @@ impl Vault {
                 pivot_trail: Vec::new(),
                 chronology_findings: Vec::new(),
                 prompt_quotes: Vec::new(),
+                subconscious_inbox: Vec::new(),
                 voice_and_posture: voice,
             });
         }
@@ -492,15 +545,16 @@ impl Vault {
             walk.nodes.iter().map(|w| w.node.id.clone()).collect();
         neighborhood_ids.extend(seed_ids.iter().cloned());
 
-        // Map non-pruned `supersedes` arrows (`newer -> old` means `old` is replaced by `newer`).
+        // Map canon `supersedes` arrows (`newer -> old` means `old` is replaced by `newer`).
+        // Proposed supersedes arrows must never retire or substitute human canon until canonized.
         // Note: when `C` supersedes `B`, Stet retires `B`'s outgoing arrows (`valid_until = C.valid_from`),
-        // including `B -> A`. Historical `supersedes` facts (`valid_from <= as_of`, `status != Pruned`)
-        // remain transitive so `A -> B -> C` collapses all the way to terminal `C`.
+        // including `B -> A`. Historical canon `supersedes` facts (`valid_from <= as_of`) remain
+        // transitive so `A -> B -> C` collapses all the way to terminal `C`.
         let mut replaced_by: BTreeMap<String, (String, i64, String)> = BTreeMap::new();
         for arrow in &snapshot.arrows {
             if arrow.role == ArrowRole::Associative
                 && arrow.arrow_type == ArrowType::Supersedes
-                && arrow.status != ArrowStatus::Pruned
+                && arrow.status == ArrowStatus::Canon
                 && arrow.valid_from <= as_of
                 && snapshot.readable_node_at(&arrow.source_id, as_of).is_some()
                 && snapshot.readable_node_at(&arrow.target_id, as_of).is_some()
@@ -521,6 +575,17 @@ impl Vault {
             .iter()
             .map(|(old, (newer, _, _))| (old.clone(), newer.clone()))
             .collect();
+        let mut supersedes_targets: BTreeMap<String, Vec<(String, i64, String)>> = BTreeMap::new();
+        for (old_id, (new_id, vf, aid)) in &replaced_by {
+            supersedes_targets.entry(new_id.clone()).or_default().push((
+                old_id.clone(),
+                *vf,
+                aid.clone(),
+            ));
+        }
+        for targets in supersedes_targets.values_mut() {
+            targets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
 
         // Collect allDistills source node IDs so cached `compilation.distills` nodes never enter
         // `live_canon` or mutate `subgraph_watermark` when attached/refreshed!
@@ -641,6 +706,7 @@ impl Vault {
             }
         }
 
+        let mut counted_tag_arrows: BTreeSet<String> = BTreeSet::new();
         for arrow in &snapshot.arrows {
             if arrow.status == ArrowStatus::Pruned
                 || arrow.valid_from > as_of
@@ -672,9 +738,11 @@ impl Vault {
                 if let Some(m) = snapshot.readable_node_at(&arrow.target_id, as_of) {
                     if matches!(m.kind, NodeKind::Meme | NodeKind::Motif) {
                         relevant_memes.insert(m.id.clone());
-                        let entry = meme_hit_totals.entry(m.id.clone()).or_insert((0, 0));
-                        entry.0 += arrow.canon_hits;
-                        entry.1 += arrow.ghost_hits;
+                        if counted_tag_arrows.insert(arrow.id.clone()) {
+                            let entry = meme_hit_totals.entry(m.id.clone()).or_insert((0, 0));
+                            entry.0 += arrow.canon_hits;
+                            entry.1 += arrow.ghost_hits;
+                        }
                     }
                 }
             }
@@ -689,21 +757,26 @@ impl Vault {
         }
 
         // Also tally total `canon_hits`/`ghost_hits` across the vault for each `relevant_meme`
-        // so ghost ruts on a matched `#meme` surface even when the deleted burst itself isn't in `walk`.
+        // so ghost ruts and vault-wide recurrences on a matched `#meme` sum accurately across all
+        // distinct active arrows, even when a tagged node itself isn't in `walk`.
         for arrow in &snapshot.arrows {
-            if arrow.status == ArrowStatus::Pruned {
+            if arrow.status == ArrowStatus::Pruned
+                || arrow.valid_from > as_of
+                || arrow.valid_until.is_some_and(|u| u <= as_of)
+            {
                 continue;
             }
             if arrow.role == ArrowRole::Associative
                 && arrow.arrow_type == ArrowType::TaggedWith
                 && relevant_memes.contains(&arrow.target_id)
                 && snapshot.readable_node_at(&arrow.source_id, as_of).is_some()
+                && counted_tag_arrows.insert(arrow.id.clone())
             {
                 let entry = meme_hit_totals
                     .entry(arrow.target_id.clone())
                     .or_insert((0, 0));
-                entry.0 = entry.0.max(arrow.canon_hits);
-                entry.1 = entry.1.max(arrow.ghost_hits);
+                entry.0 += arrow.canon_hits;
+                entry.1 += arrow.ghost_hits;
             }
         }
 
@@ -737,25 +810,6 @@ impl Vault {
             }
             let (terminal_id, chain_ancestors) =
                 resolve_terminal_successor(&cand_id, &simple_replaced_by);
-            // Record any `supersedes` edges traversed along the chain—and any `supersedes` pointing
-            // directly into `terminal_id`.
-            let mut full_chain = chain_ancestors.clone();
-            full_chain.push(terminal_id.clone());
-            for win in full_chain.windows(2) {
-                let old_id = &win[0];
-                let new_id = &win[1];
-                if let Some((_, vf, aid)) = replaced_by.get(old_id) {
-                    pivot_pairs.insert((*vf, aid.clone(), new_id.clone(), old_id.clone()));
-                    active_subgraph_arrows.insert(aid.clone());
-                }
-            }
-            for (old_id, (new_id, vf, aid)) in &replaced_by {
-                if new_id == &terminal_id {
-                    pivot_pairs.insert((*vf, aid.clone(), new_id.clone(), old_id.clone()));
-                    active_subgraph_arrows.insert(aid.clone());
-                }
-            }
-
             let Some(meta) = snapshot.readable_node_at(&terminal_id, as_of) else {
                 continue;
             };
@@ -774,12 +828,26 @@ impl Vault {
             ) {
                 continue;
             }
+            let (bfs_ancestors, bfs_pivots) =
+                collect_superseded_ancestors_bfs(&terminal_id, &supersedes_targets);
+            // Record any `supersedes` edges traversed along the forward chain AND all transitive
+            // readable backward hops from an eligible `terminal_id` (`C -> B -> A`).
+            let mut full_chain = chain_ancestors.clone();
+            full_chain.push(terminal_id.clone());
+            for win in full_chain.windows(2) {
+                let old_id = &win[0];
+                let new_id = &win[1];
+                if let Some((_, vf, aid)) = replaced_by.get(old_id) {
+                    pivot_pairs.insert((*vf, aid.clone(), new_id.clone(), old_id.clone()));
+                    active_subgraph_arrows.insert(aid.clone());
+                }
+            }
+            for (vf, aid, new_id, old_id) in bfs_pivots {
+                pivot_pairs.insert((vf, aid.clone(), new_id, old_id));
+                active_subgraph_arrows.insert(aid);
+            }
             if seen_terminals.insert(terminal_id.clone()) {
-                let mut prior_ids: Vec<String> = replaced_by
-                    .iter()
-                    .filter(|(_, (n, _, _))| n == &terminal_id)
-                    .map(|(o, _)| o.clone())
-                    .collect();
+                let mut prior_ids: Vec<String> = bfs_ancestors;
                 for anc in chain_ancestors {
                     if !prior_ids.contains(&anc) {
                         prior_ids.push(anc);
@@ -894,6 +962,18 @@ impl Vault {
                 ) {
                     continue;
                 }
+                let superseded_lineage: Vec<BriefSupersededItem> = ancestors
+                    .iter()
+                    .filter_map(|anc_id| {
+                        snapshot.readable_node_at(anc_id, as_of)?;
+                        let anc_node = hydrated.get(anc_id)?;
+                        Some(BriefSupersededItem {
+                            node_id: anc_node.id.clone(),
+                            content: excerpt(&anc_node.content, 240),
+                            created_at: anc_node.created_at,
+                        })
+                    })
+                    .collect();
                 live_canon.push(BriefCanonItem {
                     node_id: node.id.clone(),
                     kind: meta.kind,
@@ -905,6 +985,7 @@ impl Vault {
                     content: node.content.clone(),
                     score,
                     superseded_ancestors: ancestors,
+                    superseded_lineage,
                     created_at: meta.created_at,
                 });
                 if live_canon.len() >= max_canon {
@@ -1184,17 +1265,24 @@ impl Vault {
                     .map(|i| format!("?{i}"))
                     .collect::<Vec<_>>()
                     .join(", ");
+                let as_of_param = dpo_subjects.len() + 1;
                 let sql = format!(
                     "SELECT d.id, d.meme_or_node_id, d.signal_source, d.preferred_text, \
                             d.rejected_text, d.weight \
                      FROM dpo_pairs d \
                      LEFT JOIN node_effective_visibility ev ON ev.node_id = d.meme_or_node_id \
                      WHERE d.meme_or_node_id IN ({placeholders}) \
+                       AND d.created_at <= ?{as_of_param} \
                        AND COALESCE(ev.effective_visibility, 'public') <> 'vault_only' \
                      ORDER BY d.weight DESC, d.created_at DESC, d.id ASC LIMIT 3"
                 );
                 let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(params_from_iter(dpo_subjects.iter()), |r| {
+                let mut bound_vals: Vec<rusqlite::types::Value> = dpo_subjects
+                    .iter()
+                    .map(|s| rusqlite::types::Value::Text(s.clone()))
+                    .collect();
+                bound_vals.push(rusqlite::types::Value::Integer(as_of));
+                let rows = stmt.query_map(params_from_iter(bound_vals.iter()), |r| {
                     Ok(BriefDpoContrast {
                         pair_id: r.get(0)?,
                         subject_id: r.get(1)?,
@@ -1209,22 +1297,33 @@ impl Vault {
 
             let mut pivot_trail = Vec::new();
             for (vf, aid, new_id, old_id) in pivot_pairs {
+                let gloss_sql = format!(
+                    "SELECT n.content FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.kind = 'trace_gloss' \
+                       AND (n.parent_id = ?1 OR n.parent_id = ?2) \
+                       AND n.created_at <= ?3 \
+                       AND {} \
+                     ORDER BY n.created_at DESC LIMIT 1",
+                    super::retrieval::READABLE_PREDICATE
+                );
                 let gloss: Option<String> = conn
-                    .query_row(
-                        "SELECT n.content FROM nodes n \
-                         JOIN node_effective_visibility ev ON ev.node_id = n.id \
-                         WHERE n.kind = 'trace_gloss' \
-                           AND (n.parent_id = ?1 OR n.parent_id = ?2) \
-                           AND ev.effective_visibility <> 'vault_only' \
-                         ORDER BY n.created_at DESC LIMIT 1",
-                        params![new_id, old_id],
-                        |r| r.get(0),
-                    )
+                    .query_row(&gloss_sql, params![new_id, old_id, as_of], |r| r.get(0))
                     .optional()?;
+                let newer_excerpt = snapshot
+                    .readable_node_at(&new_id, as_of)
+                    .and_then(|_| hydrated.get(&new_id))
+                    .map(|n| excerpt(&n.content, 180));
+                let superseded_excerpt = snapshot
+                    .readable_node_at(&old_id, as_of)
+                    .and_then(|_| hydrated.get(&old_id))
+                    .map(|n| excerpt(&n.content, 180));
                 pivot_trail.push(BriefPivotItem {
                     arrow_id: aid,
                     newer_node_id: new_id,
                     superseded_node_id: old_id,
+                    newer_excerpt,
+                    superseded_excerpt,
                     valid_from: vf,
                     gloss_summary: gloss.map(|g| excerpt(&g, 160)),
                 });
@@ -1238,15 +1337,13 @@ impl Vault {
                 let mut readable_essay_titles: BTreeSet<String> = BTreeSet::new();
                 let mut audit_local_metas: Vec<String> = Vec::new();
                 {
-                    let mut ca_stmt = conn.prepare(
+                    let mut ca_stmt = conn.prepare(&format!(
                         "SELECT n.id, n.content, n.local_meta_json FROM nodes n \
                          JOIN node_effective_visibility ev ON ev.node_id = n.id \
                          WHERE n.kind = 'block' AND n.parent_id IS NULL \
-                           AND ev.effective_visibility <> 'vault_only' \
-                           AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
-                           AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                           AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 1",
-                    )?;
+                           AND {}",
+                        super::retrieval::READABLE_PREDICATE
+                    ))?;
                     let ca_rows = ca_stmt.query_map([], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
@@ -1294,7 +1391,11 @@ impl Vault {
                 let non_pruned_arrows: BTreeSet<&str> = snapshot
                     .arrows
                     .iter()
-                    .filter(|a| a.status != ArrowStatus::Pruned)
+                    .filter(|a| {
+                        a.status != ArrowStatus::Pruned
+                            && a.valid_from <= as_of
+                            && a.valid_until.is_none_or(|u| u > as_of)
+                    })
                     .map(|a| a.id.as_str())
                     .collect();
 
@@ -1341,11 +1442,28 @@ impl Vault {
                 chronology_findings.truncate(10);
             }
 
-            let prompt_quotes = super::credo_prompts::query_matching_prompt_quotes_in_conn(
+            let mut prompt_quotes = super::credo_prompts::query_matching_prompt_quotes_in_conn(
                 conn,
                 Some(&query),
-                6,
+                12,
             )?;
+            prompt_quotes.retain(|p| p.created_at <= as_of);
+            prompt_quotes.truncate(6);
+
+            let mut inbox_region_ids: BTreeSet<String> = relevant_memes.clone();
+            for item in &live_canon {
+                inbox_region_ids.insert(item.node_id.clone());
+                if let Some(pid) = &item.parent_id {
+                    inbox_region_ids.insert(pid.clone());
+                }
+            }
+            for item in &active_memes {
+                inbox_region_ids.insert(item.meme_id.clone());
+            }
+            let mut subconscious_inbox =
+                super::memome::surface_region_inbox_in_conn(conn, &inbox_region_ids, 16)?;
+            subconscious_inbox.retain(|item| item.created_at <= as_of);
+            subconscious_inbox.truncate(8);
 
             Ok(TopicBrief {
                 query,
@@ -1371,6 +1489,7 @@ impl Vault {
                 pivot_trail,
                 chronology_findings,
                 prompt_quotes,
+                subconscious_inbox,
                 voice_and_posture: voice,
             })
         })

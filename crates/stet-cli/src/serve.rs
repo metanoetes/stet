@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -13,7 +14,14 @@ use stet_vault::v8::Vault;
 
 const EMBEDDED_WEB_UI: &str = include_str!("web_ui.html");
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HTTP_HEADER_TOTAL_BYTES: usize = 64 * 1024;
+const MAX_HTTP_HEADERS: usize = 128;
 const SESSION_COOKIE: &str = "stet_session";
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_SERVE_WORKERS: usize = 16;
 
 /// Closed allowlist of local human web UI methods exposed over `POST /api/stet-v8`.
 const WEB_V8_METHODS: &[&str] = &[
@@ -183,16 +191,31 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, String> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
+fn read_bounded_line(
+    reader: &mut BufReader<&mut TcpStream>,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
     let n = reader
-        .read_line(&mut request_line)
-        .map_err(|e| format!("read request line: {e}"))?;
-    if n == 0 || request_line.trim().is_empty() {
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| format!("read header line: {e}"))?;
+    if n > max_bytes {
+        return Err("HTTP header line exceeds 8 KiB limit".into());
+    }
+    String::from_utf8(buf).map_err(|_| "invalid UTF-8 in HTTP header".into())
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, String> {
+    let header_deadline = Instant::now() + HEADER_READ_TIMEOUT;
+    let _ = stream.set_read_timeout(Some(HEADER_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let mut reader = BufReader::new(stream);
+    let request_line = read_bounded_line(&mut reader, MAX_HTTP_HEADER_LINE_BYTES)?;
+    if request_line.trim().is_empty() {
         return Ok(None);
     }
+    let mut total_header_bytes = request_line.len();
 
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
@@ -207,12 +230,20 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, Stri
 
     let mut headers = BTreeMap::new();
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read header: {e}"))?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+        let Some(remaining) = header_deadline.checked_duration_since(Instant::now()) else {
+            return Err("HTTP header read timed out".into());
+        };
+        let _ = reader.get_ref().set_read_timeout(Some(remaining));
+        let line = read_bounded_line(&mut reader, MAX_HTTP_HEADER_LINE_BYTES)?;
+        if line.is_empty() || line == "\r\n" || line == "\n" {
             break;
+        }
+        total_header_bytes += line.len();
+        if total_header_bytes > MAX_HTTP_HEADER_TOTAL_BYTES {
+            return Err("HTTP headers exceed 64 KiB limit".into());
+        }
+        if headers.len() >= MAX_HTTP_HEADERS {
+            return Err("HTTP header count exceeds limit".into());
         }
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
@@ -228,6 +259,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, Stri
     }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
+        let _ = reader.get_ref().set_read_timeout(Some(BODY_READ_TIMEOUT));
         reader
             .read_exact(&mut body)
             .map_err(|e| format!("read body: {e}"))?;
@@ -514,7 +546,21 @@ fn handle_http_connection(
     }
 }
 
-pub fn run_serve(vault: &Vault, opts: ServeOptions) -> Result<(), String> {
+struct WorkerSlotGuard {
+    active: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for WorkerSlotGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.active;
+        if let Ok(mut count) = lock.lock() {
+            *count = count.saturating_sub(1);
+            cvar.notify_all();
+        }
+    }
+}
+
+pub fn run_serve(vault: Arc<Vault>, opts: ServeOptions) -> Result<(), String> {
     if !opts.allow_remote && !is_loopback_host(&opts.host) {
         return Err(format!(
             "refusing to bind non-loopback host `{}` without `--allow-remote`",
@@ -557,17 +603,49 @@ pub fn run_serve(vault: &Vault, opts: ServeOptions) -> Result<(), String> {
     }
     let _ = std::io::stdout().flush();
 
+    let active_workers = Arc::new((Mutex::new(0usize), Condvar::new()));
     let mut served = 0usize;
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
-                handle_http_connection(
-                    stream,
-                    vault,
-                    token.as_deref(),
-                    bound.port(),
-                    opts.allow_remote,
-                );
+                // Bounded worker cap (`<= MAX_CONCURRENT_SERVE_WORKERS`) so idle preconnect
+                // sockets cannot starve concurrent requests or exhaust OS threads.
+                {
+                    let (lock, cvar) = &*active_workers;
+                    let mut count = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    while *count >= MAX_CONCURRENT_SERVE_WORKERS {
+                        count = cvar
+                            .wait(count)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    *count += 1;
+                }
+                let worker_vault = Arc::clone(&vault);
+                let worker_token = token.clone();
+                let worker_port = bound.port();
+                let worker_allow_remote = opts.allow_remote;
+                let guard = WorkerSlotGuard {
+                    active: Arc::clone(&active_workers),
+                };
+                if let Err(err) = std::thread::Builder::new()
+                    .name("stet-serve-worker".into())
+                    .spawn(move || {
+                        let _guard = guard;
+                        handle_http_connection(
+                            stream,
+                            &worker_vault,
+                            worker_token.as_deref(),
+                            worker_port,
+                            worker_allow_remote,
+                        );
+                        // Release `Arc<Vault>` BEFORE `_guard` notifies the main drain loop so
+                        // `Arc::try_unwrap(vault)` in the caller deterministically succeeds.
+                        drop(worker_vault);
+                    })
+                {
+                    eprintln!("stet serve: failed to spawn worker thread: {err}");
+                    // `guard` drops on this branch if moved or here if not moved.
+                }
                 served += 1;
                 if opts.max_requests.is_some_and(|max| served >= max) {
                     break;
@@ -575,6 +653,15 @@ pub fn run_serve(vault: &Vault, opts: ServeOptions) -> Result<(), String> {
             }
             Err(err) => eprintln!("stet serve: accept error: {err}"),
         }
+    }
+
+    // Drain in-flight worker threads cleanly before returning and closing the Vault.
+    let (lock, cvar) = &*active_workers;
+    let mut count = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    while *count > 0 {
+        count = cvar
+            .wait(count)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
     Ok(())
 }

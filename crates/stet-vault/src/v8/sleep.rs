@@ -27,6 +27,7 @@ use serde_json::json;
 
 use crate::store::StoreError;
 
+use super::autowire::stem_word;
 use super::embedding::{cosine_similarity, vector_from_blob, EMBEDDING_DIM};
 use super::model::{
     ArrowRole, ArrowStatus, ArrowType, AttestationStanding, AuthorRole, NewArrow, Node,
@@ -86,27 +87,6 @@ pub struct AlignMemesOutcome {
     pub retired_noise_arrow_ids: Vec<String>,
 }
 
-fn stem_token(raw: &str) -> String {
-    let w = raw.trim().to_ascii_lowercase();
-    if w.len() > 4 && w.ends_with("ies") {
-        format!("{}y", &w[..w.len() - 3])
-    } else if w.len() > 4
-        && w.ends_with("es")
-        && (w.ends_with("ses") || w.ends_with("xes") || w.ends_with("ches") || w.ends_with("shes"))
-    {
-        w[..w.len() - 2].to_owned()
-    } else if w.len() > 3
-        && w.ends_with('s')
-        && !w.ends_with("ss")
-        && !w.ends_with("us")
-        && !w.ends_with("is")
-    {
-        w[..w.len() - 1].to_owned()
-    } else {
-        w
-    }
-}
-
 fn normalized_meme_stems(label: &str) -> BTreeSet<String> {
     label
         .chars()
@@ -119,7 +99,7 @@ fn normalized_meme_stems(label: &str) -> BTreeSet<String> {
         })
         .collect::<String>()
         .split_whitespace()
-        .map(stem_token)
+        .map(stem_word)
         .filter(|s| !s.is_empty())
         .collect()
 }

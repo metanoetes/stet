@@ -67,6 +67,32 @@ function isOllamaEndpoint(url) {
   return /\/api\/embed(?:dings)?\/?$/i.test(String(url ?? '').trim())
 }
 
+/**
+ * True when `rawUrl` targets strictly a local loopback HTTP endpoint or `unix://` socket,
+ * matching Rust's `HttpQueryEmbedder::is_remote()` (`https://` or non-loopback host => remote).
+ */
+export function isLoopbackEndpoint(rawUrl) {
+  const trimmed = String(rawUrl ?? '').trim()
+  if (!trimmed) return false
+  if (trimmed.startsWith('unix://')) return true
+  let parsed
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'http:') return false
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1') {
+    return true
+  }
+  const ipv4Match = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+  if (ipv4Match) {
+    return ipv4Match.slice(1).every((octet) => Number(octet) <= 255)
+  }
+  return false
+}
+
 async function fetchHttpEmbeddings({
   texts,
   endpoint,
@@ -149,8 +175,12 @@ export function createV8SemanticEmbedder({
   const embCfg = config && typeof config.embedding === 'object' && config.embedding
     ? config.embedding
     : {}
-  const disabled = embCfg.enabled === false || config?.embeddingEnabled === false
-  const endpoint = typeof embCfg.endpoint === 'string' && embCfg.endpoint.trim()
+  const envDisabled = /^(?:0|false|no)$/i.test(String(env?.STET_EMBEDDING_ENABLED ?? '').trim())
+  const hasExplicitEndpoint = typeof embCfg.endpoint === 'string' && embCfg.endpoint.trim().length > 0
+  const disabled = embCfg.enabled === false
+    || config?.embeddingEnabled === false
+    || (!hasExplicitEndpoint && typeof embedFn !== 'function' && envDisabled)
+  const endpoint = hasExplicitEndpoint
     ? embCfg.endpoint.trim()
     : (typeof env?.STET_EMBEDDING_URL === 'string' ? env.STET_EMBEDDING_URL.trim() : '')
   const apiKey = typeof embCfg.apiKey === 'string' && embCfg.apiKey.trim()
@@ -169,6 +199,15 @@ export function createV8SemanticEmbedder({
   const batchSize = Number.isFinite(embCfg.batchSize) && embCfg.batchSize > 0
     ? Math.min(64, Math.max(1, Math.trunc(embCfg.batchSize)))
     : DEFAULT_BACKFILL_BATCH_SIZE
+  const envAllowRemote = /^(?:1|true|yes)$/i.test(
+    String(env?.STET_ALLOW_REMOTE_QUERY_EMBED ?? '').trim(),
+  )
+  const allowRemoteQueryEmbed = embCfg.allowRemoteQueryEmbed === true
+    || config?.allowRemoteQueryEmbed === true
+    || envAllowRemote
+  const isRemoteEndpoint = typeof embedFn !== 'function' && endpoint.length > 0
+    ? !isLoopbackEndpoint(endpoint)
+    : embCfg.isRemote === true
 
   const queryCache = new Map()
   let backfillInFlight = null
@@ -212,6 +251,7 @@ export function createV8SemanticEmbedder({
 
   async function embedQuery(queryText) {
     if (!isActive()) return null
+    if (isRemoteEndpoint && !allowRemoteQueryEmbed) return null
     const clean = String(queryText ?? '').replace(/\s+/g, ' ').trim().slice(0, 2000)
     if (clean.length < 2) return null
     const cacheKey = `${model}:${clean}`

@@ -709,21 +709,19 @@ test('v8 Workbench portals into [data-stet-workbench-host] with NO composer take
   assert.equal(plugin.__test.getActiveComposer().editor, active.editor, 'exact same live CM6 instance remains active')
 })
 
-test('narrow fallback (no [data-stet-workbench-host]): renders [✎ Palette (N)] pill in conversation.input.left and toggles inline dock across sessions', async (t) => {
+test('fallback (no [data-stet-workbench-host]): omits Palette toggle pill/Hide button and always displays the composer across sessions', async (t) => {
   const app = await mountV8Bundle({ withWorkbenchHost: false })
   t.after(() => app.cleanup())
   const { vault, mountRootEl, InputLeft, root, click, waitFor } = app
 
-  await waitFor(() => Boolean(mountRootEl.querySelector('[data-stet-v8-palette-pill]')))
-  const pill = mountRootEl.querySelector('[data-stet-v8-palette-pill]')
-  assert.match(pill.textContent, /Palette \(0\)/)
-  assert.equal(mountRootEl.querySelector('[data-stet-v8-workbench]'), null)
-
-  // Toggle inline dock open and create an essay
-  click(pill)
   await waitFor(() => Boolean(mountRootEl.querySelector('[data-stet-v8-workbench]')))
+  assert.equal(mountRootEl.querySelector('[data-stet-v8-palette-pill]'), null)
+  const hideBtn = Array.from(mountRootEl.querySelectorAll('button')).find((b) => b.textContent.trim() === 'Hide')
+  assert.equal(hideBtn, undefined)
+
+  // Create an essay directly in the always-visible composer
   click(mountRootEl.querySelector('[data-stet-palette-new]'))
-  await waitFor(() => /Palette \(1\)/.test(mountRootEl.querySelector('[data-stet-v8-palette-pill]')?.textContent || ''))
+  await waitFor(() => vault.state.nodes.length === 1 && Boolean(mountRootEl.querySelector('[data-stet-active-doc]')))
   const createdId = vault.state.nodes[0].id
 
   // Switch DSH chat session (`sess_alpha` -> `sess_beta`): the vault-global Essay stays active!
@@ -963,9 +961,11 @@ test('cold-boot Automerge hydration and inline Ghost Replay Scrubber + One-Click
   await waitFor(() => plugin.__test.getActiveComposer()?.docId === docId)
   assert.ok(vault.calls.some((c) => c.method === 'load_essay_automerge' && c.params.doc_id === docId))
 
-  // Toggle inline Ghost Replay panel -> shows deleted negative-space cut survived across Automerge reload!
+  // Toggle inline Ghost Replay panel from ⋯ menu -> shows deleted negative-space cut survived across Automerge reload!
+  click(workbenchHost.querySelector('[data-stet-palette-more-toggle]'))
+  await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-palette-ghost-toggle]')))
   const ghostBtn = workbenchHost.querySelector('[data-stet-palette-ghost-toggle]')
-  assert.ok(ghostBtn, 'Ghost Replay button renders in Essay Palette header')
+  assert.ok(ghostBtn, 'Ghost Replay button renders in Essay Palette overflow menu')
   click(ghostBtn)
   await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-v8-ghost-panel]')))
   await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-ghost-resurrect="0"]')))
@@ -1030,8 +1030,10 @@ test('Off-the-Record Scratch Mode toggle disables Commit and Shred wipes the scr
   const { vault, workbenchHost, click, waitFor } = app
 
   click(workbenchHost.querySelector('[data-stet-palette-new]'))
-  await waitFor(() => vault.state.nodes.length === 1 && Boolean(workbenchHost.querySelector('[data-stet-palette-scratch-toggle]')))
+  await waitFor(() => vault.state.nodes.length === 1 && Boolean(workbenchHost.querySelector('[data-stet-palette-more-toggle]')))
 
+  click(workbenchHost.querySelector('[data-stet-palette-more-toggle]'))
+  await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-palette-scratch-toggle]')))
   const scratchBtn = workbenchHost.querySelector('[data-stet-palette-scratch-toggle]')
   click(scratchBtn)
   await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-palette-scratch-shred"]'.replace('"', ''))))

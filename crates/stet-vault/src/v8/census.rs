@@ -940,6 +940,7 @@ fn ensure_prompt_node_in_tx(
                         "UPDATE nodes SET visibility = 'public' WHERE id = ?1",
                         rusqlite::params![n.id],
                     )?;
+                    super::schema::recompute_all_effective_visibility_in_tx(tx)?;
                     return node_in_tx(tx, &n.id)?
                         .ok_or_else(|| StoreError::Internal("prompt node vanished".into()));
                 }
@@ -1000,6 +1001,7 @@ fn ensure_option_node_in_tx(
                         "UPDATE nodes SET visibility = ?1 WHERE id = ?2",
                         rusqlite::params![vis.as_str(), n.id],
                     )?;
+                    super::schema::recompute_all_effective_visibility_in_tx(tx)?;
                     return node_in_tx(tx, &n.id)?
                         .ok_or_else(|| StoreError::Internal("option node vanished".into()));
                 }
