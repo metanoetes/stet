@@ -724,7 +724,7 @@ impl HttpChatEndpoint {
             endpoint,
             model,
             api_key,
-            timeout: Duration::from_millis(DEFAULT_COMPILER_TIMEOUT_MS.max(120_000)),
+            timeout: Duration::from_millis(DEFAULT_COMPILER_TIMEOUT_MS.max(240_000)),
         }))
     }
 }
@@ -779,6 +779,20 @@ pub fn call_chat_completion(
     }
     let raw = client.endpoint.trim();
     let is_ollama = is_ollama_chat_path(raw);
+    // Reasoning models (e.g. `deepseek-reasoner`, `deepseek-r1`, `o1`/`o3`/`o4`) count
+    // internal thinking (`reasoning_content`) against `max_tokens`; ensure enough headroom so
+    // structured JSON answers aren't starved to empty `content: ""` on long essays.
+    let model_low = client.model.to_ascii_lowercase();
+    let is_reasoning_model = model_low.contains("reasoner")
+        || model_low.contains("deepseek-r1")
+        || model_low.starts_with("o1")
+        || model_low.starts_with("o3")
+        || model_low.starts_with("o4");
+    let effective_max_tokens = if is_reasoning_model {
+        max_tokens.max(32_000)
+    } else {
+        max_tokens
+    };
     let body_json = if is_ollama {
         json!({
             "model": client.model,
@@ -792,7 +806,7 @@ pub fn call_chat_completion(
         json!({
             "model": client.model,
             "temperature": 0.1,
-            "max_tokens": max_tokens,
+            "max_tokens": effective_max_tokens,
             "messages": [
                 { "role": "system", "content": system_prompt },
                 { "role": "user", "content": user_prompt }
