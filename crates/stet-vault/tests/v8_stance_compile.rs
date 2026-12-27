@@ -23,16 +23,19 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use stet_vault::store::Key;
+use stet_vault::v8::daemon::dispatch_value;
 use stet_vault::v8::schema::{register_sqlite_vec, sha256_hex};
-use stet_vault::v8::signing::verify_arrow_signature;
+use stet_vault::v8::signing::{verify_arrow_signature, verify_attestation_signature};
 use stet_vault::v8::stances::{
-    parse_stance_llm_response, CompileStancesOutcome, CompileStancesRequest, ParsedStanceDecision,
+    parse_stance_llm_response, CanonizeStanceRequest, CompileStancesOutcome, CompileStancesRequest,
+    ListProposedStancesRequest, ParsedStanceDecision, PruneStanceRequest, ReclassifyStanceRequest,
     StanceLabel, PRED_REFINES,
 };
 use stet_vault::v8::{
     ArrowRole, ArrowStatus, ArrowType, AttestArrowRequest, AttestationStanding, AuthorRole,
-    ModelRoleSlot, NewArrow, NewNode, NodeKind, PreparedTurnNode, RootEntropy,
-    SetModelRoutingRequest, SetOffTheRecordRequest, ShredScratchpadRequest, Vault, Visibility,
+    DoctorRequest, ModelRoleSlot, NewArrow, NewNode, NodeKind, PreparedTurnNode, RootEntropy,
+    SearchFieldRequest, SetModelRoutingRequest, SetOffTheRecordRequest, ShredScratchpadRequest,
+    Vault, Visibility,
 };
 
 const KEY: [u8; 32] = [0x71; 32];
@@ -1797,4 +1800,1036 @@ fn compile_stances_force_and_model_switch_prune_stale_proposed_arrows_without_co
     stop.store(true, Ordering::SeqCst);
     server_handle.join().unwrap();
     assert_eq!(captured_reqs.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn list_proposed_stances_filters_sorts_counts_and_enforces_privacy() {
+    let (_dir, _db_path, vault) = open_file_vault([0x56; 32]);
+    let root = vault.root_actor().expect("root").pubkey;
+    let bot = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-mcp:deepseek-chat")
+        .expect("bot")
+        .pubkey;
+    let base = 1_769_000_000_000i64;
+
+    // 1. Readable quarantined `context_only` assistant turns targeted by bot-Proposed arrows
+    //    MUST appear in `list_proposed_stances` so human review can promote & un-quarantine them.
+    let ingest_ctx_pair = |prefix: &str,
+                           session: &str,
+                           asst_text: &str,
+                           user_text: &str,
+                           ts: i64| {
+        let a_id = format!("{prefix}_a");
+        let u_id = format!("{prefix}_u");
+        add_node(
+            &vault,
+            &a_id,
+            NodeKind::TurnAssistant,
+            &bot,
+            None,
+            asst_text,
+            Visibility::Staged,
+            Some(json!({"session_id": session, "source_ref": format!("antigravity:{session}:0")})),
+            ts,
+        );
+        vault
+            .update_local_meta(&a_id, json!({"context_only": true}))
+            .expect("mark assistant context_only");
+        add_node(
+            &vault,
+            &u_id,
+            NodeKind::TurnUser,
+            &root,
+            None,
+            user_text,
+            Visibility::Staged,
+            Some(
+                json!({"session_id": session, "host": "antigravity", "source_ref": format!("antigravity:{session}:1")}),
+            ),
+            ts + 100,
+        );
+        add_arrow(
+            &vault,
+            &format!("{prefix}_reply"),
+            &u_id,
+            &a_id,
+            ArrowRole::Causal,
+            ArrowType::RepliesTo,
+            &root,
+            ArrowStatus::Canon,
+            None,
+            ts + 100,
+        );
+        (u_id, a_id)
+    };
+
+    let (u_rej_hi, a_rej_hi) = ingest_ctx_pair(
+        "ctx_rej_hi",
+        "sess-rej-hi",
+        "Proposal A: store embeddings inside an unencrypted sidecar file on disk.",
+        "No, reject that completely. Everything must stay inside encrypted SQLCipher.",
+        base + 1_000,
+    );
+    let (u_rej_lo, a_rej_lo) = ingest_ctx_pair(
+        "ctx_rej_lo",
+        "sess-rej-lo",
+        "Proposal B: poll the socket every 2 seconds in a busy loop.",
+        "Don't poll in a loop; rely on reactive notification instead.",
+        base + 2_000,
+    );
+    let (u_ref, a_ref) = ingest_ctx_pair(
+        "ctx_ref",
+        "sess-ref",
+        "Proposal C: run 50 batches of compile --stances consecutively under one lock.",
+        "Good idea, but release the lock between batches and cap each batch at 64 pairs.",
+        base + 3_000,
+    );
+    let (u_pref, a_pref) = ingest_ctx_pair(
+        "ctx_pref",
+        "sess-pref",
+        "Proposal D: add a keyboard-driven CLI stance review subcommand.",
+        "Yes, build that CLI review loop right now.",
+        base + 4_000,
+    );
+
+    let insert_proposed_with_meta = |id: &str,
+                                     src: &str,
+                                     dst: &str,
+                                     role: ArrowRole,
+                                     arrow_type: ArrowType,
+                                     conf: f64,
+                                     why: &str,
+                                     ts: i64| {
+        vault
+            .insert_arrow(NewArrow {
+                id: id.into(),
+                source_id: src.into(),
+                target_id: dst.into(),
+                role,
+                arrow_type,
+                author_pubkey: bot.clone(),
+                status: ArrowStatus::Proposed,
+                rationale: Some(why.into()),
+                meta_json: Some(json!({"confidence": conf, "model": "deepseek-chat"}).to_string()),
+                valid_from: ts,
+                valid_until: None,
+                created_at: ts,
+            })
+            .expect("insert proposed stance arrow");
+        id.to_owned()
+    };
+
+    let rej_hi_id = insert_proposed_with_meta(
+        "prop_rej_hi",
+        &u_rej_hi,
+        &a_rej_hi,
+        ArrowRole::Preference,
+        ArrowType::Rejects,
+        0.96,
+        "User rejects unencrypted sidecar storage.",
+        base + 1_300,
+    );
+    let rej_lo_id = insert_proposed_with_meta(
+        "prop_rej_lo",
+        &u_rej_lo,
+        &a_rej_lo,
+        ArrowRole::Preference,
+        ArrowType::Rejects,
+        0.81,
+        "User rejects polling loop.",
+        base + 2_300,
+    );
+    let ref_id = insert_proposed_with_meta(
+        "prop_ref",
+        &u_ref,
+        &a_ref,
+        ArrowRole::Associative,
+        ArrowType::Namespaced(PRED_REFINES.into()),
+        0.92,
+        "User refines batch lock granularity.",
+        base + 3_300,
+    );
+    let pref_id = insert_proposed_with_meta(
+        "prop_pref",
+        &u_pref,
+        &a_pref,
+        ArrowRole::Preference,
+        ArrowType::Prefers,
+        0.88,
+        "User endorses CLI review loop.",
+        base + 4_300,
+    );
+
+    // 2. Human-verified `Canon` arrows (one human-authored `prefers`, one human-attested bot `refines`).
+    let (u_c_pref, a_c_pref) = add_turn_pair(
+        &vault,
+        &root,
+        &bot,
+        "canon_pref",
+        "Substantive assistant proposal for canonical endorsement counting.",
+        "Yes, canonize this preference immediately.",
+        Visibility::Staged,
+        Visibility::Staged,
+        base + 10_000,
+    );
+    add_arrow(
+        &vault,
+        "canon_pref_arrow",
+        &u_c_pref,
+        &a_c_pref,
+        ArrowRole::Preference,
+        ArrowType::Prefers,
+        &root,
+        ArrowStatus::Canon,
+        Some("Human canon prefers"),
+        base + 10_200,
+    );
+
+    let (u_c_ref, a_c_ref) = add_turn_pair(
+        &vault,
+        &root,
+        &bot,
+        "canon_ref",
+        "Substantive assistant proposal that Peter refined and canonized.",
+        "Yes, adopt with a strict batch cap.",
+        Visibility::Staged,
+        Visibility::Staged,
+        base + 11_000,
+    );
+    let bot_ref_canon_id = insert_proposed_with_meta(
+        "bot_ref_canon",
+        &u_c_ref,
+        &a_c_ref,
+        ArrowRole::Associative,
+        ArrowType::Namespaced(PRED_REFINES.into()),
+        0.90,
+        "Bot proposed refine later canonized by human.",
+        base + 11_200,
+    );
+    vault
+        .attest_arrow(AttestArrowRequest {
+            arrow_id: bot_ref_canon_id,
+            standing: AttestationStanding::Canon,
+            valid_until: None,
+        })
+        .expect("human canon attest bot refine");
+
+    // 3. Privacy & pruned traps MUST be excluded from BOTH counts and items.
+    //    (a) Pair initially Staged (allowing bot proposal) then ratcheted to inherited `vault_only`
+    //        via a `vault_only` parent `structural.contains` edge.
+    let (u_vo, a_vo) = add_turn_pair(
+        &vault,
+        &root,
+        &bot,
+        "vo_trap",
+        "VAULT_ONLY_SECRET_ASSISTANT: private architecture notes.",
+        "VAULT_ONLY_SECRET_USER: reject this private note.",
+        Visibility::Staged,
+        Visibility::Staged,
+        base + 20_000,
+    );
+    let _vo_prop = insert_proposed_with_meta(
+        "vo_prop_trap",
+        &u_vo,
+        &a_vo,
+        ArrowRole::Preference,
+        ArrowType::Rejects,
+        0.99,
+        "VAULT_ONLY_SECRET_WHY",
+        base + 20_200,
+    );
+    add_arrow(
+        &vault,
+        "vo_canon_reject",
+        &u_vo,
+        &a_vo,
+        ArrowRole::Preference,
+        ArrowType::Rejects,
+        &root,
+        ArrowStatus::Canon,
+        Some("vault_only canon must not leak into counts"),
+        base + 20_300,
+    );
+    add_node(
+        &vault,
+        "vo_parent_container",
+        NodeKind::Block,
+        &root,
+        None,
+        "Private vault_only container ratcheting child turns.",
+        Visibility::VaultOnly,
+        None,
+        base + 20_350,
+    );
+    add_arrow(
+        &vault,
+        "vo_parent_contains_u",
+        "vo_parent_container",
+        &u_vo,
+        ArrowRole::Structural,
+        ArrowType::Contains,
+        &root,
+        ArrowStatus::Canon,
+        None,
+        base + 20_360,
+    );
+
+    //    (b) `off_the_record` pair
+    let (u_otr, a_otr) = add_turn_pair(
+        &vault,
+        &root,
+        &bot,
+        "otr_trap",
+        "OTR_SECRET_ASSISTANT: off the record proposal.",
+        "OTR_SECRET_USER: no, drop that proposal.",
+        Visibility::Staged,
+        Visibility::Staged,
+        base + 21_000,
+    );
+    let _otr_prop = insert_proposed_with_meta(
+        "otr_prop_trap",
+        &u_otr,
+        &a_otr,
+        ArrowRole::Preference,
+        ArrowType::Rejects,
+        0.99,
+        "OTR_SECRET_WHY",
+        base + 21_200,
+    );
+    vault
+        .set_off_the_record(SetOffTheRecordRequest {
+            doc_id: u_otr,
+            enabled: true,
+        })
+        .expect("mark OTR");
+
+    //    (c) Pruned user turn
+    let (u_pruned, a_pruned) = add_turn_pair(
+        &vault,
+        &root,
+        &bot,
+        "pruned_trap",
+        "PRUNED_ASSISTANT: substantive proposal on pruned turn.",
+        "PRUNED_USER: reject this pruned branch.",
+        Visibility::Staged,
+        Visibility::Staged,
+        base + 22_000,
+    );
+    let _pruned_prop = insert_proposed_with_meta(
+        "pruned_prop_trap",
+        &u_pruned,
+        &a_pruned,
+        ArrowRole::Preference,
+        ArrowType::Rejects,
+        0.99,
+        "PRUNED_WHY",
+        base + 22_200,
+    );
+    vault
+        .update_local_meta(&u_pruned, json!({"ui_state": "pruned"}))
+        .expect("mark pruned");
+
+    //    (d) Bot-proposed arrow on a pair that ALREADY has a human Canon stance arrow must be excluded.
+    let _stale_on_decided = insert_proposed_with_meta(
+        "stale_on_decided",
+        &u_c_pref,
+        &a_c_pref,
+        ArrowRole::Preference,
+        ArrowType::Rejects,
+        0.97,
+        "Stale bot proposal on human-decided pair.",
+        base + 10_500,
+    );
+
+    // Verify full listing: strict counts, confidence-desc ordering, zero privacy leaks.
+    let epoch_before = vault.graph_epoch();
+    let all = vault
+        .list_proposed_stances(ListProposedStancesRequest::default())
+        .expect("list all proposed stances");
+    assert_eq!(vault.graph_epoch(), epoch_before, "list must be read-only");
+    assert_eq!(all.canon_prefers, 1);
+    assert_eq!(all.canon_rejects, 0);
+    assert_eq!(all.canon_refines, 1);
+    assert_eq!(all.proposed_prefers, 1);
+    assert_eq!(all.proposed_rejects, 2);
+    assert_eq!(all.proposed_refines, 1);
+    assert_eq!(all.total_matching, 4);
+    let ids: Vec<&str> = all.items.iter().map(|it| it.arrow_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            rej_hi_id.as_str(),
+            ref_id.as_str(),
+            pref_id.as_str(),
+            rej_lo_id.as_str()
+        ]
+    );
+    assert_eq!(all.items[0].host.as_deref(), Some("antigravity"));
+    assert_eq!(all.items[0].session_id.as_deref(), Some("sess-rej-hi"));
+    assert_eq!(all.items[0].model.as_deref(), Some("deepseek-chat"));
+    assert_eq!(all.items[0].confidence, Some(0.96));
+
+    // Verify stance filtering + min_confidence + pagination.
+    let only_rejects = vault
+        .list_proposed_stances(ListProposedStancesRequest {
+            stance: Some("rejects".into()),
+            min_confidence: Some(0.90),
+            limit: Some(10),
+            offset: None,
+        })
+        .expect("filter rejects >= 0.90");
+    assert_eq!(only_rejects.proposed_rejects, 2);
+    assert_eq!(only_rejects.total_matching, 1);
+    assert_eq!(only_rejects.items.len(), 1);
+    assert_eq!(only_rejects.items[0].arrow_id, rej_hi_id);
+
+    let paged = vault
+        .list_proposed_stances(ListProposedStancesRequest {
+            stance: Some("all".into()),
+            min_confidence: None,
+            limit: Some(2),
+            offset: Some(1),
+        })
+        .expect("paged list");
+    assert_eq!(paged.total_matching, 4);
+    assert_eq!(paged.items.len(), 2);
+    assert_eq!(paged.items[0].arrow_id, ref_id);
+    assert_eq!(paged.items[1].arrow_id, pref_id);
+
+    // Invalid filter / confidence fail closed.
+    assert!(vault
+        .list_proposed_stances(ListProposedStancesRequest {
+            stance: Some("bogus".into()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(vault
+        .list_proposed_stances(ListProposedStancesRequest {
+            min_confidence: Some(1.5),
+            ..Default::default()
+        })
+        .is_err());
+}
+
+#[test]
+fn reclassify_stance_arrow_atomic_prune_mint_bi_temporal_and_fail_closed() {
+    let (_dir, _db_path, vault) = open_file_vault([0x57; 32]);
+    let root = vault.root_actor().expect("root").pubkey;
+    let bot = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-mcp:deepseek-chat")
+        .expect("bot")
+        .pubkey;
+    let base = 1_769_100_000_000i64;
+
+    // Pair 1: quarantined `context_only` assistant turn with bot-Proposed `stet:refines`
+    // that Peter reclassifies to human `Canon` `rejects` (which must un-quarantine without
+    // mutating `local_meta_json.context_only`!).
+    let (u1_id, a1_id) = add_turn_pair(
+        &vault,
+        &root,
+        &bot,
+        "reclass1",
+        "RECLASS_QUARANTINE_NEEDLE: propose disabling SQLCipher encryption for faster stance indexing.",
+        "Absolutely not, never disable SQLCipher encryption under any condition.",
+        Visibility::Staged,
+        Visibility::Staged,
+        base + 1_000,
+    );
+    vault
+        .update_local_meta(&a1_id, json!({"context_only": true}))
+        .expect("mark a1 context_only");
+
+    let bot_refine_id = "bot_refine_reclass_1".to_owned();
+    vault
+        .insert_arrow(NewArrow {
+            id: bot_refine_id.clone(),
+            source_id: u1_id.clone(),
+            target_id: a1_id.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Namespaced(PRED_REFINES.into()),
+            author_pubkey: bot.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: Some("LLM misclassified outright rejection as refine.".into()),
+            meta_json: Some(json!({"confidence": 0.78, "model": "deepseek-chat"}).to_string()),
+            valid_from: base + 1_200,
+            valid_until: None,
+            created_at: base + 1_200,
+        })
+        .expect("insert bot refine");
+
+    // Before reclassification, quarantined `TurnAssistant` is hidden from default `search_field`.
+    let before_hits = vault
+        .search_field(SearchFieldRequest {
+            query: "RECLASS_QUARANTINE_NEEDLE".into(),
+            limit: Some(10),
+            ..Default::default()
+        })
+        .expect("search before reclassify");
+    assert!(
+        before_hits.items.iter().all(|h| h.node.id != a1_id),
+        "quarantined assistant must stay hidden while only bot-Proposed refines exists"
+    );
+
+    // Reclassify `stet:refines` -> `rejects` (atomic prune + human-signed Canon mint).
+    let out1 = vault
+        .reclassify_stance_arrow(ReclassifyStanceRequest {
+            arrow_id: bot_refine_id.clone(),
+            new_stance: "rejects".into(),
+            rationale: None,
+        })
+        .expect("reclassify refines -> rejects");
+    assert!(!out1.canonized_in_place);
+    assert_eq!(out1.original_arrow_id, bot_refine_id);
+    assert_eq!(out1.stance, "rejects");
+    assert_eq!(out1.pruned_arrow_ids, vec![bot_refine_id.clone()]);
+    assert_ne!(out1.canon_arrow_id, bot_refine_id);
+
+    let old_arrow = vault
+        .arrow(&bot_refine_id)
+        .expect("load old")
+        .expect("old exists");
+    assert_eq!(old_arrow.status, ArrowStatus::Pruned);
+    assert_eq!(old_arrow.weight, -1.0);
+
+    let new_arrow = vault
+        .arrow(&out1.canon_arrow_id)
+        .expect("load new")
+        .expect("new exists");
+    assert_eq!(new_arrow.status, ArrowStatus::Canon);
+    assert_eq!(new_arrow.role, ArrowRole::Preference);
+    assert_eq!(new_arrow.arrow_type, ArrowType::Rejects);
+    assert_eq!(new_arrow.author_pubkey, root);
+    assert!(
+        verify_arrow_signature(&new_arrow),
+        "reclassified human Canon arrow must carry a valid BIP-340 root signature"
+    );
+
+    // Bi-temporal quarantine check: `local_meta_json.context_only` remains true, YET current
+    // `search_field` now un-quarantines `a1_id` because of the human `Canon` `rejects` arrow!
+    let a1_node = vault.node(&a1_id).expect("read a1").expect("a1 exists");
+    assert!(
+        stet_vault::v8::is_context_only_local_meta(&a1_node.local_meta_json),
+        "local_meta_json.context_only must remain preserved for bi-temporal integrity"
+    );
+    let after_hits = vault
+        .search_field(SearchFieldRequest {
+            query: "RECLASS_QUARANTINE_NEEDLE".into(),
+            limit: Some(10),
+            ..Default::default()
+        })
+        .expect("search after reclassify");
+    assert!(
+        after_hits.items.iter().any(|h| h.node.id == a1_id),
+        "human Canon rejects arrow must un-quarantine the target TurnAssistant"
+    );
+
+    // Queue counts must reflect 1 canon reject and 0 remaining proposed stances.
+    let queue_after1 = vault
+        .list_proposed_stances(ListProposedStancesRequest::default())
+        .expect("list after reclassify");
+    assert_eq!(queue_after1.canon_rejects, 1);
+    assert_eq!(queue_after1.proposed_refines, 0);
+    assert_eq!(queue_after1.total_matching, 0);
+
+    // Reclassifying an already-pruned arrow fails closed.
+    assert!(vault
+        .reclassify_stance_arrow(ReclassifyStanceRequest {
+            arrow_id: bot_refine_id,
+            new_stance: "prefers".into(),
+            rationale: None,
+        })
+        .is_err());
+
+    // Pair 2: same-stance reclassify canonizes in place and is idempotent on repeat.
+    let (u2, a2) = add_turn_pair(
+        &vault,
+        &root,
+        &bot,
+        "same_stance",
+        "Substantive assistant proposal for same-stance canonize-in-place test.",
+        "Good call, with a 64-pair limit per batch.",
+        Visibility::Staged,
+        Visibility::Staged,
+        base + 20_000,
+    );
+    let bot_ref2 = "bot_ref_same_stance_2".to_owned();
+    vault
+        .insert_arrow(NewArrow {
+            id: bot_ref2.clone(),
+            source_id: u2.clone(),
+            target_id: a2.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Namespaced(PRED_REFINES.into()),
+            author_pubkey: bot.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: Some("Bot proposed refine.".into()),
+            meta_json: Some(json!({"confidence": 0.91}).to_string()),
+            valid_from: base + 20_200,
+            valid_until: None,
+            created_at: base + 20_200,
+        })
+        .expect("insert bot ref2");
+
+    let out2 = vault
+        .reclassify_stance_arrow(ReclassifyStanceRequest {
+            arrow_id: bot_ref2.clone(),
+            new_stance: "refines".into(),
+            rationale: None,
+        })
+        .expect("same-stance canonize in place");
+    assert!(out2.canonized_in_place);
+    assert!(!out2.reused_existing_canon);
+    assert_eq!(out2.canon_arrow_id, bot_ref2);
+    assert_eq!(out2.stance, PRED_REFINES);
+
+    let out2_repeat = vault
+        .reclassify_stance_arrow(ReclassifyStanceRequest {
+            arrow_id: bot_ref2.clone(),
+            new_stance: PRED_REFINES.into(),
+            rationale: None,
+        })
+        .expect("idempotent repeat");
+    assert!(out2_repeat.canonized_in_place);
+    assert!(out2_repeat.reused_existing_canon);
+    assert_eq!(out2_repeat.canon_arrow_id, bot_ref2);
+
+    // Reject non-stance arrows (`causal.replies_to`), Census `Block -> Block` preference arrows,
+    // and `vault_only`/shredded/reply-tombstoned endpoints across canonize/prune/reclassify.
+    assert!(vault
+        .reclassify_stance_arrow(ReclassifyStanceRequest {
+            arrow_id: "same_stance_reply".into(),
+            new_stance: "rejects".into(),
+            rationale: None,
+        })
+        .is_err());
+    assert!(vault
+        .canonize_stance_arrow(CanonizeStanceRequest {
+            arrow_id: "same_stance_reply".into(),
+        })
+        .is_err());
+    assert!(vault
+        .prune_stance_arrow(PruneStanceRequest {
+            arrow_id: "same_stance_reply".into(),
+        })
+        .is_err());
+
+    // Genesis Census `Block -> Block` `preference.prefers` arrow must NEVER inflate
+    // `canon_prefers` or be mutated by stance review methods.
+    add_node(
+        &vault,
+        "census_blk_a",
+        NodeKind::Block,
+        &root,
+        None,
+        "Census prompt block A",
+        Visibility::Staged,
+        None,
+        base + 25_000,
+    );
+    add_node(
+        &vault,
+        "census_blk_b",
+        NodeKind::Block,
+        &root,
+        None,
+        "Census option block B",
+        Visibility::Staged,
+        None,
+        base + 25_010,
+    );
+    add_arrow(
+        &vault,
+        "census_block_prefers",
+        "census_blk_a",
+        "census_blk_b",
+        ArrowRole::Preference,
+        ArrowType::Prefers,
+        &root,
+        ArrowStatus::Canon,
+        Some("Genesis Census vote"),
+        base + 25_020,
+    );
+    let q_census = vault
+        .list_proposed_stances(ListProposedStancesRequest::default())
+        .expect("list ignores census Block->Block prefers");
+    assert_eq!(q_census.canon_prefers, 0);
+    assert!(vault
+        .reclassify_stance_arrow(ReclassifyStanceRequest {
+            arrow_id: "census_block_prefers".into(),
+            new_stance: "rejects".into(),
+            rationale: None,
+        })
+        .is_err());
+    assert!(vault
+        .prune_stance_arrow(PruneStanceRequest {
+            arrow_id: "census_block_prefers".into(),
+        })
+        .is_err());
+    assert!(vault
+        .canonize_stance_arrow(CanonizeStanceRequest {
+            arrow_id: "census_block_prefers".into(),
+        })
+        .is_err());
+
+    // Pair 3: conflicting human Canon + competing bot-Proposed arrows -> canonize_stance_arrow
+    // and reclassify_stance_arrow must root-prune EVERY other active stance arrow on (u, a),
+    // mark arrow_witnesses.survived = 0 on all pruned arrows, and preserve custom_rationale even
+    // when an existing human Canon arrow of the target stance already existed!
+    let (u3, a3) = add_turn_pair(
+        &vault,
+        &root,
+        &bot,
+        "conflict3",
+        "Substantive assistant proposal for conflict-free single-canon invariant.",
+        "Wait, actually reject that approach and keep it strictly single-canon.",
+        Visibility::Staged,
+        Visibility::Staged,
+        base + 27_000,
+    );
+    add_arrow(
+        &vault,
+        "conflict3_old_human_prefers",
+        &u3,
+        &a3,
+        ArrowRole::Preference,
+        ArrowType::Prefers,
+        &root,
+        ArrowStatus::Canon,
+        Some("Earlier human canon prefers"),
+        base + 27_100,
+    );
+    let bot_rej3 = "conflict3_bot_rejects".to_owned();
+    vault
+        .insert_arrow(NewArrow {
+            id: bot_rej3.clone(),
+            source_id: u3.clone(),
+            target_id: a3.clone(),
+            role: ArrowRole::Preference,
+            arrow_type: ArrowType::Rejects,
+            author_pubkey: bot.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: Some("Bot proposed rejects".into()),
+            meta_json: Some(json!({"confidence": 0.94}).to_string()),
+            valid_from: base + 27_200,
+            valid_until: None,
+            created_at: base + 27_200,
+        })
+        .expect("insert bot_rej3");
+    let bot_ref3 = "conflict3_bot_refines".to_owned();
+    vault
+        .insert_arrow(NewArrow {
+            id: bot_ref3.clone(),
+            source_id: u3.clone(),
+            target_id: a3.clone(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Namespaced(PRED_REFINES.into()),
+            author_pubkey: bot.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: Some("Bot proposed competing refines".into()),
+            meta_json: Some(json!({"confidence": 0.89999}).to_string()),
+            valid_from: base + 27_250,
+            valid_until: None,
+            created_at: base + 27_250,
+        })
+        .expect("insert bot_ref3");
+
+    // Canonizing `bot_rej3` must root-prune BOTH `conflict3_old_human_prefers` AND `bot_ref3`!
+    let out3 = vault
+        .canonize_stance_arrow(CanonizeStanceRequest {
+            arrow_id: bot_rej3.clone(),
+        })
+        .expect("canonize_stance_arrow on conflicting pair");
+    assert!(out3.canonized_in_place);
+    assert!(!out3.reused_existing_canon);
+    assert_eq!(out3.canon_arrow_id, bot_rej3);
+    assert!(out3
+        .pruned_arrow_ids
+        .contains(&"conflict3_old_human_prefers".to_owned()));
+    assert!(out3.pruned_arrow_ids.contains(&bot_ref3));
+    let active_on_3: Vec<_> = vault
+        .list_arrows()
+        .unwrap()
+        .into_iter()
+        .filter(|a| {
+            a.source_id == u3
+                && a.target_id == a3
+                && a.status != ArrowStatus::Pruned
+                && (a.role == ArrowRole::Preference || a.arrow_type.as_str() == PRED_REFINES)
+        })
+        .collect();
+    assert_eq!(active_on_3.len(), 1);
+    assert_eq!(active_on_3[0].id, bot_rej3);
+
+    // Verify `arrow_witnesses.survived == false` on EVERY pruned competing arrow!
+    let witnesses = vault.list_witnesses().expect("list witnesses");
+    for pruned_id in ["conflict3_old_human_prefers", bot_ref3.as_str()] {
+        let matching: Vec<_> = witnesses
+            .iter()
+            .filter(|w| w.arrow_id == pruned_id)
+            .collect();
+        assert!(
+            !matching.is_empty(),
+            "expected witness record for pruned arrow {pruned_id}"
+        );
+        assert!(
+            matching.iter().all(|w| !w.survived),
+            "all root-pruned competing stance arrows must have survived = false: {:?}",
+            matching
+        );
+    }
+
+    // Passing custom_rationale on same-stance reclassify must NOT silently drop rationale!
+    let out3_custom = vault
+        .reclassify_stance_arrow(ReclassifyStanceRequest {
+            arrow_id: bot_rej3.clone(),
+            new_stance: "rejects".into(),
+            rationale: Some("Custom human rationale preserved verbatim.".into()),
+        })
+        .expect("reclassify with custom rationale");
+    assert!(!out3_custom.reused_existing_canon);
+    assert_ne!(out3_custom.canon_arrow_id, bot_rej3);
+    let custom_arrow = vault
+        .arrow(&out3_custom.canon_arrow_id)
+        .unwrap()
+        .expect("custom arrow exists");
+    assert!(custom_arrow
+        .meta_json
+        .contains("Custom human rationale preserved verbatim."));
+
+    // Pair initially Staged, then ratcheted to inherited `vault_only` must fail closed with
+    // `VaultOnly` (mapped to `not_found` over daemon RPC) across canonize/prune/reclassify!
+    let (u_vo, a_vo) = add_turn_pair(
+        &vault,
+        &root,
+        &bot,
+        "reclass_vo",
+        "Private assistant text that must fail closed on reclassify.",
+        "No, reject this private vault_only turn.",
+        Visibility::Staged,
+        Visibility::Staged,
+        base + 30_000,
+    );
+    let vo_arrow = "reclass_vo_arrow".to_owned();
+    vault
+        .insert_arrow(NewArrow {
+            id: vo_arrow.clone(),
+            source_id: u_vo.clone(),
+            target_id: a_vo,
+            role: ArrowRole::Preference,
+            arrow_type: ArrowType::Prefers,
+            author_pubkey: bot.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: Some("bot proposed before vault_only ratchet".into()),
+            meta_json: None,
+            valid_from: base + 30_200,
+            valid_until: None,
+            created_at: base + 30_200,
+        })
+        .expect("insert vo arrow before ratchet");
+    add_node(
+        &vault,
+        "reclass_vo_parent",
+        NodeKind::Block,
+        &root,
+        None,
+        "Private vault_only parent for reclassify fail-closed test.",
+        Visibility::VaultOnly,
+        None,
+        base + 30_250,
+    );
+    add_arrow(
+        &vault,
+        "reclass_vo_contains_u",
+        "reclass_vo_parent",
+        &u_vo,
+        ArrowRole::Structural,
+        ArrowType::Contains,
+        &root,
+        ArrowStatus::Canon,
+        None,
+        base + 30_260,
+    );
+    let vo_rpc_err = dispatch_value(
+        &vault,
+        "reclassify_stance_arrow",
+        json!({"arrow_id": vo_arrow, "new_stance": "rejects"}),
+    )
+    .expect_err("vault_only reclassify over RPC must fail closed");
+    assert_eq!(vo_rpc_err.code, "not_found");
+    let vo_canon_err = dispatch_value(
+        &vault,
+        "canonize_stance_arrow",
+        json!({"arrow_id": vo_arrow}),
+    )
+    .expect_err("vault_only canonize over RPC must fail closed");
+    assert_eq!(vo_canon_err.code, "not_found");
+    // Even a non-stance arrow touching a vault_only node must fail closed with `not_found`
+    // (never disclosing `role.type` via `invalid_params`).
+    let vo_non_stance_err = dispatch_value(
+        &vault,
+        "prune_stance_arrow",
+        json!({"arrow_id": "reclass_vo_reply"}),
+    )
+    .expect_err("vault_only non-stance arrow must fail closed with not_found");
+    assert_eq!(vo_non_stance_err.code, "not_found");
+    let vo_prune_err = dispatch_value(&vault, "prune_stance_arrow", json!({"arrow_id": vo_arrow}))
+        .expect_err("vault_only prune over RPC must fail closed");
+    assert_eq!(vo_prune_err.code, "not_found");
+
+    // Shredded and reply-tombstoned endpoints must also fail closed across list/prune/canonize.
+    let (u_shred, a_shred) = add_turn_pair(
+        &vault,
+        &root,
+        &bot,
+        "reclass_shred",
+        "Shredded assistant proposal must fail closed.",
+        "No, reject this shredded turn.",
+        Visibility::Staged,
+        Visibility::Staged,
+        base + 31_000,
+    );
+    let shred_arrow = "reclass_shred_arrow".to_owned();
+    vault
+        .insert_arrow(NewArrow {
+            id: shred_arrow.clone(),
+            source_id: u_shred.clone(),
+            target_id: a_shred,
+            role: ArrowRole::Preference,
+            arrow_type: ArrowType::Rejects,
+            author_pubkey: bot.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: Some("shredded test".into()),
+            meta_json: None,
+            valid_from: base + 31_200,
+            valid_until: None,
+            created_at: base + 31_200,
+        })
+        .expect("insert shred arrow");
+    vault
+        .shred_scratchpad(ShredScratchpadRequest { doc_id: u_shred })
+        .expect("shred user turn");
+    assert!(vault
+        .prune_stance_arrow(PruneStanceRequest {
+            arrow_id: shred_arrow,
+        })
+        .is_err());
+
+    // Daemon RPC round-trip for `list_proposed_stances` + `prune_stance_arrow` + raw confidence
+    // pre-round4 filter check (`0.89999` must NOT pass `min_confidence = 0.90`) + empty `host`
+    // fallback to `dsh`!
+    let a_rpc = "rpc_test_a".to_owned();
+    let u_rpc = "rpc_test_u".to_owned();
+    add_node(
+        &vault,
+        &a_rpc,
+        NodeKind::TurnAssistant,
+        &bot,
+        None,
+        "RPC test assistant proposal with empty host string fallback.",
+        Visibility::Staged,
+        None,
+        base + 32_000,
+    );
+    add_node(
+        &vault,
+        &u_rpc,
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "No, drop that proposal via daemon RPC test.",
+        Visibility::Staged,
+        Some(json!({"host": "  ", "dsh": {"thread_id": "t1"}})),
+        base + 32_100,
+    );
+    add_arrow(
+        &vault,
+        "rpc_test_reply",
+        &u_rpc,
+        &a_rpc,
+        ArrowRole::Causal,
+        ArrowType::RepliesTo,
+        &root,
+        ArrowStatus::Canon,
+        None,
+        base + 32_100,
+    );
+    let rpc_arrow = "rpc_test_stance_arrow".to_owned();
+    vault
+        .insert_arrow(NewArrow {
+            id: rpc_arrow.clone(),
+            source_id: u_rpc,
+            target_id: a_rpc,
+            role: ArrowRole::Preference,
+            arrow_type: ArrowType::Rejects,
+            author_pubkey: bot,
+            status: ArrowStatus::Proposed,
+            rationale: Some("RPC test reject".into()),
+            meta_json: Some(json!({"confidence": 0.89999, "model": "deepseek-chat"}).to_string()),
+            valid_from: base + 32_200,
+            valid_until: None,
+            created_at: base + 32_200,
+        })
+        .expect("insert rpc arrow");
+
+    // 0.89999 must NOT pass min_confidence = 0.90!
+    let strict_90 = dispatch_value(
+        &vault,
+        "list_proposed_stances",
+        json!({"stance": "rejects", "min_confidence": 0.90}),
+    )
+    .expect("rpc list >= 0.90");
+    assert_eq!(strict_90["total_matching"], 0);
+
+    // Without min_confidence, it appears with host fallback "dsh", and pruning via RPC succeeds.
+    let rpc_listed = dispatch_value(
+        &vault,
+        "list_proposed_stances",
+        json!({"stance": "rejects"}),
+    )
+    .expect("rpc list rejects");
+    assert_eq!(rpc_listed["total_matching"], 1);
+    assert_eq!(rpc_listed["items"][0]["host"], "dsh");
+
+    let rpc_pruned = dispatch_value(&vault, "prune_stance_arrow", json!({"arrow_id": rpc_arrow}))
+        .expect("rpc prune_stance_arrow");
+    assert_eq!(rpc_pruned["arrow_id"], rpc_arrow);
+
+    // Cryptographic audit: EVERY attestation in the vault must carry a valid BIP-340 signature,
+    // AND `doctor --verify-sigs` must report zero integrity/signature errors OR warnings!
+    let all_atts = vault.list_attestations().expect("list attestations");
+    assert!(
+        !all_atts.is_empty(),
+        "stance review actions must emit root-signed attestations"
+    );
+    for att in &all_atts {
+        assert!(
+            verify_attestation_signature(att),
+            "attestation {} failed BIP-340 signature verification",
+            att.id
+        );
+    }
+    let doc = vault
+        .doctor_audit(DoctorRequest {
+            verify_signatures: true,
+            ..Default::default()
+        })
+        .expect("doctor verify-sigs");
+    assert!(
+        doc.ok,
+        "doctor_audit(verify_sigs) failed after stance reclassification: {:?}",
+        doc.issues
+    );
+    for issue in &doc.issues {
+        assert!(
+            !matches!(
+                issue.code.as_str(),
+                "invalid_arrow_signatures"
+                    | "invalid_node_signatures"
+                    | "duplicate_active_arrows"
+                    | "bot_canon_arrows"
+            ),
+            "unexpected signature/integrity warning from doctor_audit: {:?}",
+            issue
+        );
+    }
 }

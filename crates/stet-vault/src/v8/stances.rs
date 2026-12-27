@@ -28,16 +28,18 @@ use serde_json::{json, Value};
 
 use crate::store::StoreError;
 
-use super::model::{ArrowRole, ArrowStatus, ArrowType, AuthorRole, NewArrow};
+use super::model::{ArrowRole, ArrowStatus, ArrowType, AttestationStanding, AuthorRole, NewArrow};
 use super::posture::{derived_bot_label, normalize_optional_model_id};
-use super::protocol::upsert_witness_if_source_node_in_tx;
+use super::protocol::{
+    insert_root_attestation_in_tx, upsert_witness_if_source_node_in_tx, utc_session_day,
+};
 use super::retrieval::READABLE_PREDICATE;
 use super::routing::{call_chat_completion, load_model_routing_in_conn, HttpChatEndpoint};
 use super::schema::sha256_hex;
 use super::signing::compute_arrow_id;
 use super::{
     arrow_in_tx, endpoint_is_non_vault_only_in, ensure_derived_actor_in_tx,
-    insert_arrow_returning_id_in_tx, merge_meta, now_ms, Vault,
+    insert_arrow_returning_id_in_tx, merge_meta, now_ms, root_seed, Vault,
 };
 
 /// Open associative predicate for qualified acceptance / partial adoption / amendment of an
@@ -47,6 +49,8 @@ pub const PRED_REFINES: &str = "stet:refines";
 const DEFAULT_STANCE_LIMIT: usize = 24;
 const MIN_STANCE_LIMIT: usize = 1;
 const MAX_STANCE_LIMIT: usize = 128;
+const DEFAULT_PROPOSED_STANCES_LIMIT: usize = 50;
+const MAX_PROPOSED_STANCES_LIMIT: usize = 500;
 const STANCE_BATCH_SIZE: usize = 6;
 const DEFAULT_STANCE_MAX_TOKENS: u32 = 1_200;
 const MIN_USER_CHARS: usize = 12;
@@ -421,7 +425,7 @@ struct ActiveStanceArrow {
 
 impl ActiveStanceArrow {
     fn is_human_canon(&self) -> bool {
-        (self.status == "canon" && self.author_role == "human") || self.has_human_canon_attestation
+        self.status == "canon" && (self.author_role == "human" || self.has_human_canon_attestation)
     }
 
     fn is_bot_proposed(&self) -> bool {
@@ -482,6 +486,12 @@ fn prune_proposed_arrow_in_tx(tx: &Transaction<'_>, arrow_id: &str) -> Result<us
          WHERE id = ?1 AND status = 'proposed'",
         params![arrow_id],
     )?;
+    if updated > 0 {
+        tx.execute(
+            "UPDATE arrow_witnesses SET survived = 0 WHERE arrow_id = ?1",
+            params![arrow_id],
+        )?;
+    }
     Ok(updated)
 }
 
@@ -933,6 +943,817 @@ impl Vault {
 
         Ok(outcome)
     }
+
+    /// List bot-`Proposed` stance arrows (`prefers`, `rejects`, `stet:refines`) awaiting human
+    /// review along with live human-verified `Canon` and `Proposed` counts for Bridge 2 Track 2B.
+    ///
+    /// Strictly read-only and fail-closed on privacy: excludes `vault_only` (own or inherited),
+    /// `off_the_record`, `shredded`, `pruned`, reply-tombstoned, already-attested, and
+    /// already-human-decided pairs. Quarantined `context_only` `TurnAssistant` endpoints ARE
+    /// included because promoting their stance arrow is how human review un-quarantines them.
+    pub fn list_proposed_stances(
+        &self,
+        request: ListProposedStancesRequest,
+    ) -> Result<ListProposedStancesResponse, StoreError> {
+        let stance_filter = parse_stance_filter(request.stance.as_deref())?;
+        if let Some(mc) = request.min_confidence {
+            if !mc.is_finite() || !(0.0..=1.0).contains(&mc) {
+                return Err(StoreError::InvalidInput(
+                    "min_confidence must be a finite number in 0.0..=1.0".into(),
+                ));
+            }
+        }
+        let limit = request
+            .limit
+            .unwrap_or(DEFAULT_PROPOSED_STANCES_LIMIT)
+            .clamp(1, MAX_PROPOSED_STANCES_LIMIT);
+        let offset = request.offset.unwrap_or(0);
+        let min_confidence = request.min_confidence;
+
+        self.read_only(move |conn| {
+            list_proposed_stances_in(conn, stance_filter, min_confidence, limit, offset)
+        })
+    }
+
+    /// Atomically canonize an active `(TurnUser, TurnAssistant)` stance arrow (`prefers`,
+    /// `rejects`, or `stet:refines`) under root human authority, enforcing stance-type,
+    /// turn-endpoint, active-state, and fail-closed privacy invariants while root-pruning any
+    /// competing stance arrows on the same pair.
+    pub fn canonize_stance_arrow(
+        &self,
+        request: CanonizeStanceRequest,
+    ) -> Result<ReclassifyStanceOutcome, StoreError> {
+        let arrow_id = request.arrow_id.trim().to_owned();
+        if arrow_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "arrow_id must not be empty".into(),
+            ));
+        }
+        self.writer.write_value(move |tx| {
+            let existing = load_and_verify_stance_arrow_in_tx(tx, &arrow_id)?;
+            let target_role = existing.role;
+            let target_type = existing.arrow_type.clone();
+            establish_canon_stance_in_tx(tx, existing, target_role, target_type, None)
+        })
+    }
+
+    /// Atomically prune an active `(TurnUser, TurnAssistant)` stance arrow (`prefers`, `rejects`,
+    /// or `stet:refines`) with a root-signed `AttestationStanding::Pruned` attestation and
+    /// `arrow_witnesses.survived = 0`, failing closed on non-stance, non-turn, already-pruned,
+    /// or `vault_only`/OTR/shredded/pruned endpoints.
+    pub fn prune_stance_arrow(
+        &self,
+        request: PruneStanceRequest,
+    ) -> Result<PruneStanceOutcome, StoreError> {
+        let arrow_id = request.arrow_id.trim().to_owned();
+        if arrow_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "arrow_id must not be empty".into(),
+            ));
+        }
+        self.writer.write_value(move |tx| {
+            let existing = load_and_verify_stance_arrow_in_tx(tx, &arrow_id)?;
+            let now = now_ms();
+            let att = root_prune_stance_arrow_in_tx(tx, &existing.id, &existing.source_id, now)?;
+            Ok(PruneStanceOutcome {
+                arrow_id: existing.id,
+                attestation_id: att.id,
+            })
+        })
+    }
+
+    /// Atomically reclassify (or canonize in place) an active `(TurnUser, TurnAssistant)` stance
+    /// arrow (`prefers`, `rejects`, or `stet:refines`) under root human authority.
+    ///
+    /// Guarantees at most ONE active stance arrow remains on `(source_id, target_id)`:
+    /// - Reuses an existing active human `Canon` arrow of the target stance when
+    ///   `rationale` is omitted (setting `reused_existing_canon: true`), root-pruning every
+    ///   other active stance arrow on the pair.
+    /// - Otherwise, canonizes `existing` in place when `new_stance` matches and `rationale` is
+    ///   omitted, or root-prunes all active stance arrows on the pair and mints a fresh
+    ///   root-signed `ArrowStatus::Canon` arrow.
+    /// - Never mutates `local_meta_json.context_only` so bi-temporal quarantine semantics remain
+    ///   cryptographically bound to active human `Canon` arrows.
+    pub fn reclassify_stance_arrow(
+        &self,
+        request: ReclassifyStanceRequest,
+    ) -> Result<ReclassifyStanceOutcome, StoreError> {
+        let arrow_id = request.arrow_id.trim().to_owned();
+        if arrow_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "arrow_id must not be empty".into(),
+            ));
+        }
+        let (target_role, target_type) = parse_target_stance(&request.new_stance)?;
+        let custom_rationale = request.rationale.as_deref().and_then(sanitize_rationale);
+
+        self.writer.write_value(move |tx| {
+            let existing = load_and_verify_stance_arrow_in_tx(tx, &arrow_id)?;
+            establish_canon_stance_in_tx(tx, existing, target_role, target_type, custom_rationale)
+        })
+    }
+}
+
+/// Request options for [`Vault::canonize_stance_arrow`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanonizeStanceRequest {
+    pub arrow_id: String,
+}
+
+/// Request options for [`Vault::prune_stance_arrow`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PruneStanceRequest {
+    pub arrow_id: String,
+}
+
+/// Outcome returned by [`Vault::prune_stance_arrow`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneStanceOutcome {
+    pub arrow_id: String,
+    pub attestation_id: String,
+}
+
+/// Request options for [`Vault::list_proposed_stances`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListProposedStancesRequest {
+    /// Filter by stance: `"prefers"` (`"endorse"`), `"rejects"` (`"reject"`),
+    /// `"refines"` (`"refine"`, `"stet:refines"`), or `"all"` (default `"all"`).
+    #[serde(default)]
+    pub stance: Option<String>,
+    /// Minimum classifier confidence in `0.0..=1.0`.
+    #[serde(default)]
+    pub min_confidence: Option<f64>,
+    /// Maximum items to return (default `50`, clamped to `1..=500`).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Pagination offset (default `0`).
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+/// One bot-`Proposed` stance arrow with its readable `(TurnUser, TurnAssistant)` context.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProposedStanceItem {
+    pub arrow_id: String,
+    /// Canonical stance type: `"prefers"`, `"rejects"`, or `"stet:refines"`.
+    pub stance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    pub turn_created_at: i64,
+    pub arrow_created_at: i64,
+    pub date_iso: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub user_node_id: String,
+    pub user_content: String,
+    pub assistant_node_id: String,
+    pub assistant_content: String,
+}
+
+/// Queue summary + paginated bot-`Proposed` stance items returned by [`Vault::list_proposed_stances`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ListProposedStancesResponse {
+    pub canon_prefers: usize,
+    pub canon_rejects: usize,
+    pub canon_refines: usize,
+    pub proposed_prefers: usize,
+    pub proposed_rejects: usize,
+    pub proposed_refines: usize,
+    pub total_matching: usize,
+    pub items: Vec<ProposedStanceItem>,
+}
+
+/// Request options for [`Vault::reclassify_stance_arrow`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReclassifyStanceRequest {
+    pub arrow_id: String,
+    /// Target stance: `"prefers"` (`"endorse"`), `"rejects"` (`"reject"`),
+    /// or `"stet:refines"` (`"refines"`, `"refine"`).
+    pub new_stance: String,
+    #[serde(default)]
+    pub rationale: Option<String>,
+}
+
+/// Outcome returned by [`Vault::reclassify_stance_arrow`] and [`Vault::canonize_stance_arrow`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReclassifyStanceOutcome {
+    pub original_arrow_id: String,
+    pub canon_arrow_id: String,
+    pub stance: String,
+    pub pruned_arrow_ids: Vec<String>,
+    pub canonized_in_place: bool,
+    /// `true` when an already-existing human `Canon` arrow of the target stance was kept/reused
+    /// (idempotent no-op or dedup) rather than newly promoting or minting a `Canon` stance.
+    #[serde(default)]
+    pub reused_existing_canon: bool,
+}
+
+fn load_and_verify_stance_arrow_in_tx(
+    tx: &Transaction<'_>,
+    arrow_id: &str,
+) -> Result<super::model::Arrow, StoreError> {
+    let existing =
+        arrow_in_tx(tx, arrow_id)?.ok_or_else(|| StoreError::EdgeNotFound(arrow_id.to_owned()))?;
+    // Check privacy boundaries (`vault_only`, `off_the_record`, `shredded`) BEFORE inspecting
+    // arrow role/type, status, or endpoint node kinds so callers never get a metadata oracle
+    // on private arrows.
+    if !endpoint_is_non_vault_only_in(tx, &existing.source_id, false)?
+        || !endpoint_is_non_vault_only_in(tx, &existing.target_id, false)?
+    {
+        return Err(StoreError::VaultOnly(existing.id));
+    }
+    if !is_stance_arrow(existing.role, &existing.arrow_type) {
+        return Err(StoreError::InvalidInput(format!(
+            "arrow `{}` ({}.{}) is not a stance arrow (expected prefers, rejects, or {})",
+            existing.id,
+            existing.role.as_str(),
+            existing.arrow_type.as_str(),
+            PRED_REFINES
+        )));
+    }
+    if existing.status == ArrowStatus::Pruned || existing.valid_until.is_some() {
+        return Err(StoreError::InvalidInput(format!(
+            "stance arrow `{}` is already pruned or expired",
+            existing.id
+        )));
+    }
+    let endpoints_are_turns: i64 = tx.query_row(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM nodes u JOIN nodes asst ON asst.id = ?2 \
+           WHERE u.id = ?1 \
+             AND u.kind = 'turn_user' \
+             AND u.author_role = 'human' \
+             AND asst.kind = 'turn_assistant' \
+         )",
+        params![&existing.source_id, &existing.target_id],
+        |row| row.get(0),
+    )?;
+    if endpoints_are_turns == 0 {
+        return Err(StoreError::InvalidInput(format!(
+            "stance arrow `{}` must connect a human turn_user to a turn_assistant",
+            existing.id
+        )));
+    }
+    if !endpoint_is_non_vault_only_in(tx, &existing.source_id, true)?
+        || !endpoint_is_non_vault_only_in(tx, &existing.target_id, true)?
+    {
+        return Err(StoreError::VaultOnly(existing.id));
+    }
+    Ok(existing)
+}
+
+fn root_prune_stance_arrow_in_tx(
+    tx: &Transaction<'_>,
+    arrow_id: &str,
+    source_id: &str,
+    now: i64,
+) -> Result<super::model::Attestation, StoreError> {
+    let att = insert_root_attestation_in_tx(tx, arrow_id, AttestationStanding::Pruned, None, now)?;
+    tx.execute(
+        "UPDATE arrows SET status = 'pruned', weight = -1.0 WHERE id = ?1",
+        params![arrow_id],
+    )?;
+    tx.execute(
+        "UPDATE arrow_witnesses SET survived = 0 WHERE arrow_id = ?1",
+        params![arrow_id],
+    )?;
+    upsert_witness_if_source_node_in_tx(tx, source_id, arrow_id, false, now)?;
+    Ok(att)
+}
+
+fn establish_canon_stance_in_tx(
+    tx: &Transaction<'_>,
+    existing: super::model::Arrow,
+    target_role: ArrowRole,
+    target_type: ArrowType,
+    custom_rationale: Option<String>,
+) -> Result<ReclassifyStanceOutcome, StoreError> {
+    let active_stances =
+        list_active_stance_arrows_in(tx, &existing.source_id, &existing.target_id)?;
+    let now = now_ms();
+    let mut pruned_arrow_ids = Vec::new();
+    let target_role_str = target_role.as_str();
+    let target_type_str = target_type.as_str();
+
+    // Path 1: No custom rationale and an active human `Canon` arrow of the exact target stance
+    // already exists on `(source, target)`. Keep it (preferring `existing` if it is already that
+    // canon arrow) and root-prune every other active stance arrow on the pair.
+    if custom_rationale.is_none() {
+        let existing_is_target_canon = existing.role == target_role
+            && existing.arrow_type == target_type
+            && active_stances
+                .iter()
+                .find(|a| a.id == existing.id)
+                .is_some_and(ActiveStanceArrow::is_human_canon);
+
+        let keep_id = if existing_is_target_canon {
+            Some(existing.id.clone())
+        } else {
+            active_stances
+                .iter()
+                .find(|a| {
+                    a.role == target_role_str
+                        && a.arrow_type == target_type_str
+                        && a.is_human_canon()
+                })
+                .map(|a| a.id.clone())
+        };
+
+        if let Some(keep_id) = keep_id {
+            for stale in &active_stances {
+                if stale.id != keep_id {
+                    root_prune_stance_arrow_in_tx(tx, &stale.id, &existing.source_id, now)?;
+                    pruned_arrow_ids.push(stale.id.clone());
+                }
+            }
+            let canonized_in_place = keep_id == existing.id;
+            return Ok(ReclassifyStanceOutcome {
+                original_arrow_id: existing.id,
+                canon_arrow_id: keep_id,
+                stance: target_type_str.to_owned(),
+                pruned_arrow_ids,
+                canonized_in_place,
+                reused_existing_canon: true,
+            });
+        }
+    }
+
+    // Path 2: Target stance matches `existing` and no custom rationale was requested. Promote
+    // `existing` in place via root `Canon` attestation and root-prune every other active stance
+    // arrow (both bot-`Proposed` and any conflicting prior human `Canon`) on `(source, target)`.
+    if existing.role == target_role
+        && existing.arrow_type == target_type
+        && custom_rationale.is_none()
+    {
+        insert_root_attestation_in_tx(tx, &existing.id, AttestationStanding::Canon, None, now)?;
+        let weight = (1.0 + 0.05 * existing.votes as f64).max(0.01);
+        tx.execute(
+            "UPDATE arrows SET status = 'canon', weight = ?1 WHERE id = ?2",
+            params![weight, existing.id],
+        )?;
+        tx.execute(
+            "UPDATE arrow_witnesses SET survived = 1 WHERE arrow_id = ?1",
+            params![existing.id],
+        )?;
+        upsert_witness_if_source_node_in_tx(tx, &existing.source_id, &existing.id, true, now)?;
+
+        for stale in &active_stances {
+            if stale.id != existing.id {
+                root_prune_stance_arrow_in_tx(tx, &stale.id, &existing.source_id, now)?;
+                pruned_arrow_ids.push(stale.id.clone());
+            }
+        }
+
+        return Ok(ReclassifyStanceOutcome {
+            original_arrow_id: existing.id.clone(),
+            canon_arrow_id: existing.id,
+            stance: target_type_str.to_owned(),
+            pruned_arrow_ids,
+            canonized_in_place: true,
+            reused_existing_canon: false,
+        });
+    }
+
+    // Path 3: Reclassifying to a different stance (or minting a fresh arrow with custom
+    // rationale): root-prune `existing` and every other active stance arrow on `(source, target)`,
+    // then mint ONE fresh root-signed `ArrowStatus::Canon` arrow.
+    root_prune_stance_arrow_in_tx(tx, &existing.id, &existing.source_id, now)?;
+    pruned_arrow_ids.push(existing.id.clone());
+    for stale in &active_stances {
+        if stale.id != existing.id {
+            root_prune_stance_arrow_in_tx(tx, &stale.id, &existing.source_id, now)?;
+            pruned_arrow_ids.push(stale.id.clone());
+        }
+    }
+
+    let (root_pubkey, _) = root_seed(tx)?;
+    let (_, _, prev_rationale) = extract_arrow_stance_meta(&existing.meta_json);
+    let rationale = custom_rationale.unwrap_or_else(|| match prev_rationale.as_deref() {
+        Some(prev) if !prev.trim().is_empty() => truncate_utf8_chars(
+            &format!(
+                "Human reclassified {} -> {}: {}",
+                existing.arrow_type.as_str(),
+                target_type_str,
+                prev.trim()
+            ),
+            MAX_RATIONALE_CHARS,
+        ),
+        _ => format!(
+            "Human reclassified {} -> {}",
+            existing.arrow_type.as_str(),
+            target_type_str
+        ),
+    });
+    let meta_str = json!({
+        "stance_review": "human",
+        "reclassified_from": existing.id,
+        "previous_stance": existing.arrow_type.as_str(),
+        "stance": target_type_str,
+    })
+    .to_string();
+
+    let mut canon_arrow_id = None;
+    for attempt in 0..16i64 {
+        let ts = now.saturating_add(attempt);
+        let new_arrow = NewArrow {
+            id: String::new(),
+            source_id: existing.source_id.clone(),
+            target_id: existing.target_id.clone(),
+            role: target_role,
+            arrow_type: target_type.clone(),
+            author_pubkey: root_pubkey.clone(),
+            status: ArrowStatus::Canon,
+            rationale: Some(rationale.clone()),
+            meta_json: Some(meta_str.clone()),
+            valid_from: ts,
+            valid_until: None,
+            created_at: ts,
+        };
+        let merged_meta = merge_meta(
+            json!({ "rationale": rationale }),
+            new_arrow.meta_json.as_deref(),
+        )?;
+        let expected_id = compute_arrow_id(&new_arrow, &merged_meta);
+        if arrow_in_tx(tx, &expected_id)?.is_none() {
+            let aid = insert_arrow_returning_id_in_tx(tx, &new_arrow)?;
+            upsert_witness_if_source_node_in_tx(tx, &existing.source_id, &aid, true, ts)?;
+            canon_arrow_id = Some(aid);
+            break;
+        }
+    }
+    let canon_arrow_id = canon_arrow_id.ok_or_else(|| {
+        StoreError::Internal("failed to allocate unique reclassified stance arrow id".into())
+    })?;
+
+    Ok(ReclassifyStanceOutcome {
+        original_arrow_id: existing.id,
+        canon_arrow_id,
+        stance: target_type_str.to_owned(),
+        pruned_arrow_ids,
+        canonized_in_place: false,
+        reused_existing_canon: false,
+    })
+}
+
+fn is_stance_arrow(role: ArrowRole, arrow_type: &ArrowType) -> bool {
+    matches!(
+        (role, arrow_type),
+        (
+            ArrowRole::Preference,
+            ArrowType::Prefers | ArrowType::Rejects
+        )
+    ) || (role == ArrowRole::Associative && arrow_type.as_str() == PRED_REFINES)
+}
+
+fn parse_target_stance(raw: &str) -> Result<(ArrowRole, ArrowType), StoreError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "prefers" | "endorse" => Ok((ArrowRole::Preference, ArrowType::Prefers)),
+        "rejects" | "reject" => Ok((ArrowRole::Preference, ArrowType::Rejects)),
+        "refines" | "refine" | "stet:refines" => Ok((
+            ArrowRole::Associative,
+            ArrowType::Namespaced(PRED_REFINES.into()),
+        )),
+        other => Err(StoreError::InvalidInput(format!(
+            "unknown stance `{other}` (expected prefers, rejects, or refines/stet:refines)"
+        ))),
+    }
+}
+
+fn parse_stance_filter(raw: Option<&str>) -> Result<Option<(ArrowRole, ArrowType)>, StoreError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let norm = val.trim().to_ascii_lowercase();
+    if norm.is_empty() || norm == "all" {
+        return Ok(None);
+    }
+    parse_target_stance(&norm).map(Some)
+}
+
+fn cached_endpoint_allowed(
+    conn: &Connection,
+    cache: &mut BTreeMap<String, bool>,
+    node_id: &str,
+) -> Result<bool, StoreError> {
+    if let Some(&allowed) = cache.get(node_id) {
+        return Ok(allowed);
+    }
+    let allowed = endpoint_is_non_vault_only_in(conn, node_id, true)?;
+    cache.insert(node_id.to_owned(), allowed);
+    Ok(allowed)
+}
+
+fn extract_arrow_stance_meta(meta_json: &str) -> (Option<f64>, Option<String>, Option<String>) {
+    let parsed = serde_json::from_str::<Value>(meta_json)
+        .ok()
+        .and_then(|v| v.as_object().cloned());
+    let confidence = parsed
+        .as_ref()
+        .and_then(|m| m.get("confidence"))
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite())
+        .map(|c| c.clamp(0.0, 1.0));
+    let model = parsed
+        .as_ref()
+        .and_then(|m| m.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let rationale = parsed
+        .as_ref()
+        .and_then(|m| m.get("rationale"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (confidence, model, rationale)
+}
+
+fn non_empty_str_field(obj: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_user_session_and_host(meta_json: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(obj) = meta_json
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+    else {
+        return (None, None);
+    };
+    let session_id = non_empty_str_field(&obj, "session_id");
+    let host = non_empty_str_field(&obj, "host")
+        .or_else(|| non_empty_str_field(&obj, "source_host"))
+        .or_else(|| {
+            obj.get("source_ref")
+                .and_then(Value::as_str)
+                .and_then(|sr| sr.split(':').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            if obj.get("dsh").is_some_and(Value::is_object) {
+                Some("dsh".to_owned())
+            } else {
+                None
+            }
+        });
+    (session_id, host)
+}
+
+fn list_proposed_stances_in(
+    conn: &Connection,
+    stance_filter: Option<(ArrowRole, ArrowType)>,
+    min_confidence: Option<f64>,
+    limit: usize,
+    offset: usize,
+) -> Result<ListProposedStancesResponse, StoreError> {
+    let mut endpoint_cache: BTreeMap<String, bool> = BTreeMap::new();
+    let mut resp = ListProposedStancesResponse::default();
+
+    // 1. Live human-verified `Canon` counts strictly over readable non-`vault_only`
+    //    `(TurnUser, TurnAssistant)` pairs (excluding Genesis Census `Block -> Block` votes).
+    {
+        let canon_sql = format!(
+            "SELECT a.role, a.type, a.source_id, a.target_id \
+             FROM arrows a \
+             JOIN actors act ON act.pubkey = a.author_pubkey \
+             JOIN nodes u ON u.id = a.source_id \
+             JOIN nodes asst ON asst.id = a.target_id \
+             WHERE ( \
+               (a.role = 'preference' AND a.type IN ('prefers', 'rejects')) \
+               OR (a.role = 'associative' AND a.type = ?1) \
+             ) \
+               AND a.status = 'canon' \
+               AND a.valid_until IS NULL \
+               AND u.kind = 'turn_user' \
+               AND u.author_role = 'human' \
+               AND asst.kind = 'turn_assistant' \
+               AND EXISTS ( \
+                 SELECT 1 FROM nodes n \
+                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                 WHERE n.id = u.id AND {READABLE_PREDICATE} \
+               ) \
+               AND EXISTS ( \
+                 SELECT 1 FROM nodes n \
+                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                 WHERE n.id = asst.id AND {READABLE_PREDICATE} \
+               ) \
+               AND ( \
+                 act.author_role = 'human' \
+                 OR EXISTS ( \
+                   SELECT 1 FROM attestations att \
+                   JOIN actors att_act ON att_act.pubkey = att.author_pubkey \
+                   WHERE att.target_id = a.id \
+                     AND att.standing = 'canon' \
+                     AND att.valid_until IS NULL \
+                     AND att_act.author_role = 'human' \
+                 ) \
+               )"
+        );
+        let mut stmt = conn.prepare(&canon_sql)?;
+        let rows = stmt.query_map(params![PRED_REFINES], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (role, atype, src_id, dst_id) = row?;
+            if !cached_endpoint_allowed(conn, &mut endpoint_cache, &src_id)?
+                || !cached_endpoint_allowed(conn, &mut endpoint_cache, &dst_id)?
+            {
+                continue;
+            }
+            match (role.as_str(), atype.as_str()) {
+                ("preference", "prefers") => resp.canon_prefers += 1,
+                ("preference", "rejects") => resp.canon_rejects += 1,
+                ("associative", t) if t == PRED_REFINES => resp.canon_refines += 1,
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Active bot-`Proposed` stance arrows awaiting human review on readable turn pairs.
+    let sql = format!(
+        "SELECT a.id, a.role, a.type, a.meta_json, a.created_at, \
+                u.id, u.content, u.created_at, u.meta_json, \
+                asst.id, asst.content \
+         FROM arrows a \
+         JOIN actors act ON act.pubkey = a.author_pubkey \
+         JOIN nodes u ON u.id = a.source_id \
+         JOIN nodes asst ON asst.id = a.target_id \
+         WHERE ( \
+           (a.role = 'preference' AND a.type IN ('prefers', 'rejects')) \
+           OR (a.role = 'associative' AND a.type = ?1) \
+         ) \
+           AND a.status = 'proposed' \
+           AND a.valid_until IS NULL \
+           AND act.author_role = 'bot' \
+           AND u.kind = 'turn_user' \
+           AND u.author_role = 'human' \
+           AND asst.kind = 'turn_assistant' \
+           AND EXISTS ( \
+             SELECT 1 FROM nodes n \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.id = u.id AND {READABLE_PREDICATE} \
+           ) \
+           AND EXISTS ( \
+             SELECT 1 FROM nodes n \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.id = asst.id AND {READABLE_PREDICATE} \
+           ) \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM attestations att \
+             JOIN actors att_act ON att_act.pubkey = att.author_pubkey \
+             WHERE att.target_id = a.id \
+               AND att.valid_until IS NULL \
+               AND att_act.author_role = 'human' \
+           ) \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM arrows hc \
+             JOIN actors hc_act ON hc_act.pubkey = hc.author_pubkey \
+             WHERE hc.source_id = u.id \
+               AND hc.target_id = asst.id \
+               AND ( \
+                 (hc.role = 'preference' AND hc.type IN ('prefers', 'rejects')) \
+                 OR (hc.role = 'associative' AND hc.type = ?1) \
+               ) \
+               AND hc.status = 'canon' \
+               AND hc.valid_until IS NULL \
+               AND ( \
+                 hc_act.author_role = 'human' \
+                 OR EXISTS ( \
+                   SELECT 1 FROM attestations att \
+                   JOIN actors att_act ON att_act.pubkey = att.author_pubkey \
+                   WHERE att.target_id = hc.id \
+                     AND att.standing = 'canon' \
+                     AND att.valid_until IS NULL \
+                     AND att_act.author_role = 'human' \
+                 ) \
+               ) \
+           )"
+    );
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![PRED_REFINES], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, String>(9)?,
+            row.get::<_, String>(10)?,
+        ))
+    })?;
+
+    let mut matching: Vec<(Option<f64>, ProposedStanceItem)> = Vec::new();
+    for row in rows {
+        let (
+            arrow_id,
+            role_str,
+            type_str,
+            arrow_meta_json,
+            arrow_created_at,
+            user_node_id,
+            user_content,
+            turn_created_at,
+            user_meta_json,
+            assistant_node_id,
+            assistant_content,
+        ) = row?;
+
+        if !cached_endpoint_allowed(conn, &mut endpoint_cache, &user_node_id)?
+            || !cached_endpoint_allowed(conn, &mut endpoint_cache, &assistant_node_id)?
+        {
+            continue;
+        }
+
+        match (role_str.as_str(), type_str.as_str()) {
+            ("preference", "prefers") => resp.proposed_prefers += 1,
+            ("preference", "rejects") => resp.proposed_rejects += 1,
+            ("associative", t) if t == PRED_REFINES => resp.proposed_refines += 1,
+            _ => continue,
+        }
+
+        if let Some((f_role, ref f_type)) = stance_filter {
+            if role_str != f_role.as_str() || type_str != f_type.as_str() {
+                continue;
+            }
+        }
+
+        let (raw_confidence, model, rationale) = extract_arrow_stance_meta(&arrow_meta_json);
+        if let Some(mc) = min_confidence {
+            if !raw_confidence.is_some_and(|c| c >= mc) {
+                continue;
+            }
+        }
+
+        let (session_id, host) = extract_user_session_and_host(user_meta_json.as_deref());
+        let date_iso = utc_session_day(turn_created_at);
+
+        matching.push((
+            raw_confidence,
+            ProposedStanceItem {
+                arrow_id,
+                stance: type_str,
+                confidence: raw_confidence.map(round4),
+                model,
+                rationale,
+                turn_created_at,
+                arrow_created_at,
+                date_iso,
+                session_id,
+                host,
+                user_node_id,
+                user_content,
+                assistant_node_id,
+                assistant_content,
+            },
+        ));
+    }
+
+    matching.sort_by(|(ca, a), (cb, b)| {
+        cb.unwrap_or(-1.0)
+            .total_cmp(&ca.unwrap_or(-1.0))
+            .then_with(|| b.turn_created_at.cmp(&a.turn_created_at))
+            .then_with(|| b.arrow_created_at.cmp(&a.arrow_created_at))
+            .then_with(|| a.arrow_id.cmp(&b.arrow_id))
+    });
+
+    resp.total_matching = matching.len();
+    let start = offset.min(matching.len());
+    let end = start.saturating_add(limit).min(matching.len());
+    resp.items = matching
+        .into_iter()
+        .skip(start)
+        .take(end - start)
+        .map(|(_, item)| item)
+        .collect();
+
+    Ok(resp)
 }
 
 #[cfg(test)]

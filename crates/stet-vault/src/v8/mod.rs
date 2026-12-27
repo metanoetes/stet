@@ -183,7 +183,12 @@ pub use settle_gate::{
     VaultOnlyCollision,
 };
 pub use sleep::{AlignMemesOutcome, AlignMemesRequest, AlignedMemePair};
-pub use stances::{CompileStancesOutcome, CompileStancesRequest, PRED_REFINES};
+pub use stances::{
+    CanonizeStanceRequest, CompileStancesOutcome, CompileStancesRequest,
+    ListProposedStancesRequest, ListProposedStancesResponse, ProposedStanceItem,
+    PruneStanceOutcome, PruneStanceRequest, ReclassifyStanceOutcome, ReclassifyStanceRequest,
+    PRED_REFINES,
+};
 pub use themes::{
     CompileThemesOutcome, CompileThemesRequest, ThemeCandidatePreview, THEME_PROMOTER_SPECIES,
     THEME_PROPOSAL_FINDING_SLUG,

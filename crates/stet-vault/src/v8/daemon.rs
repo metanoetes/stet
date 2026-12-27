@@ -67,7 +67,10 @@ use super::routing::SetModelRoutingRequest;
 use super::sensor_trace::StageSensorBurstRequest;
 use super::settle_gate::PreviewSettleRequest;
 use super::sleep::AlignMemesRequest;
-use super::stances::CompileStancesRequest;
+use super::stances::{
+    CanonizeStanceRequest, CompileStancesRequest, ListProposedStancesRequest, PruneStanceRequest,
+    ReclassifyStanceRequest,
+};
 use super::themes::CompileThemesRequest;
 use super::trace::TraceCommitment;
 use super::{
@@ -1114,6 +1117,31 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                 };
             let outcome = vault.compile_stances(request)?;
             to_rpc_json(outcome, "compile stances")
+        }
+        "list_proposed_stances" => {
+            let request: ListProposedStancesRequest =
+                if params.is_null() || params.as_object().is_some_and(|map| map.is_empty()) {
+                    ListProposedStancesRequest::default()
+                } else {
+                    parse_params(params)?
+                };
+            let response = vault.list_proposed_stances(request)?;
+            to_rpc_json(response, "proposed stances")
+        }
+        "canonize_stance_arrow" => {
+            let request: CanonizeStanceRequest = parse_params(params)?;
+            let outcome = vault.canonize_stance_arrow(request)?;
+            to_rpc_json(outcome, "canonize stance arrow")
+        }
+        "prune_stance_arrow" => {
+            let request: PruneStanceRequest = parse_params(params)?;
+            let outcome = vault.prune_stance_arrow(request)?;
+            to_rpc_json(outcome, "prune stance arrow")
+        }
+        "reclassify_stance_arrow" => {
+            let request: ReclassifyStanceRequest = parse_params(params)?;
+            let outcome = vault.reclassify_stance_arrow(request)?;
+            to_rpc_json(outcome, "reclassify stance arrow")
         }
         "compile_themes" => {
             let request: CompileThemesRequest =
