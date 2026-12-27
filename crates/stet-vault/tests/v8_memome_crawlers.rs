@@ -6,6 +6,8 @@
 //! - 5-species Markov crawler ecology (`pioneer`, `logician`, `chiasma` intra+peer crossover,
 //!   `repair`, `eraser`), in-graph unread salience surfacing, and exosome silencing on dismiss.
 
+use serde_json::json;
+
 use stet_vault::store::{Key, StoreError};
 use stet_vault::v8::{
     self, ArrowRole, ArrowStatus, ArrowType, AuthorRole, ClearMemomeFlagRequest, CrawlRequest,
@@ -1401,4 +1403,336 @@ fn crawler_pauses_species_when_unread_inbox_is_full_and_resumes_after_triage() {
     let resumed = &resumed_report.species_reports[0];
     assert!(!resumed.paused_inbox_full);
     assert!(resumed.findings_emitted <= 1);
+}
+
+#[test]
+fn doctor_stats_separates_actionable_spine_and_intentionally_dark_matter() {
+    let vault = open_mem(ENTROPY_SOLO);
+    let root = vault.root_actor().unwrap().pubkey;
+    let base = 1_766_900_000_000i64;
+
+    // 1. #meme target.
+    add_node(
+        &vault,
+        "m-anchor",
+        NodeKind::Meme,
+        &root,
+        None,
+        "epistemic calibration",
+        Visibility::Public,
+        base,
+    );
+
+    // 2. Quarantined context_only TurnAssistant (must be intentionally_dark, NOT actionable).
+    vault
+        .insert_node(NewNode {
+            id: "asst-ctx".into(),
+            kind: NodeKind::TurnAssistant,
+            author_pubkey: root.clone(),
+            parent_id: None,
+            span: None,
+            content: "Long unendorsed assistant reply quarantined as context_only in local_meta."
+                .into(),
+            visibility: Visibility::Staged,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(json!({"session_id": "s-q"}).to_string()),
+            created_at: base + 100,
+        })
+        .unwrap();
+    vault
+        .update_local_meta("asst-ctx", json!({"context_only": true}))
+        .unwrap();
+
+    // 3. Micro turn + short turn + pruned wrapper (all intentionally_dark).
+    add_node(
+        &vault,
+        "t-micro",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "ok",
+        Visibility::Staged,
+        base + 200,
+    );
+    add_node(
+        &vault,
+        "t-short",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "Brief 25-char prompt.",
+        Visibility::Staged,
+        base + 210,
+    );
+    vault
+        .insert_node(NewNode {
+            id: "t-pruned-wrap".into(),
+            kind: NodeKind::TurnUser,
+            author_pubkey: root.clone(),
+            parent_id: None,
+            span: None,
+            content: "[IMPORTANT: You are running as a scheduled cron job.]".into(),
+            visibility: Visibility::Staged,
+            publish_after: None,
+            heads: vec![],
+            meta_json: None,
+            created_at: base + 220,
+        })
+        .unwrap();
+    vault
+        .update_local_meta("t-pruned-wrap", json!({"ui_state": "pruned"}))
+        .unwrap();
+
+    // 4. Connected document spine: `doc-root` + `blk-linked` (tagged) + `blk-sibling` (spine-connected).
+    add_node(
+        &vault,
+        "doc-root",
+        NodeKind::Block,
+        &root,
+        None,
+        "# Calibration Essay",
+        Visibility::Public,
+        base + 300,
+    );
+    add_node(
+        &vault,
+        "blk-linked",
+        NodeKind::Block,
+        &root,
+        Some("doc-root"),
+        "Substantive opening paragraph explicitly linked to the epistemic calibration meme.",
+        Visibility::Public,
+        base + 310,
+    );
+    add_node(
+        &vault,
+        "blk-sibling",
+        NodeKind::Block,
+        &root,
+        Some("doc-root"),
+        "Substantive second paragraph inheriting connectivity from its parent document spine.",
+        Visibility::Public,
+        base + 320,
+    );
+    vault
+        .insert_arrow(NewArrow {
+            id: "a-tag-blk".into(),
+            source_id: "blk-linked".into(),
+            target_id: "m-anchor".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::TaggedWith,
+            author_pubkey: root.clone(),
+            status: ArrowStatus::Canon,
+            rationale: None,
+            meta_json: None,
+            valid_from: base + 315,
+            valid_until: None,
+            created_at: base + 315,
+        })
+        .unwrap();
+
+    // 5. Connected chat session spine: `sess-turn-1` (tagged) + `sess-turn-2` (spine-connected).
+    for (id, body, ts) in [
+        (
+            "sess-turn-1",
+            "First substantive prompt in an interactive session connected to epistemic calibration.",
+            base + 400,
+        ),
+        (
+            "sess-turn-2",
+            "Second substantive follow-up prompt sharing the same interactive session spine.",
+            base + 410,
+        ),
+    ] {
+        vault
+            .insert_node(NewNode {
+                id: id.into(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: body.into(),
+                visibility: Visibility::Staged,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(json!({"host": "codex", "session_id": "s-live-chat"}).to_string()),
+                created_at: ts,
+            })
+            .unwrap();
+    }
+    vault
+        .insert_arrow(NewArrow {
+            id: "a-tag-sess".into(),
+            source_id: "sess-turn-1".into(),
+            target_id: "m-anchor".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::TaggedWith,
+            author_pubkey: root.clone(),
+            status: ArrowStatus::Canon,
+            rationale: None,
+            meta_json: None,
+            valid_from: base + 405,
+            valid_until: None,
+            created_at: base + 405,
+        })
+        .unwrap();
+
+    // 6. Synthetic Twitter monthly bucket: linking one tweet must NOT mark another unrelated
+    // tweet in the same `twitter_2025-01` bucket as spine-connected!
+    for (id, body, ts) in [
+        (
+            "tw-linked",
+            "Substantive tweet about epistemic calibration inside the January archive bucket.",
+            base + 500,
+        ),
+        (
+            "tw-actionable",
+            "Completely unrelated substantive tweet inside the same January archive bucket.",
+            base + 510,
+        ),
+    ] {
+        vault
+            .insert_node(NewNode {
+                id: id.into(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: body.into(),
+                visibility: Visibility::Staged,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({"host": "twitter", "session_id": "twitter_2025-01"}).to_string(),
+                ),
+                created_at: ts,
+            })
+            .unwrap();
+    }
+    vault
+        .insert_arrow(NewArrow {
+            id: "a-tag-tw".into(),
+            source_id: "tw-linked".into(),
+            target_id: "m-anchor".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::TaggedWith,
+            author_pubkey: root.clone(),
+            status: ArrowStatus::Canon,
+            rationale: None,
+            meta_json: None,
+            valid_from: base + 505,
+            valid_until: None,
+            created_at: base + 505,
+        })
+        .unwrap();
+
+    // 7. Standalone unlinked substantive Block (genuinely actionable dark matter).
+    add_node(
+        &vault,
+        "blk-orphan",
+        NodeKind::Block,
+        &root,
+        None,
+        "Standalone substantive physics essay note with zero associative links anywhere in its doc.",
+        Visibility::Public,
+        base + 600,
+    );
+
+    // 8. Mixed-visibility session: a `vault_only` turn holding an associative arrow MUST NOT
+    //    credit the session spine as connected for a readable unlinked turn in the same session.
+    vault
+        .insert_node(NewNode {
+            id: "priv-linked".into(),
+            kind: NodeKind::TurnUser,
+            author_pubkey: root.clone(),
+            parent_id: None,
+            span: None,
+            content:
+                "Private vault-only reflection tagged with anchor meme inside a mixed session."
+                    .into(),
+            visibility: Visibility::VaultOnly,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(
+                json!({"host": "antigravity", "session_id": "sess-mixed-priv"}).to_string(),
+            ),
+            created_at: base + 700,
+        })
+        .unwrap();
+    vault
+        .insert_arrow(NewArrow {
+            id: "a-tag-priv".into(),
+            source_id: "priv-linked".into(),
+            target_id: "m-anchor".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::TaggedWith,
+            author_pubkey: root.clone(),
+            status: ArrowStatus::Canon,
+            rationale: None,
+            meta_json: None,
+            valid_from: base + 705,
+            valid_until: None,
+            created_at: base + 705,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "pub-in-mixed-sess".into(),
+            kind: NodeKind::TurnUser,
+            author_pubkey: root.clone(),
+            parent_id: None,
+            span: None,
+            content:
+                "Readable substantive turn sharing session_id with a private vault-only linked turn."
+                    .into(),
+            visibility: Visibility::Staged,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(
+                json!({"host": "antigravity", "session_id": "sess-mixed-priv"}).to_string(),
+            ),
+            created_at: base + 710,
+        })
+        .unwrap();
+
+    let report = vault.doctor_audit(DoctorRequest::default()).unwrap();
+    let s = &report.stats;
+    // Raw dark matter = asst-ctx, t-micro, t-short, t-pruned-wrap, doc-root (heading),
+    // blk-sibling, sess-turn-2, tw-actionable, blk-orphan, pub-in-mixed-sess = 10.
+    assert_eq!(s.dark_matter_nodes, 10, "raw dark_matter_nodes={s:?}");
+    // Substantive = blk-linked, blk-sibling, sess-turn-1, sess-turn-2, tw-linked, tw-actionable,
+    // blk-orphan, pub-in-mixed-sess = 8.
+    assert_eq!(s.substantive_nodes, 8, "substantive_nodes={s:?}");
+    // Spine-connected = blk-sibling, sess-turn-2 = 2 (`priv-linked` must NOT credit sess-mixed-priv!).
+    assert_eq!(
+        s.spine_connected_dark_matter_nodes, 2,
+        "spine_connected_dark_matter_nodes={s:?}"
+    );
+    // Actionable = tw-actionable, blk-orphan, pub-in-mixed-sess = 3 (3/8 = 37.5% <= 50%).
+    assert_eq!(
+        s.actionable_dark_matter_nodes, 3,
+        "actionable_dark_matter_nodes={s:?}"
+    );
+    // Intentionally dark = asst-ctx, t-micro, t-short, t-pruned-wrap, doc-root = 5.
+    assert_eq!(
+        s.intentionally_dark_nodes, 5,
+        "intentionally_dark_nodes={s:?}"
+    );
+    assert_eq!(
+        s.actionable_dark_matter_nodes
+            + s.spine_connected_dark_matter_nodes
+            + s.intentionally_dark_nodes,
+        s.dark_matter_nodes
+    );
+    // Even though raw dark_matter_nodes > 50%, actionable is 3/8 = 37.5% <= 50%,
+    // so `dark_matter_sparsity` must NOT fire!
+    assert!(
+        !report
+            .issues
+            .iter()
+            .any(|i| i.code == "dark_matter_sparsity"),
+        "dark_matter_sparsity must track actionable ratio, not raw quarantined/noise ratio: {:?}",
+        report.issues
+    );
 }

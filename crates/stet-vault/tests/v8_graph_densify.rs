@@ -20,8 +20,9 @@ use stet_vault::v8::densify::{
 use stet_vault::v8::embedding::EMBEDDING_DIM;
 use stet_vault::v8::signing::verify_arrow_signature;
 use stet_vault::v8::{
-    ArrowRole, ArrowStatus, ArrowType, FlagMarkKind, FlagPolarity, FlagSource, NewArrow, NewNode,
-    NodeKind, RootEntropy, SetMemomeFlagRequest, SetOffTheRecordRequest, Vault, Visibility,
+    ArrowRole, ArrowStatus, ArrowType, AuthorRole, FlagMarkKind, FlagPolarity, FlagSource,
+    NewArrow, NewNode, NodeKind, RootEntropy, SetMemomeFlagRequest, SetOffTheRecordRequest, Vault,
+    Visibility,
 };
 
 const KEY: [u8; 32] = [0x74; 32];
@@ -1751,4 +1752,784 @@ fn densify_graph_validates_threshold_bounds_and_handles_causal_cycles_and_propos
         .map(|a| (a.source_id.as_str(), a.target_id.as_str()))
         .collect();
     assert_eq!(replies, vec![("p-2", "p-1")]);
+}
+
+#[test]
+fn hybrid_meme_prototype_lifts_grounded_matches_guards_drift_and_fails_closed_on_vault_only() {
+    let vault = open_mem();
+    let root = vault.root_actor().unwrap().pubkey;
+    let base = 1_766_870_000_000i64;
+
+    let e0 = unit_axis(0);
+    let ex_vec = unit_mix(0, 0.50, 1, 0.866_025_4);
+    // `t-good`: bare_cos = 0.60 (>= 0.55 guard, < 0.72 bare threshold), hybrid_cos ~ 0.895 >= 0.72!
+    let good_vec = unit_mix(0, 0.60, 1, 0.80);
+    // `t-drift`: bare_cos = 0.40 (< 0.55 guard), even though hybrid_cos ~ 0.77 >= 0.72 -> must NOT match!
+    let drift_vec = unit_mix(0, 0.40, 1, 0.916_515_1);
+
+    // 1. Clean meme with 2 readable canon exemplars -> builds hybrid prototype.
+    add_node(
+        &vault,
+        "m-proto",
+        NodeKind::Meme,
+        &root,
+        None,
+        "own-the-map",
+        Visibility::Public,
+        None,
+        base,
+    );
+    vault
+        .upsert_semantic_embedding("m-proto", &e0, TEST_EMBED_MODEL)
+        .unwrap();
+    for (idx, ex_id) in ["ex-1", "ex-2"].iter().enumerate() {
+        add_node(
+            &vault,
+            ex_id,
+            NodeKind::Block,
+            &root,
+            None,
+            &format!(
+                "Synchrono City sovereign spatial mesh exemplar {idx} hosting local map communities."
+            ),
+            Visibility::Public,
+            None,
+            base + 10 + idx as i64,
+        );
+        vault
+            .upsert_semantic_embedding(ex_id, &ex_vec, TEST_EMBED_MODEL)
+            .unwrap();
+        vault
+            .insert_arrow(NewArrow {
+                id: format!("a-canon-ex-{idx}"),
+                source_id: (*ex_id).into(),
+                target_id: "m-proto".into(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::TaggedWith,
+                author_pubkey: root.clone(),
+                status: ArrowStatus::Canon,
+                rationale: Some("human canon tag".into()),
+                meta_json: None,
+                valid_from: base + 20 + idx as i64,
+                valid_until: None,
+                created_at: base + 20 + idx as i64,
+            })
+            .unwrap();
+    }
+
+    // 2. Clean meme with ONLY proposed (non-canon) exemplars -> must NOT build hybrid prototype.
+    let e2 = unit_axis(2);
+    let ex2_vec = unit_mix(2, 0.50, 3, 0.866_025_4);
+    let good2_vec = unit_mix(2, 0.60, 3, 0.80);
+    add_node(
+        &vault,
+        "m-prop-only",
+        NodeKind::Meme,
+        &root,
+        None,
+        "proposed-only-concept",
+        Visibility::Public,
+        None,
+        base + 30,
+    );
+    vault
+        .upsert_semantic_embedding("m-prop-only", &e2, TEST_EMBED_MODEL)
+        .unwrap();
+    for (idx, ex_id) in ["pex-1", "pex-2"].iter().enumerate() {
+        add_node(
+            &vault,
+            ex_id,
+            NodeKind::Block,
+            &root,
+            None,
+            &format!("Bot-proposed exemplar {idx} that must not shift meme prototypes."),
+            Visibility::Public,
+            None,
+            base + 31 + idx as i64,
+        );
+        vault
+            .upsert_semantic_embedding(ex_id, &ex2_vec, TEST_EMBED_MODEL)
+            .unwrap();
+        vault
+            .insert_arrow(NewArrow {
+                id: format!("a-prop-ex-{idx}"),
+                source_id: (*ex_id).into(),
+                target_id: "m-prop-only".into(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::TaggedWith,
+                author_pubkey: root.clone(),
+                status: ArrowStatus::Proposed,
+                rationale: Some("bot proposed tag".into()),
+                meta_json: None,
+                valid_from: base + 35 + idx as i64,
+                valid_until: None,
+                created_at: base + 35 + idx as i64,
+            })
+            .unwrap();
+    }
+
+    // 3. Clean meme with 1 readable canon exemplar + 1 vault_only canon exemplar -> fail closed (< 2 readable).
+    let e4 = unit_axis(4);
+    let ex4_vec = unit_mix(4, 0.50, 5, 0.866_025_4);
+    let good4_vec = unit_mix(4, 0.60, 5, 0.80);
+    add_node(
+        &vault,
+        "m-vo-guard",
+        NodeKind::Meme,
+        &root,
+        None,
+        "privacy-guarded-concept",
+        Visibility::Public,
+        None,
+        base + 40,
+    );
+    vault
+        .upsert_semantic_embedding("m-vo-guard", &e4, TEST_EMBED_MODEL)
+        .unwrap();
+    add_node(
+        &vault,
+        "vex-pub",
+        NodeKind::Block,
+        &root,
+        None,
+        "Public readable canon exemplar for privacy-guarded concept.",
+        Visibility::Public,
+        None,
+        base + 41,
+    );
+    vault
+        .upsert_semantic_embedding("vex-pub", &ex4_vec, TEST_EMBED_MODEL)
+        .unwrap();
+    add_node(
+        &vault,
+        "vex-priv",
+        NodeKind::Block,
+        &root,
+        None,
+        "Private vault_only canon exemplar that must never enter a prototype centroid.",
+        Visibility::VaultOnly,
+        None,
+        base + 42,
+    );
+    for (idx, ex_id) in ["vex-pub", "vex-priv"].iter().enumerate() {
+        vault
+            .insert_arrow(NewArrow {
+                id: format!("a-vo-ex-{idx}"),
+                source_id: (*ex_id).into(),
+                target_id: "m-vo-guard".into(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::TaggedWith,
+                author_pubkey: root.clone(),
+                status: ArrowStatus::Canon,
+                rationale: Some("canon tag".into()),
+                meta_json: None,
+                valid_from: base + 45 + idx as i64,
+                valid_until: None,
+                created_at: base + 45 + idx as i64,
+            })
+            .unwrap();
+    }
+
+    // Candidate target turns.
+    add_node(
+        &vault,
+        "t-good",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "Synchrono City lets a user drop an avatar anywhere on a global sovereign mesh map.",
+        Visibility::Staged,
+        Some(json!({"session_id": "s-proto"})),
+        base + 1_000,
+    );
+    vault
+        .upsert_semantic_embedding("t-good", &good_vec, TEST_EMBED_MODEL)
+        .unwrap();
+
+    add_node(
+        &vault,
+        "t-drift",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "Unrelated low-bare-cosine prompt that should be blocked by the bare_cos >= 0.55 guard.",
+        Visibility::Staged,
+        Some(json!({"session_id": "s-proto-2"})),
+        base + 1_100,
+    );
+    vault
+        .upsert_semantic_embedding("t-drift", &drift_vec, TEST_EMBED_MODEL)
+        .unwrap();
+
+    add_node(
+        &vault,
+        "t-prop-target",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "Prompt near proposed-only exemplars that must not trigger a prototype boost.",
+        Visibility::Staged,
+        Some(json!({"session_id": "s-proto-3"})),
+        base + 1_200,
+    );
+    vault
+        .upsert_semantic_embedding("t-prop-target", &good2_vec, TEST_EMBED_MODEL)
+        .unwrap();
+
+    add_node(
+        &vault,
+        "t-vo-target",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "Prompt near a meme with only one readable canon exemplar plus one vault_only exemplar.",
+        Visibility::Staged,
+        Some(json!({"session_id": "s-proto-4"})),
+        base + 1_300,
+    );
+    vault
+        .upsert_semantic_embedding("t-vo-target", &good4_vec, TEST_EMBED_MODEL)
+        .unwrap();
+
+    let out = vault
+        .densify_graph(DensifyGraphRequest {
+            backfill_replies_to: false,
+            wire_semantic_memes: true,
+            wire_mutual_knn: false,
+            prune_wrappers: false,
+            dry_run: false,
+            meme_sim_threshold: Some(DEFAULT_MEME_SIM_THRESHOLD),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(out.semantic_meme_arrows, 1);
+
+    let new_tags: Vec<_> = vault
+        .list_arrows()
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.arrow_type == ArrowType::TaggedWith && a.source_id.starts_with("t-"))
+        .collect();
+    assert_eq!(new_tags.len(), 1);
+    assert_eq!(new_tags[0].source_id, "t-good");
+    assert_eq!(new_tags[0].target_id, "m-proto");
+    let meta: Value = serde_json::from_str(&new_tags[0].meta_json).unwrap();
+    let rationale = meta.get("rationale").and_then(Value::as_str).unwrap_or("");
+    assert!(
+        rationale.starts_with("L2.5 semantic meme match (cos=") && rationale.contains("bare=0.60"),
+        "expected prototype rationale with bare cosine, got: {rationale}"
+    );
+
+    // Re-run is strictly idempotent.
+    let rerun = vault
+        .densify_graph(DensifyGraphRequest {
+            backfill_replies_to: false,
+            wire_semantic_memes: true,
+            wire_mutual_knn: false,
+            prune_wrappers: false,
+            dry_run: false,
+            meme_sim_threshold: Some(DEFAULT_MEME_SIM_THRESHOLD),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rerun.semantic_meme_arrows, 0);
+}
+
+#[test]
+fn prose_semicolons_markdown_tables_new_wrappers_and_junk_meme_filters() {
+    let vault = open_mem();
+    let root = vault.root_actor().unwrap().pubkey;
+    let base = 1_766_880_000_000i64;
+    let e0 = unit_axis(0);
+
+    // 1 real acronym meme + 4 syntax/numeric artifact memes.
+    for (idx, (id, label)) in [
+        ("m-btc", "btc"),
+        ("m-num-csv", "254, 267"),
+        ("m-nostr-e", "e, event-id"),
+        ("m-nostr-g", "g, geohash"),
+        (
+            "m-bracket-code",
+            "dispatch [:process-nostr-response event-id",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        add_node(
+            &vault,
+            id,
+            NodeKind::Meme,
+            &root,
+            None,
+            label,
+            Visibility::Public,
+            None,
+            base + idx as i64,
+        );
+        vault
+            .upsert_semantic_embedding(id, &e0, TEST_EMBED_MODEL)
+            .unwrap();
+    }
+
+    // Human prose with semicolons across 2 lines MUST remain eligible (not dropped as code).
+    add_node(
+        &vault,
+        "prose-semi",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "i disagree with that reading;\nthe fall is the rise of ego and self-consciousness;",
+        Visibility::Staged,
+        Some(json!({"session_id": "s-filters"})),
+        base + 1_000,
+    );
+    // Markdown table block MUST remain eligible (not dropped as code).
+    add_node(
+        &vault,
+        "prose-table",
+        NodeKind::Block,
+        &root,
+        None,
+        "| Model | A5 Compose | MQAR |\n|---|---|---|\n| State-Gated RoPE | 99.1% | 94.2% |",
+        Visibility::Public,
+        None,
+        base + 1_100,
+    );
+    // Bare Codex slash-skill invocation MUST be skipped as noise (not soft-pruned as wrapper).
+    add_node(
+        &vault,
+        "bare-skill",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "[$plan-eng-review](/Users/example/.gstack/repos/gstack/.agents/skills/gstack-plan-eng-review/SKILL.md)",
+        Visibility::Staged,
+        Some(json!({"session_id": "s-filters"})),
+        base + 1_200,
+    );
+
+    // Six newly recognized machine-generated host wrappers.
+    let new_wrappers = [
+        (
+            "w-cron",
+            "[IMPORTANT: You are running as a scheduled cron job. DELIVERY: Automatic digest.]",
+        ),
+        (
+            "w-bg",
+            "[IMPORTANT: Background process proc_1234 completed normally (exit code 0). Command: cargo test]",
+        ),
+        (
+            "w-async",
+            "[ASYNC DELEGATION BATCH COMPLETE — deleg_abcd] Background fan-out finished.",
+        ),
+        (
+            "w-skill",
+            "<skill>\n<name>pmb</name>\n<path>/Users/example/.codex/skills/pmb/SKILL.md</path>\n</skill>",
+        ),
+        (
+            "w-subagent",
+            "<subagent_notification>\n{\"agent_path\":\"019d786a\",\"status\":\"completed\"}\n</subagent_notification>",
+        ),
+        (
+            "w-talker",
+            "<talker_agent_context>\n[2026-12-25] talker transcript flush.\n</talker_agent_context>",
+        ),
+    ];
+    for (idx, (id, body)) in new_wrappers.iter().enumerate() {
+        add_node(
+            &vault,
+            id,
+            NodeKind::TurnUser,
+            &root,
+            None,
+            body,
+            Visibility::Staged,
+            Some(json!({"session_id": "s-filters"})),
+            base + 2_000 + idx as i64 * 100,
+        );
+        vault
+            .upsert_semantic_embedding(id, &e0, TEST_EMBED_MODEL)
+            .unwrap();
+    }
+    for id in ["prose-semi", "prose-table", "bare-skill"] {
+        vault
+            .upsert_semantic_embedding(id, &e0, TEST_EMBED_MODEL)
+            .unwrap();
+    }
+
+    let out = vault
+        .densify_graph(DensifyGraphRequest {
+            backfill_replies_to: false,
+            wire_semantic_memes: true,
+            wire_mutual_knn: false,
+            prune_wrappers: true,
+            dry_run: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert_eq!(out.wrappers_found, 6);
+    assert_eq!(out.wrappers_pruned, 6);
+    assert_eq!(
+        out.eligible_nodes, 2,
+        "only prose-semi and prose-table are eligible"
+    );
+    assert_eq!(
+        out.semantic_meme_arrows, 2,
+        "only real acronym #btc should match"
+    );
+
+    let pairs: BTreeSet<(String, String)> = vault
+        .list_arrows()
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.arrow_type == ArrowType::TaggedWith)
+        .map(|a| (a.source_id, a.target_id))
+        .collect();
+    assert_eq!(
+        pairs,
+        BTreeSet::from([
+            ("prose-semi".to_owned(), "m-btc".to_owned()),
+            ("prose-table".to_owned(), "m-btc".to_owned()),
+        ])
+    );
+
+    // `bare-skill` stays unpruned (user-typed invocation), while the 6 harness wrappers are pruned.
+    let bare_lm: Value =
+        serde_json::from_str(&vault.node("bare-skill").unwrap().unwrap().local_meta_json).unwrap();
+    assert_ne!(
+        bare_lm.get("ui_state").and_then(Value::as_str),
+        Some("pruned")
+    );
+    for (id, _) in &new_wrappers {
+        let lm: Value =
+            serde_json::from_str(&vault.node(id).unwrap().unwrap().local_meta_json).unwrap();
+        assert_eq!(lm.get("ui_state").and_then(Value::as_str), Some("pruned"));
+    }
+}
+
+#[test]
+fn balanced_anchor_retention_preserves_older_blocks_and_archive_sessions_do_not_blur() {
+    let vault = open_mem();
+    let root = vault.root_actor().unwrap().pubkey;
+    let base = 1_766_890_000_000i64;
+
+    let e0 = unit_axis(0);
+    let e1 = unit_axis(1);
+    let e2 = unit_axis(2);
+    let e3 = unit_axis(3);
+    let e4 = unit_axis(4);
+    let e4_near = unit_mix(4, 0.90, 5, 0.435_889_9);
+
+    // Two older essay `Block` anchors in distinct docs sharing `e0`.
+    add_node(
+        &vault,
+        "old-doc-a",
+        NodeKind::Block,
+        &root,
+        None,
+        "Older essay document A articulating relational ontology and extropy invariance across scales.",
+        Visibility::Public,
+        None,
+        base + 1_000,
+    );
+    add_node(
+        &vault,
+        "old-doc-b",
+        NodeKind::Block,
+        &root,
+        None,
+        "Older essay document B elaborating on relational ontology, phase invariance, and extropy.",
+        Visibility::Public,
+        None,
+        base + 2_000,
+    );
+    vault
+        .upsert_semantic_embedding("old-doc-a", &e0, TEST_EMBED_MODEL)
+        .unwrap();
+    vault
+        .upsert_semantic_embedding("old-doc-b", &e0, TEST_EMBED_MODEL)
+        .unwrap();
+
+    // 18 much newer chat turns in distinct sessions (`limit = 16` would evict both old blocks
+    // under pure recency truncation, but balanced retention reserves 1/3 for Block anchors!).
+    for i in 0..18 {
+        let id = format!("new-turn-{i:02}");
+        add_node(
+            &vault,
+            &id,
+            NodeKind::TurnUser,
+            &root,
+            None,
+            &format!(
+                "Recent interactive coding turn number {i} refactoring layout controls and sidebar menus."
+            ),
+            Visibility::Staged,
+            Some(json!({"session_id": format!("s-new-{i:02}")})),
+            base + 1_000_000 + (i as i64) * 60_000,
+        );
+        vault
+            .upsert_semantic_embedding(&id, &e1, TEST_EMBED_MODEL)
+            .unwrap();
+    }
+
+    let balanced = vault
+        .densify_graph(DensifyGraphRequest {
+            backfill_replies_to: false,
+            wire_semantic_memes: false,
+            wire_mutual_knn: true,
+            prune_wrappers: false,
+            dry_run: false,
+            limit: Some(16),
+            ..Default::default()
+        })
+        .unwrap();
+    let pairs: BTreeSet<(String, String)> = vault
+        .list_arrows()
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.arrow_type.as_str() == PRED_SEMANTIC_BRIDGE)
+        .map(|a| {
+            if a.source_id <= a.target_id {
+                (a.source_id, a.target_id)
+            } else {
+                (a.target_id, a.source_id)
+            }
+        })
+        .collect();
+    assert!(
+        pairs.contains(&("old-doc-a".to_owned(), "old-doc-b".to_owned())),
+        "balanced anchor retention must keep older Block anchors even when chat turns exceed limit (edges={}): {pairs:?}",
+        balanced.mutual_knn_arrows
+    );
+
+    // Separate vault verifying synthetic Twitter monthly archive sessions split unrelated tweets
+    // posted 2 minutes apart (rather than smearing them into one averaged episode) while still
+    // grouping genuine rapid threads (`cos >= 0.65`, `gap <= 5m`).
+    let tw_vault = open_mem();
+    let tw_root = tw_vault.root_actor().unwrap().pubkey;
+    let tweets = [
+        (
+            "tw-1",
+            base + 10_000,
+            &e2,
+            "Unrelated standalone tweet one about spacetime thermodynamics and curvature bounds.",
+        ),
+        (
+            "tw-2",
+            base + 70_000,
+            &e3,
+            "Unrelated standalone tweet two about sourdough hydration ratios and fermentation timing.",
+        ),
+        (
+            "tw-3a",
+            base + 130_000,
+            &e4,
+            "Thread part one explaining how musical compound meter subdivides dotted beats into thirds.",
+        ),
+        (
+            "tw-3b",
+            base + 190_000,
+            &e4_near,
+            "Thread part two continuing the exact same compound meter subdivision explanation cleanly.",
+        ),
+    ];
+    for (id, ts, vec, body) in tweets {
+        add_node(
+            &tw_vault,
+            id,
+            NodeKind::TurnUser,
+            &tw_root,
+            None,
+            body,
+            Visibility::Staged,
+            Some(json!({"host": "twitter", "session_id": "twitter_2025-01"})),
+            ts,
+        );
+        tw_vault
+            .upsert_semantic_embedding(id, vec, TEST_EMBED_MODEL)
+            .unwrap();
+    }
+    let tw_out = tw_vault
+        .densify_graph(DensifyGraphRequest {
+            backfill_replies_to: true,
+            wire_semantic_memes: false,
+            wire_mutual_knn: true,
+            prune_wrappers: false,
+            dry_run: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        tw_out.replies_to_created, 0,
+        "Pass 2 backfill_replies_to must skip synthetic Twitter archive buckets"
+    );
+    assert_eq!(
+        tw_out.episodes_built, 3,
+        "unrelated tweets must stay separate episodes while the rapid high-cosine thread merges"
+    );
+}
+
+#[test]
+fn review_regressions_quarantine_centroid_skill_tail_and_space_nostr_tags() {
+    let vault = open_mem();
+    let root = vault.root_actor().unwrap().pubkey;
+    let bot = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-ingest")
+        .unwrap()
+        .pubkey;
+    let base = 1_770_000_000_000_i64;
+
+    // 1. Quarantined `context_only` `TurnAssistant` holding an embedded vector + `canon`
+    //    `tagged_with` arrow MUST NOT contribute to a meme's hybrid prototype centroid.
+    let v_meme = unit_axis(0);
+    let v_ex = unit_mix(0, 0.20, 2, 0.98);
+    let v_probe = unit_mix(0, 0.62, 2, 0.785); // bare_cos = 0.62 (< 0.72, >= 0.55); hybrid with v_ex would be > 0.78!
+
+    add_node(
+        &vault,
+        "m-quarantine-guard",
+        NodeKind::Meme,
+        &root,
+        None,
+        "sovereign geometry",
+        Visibility::Public,
+        None,
+        base,
+    );
+    vault
+        .upsert_semantic_embedding("m-quarantine-guard", &v_meme, TEST_EMBED_MODEL)
+        .unwrap();
+
+    for idx in 0..2 {
+        let aid = format!("asst-q-ex-{idx}");
+        add_node(
+            &vault,
+            &aid,
+            NodeKind::TurnAssistant,
+            &bot,
+            None,
+            "Quarantined assistant draft discussing sovereign geometry without human endorsement.",
+            Visibility::Staged,
+            Some(json!({"session_id": "sess-q-ex"})),
+            base + 10 + idx,
+        );
+        vault
+            .update_local_meta(&aid, json!({"context_only": true}))
+            .unwrap();
+        vault
+            .upsert_semantic_embedding(&aid, &v_ex, TEST_EMBED_MODEL)
+            .unwrap();
+        vault
+            .insert_arrow(NewArrow {
+                id: format!("a-q-ex-{idx}"),
+                source_id: aid,
+                target_id: "m-quarantine-guard".into(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::TaggedWith,
+                author_pubkey: root.clone(),
+                status: ArrowStatus::Canon,
+                rationale: None,
+                meta_json: None,
+                valid_from: base + 20 + idx,
+                valid_until: None,
+                created_at: base + 20 + idx,
+            })
+            .unwrap();
+    }
+
+    // Also verify a substantive prompt after `SKILL.md)` is NOT dropped as bare skill noise,
+    // AND space-separated Nostr tag hubs (`r relay`, `p pubkey`) are excluded while `i ching` works.
+    add_node(
+        &vault,
+        "t-skill-with-prose",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "[$plan-eng-review](/path/SKILL.md)\nAudit the hybrid meme centroid quarantine boundary in densify.rs carefully.",
+        Visibility::Staged,
+        Some(json!({"session_id": "sess-skill"})),
+        base + 100,
+    );
+    vault
+        .upsert_semantic_embedding("t-skill-with-prose", &v_probe, TEST_EMBED_MODEL)
+        .unwrap();
+
+    let v_iching = unit_axis(3);
+    add_node(
+        &vault,
+        "m-nostr-space",
+        NodeKind::Meme,
+        &root,
+        None,
+        "r relay",
+        Visibility::Public,
+        None,
+        base + 110,
+    );
+    add_node(
+        &vault,
+        "m-iching",
+        NodeKind::Meme,
+        &root,
+        None,
+        "i ching",
+        Visibility::Public,
+        None,
+        base + 111,
+    );
+    vault
+        .upsert_semantic_embedding("m-nostr-space", &v_iching, TEST_EMBED_MODEL)
+        .unwrap();
+    vault
+        .upsert_semantic_embedding("m-iching", &v_iching, TEST_EMBED_MODEL)
+        .unwrap();
+
+    add_node(
+        &vault,
+        "t-iching-probe",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "Studying classical I Ching hexagram transformations alongside relational symmetry.",
+        Visibility::Staged,
+        Some(json!({"session_id": "sess-iching"})),
+        base + 120,
+    );
+    vault
+        .upsert_semantic_embedding("t-iching-probe", &v_iching, TEST_EMBED_MODEL)
+        .unwrap();
+
+    let out = vault
+        .densify_graph(DensifyGraphRequest {
+            backfill_replies_to: false,
+            wire_semantic_memes: true,
+            wire_mutual_knn: false,
+            prune_wrappers: true,
+            dry_run: false,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        out.eligible_nodes, 2,
+        "both t-skill-with-prose and t-iching-probe must be eligible (not skipped as bare skill noise)"
+    );
+    let arrows = vault.list_arrows().unwrap();
+    assert!(
+        !arrows
+            .iter()
+            .any(|a| a.source_id == "t-skill-with-prose" && a.target_id == "m-quarantine-guard"),
+        "quarantined context_only TurnAssistant exemplars must never lift hybrid meme centroid"
+    );
+    assert!(
+        !arrows.iter().any(|a| a.target_id == "m-nostr-space"),
+        "space-separated Nostr tag hub `r relay` must be excluded from Pass 3"
+    );
+    assert!(
+        arrows
+            .iter()
+            .any(|a| a.source_id == "t-iching-probe" && a.target_id == "m-iching"),
+        "legitimate `i ching` hub must remain eligible"
+    );
 }

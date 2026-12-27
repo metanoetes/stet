@@ -2493,13 +2493,16 @@ fn run_doctor_cmd(
         emit_json(&report)?;
     } else {
         println!(
-            "Stet Doctor: {} ({} nodes [{} readable, {} vault_only], {} arrows [{} active], {} dark-matter, {} unread inbox, {} active flags)",
+            "Stet Doctor: {} ({} nodes [{} readable, {} vault_only], {} arrows [{} active], {} actionable dark-matter / {} substantive [{} spine-connected, {} raw], {} unread inbox, {} active flags)",
             if report.ok { "HEALTHY" } else { "ISSUES FOUND" },
             report.stats.total_nodes,
             report.stats.readable_nodes,
             report.stats.vault_only_nodes,
             report.stats.total_arrows,
             report.stats.active_arrows,
+            report.stats.actionable_dark_matter_nodes,
+            report.stats.substantive_nodes,
+            report.stats.spine_connected_dark_matter_nodes,
             report.stats.dark_matter_nodes,
             report.stats.crawler_inbox_arrows,
             report.stats.active_memome_flags

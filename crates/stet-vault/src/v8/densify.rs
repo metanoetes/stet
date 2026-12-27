@@ -54,10 +54,14 @@ use super::{
 pub const PRED_SEMANTIC_BRIDGE: &str = "stet:semantic_bridge";
 
 /// Default cosine similarity threshold for Pass 3 semantic `#meme` linking.
-pub const DEFAULT_MEME_SIM_THRESHOLD: f64 = 0.74;
+/// Calibrated on real-vault Leave-One-Out & sampled-precision audits (95%+ precision with
+/// exemplar-centroid hybrid prototypes and `MIN_HYBRID_BARE_COS` guard).
+pub const DEFAULT_MEME_SIM_THRESHOLD: f64 = 0.72;
 
 /// Default cosine similarity threshold for Pass 4 Mutual-kNN bridging.
-pub const DEFAULT_KNN_SIM_THRESHOLD: f64 = 0.78;
+/// Calibrated safely (`+0.06`) above the empirically measured `0.66` Mutual-kNN precision cliff
+/// (`93–100%` sampled cross-scope precision across `0.70–0.82`).
+pub const DEFAULT_KNN_SIM_THRESHOLD: f64 = 0.72;
 
 const AUTOWIRE_BOT_LABEL: &str = "stet:autowire";
 const MIN_MEME_LINK_CHARS: usize = 40;
@@ -66,17 +70,26 @@ const MIN_BLOCK_ANCHOR_CHARS: usize = 80;
 const MIN_ASSISTANT_ANCHOR_CHARS: usize = 80;
 const EPISODE_MAX_GAP_MS: i64 = 30 * 60 * 1_000;
 const EPISODE_SPLIT_MIN_COS: f64 = 0.42;
+const ARCHIVE_THREAD_MAX_GAP_MS: i64 = 5 * 60 * 1_000;
+const ARCHIVE_THREAD_SPLIT_MIN_COS: f64 = 0.65;
 const EPISODE_MAX_TURNS: usize = 8;
 const MAX_BLOCKS_PER_ROOT_DOC: usize = 6;
 const MAX_ASSISTANTS_PER_SESSION: usize = 6;
-const DEFAULT_MAX_ANCHORS: usize = 4_000;
+const DEFAULT_MAX_ANCHORS: usize = 12_000;
 const MIN_MAX_ANCHORS: usize = 16;
-const MAX_MAX_ANCHORS: usize = 12_000;
+const MAX_MAX_ANCHORS: usize = 24_000;
 const MUTUAL_KNN_K: usize = 10;
 const BROADCAST_DUP_WINDOW_MS: u64 = 120_000;
+const MIN_PROTOTYPE_CANON_EXEMPLARS: usize = 2;
+const HYBRID_MEME_BARE_WEIGHT: f64 = 0.55;
+const HYBRID_MEME_CENTROID_WEIGHT: f64 = 0.45;
+const MIN_HYBRID_BARE_COS: f64 = 0.55;
 
 const HOST_WRAPPER_PREFIXES: &[&str] = &[
     "[OUT-OF-BAND USER MESSAGE",
+    "[IMPORTANT: You are running as a scheduled cron",
+    "[IMPORTANT: Background process",
+    "[ASYNC DELEGATION BATCH COMPLETE",
     "<SYSTEM_MESSAGE>",
     "<CONTEXT_SUMMARY>",
     "<permissions instructions>",
@@ -85,6 +98,9 @@ const HOST_WRAPPER_PREFIXES: &[&str] = &[
     "<system-reminder>",
     "<task-notification>",
     "<codex_delegation>",
+    "<skill>",
+    "<subagent_notification>",
+    "<talker_agent_context>",
 ];
 
 fn default_true() -> bool {
@@ -182,6 +198,7 @@ struct ScannedContentNode {
     char_len: usize,
     created_at: i64,
     session_id: Option<String>,
+    host: Option<String>,
     vec: Option<Vec<f32>>,
 }
 
@@ -195,13 +212,15 @@ struct SessionTurnRow {
 #[derive(Clone, Debug)]
 struct CleanMeme {
     id: String,
-    vec: Vec<f32>,
+    bare_vec: Vec<f32>,
+    hybrid_vec: Option<Vec<f32>>,
 }
 
 #[derive(Clone, Debug)]
 struct KnnAnchor {
     id: String,
     scope: String,
+    is_block: bool,
     created_at: i64,
     norm_content: String,
     vec: Vec<f32>,
@@ -221,11 +240,30 @@ fn json_flag_truthy(val: &Value) -> bool {
     }
 }
 
-fn is_host_wrapper_content(content: &str) -> bool {
+pub(crate) fn is_host_wrapper_content(content: &str) -> bool {
     let trimmed = content.trim();
     HOST_WRAPPER_PREFIXES
         .iter()
         .any(|prefix| trimmed.starts_with(prefix))
+}
+
+/// True for synthetic bulk-archive session buckets (e.g., monthly Twitter archive imports
+/// `host = "twitter"` / `session_id = "twitter_YYYY-MM"`) where chronologically adjacent posts
+/// are independent items rather than turns in a continuous dialogue.
+pub(crate) fn is_synthetic_archive_session(host: Option<&str>, session_id: Option<&str>) -> bool {
+    if host.is_some_and(|h| h.trim().eq_ignore_ascii_case("twitter")) {
+        return true;
+    }
+    session_id.is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("twitter_"))
+}
+
+fn is_bare_skill_invocation(trimmed: &str) -> bool {
+    trimmed.starts_with("[$")
+        && trimmed.lines().count() <= 2
+        && trimmed.chars().count() <= 240
+        && trimmed
+            .rsplit_once("SKILL.md)")
+            .is_some_and(|(_, tail)| tail.trim().chars().count() < MIN_MEME_LINK_CHARS)
 }
 
 fn is_crawler_finding_meta(meta: Option<&Value>, local_meta: Option<&Value>) -> bool {
@@ -277,6 +315,10 @@ fn is_code_like_line(raw_line: &str) -> bool {
     if t.is_empty() {
         return false;
     }
+    // Preserve Markdown table rows (`| col1 | col2 |` and `|---|---|`) as prose/structured notes.
+    if t.starts_with('|') && t.ends_with('|') {
+        return false;
+    }
     if raw_line.starts_with("    ") || raw_line.starts_with('\t') {
         return true;
     }
@@ -325,7 +367,21 @@ fn is_code_like_line(raw_line: &str) -> bool {
     {
         return true;
     }
-    if t.ends_with(';') || t.ends_with('{') || t.ends_with('}') || t == "}," || t == "]," {
+    if t.ends_with('{') || t.ends_with('}') || t == "}," || t == "]," {
+        return true;
+    }
+    // Treat trailing `;` as code only when paired with syntactic code tokens, avoiding false
+    // positives on human prose that uses semicolons as clause separators.
+    if t.ends_with(';')
+        && (t.contains('=')
+            || t.contains('(')
+            || t.contains(')')
+            || t.contains('{')
+            || t.contains('}')
+            || t.contains("::")
+            || t.contains("->")
+            || t.contains("=>"))
+    {
         return true;
     }
     if t.starts_with('"') && t.contains("\":") {
@@ -365,7 +421,7 @@ fn is_high_code_ratio_log(trimmed: &str) -> bool {
     code_lines * 10 >= non_empty.len() * 4
 }
 
-fn is_noise_content_node(
+pub(crate) fn is_noise_content_node(
     kind: NodeKind,
     content: &str,
     meta_json: &str,
@@ -380,7 +436,7 @@ fn is_noise_content_node(
         return true;
     }
     let trimmed = content.trim();
-    if trimmed.is_empty() || is_host_wrapper_content(trimmed) {
+    if trimmed.is_empty() || is_host_wrapper_content(trimmed) || is_bare_skill_invocation(trimmed) {
         return true;
     }
     if !trimmed.contains('\n') && trimmed.starts_with('#') {
@@ -406,11 +462,50 @@ fn is_excluded_meme_label(label: &str) -> bool {
     if is_stopword_meme_label(trimmed) || is_opaque_filename_meme(trimmed) {
         return true;
     }
+    // Exclude code/bracket syntax artifacts (e.g. `dispatch [:process-nostr-response ...]`) and
+    // purely numeric/punctuation tuples (e.g. `254, 267`, `226,234`).
+    if trimmed.contains('[')
+        || trimmed.contains(']')
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+        || trimmed.contains("::")
+        || !trimmed.chars().any(char::is_alphabetic)
+    {
+        return true;
+    }
     let lower = trimmed.to_ascii_lowercase();
     if lower.ends_with(".md") || trimmed.contains('/') {
         return true;
     }
     let bytes = trimmed.as_bytes();
+    // Exclude Nostr single-letter tag tuple artifacts — both comma-separated (`e, event-id`,
+    // `g, geohash`) and space-separated protocol field descriptors (`r relay`, `p pubkey`,
+    // `e event-id`, `g geohash`, `r relay-url`) while keeping literary titles like `i, robot`
+    // and `i ching`.
+    if bytes.len() >= 3
+        && matches!(
+            bytes[0].to_ascii_lowercase(),
+            b'e' | b'p' | b'r' | b'g' | b'd' | b't' | b'a'
+        )
+        && bytes[1] == b','
+    {
+        return true;
+    }
+    if bytes.len() >= 3
+        && matches!(
+            bytes[0].to_ascii_lowercase(),
+            b'e' | b'p' | b'r' | b'g' | b'd' | b't' | b'a'
+        )
+        && bytes[1] == b' '
+    {
+        let rest = lower[2..].trim();
+        if matches!(
+            rest,
+            "event-id" | "pubkey" | "relay" | "relay-url" | "geohash" | "identifier"
+        ) {
+            return true;
+        }
+    }
     if bytes.len() >= 5 && &bytes[0..3] == b"202" && bytes[3].is_ascii_digit() && bytes[4] == b'-' {
         return true;
     }
@@ -470,6 +565,27 @@ fn unit_normalize_mean(vecs: &[&[f32]]) -> Option<Vec<f32>> {
     }
     let inv_norm = 1.0 / sum_sq.sqrt();
     Some(acc.into_iter().map(|x| (x * inv_norm) as f32).collect())
+}
+
+fn unit_normalize_blend(a: &[f32], wa: f64, b: &[f32], wb: f64) -> Option<Vec<f32>> {
+    if a.len() != b.len() || a.is_empty() {
+        return None;
+    }
+    let mut acc = Vec::with_capacity(a.len());
+    let mut sum_sq = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let v = wa * f64::from(x) + wb * f64::from(y);
+        if !v.is_finite() {
+            return None;
+        }
+        acc.push(v);
+        sum_sq += v * v;
+    }
+    if sum_sq <= 1e-18 {
+        return None;
+    }
+    let inv = 1.0 / sum_sq.sqrt();
+    Some(acc.into_iter().map(|v| (v * inv) as f32).collect())
 }
 
 #[inline]
@@ -866,6 +982,18 @@ fn densify_graph_in_mode(
 
             let char_len = content.trim().chars().count();
             let session_id = extract_node_session_id(meta.as_ref());
+            let host = meta
+                .as_ref()
+                .and_then(|m| {
+                    m.get("host").and_then(Value::as_str).or_else(|| {
+                        m.get("dsh")
+                            .and_then(|d| d.get("host"))
+                            .and_then(Value::as_str)
+                    })
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             eligible_nodes.push(ScannedContentNode {
                 id,
                 kind,
@@ -874,6 +1002,7 @@ fn densify_graph_in_mode(
                 char_len,
                 created_at,
                 session_id,
+                host,
                 vec: None,
             });
         }
@@ -954,6 +1083,16 @@ fn densify_graph_in_mode(
                 let Some(session_id) = extract_node_session_id(meta.as_ref()) else {
                     continue;
                 };
+                let host = meta.as_ref().and_then(|m| {
+                    m.get("host").and_then(Value::as_str).or_else(|| {
+                        m.get("dsh")
+                            .and_then(|d| d.get("host"))
+                            .and_then(Value::as_str)
+                    })
+                });
+                if is_synthetic_archive_session(host, Some(session_id.as_str())) {
+                    continue;
+                }
                 let local_meta = serde_json::from_str::<Value>(&local_meta_json).ok();
                 let turn_index = extract_node_turn_index(meta.as_ref(), local_meta.as_ref());
                 partitions
@@ -1109,6 +1248,42 @@ fn densify_graph_in_mode(
             clean_meme_ids.push(meme_id);
         }
 
+        // Load readable active `canon` `tagged_with` exemplar source IDs for clean memes so
+        // Pass 3 can build grounded exemplar-centroid hybrid prototypes without ever touching
+        // `vault_only`, pruned, OTR, or bot-proposed rows (guaranteeing fail-closed privacy and
+        // strict re-run idempotency).
+        let mut meme_canon_exemplars: HashMap<String, Vec<String>> = HashMap::new();
+        if request.wire_semantic_memes && !clean_meme_ids.is_empty() {
+            let ex_sql = format!(
+                "SELECT a.target_id, a.source_id \
+                 FROM arrows a \
+                 JOIN nodes n ON n.id = a.source_id \
+                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                 WHERE a.role = 'associative' \
+                   AND a.type = 'tagged_with' \
+                   AND a.status = 'canon' \
+                   AND a.valid_until IS NULL \
+                   AND {READABLE_PREDICATE} \
+                   AND (n.kind <> 'turn_assistant' OR {ACTIVE_HUMAN_PREFERENCE_TARGET_EXISTS}) \
+                 ORDER BY a.created_at ASC, a.id ASC"
+            );
+            let mut ex_stmt = conn.prepare(&ex_sql)?;
+            let ex_rows =
+                ex_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in ex_rows {
+                let (meme_id, src_id) = row?;
+                if request.prune_wrappers && wrapper_ids.contains(&src_id) {
+                    continue;
+                }
+                if eligible_meme_ids.contains(&meme_id) && src_id != meme_id {
+                    meme_canon_exemplars
+                        .entry(meme_id)
+                        .or_default()
+                        .push(src_id);
+                }
+            }
+        }
+
         let mut needed_ids: HashSet<String> =
             HashSet::with_capacity(eligible_nodes.len() + clean_meme_ids.len());
         for node in &eligible_nodes {
@@ -1116,6 +1291,11 @@ fn densify_graph_in_mode(
         }
         for meme_id in &clean_meme_ids {
             needed_ids.insert(meme_id.clone());
+        }
+        for src_ids in meme_canon_exemplars.values() {
+            for src_id in src_ids {
+                needed_ids.insert(src_id.clone());
+            }
         }
 
         let mut loaded_vecs = load_semantic_vecs_bulk_for_readable_ids(
@@ -1125,19 +1305,41 @@ fn densify_graph_in_mode(
             &embed_models,
         )?;
 
+        // Build clean meme prototypes BEFORE moving node vectors out of `loaded_vecs`.
+        for meme_id in clean_meme_ids {
+            let Some(bare_vec) = loaded_vecs.get(&meme_id).cloned() else {
+                continue;
+            };
+            loaded_vec_count += 1;
+            let hybrid_vec = meme_canon_exemplars.get(&meme_id).and_then(|ex_ids| {
+                let mut seen_ex: HashSet<&str> = HashSet::with_capacity(ex_ids.len());
+                let ex_vecs: Vec<&[f32]> = ex_ids
+                    .iter()
+                    .filter(|eid| seen_ex.insert(eid.as_str()))
+                    .filter_map(|eid| loaded_vecs.get(eid).map(Vec::as_slice))
+                    .collect();
+                if ex_vecs.len() < MIN_PROTOTYPE_CANON_EXEMPLARS {
+                    return None;
+                }
+                let centroid = unit_normalize_mean(&ex_vecs)?;
+                unit_normalize_blend(
+                    &bare_vec,
+                    HYBRID_MEME_BARE_WEIGHT,
+                    &centroid,
+                    HYBRID_MEME_CENTROID_WEIGHT,
+                )
+            });
+            clean_memes.push(CleanMeme {
+                id: meme_id,
+                bare_vec,
+                hybrid_vec,
+            });
+        }
+
         for node in &mut eligible_nodes {
             if let Some(v) = loaded_vecs.remove(&node.id) {
                 node.vec = Some(v);
                 loaded_vec_count += 1;
-            }
-        }
-        for meme_id in clean_meme_ids {
-            if let Some(v) = loaded_vecs.remove(&meme_id) {
-                loaded_vec_count += 1;
-                clean_memes.push(CleanMeme {
-                    id: meme_id,
-                    vec: v,
-                });
             }
         }
     }
@@ -1208,20 +1410,31 @@ fn densify_graph_in_mode(
                 continue;
             };
 
-            let mut scored: Vec<(f64, &str)> = Vec::new();
+            let mut scored: Vec<(f64, Option<f64>, &str)> = Vec::new();
             for meme in &clean_memes {
-                if meme.id == node.id || meme.vec.len() != node_vec.len() {
+                if meme.id == node.id || meme.bare_vec.len() != node_vec.len() {
                     continue;
                 }
-                let cos = dot_product(node_vec, &meme.vec);
+                let bare_cos = dot_product(node_vec, &meme.bare_vec);
+                let (cos, proto_bare) = match meme.hybrid_vec.as_deref() {
+                    Some(hv) if bare_cos >= MIN_HYBRID_BARE_COS => {
+                        let hcos = dot_product(node_vec, hv);
+                        if hcos > bare_cos {
+                            (hcos, Some(bare_cos))
+                        } else {
+                            (bare_cos, None)
+                        }
+                    }
+                    _ => (bare_cos, None),
+                };
                 if cos >= meme_thresh {
-                    scored.push((cos, meme.id.as_str()));
+                    scored.push((cos, proto_bare, meme.id.as_str()));
                 }
             }
             if scored.is_empty() {
                 continue;
             }
-            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(b.2)));
             scored.truncate(max_memes);
 
             let witness_ts = if node.created_at > 0 {
@@ -1231,7 +1444,7 @@ fn densify_graph_in_mode(
             };
             let mut seen_targets = BTreeSet::new();
 
-            for (cos, raw_meme_id) in scored {
+            for (cos, proto_bare, raw_meme_id) in scored {
                 let mut target_meme_id = raw_meme_id;
                 let mut alias_hops = BTreeSet::new();
                 alias_hops.insert(target_meme_id);
@@ -1254,7 +1467,10 @@ fn densify_graph_in_mode(
                     continue;
                 }
 
-                let rationale = format!("L2.5 semantic meme match (cos={cos:.2})");
+                let rationale = match proto_bare {
+                    Some(bc) => format!("L2.5 semantic meme match (cos={cos:.2}, bare={bc:.2})"),
+                    None => format!("L2.5 semantic meme match (cos={cos:.2})"),
+                };
                 if let Some(bot_pubkey) =
                     resolve_autowire_bot_pubkey(mode, &mut autowire_bot_cache)?
                 {
@@ -1382,6 +1598,7 @@ fn densify_graph_in_mode(
                 out.push(KnnAnchor {
                     id: anchor.id.clone(),
                     scope,
+                    is_block: false,
                     created_at: anchor.created_at,
                     norm_content: normalize_dedup_content(&anchor.content),
                     vec: mean_vec,
@@ -1395,14 +1612,21 @@ fn densify_graph_in_mode(
                     .cmp(&b.created_at)
                     .then_with(|| a.id.cmp(&b.id))
             });
+            let is_archive_session = turns
+                .iter()
+                .any(|t| is_synthetic_archive_session(t.host.as_deref(), Some(sid.as_str())));
+            let (max_gap_ms, split_min_cos) = if is_archive_session {
+                (ARCHIVE_THREAD_MAX_GAP_MS, ARCHIVE_THREAD_SPLIT_MIN_COS)
+            } else {
+                (EPISODE_MAX_GAP_MS, EPISODE_SPLIT_MIN_COS)
+            };
             let scope = format!("sess:{sid}");
             let mut cur_ep: Vec<&ScannedContentNode> = Vec::new();
             for turn in turns {
                 let should_split = if let Some(prev) = cur_ep.last() {
-                    let gap_split =
-                        turn.created_at.saturating_sub(prev.created_at) > EPISODE_MAX_GAP_MS;
+                    let gap_split = turn.created_at.saturating_sub(prev.created_at) > max_gap_ms;
                     let sim_split = match (turn.vec.as_deref(), prev.vec.as_deref()) {
-                        (Some(cv), Some(pv)) => dot_product(cv, pv) < EPISODE_SPLIT_MIN_COS,
+                        (Some(cv), Some(pv)) => dot_product(cv, pv) < split_min_cos,
                         _ => false,
                     };
                     let len_split = cur_ep.len() >= EPISODE_MAX_TURNS;
@@ -1452,6 +1676,7 @@ fn densify_graph_in_mode(
                 anchors.push(KnnAnchor {
                     id: blk.id.clone(),
                     scope: scope.clone(),
+                    is_block: true,
                     created_at: blk.created_at,
                     norm_content: normalize_dedup_content(&blk.content),
                     vec,
@@ -1475,6 +1700,7 @@ fn densify_graph_in_mode(
                 anchors.push(KnnAnchor {
                     id: asst.id.clone(),
                     scope: scope.clone(),
+                    is_block: false,
                     created_at: asst.created_at,
                     norm_content: normalize_dedup_content(&asst.content),
                     vec,
@@ -1482,13 +1708,31 @@ fn densify_graph_in_mode(
             }
         }
 
-        // 4c. Scale bound: most recent `max_anchors`.
+        // 4c. Scale bound: balanced recency retention reserving up to 1/3 of slots for `Block`
+        // anchors so high-frequency chat sessions cannot evict older essay documents.
+        if anchors.len() > max_anchors {
+            let (mut block_anchors, mut other_anchors): (Vec<KnnAnchor>, Vec<KnnAnchor>) =
+                anchors.into_iter().partition(|a| a.is_block);
+            let by_recent = |a: &KnnAnchor, b: &KnnAnchor| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            };
+            block_anchors.sort_by(by_recent);
+            other_anchors.sort_by(by_recent);
+            let min_block_reserve = (max_anchors / 3).min(block_anchors.len());
+            let other_take = (max_anchors - min_block_reserve).min(other_anchors.len());
+            let block_take = (max_anchors - other_take).min(block_anchors.len());
+            block_anchors.truncate(block_take);
+            other_anchors.truncate(other_take);
+            anchors = block_anchors;
+            anchors.extend(other_anchors);
+        }
         anchors.sort_by(|a, b| {
             b.created_at
                 .cmp(&a.created_at)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        anchors.truncate(max_anchors);
 
         // 4d. Exact symmetric cross-scope Mutual-kNN (`K = 10`).
         let n = anchors.len();

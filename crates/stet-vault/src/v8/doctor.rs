@@ -8,7 +8,7 @@
 //! `fix = true` NEVER deletes or mutates immutable `nodes` content — it only repairs mutable
 //! `arrows`, `arrow_witnesses`, materialized visibility, and derived FTS/vector indexes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -16,8 +16,12 @@ use serde_json::Value;
 
 use crate::store::StoreError;
 
+use super::densify::{is_noise_content_node, is_synthetic_archive_session};
 use super::model::{Arrow, ArrowRole, ArrowStatus, NodeKind};
-use super::retrieval::{index_node_vector, is_vector_indexable_meta, nodes_missing_vectors};
+use super::retrieval::{
+    extract_node_session_id, index_node_vector, is_vector_indexable_meta, nodes_missing_vectors,
+    ACTIVE_HUMAN_PREFERENCE_TARGET_EXISTS, READABLE_PREDICATE,
+};
 use super::routing::is_opaque_filename_meme;
 use super::schema::{
     purge_vault_only_semantic_vectors_in_conn, rank_to_visibility,
@@ -86,7 +90,28 @@ pub struct DoctorStats {
     pub pruned_arrows: usize,
     pub crawler_inbox_arrows: usize,
     pub active_memome_flags: usize,
+    /// Raw non-`vault_only` `Block` / `TurnUser` / `TurnAssistant` nodes with zero active
+    /// `role = 'associative'` arrows (preserved for backward compatibility; includes quarantined
+    /// `context_only` assistants, pruned/OTR nodes, micro/short noise, and spine-connected nodes).
     pub dark_matter_nodes: usize,
+    /// Readable, non-quarantined, non-noise substantive content nodes eligible for associative
+    /// linking (same eligibility floor as `v8::densify`).
+    #[serde(default)]
+    pub substantive_nodes: usize,
+    /// Substantive nodes with zero active associative arrows whose containing document (`Block`)
+    /// or non-archive session (`TurnUser` / stance-anchored `TurnAssistant`) also has zero active
+    /// associative arrows.
+    #[serde(default)]
+    pub actionable_dark_matter_nodes: usize,
+    /// Substantive nodes with zero direct associative arrows that inherit connectivity from an
+    /// already-linked parent document or conversation session spine.
+    #[serde(default)]
+    pub spine_connected_dark_matter_nodes: usize,
+    /// Raw `dark_matter_nodes` intentionally excluded from semantic linking (quarantined
+    /// `context_only` / unanchored `TurnAssistant`s, pruned/OTR/shredded/tombstoned rows, and
+    /// micro/short/wrapper/heading/code-log noise).
+    #[serde(default)]
+    pub intentionally_dark_nodes: usize,
     pub nodes_by_kind: BTreeMap<String, usize>,
     pub arrows_by_type: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -618,6 +643,105 @@ fn audit_in_conn(conn: &Connection, req: &DoctorRequest) -> Result<DoctorReport,
     let mut readable_nodes = 0usize;
     let mut vault_only_nodes = 0usize;
     let mut dark_matter_nodes = 0usize;
+    let mut substantive_nodes = 0usize;
+    let mut actionable_dark_matter_nodes = 0usize;
+    let mut spine_connected_dark_matter_nodes = 0usize;
+
+    // Load exact readable predicate IDs & stance-anchored assistant targets so dark-matter
+    // diagnostics separate actionable unlinked ideas from quarantined/pruned/noise rows and
+    // spine-connected nodes.
+    let readable_predicate_ids: HashSet<String> = {
+        let sql = format!(
+            "SELECT n.id FROM nodes n \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE {READABLE_PREDICATE}"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<HashSet<_>>>()?
+    };
+    let active_pref_target_ids: HashSet<String> = {
+        let sql = format!(
+            "SELECT n.id FROM nodes n \
+             WHERE n.kind = 'turn_assistant' AND {ACTIVE_HUMAN_PREFERENCE_TARGET_EXISTS}"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<HashSet<_>>>()?
+    };
+    let mut parent_by_id: HashMap<&str, &str> = HashMap::with_capacity(node_rows.len());
+    for row in &node_rows {
+        if let Some(ref pid) = row.4 {
+            parent_by_id.insert(row.0.as_str(), pid.as_str());
+        }
+    }
+    let mut contains_parent: HashMap<&str, &str> = HashMap::new();
+    for a in &arrows {
+        if a.status != ArrowStatus::Pruned
+            && a.valid_until.is_none()
+            && a.role == ArrowRole::Structural
+            && a.arrow_type.as_str() == "contains"
+        {
+            contains_parent
+                .entry(a.target_id.as_str())
+                .or_insert(a.source_id.as_str());
+        }
+    }
+    let resolve_root_doc = |start: &str| -> String {
+        let mut cur = start;
+        let mut seen: HashSet<&str> = HashSet::new();
+        while seen.insert(cur) {
+            if let Some(&pid) = parent_by_id.get(cur) {
+                if node_id_set.contains(pid) {
+                    cur = pid;
+                    continue;
+                }
+            }
+            if let Some(&pid) = contains_parent.get(cur) {
+                if node_id_set.contains(pid) {
+                    cur = pid;
+                    continue;
+                }
+            }
+            break;
+        }
+        cur.to_owned()
+    };
+
+    // Precompute connected document spines and connected non-archive session spines.
+    let mut connected_root_docs: HashSet<String> = HashSet::new();
+    let mut connected_sessions: HashSet<String> = HashSet::new();
+    for row in &node_rows {
+        let id = &row.0;
+        if !nodes_with_associative.contains(id) {
+            continue;
+        }
+        if expected_vis.get(id).map(String::as_str) == Some("vault_only")
+            || !readable_predicate_ids.contains(id)
+        {
+            continue;
+        }
+        let kind = NodeKind::from_stored(&row.1).unwrap_or(NodeKind::Block);
+        if kind == NodeKind::TurnAssistant && !active_pref_target_ids.contains(id) {
+            continue;
+        }
+        if kind == NodeKind::Block {
+            connected_root_docs.insert(resolve_root_doc(id));
+        } else if matches!(kind, NodeKind::TurnUser | NodeKind::TurnAssistant) {
+            if let Ok(meta) = serde_json::from_str::<Value>(&row.7) {
+                let host = meta.get("host").and_then(Value::as_str).or_else(|| {
+                    meta.get("dsh")
+                        .and_then(|d| d.get("host"))
+                        .and_then(Value::as_str)
+                });
+                if let Some(sid) = extract_node_session_id(Some(&meta)) {
+                    if !is_synthetic_archive_session(host, Some(sid.as_str())) {
+                        connected_sessions.insert(sid);
+                    }
+                }
+            }
+        }
+    }
 
     // Duplicate & taxonomy hygiene trackers.
     let mut root_doc_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -652,14 +776,56 @@ fn audit_in_conn(conn: &Connection, req: &DoctorRequest) -> Result<DoctorReport,
         if !vec_eligible && vec_ids.contains(id) {
             ineligible_vec_rows.push(id.clone());
         }
-        if eff != "vault_only"
+        let is_raw_dark = eff != "vault_only"
             && matches!(
                 kind,
                 NodeKind::Block | NodeKind::TurnUser | NodeKind::TurnAssistant
             )
-            && !nodes_with_associative.contains(id)
-        {
+            && !nodes_with_associative.contains(id);
+        if is_raw_dark {
             dark_matter_nodes += 1;
+        }
+
+        // Substantive eligibility + spine/actionable dark-matter decomposition.
+        if eff != "vault_only"
+            && readable_predicate_ids.contains(id)
+            && (matches!(kind, NodeKind::Block | NodeKind::TurnUser)
+                || (kind == NodeKind::TurnAssistant && active_pref_target_ids.contains(id)))
+        {
+            let parsed_meta = serde_json::from_str::<Value>(meta_json).ok();
+            let parsed_local = serde_json::from_str::<Value>(local_meta).ok();
+            if !is_noise_content_node(
+                kind,
+                content,
+                meta_json,
+                local_meta,
+                parsed_meta.as_ref(),
+                parsed_local.as_ref(),
+            ) {
+                substantive_nodes += 1;
+                if !nodes_with_associative.contains(id) {
+                    let on_connected_spine = if kind == NodeKind::Block {
+                        connected_root_docs.contains(&resolve_root_doc(id))
+                    } else {
+                        let host = parsed_meta.as_ref().and_then(|m| {
+                            m.get("host").and_then(Value::as_str).or_else(|| {
+                                m.get("dsh")
+                                    .and_then(|d| d.get("host"))
+                                    .and_then(Value::as_str)
+                            })
+                        });
+                        extract_node_session_id(parsed_meta.as_ref()).is_some_and(|sid| {
+                            !is_synthetic_archive_session(host, Some(sid.as_str()))
+                                && connected_sessions.contains(&sid)
+                        })
+                    };
+                    if on_connected_spine {
+                        spine_connected_dark_matter_nodes += 1;
+                    } else {
+                        actionable_dark_matter_nodes += 1;
+                    }
+                }
+            }
         }
 
         // Duplicate root documents (same normalized title + content length bucket or identical content).
@@ -882,13 +1048,18 @@ fn audit_in_conn(conn: &Connection, req: &DoctorRequest) -> Result<DoctorReport,
             sample_ids: Vec::new(),
         });
     }
-    if dark_matter_nodes > 0 && readable_nodes > 0 && dark_matter_nodes * 2 > readable_nodes {
+    let intentionally_dark_nodes = dark_matter_nodes
+        .saturating_sub(actionable_dark_matter_nodes + spine_connected_dark_matter_nodes);
+    if actionable_dark_matter_nodes > 0
+        && substantive_nodes > 0
+        && actionable_dark_matter_nodes * 2 > substantive_nodes
+    {
         issues.push(DoctorIssue {
             code: "dark_matter_sparsity".into(),
             severity: DoctorSeverity::Info,
-            count: dark_matter_nodes,
+            count: actionable_dark_matter_nodes,
             summary: format!(
-                "{dark_matter_nodes} of {readable_nodes} readable nodes have zero active associative arrows"
+                "{actionable_dark_matter_nodes} of {substantive_nodes} substantive nodes have zero associative arrows in their doc/session ({spine_connected_dark_matter_nodes} more inherit a connected spine; {dark_matter_nodes} raw unlinked including {intentionally_dark_nodes} quarantined/noise)"
             ),
             sample_ids: Vec::new(),
         });
@@ -910,6 +1081,10 @@ fn audit_in_conn(conn: &Connection, req: &DoctorRequest) -> Result<DoctorReport,
             crawler_inbox_arrows: crawler_inbox_arrows.max(0) as usize,
             active_memome_flags: active_memome_flags.max(0) as usize,
             dark_matter_nodes,
+            substantive_nodes,
+            actionable_dark_matter_nodes,
+            spine_connected_dark_matter_nodes,
+            intentionally_dark_nodes,
             nodes_by_kind,
             arrows_by_type,
             active_embedding_space,
