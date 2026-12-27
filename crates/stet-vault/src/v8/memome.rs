@@ -37,9 +37,9 @@ use super::model::{
     NodeKind, Visibility,
 };
 use super::protocol::{insert_root_attestation_in_tx, upsert_witness_if_source_node_in_tx};
-use super::retrieval::READABLE_PREDICATE;
+use super::retrieval::{ACTIVE_HUMAN_PREFERENCE_TARGET_EXISTS, READABLE_PREDICATE};
 use super::{
-    arrow_endpoint_exists_in_tx, delete_arrow_in_tx, endpoint_is_non_vault_only_in,
+    arrow_endpoint_exists_in_tx, arrow_in_tx, delete_arrow_in_tx, endpoint_is_non_vault_only_in,
     ensure_derived_actor_in_tx, insert_arrow_returning_id_in_tx, insert_node_with_local_meta_in_tx,
     now_ms, root_seed, schema, DeleteArrowRequest, Vault,
 };
@@ -447,6 +447,8 @@ pub struct RegionInboxItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_edge: Option<SuggestedEdge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_proposal: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_slice_id: Option<String>,
     pub surface_count: i64,
     pub created_at: i64,
@@ -488,6 +490,9 @@ pub struct ResolveInboxItemRequest {
     pub action: InboxAction,
     #[serde(default)]
     pub promote_edge: Option<SuggestedEdge>,
+    /// Optional human rename override when promoting a `theme_proposal` finding.
+    #[serde(default)]
+    pub theme_label: Option<String>,
     /// Override cooldown TTL (ms) for inhibitory binding flag planted on `dismiss`.
     #[serde(default)]
     pub inhibit_ttl_ms: Option<i64>,
@@ -500,6 +505,10 @@ pub struct ResolveInboxItemOutcome {
     pub affected_arrows: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promoted_arrow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_meme_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagged_member_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub planted_flags: Vec<MemomeFlag>,
 }
@@ -1077,14 +1086,29 @@ pub(crate) fn emit_crawler_finding_in_tx(
             arrow_ids: Vec::new(),
         });
     }
+    let is_theme_promoter = species == super::themes::THEME_PROMOTER_SPECIES;
+    let per_anchor_cap = if is_theme_promoter {
+        MAX_UNREAD_PER_SPECIES
+    } else {
+        MAX_UNREAD_PER_ANCHOR
+    };
     for anc in &anchors {
-        let anc_unread: i64 = tx.query_row(
-            "SELECT count(DISTINCT finding_node_id) FROM v8_inbox_markers \
-             WHERE anchor_id = ?1 AND inbox_state IN ('unread','surfaced')",
-            params![anc],
-            |r| r.get(0),
-        )?;
-        if anc_unread as usize >= MAX_UNREAD_PER_ANCHOR {
+        let anc_unread: i64 = if is_theme_promoter {
+            tx.query_row(
+                "SELECT count(DISTINCT finding_node_id) FROM v8_inbox_markers \
+                 WHERE anchor_id = ?1 AND species = ?2 AND inbox_state IN ('unread','surfaced')",
+                params![anc, species],
+                |r| r.get(0),
+            )?
+        } else {
+            tx.query_row(
+                "SELECT count(DISTINCT finding_node_id) FROM v8_inbox_markers \
+                 WHERE anchor_id = ?1 AND inbox_state IN ('unread','surfaced')",
+                params![anc],
+                |r| r.get(0),
+            )?
+        };
+        if anc_unread as usize >= per_anchor_cap {
             return Ok(EmitCrawlerFindingOutcome {
                 emitted: false,
                 deduplicated: false,
@@ -1097,14 +1121,32 @@ pub(crate) fn emit_crawler_finding_in_tx(
 
     let mut sorted_anchors = anchors.clone();
     sorted_anchors.sort();
-    let dedup_key = schema::sha256_hex(
-        format!(
-            "stet.crawler.dedup.v2\0{species}\0{}\0{}",
-            req.finding_kind.as_str(),
-            sorted_anchors.join("|")
-        )
-        .as_bytes(),
-    );
+    let theme_fp = req
+        .extra_meta
+        .as_ref()
+        .and_then(|v| v.get("theme_proposal"))
+        .and_then(|tp| tp.get("component_fingerprint"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let dedup_key = match theme_fp {
+        Some(fp) => schema::sha256_hex(
+            format!(
+                "stet.crawler.dedup.v2\0{species}\0{}\0{}\0{fp}",
+                req.finding_kind.as_str(),
+                sorted_anchors.join("|")
+            )
+            .as_bytes(),
+        ),
+        None => schema::sha256_hex(
+            format!(
+                "stet.crawler.dedup.v2\0{species}\0{}\0{}",
+                req.finding_kind.as_str(),
+                sorted_anchors.join("|")
+            )
+            .as_bytes(),
+        ),
+    };
     let ev_hash = {
         let direct = req.evidence_hash.trim();
         if !direct.is_empty() {
@@ -1418,6 +1460,54 @@ fn hydrate_inbox_items_from_rows(
                 endpoint_is_non_vault_only_in(conn, &se.source_id, true).unwrap_or(false)
                     && endpoint_is_non_vault_only_in(conn, &se.target_id, true).unwrap_or(false)
             });
+        let theme_proposal: Option<Value> =
+            meta_val.get("theme_proposal").cloned().map(|mut tp| {
+                if let Some(obj) = tp.as_object_mut() {
+                    if let Some(arr) = obj.get_mut("member_node_ids").and_then(Value::as_array_mut)
+                    {
+                        arr.retain(|entry| {
+                            entry.as_str().is_some_and(|id| {
+                                endpoint_is_non_vault_only_in(conn, id, true).unwrap_or(false)
+                                    && is_promotable_theme_member_in_conn(conn, id).unwrap_or(false)
+                            })
+                        });
+                    }
+                    if let Some(pid) = obj
+                        .get("parent_meme_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                    {
+                        if !endpoint_is_non_vault_only_in(conn, &pid, true).unwrap_or(false)
+                            || !is_readable_meme_or_motif_in_conn(conn, &pid).unwrap_or(false)
+                        {
+                            obj.remove("parent_meme_id");
+                            obj.remove("parent_meme_label");
+                        }
+                    }
+                    let remove_top_parents = if let Some(arr) = obj
+                        .get_mut("top_parent_memes")
+                        .and_then(Value::as_array_mut)
+                    {
+                        arr.retain(|entry| {
+                            entry
+                                .as_array()
+                                .and_then(|tuple| tuple.first())
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| {
+                                    endpoint_is_non_vault_only_in(conn, id, true).unwrap_or(false)
+                                        && is_readable_node_in_conn(conn, id).unwrap_or(false)
+                                })
+                        });
+                        arr.is_empty()
+                    } else {
+                        false
+                    };
+                    if remove_top_parents {
+                        obj.remove("top_parent_memes");
+                    }
+                }
+                tp
+            });
         let anchor_excerpt = anchor_content_stmt
             .query_row(params![anchor_id], |r| r.get::<_, String>(0))
             .optional()?
@@ -1439,6 +1529,7 @@ fn hydrate_inbox_items_from_rows(
             walk_path,
             related_ids,
             suggested_edge,
+            theme_proposal,
             peer_slice_id,
             surface_count,
             created_at,
@@ -1800,13 +1891,13 @@ impl Vault {
                 ));
             };
 
-            let markers: Vec<(String, String, String)> = {
+            let markers: Vec<(String, String, String, String)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT arrow_id, anchor_id, species \
+                    "SELECT arrow_id, anchor_id, species, inbox_state \
                      FROM v8_inbox_markers WHERE finding_node_id = ?1 ORDER BY arrow_id",
                 )?;
                 let rows = stmt.query_map(params![finding_node_id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
@@ -1818,11 +1909,39 @@ impl Vault {
             let species = markers[0].2.clone();
             let affected_arrows: Vec<String> = markers.iter().map(|m| m.0.clone()).collect();
             let anchor_ids: Vec<String> = markers.iter().map(|m| m.1.clone()).collect();
+
+            // Fail closed on silenced, private/pruned, or already-dismissed findings.
+            if !endpoint_is_non_vault_only_in(tx, &finding_node_id, true)?
+                || markers.iter().all(|m| m.3 == "dismissed")
+            {
+                return Err(StoreError::PostNotFound(finding_node_id));
+            }
+            for anc in &anchor_ids {
+                if !endpoint_is_non_vault_only_in(tx, anc, true)? {
+                    return Err(StoreError::PostNotFound(finding_node_id));
+                }
+            }
+            if req.action == InboxAction::Promote
+                && markers.iter().any(|m| m.3 == "promoted")
+            {
+                return Err(StoreError::InvalidInput(format!(
+                    "finding `{finding_node_id}` is already promoted"
+                )));
+            }
+
             let mut promoted_arrow_id = None;
+            let mut promoted_meme_id = None;
+            let mut tagged_member_count = None;
             let mut planted_flags = Vec::new();
 
             match req.action {
                 InboxAction::Acknowledge => {
+                    if req.theme_label.is_some() {
+                        return Err(StoreError::InvalidInput(
+                            "theme_label is only valid when promoting a theme_proposal finding"
+                                .into(),
+                        ));
+                    }
                     tx.execute(
                         "UPDATE v8_inbox_markers \
                          SET inbox_state = 'acknowledged', updated_at = ?1 \
@@ -1831,35 +1950,224 @@ impl Vault {
                     )?;
                 }
                 InboxAction::Promote => {
-                    let edge_spec = match req.promote_edge {
-                        Some(se) => Some(se),
-                        None => {
-                            let meta_str: Option<String> = tx
-                                .query_row(
-                                    "SELECT meta_json FROM nodes WHERE id = ?1",
-                                    params![finding_node_id],
-                                    |r| r.get(0),
-                                )
-                                .optional()?;
-                            meta_str
-                                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                                .and_then(|v| v.get("suggested_edge").cloned())
-                                .and_then(|v| serde_json::from_value::<SuggestedEdge>(v).ok())
-                        }
+                    let finding_meta_val: Option<Value> = tx
+                        .query_row(
+                            "SELECT meta_json FROM nodes WHERE id = ?1",
+                            params![finding_node_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+
+                    let theme_proposal = if req.promote_edge.is_none() {
+                        finding_meta_val
+                            .as_ref()
+                            .and_then(|v| v.get("theme_proposal"))
+                            .cloned()
+                            .and_then(|v| {
+                                serde_json::from_value::<super::themes::ThemeProposalPayload>(v)
+                                    .ok()
+                            })
+                    } else {
+                        None
                     };
-                    if let Some(se) = edge_spec {
-                        let (root_pubkey, _) = root_seed(tx)?;
-                        let minted = insert_arrow_returning_id_in_tx(
+
+                    if req.theme_label.is_some() && theme_proposal.is_none() {
+                        return Err(StoreError::InvalidInput(
+                            "theme_label is only valid when promoting a theme_proposal finding without promote_edge"
+                                .into(),
+                        ));
+                    }
+
+                    if let Some(proposal) = theme_proposal {
+                        // 1. Determine final label (optional human rename override) and validate
+                        //    strictly via `normalize_theme_label` (never silently falling back on
+                        //    whitespace/control-only overrides).
+                        let clean_label = match req.theme_label.as_deref() {
+                            Some(raw) => {
+                                super::themes::normalize_theme_label(raw).ok_or_else(|| {
+                                    StoreError::InvalidInput(format!(
+                                        "invalid or excluded theme label `{raw}`"
+                                    ))
+                                })?
+                            }
+                            None => super::themes::normalize_theme_label(&proposal.theme_label)
+                                .ok_or_else(|| {
+                                    StoreError::InvalidInput(format!(
+                                        "invalid or excluded theme label `{}`",
+                                        proposal.theme_label
+                                    ))
+                                })?,
+                        };
+
+                        // 2. Mint or reuse human-signed `canon` `#meme`.
+                        let meme_out = super::protocol::ensure_meme_with_formula_in_tx(
                             tx,
-                            &NewArrow {
+                            &clean_label,
+                            true,
+                            None,
+                            now,
+                        )?;
+                        let meme_id = meme_out.node.id.clone();
+                        let meme_label = meme_out.node.content.clone();
+                        let (root_pubkey, _) = root_seed(tx)?;
+
+                        // 3. Wire Hasse parent edge (`parent_meme_id -> meme_id`) when valid & acyclic.
+                        if let Some(parent_meme_id) = proposal
+                            .parent_meme_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if parent_meme_id != meme_id
+                                && endpoint_is_non_vault_only_in(tx, parent_meme_id, true)?
+                                && is_readable_meme_or_motif_in_conn(tx, parent_meme_id)?
+                            {
+                                let hasse_arrow_type = if proposal
+                                    .hasse_relation
+                                    .trim()
+                                    .eq_ignore_ascii_case("abstracts")
+                                {
+                                    ArrowType::Abstracts
+                                } else {
+                                    ArrowType::Namespaced("stet:entails".into())
+                                };
+                                let no_hasse_cycle = !hasse_partial_order_would_cycle_in_tx(
+                                    tx,
+                                    parent_meme_id,
+                                    &meme_id,
+                                )?;
+                                let already_exists = has_active_edge_in_tx(
+                                    tx,
+                                    parent_meme_id,
+                                    &meme_id,
+                                    ArrowRole::Associative,
+                                    hasse_arrow_type.as_str(),
+                                )?;
+                                if no_hasse_cycle && !already_exists {
+                                    let candidate = NewArrow {
+                                        id: String::new(),
+                                        source_id: parent_meme_id.to_owned(),
+                                        target_id: meme_id.clone(),
+                                        role: ArrowRole::Associative,
+                                        arrow_type: hasse_arrow_type,
+                                        author_pubkey: root_pubkey.clone(),
+                                        status: ArrowStatus::Canon,
+                                        rationale: Some(format!(
+                                            "promoted theme #{meme_label} from {species}"
+                                        )),
+                                        meta_json: Some(
+                                            json!({
+                                                "origin": format!("promoted_from_crawler:{species}"),
+                                                "finding_node_id": finding_node_id,
+                                            })
+                                            .to_string(),
+                                        ),
+                                        valid_from: now,
+                                        valid_until: None,
+                                        created_at: now,
+                                    };
+                                    let expected_id =
+                                        super::densify::compute_expected_arrow_id(&candidate)?;
+                                    if arrow_in_tx(tx, &expected_id)?.is_none() {
+                                        let minted =
+                                            insert_arrow_returning_id_in_tx(tx, &candidate)?;
+                                        insert_root_attestation_in_tx(
+                                            tx,
+                                            &minted,
+                                            AttestationStanding::Canon,
+                                            None,
+                                            now,
+                                        )?;
+                                        upsert_witness_if_source_node_in_tx(
+                                            tx,
+                                            parent_meme_id,
+                                            &minted,
+                                            true,
+                                            now,
+                                        )?;
+                                        promoted_arrow_id = Some(minted);
+                                    }
+                                }
+                            }
+                        }
+
+                        // 4. Re-verify EVERY member in-tx (TOCTOU privacy & quarantine guard)
+                        //    and wire `tagged_with` -> `meme_id`:
+                        //    - Verified leading exemplars (`raw_idx < canon_cap`): human-signed
+                        //      `Canon` + attestation + witness; tail members never slide into
+                        //      `Canon` slots even if an exemplar later becomes unreadable.
+                        //    - Tail members (up to 32 valid total): bot-signed `Proposed` via
+                        //      `stet:theme_promoter`.
+                        let canon_cap = proposal
+                            .canon_exemplar_count
+                            .min(super::themes::CANON_EXEMPLAR_TAG_CAP);
+                        let mut seen_members: BTreeSet<&str> = BTreeSet::new();
+                        let mut bot_pubkey_cache: Option<String> = None;
+                        let mut valid_total = 0usize;
+                        let mut newly_tagged = 0usize;
+
+                        for (raw_idx, raw_mid) in proposal.member_node_ids.iter().enumerate() {
+                            if valid_total >= super::themes::MAX_PROPOSED_MEMBER_IDS {
+                                break;
+                            }
+                            let mid = raw_mid.trim();
+                            if mid.is_empty() || mid == meme_id || !seen_members.insert(mid) {
+                                continue;
+                            }
+                            if !endpoint_is_non_vault_only_in(tx, mid, true)?
+                                || !is_promotable_theme_member_in_conn(tx, mid)?
+                            {
+                                continue;
+                            }
+                            valid_total += 1;
+
+                            if has_active_edge_in_tx(
+                                tx,
+                                mid,
+                                &meme_id,
+                                ArrowRole::Associative,
+                                ArrowType::TaggedWith.as_str(),
+                            )? {
+                                continue;
+                            }
+
+                            let is_canon_exemplar = raw_idx < canon_cap;
+                            let (author_pubkey, status, rationale) = if is_canon_exemplar {
+                                (
+                                    root_pubkey.clone(),
+                                    ArrowStatus::Canon,
+                                    format!("promoted theme #{meme_label} exemplar"),
+                                )
+                            } else {
+                                let bot_pk = match &bot_pubkey_cache {
+                                    Some(pk) => pk.clone(),
+                                    None => {
+                                        let actor = ensure_derived_actor_in_tx(
+                                            tx,
+                                            AuthorRole::Bot,
+                                            super::themes::THEME_PROMOTER_BOT_LABEL,
+                                        )?;
+                                        bot_pubkey_cache = Some(actor.pubkey.clone());
+                                        actor.pubkey
+                                    }
+                                };
+                                (
+                                    bot_pk,
+                                    ArrowStatus::Proposed,
+                                    format!("promoted theme #{meme_label} cluster member"),
+                                )
+                            };
+
+                            let candidate = NewArrow {
                                 id: String::new(),
-                                source_id: se.source_id.clone(),
-                                target_id: se.target_id.clone(),
-                                role: se.role,
-                                arrow_type: se.arrow_type,
-                                author_pubkey: root_pubkey,
-                                status: ArrowStatus::Canon,
-                                rationale: Some(se.rationale),
+                                source_id: mid.to_owned(),
+                                target_id: meme_id.clone(),
+                                role: ArrowRole::Associative,
+                                arrow_type: ArrowType::TaggedWith,
+                                author_pubkey,
+                                status,
+                                rationale: Some(rationale),
                                 meta_json: Some(
                                     json!({
                                         "origin": format!("promoted_from_crawler:{species}"),
@@ -1870,17 +2178,77 @@ impl Vault {
                                 valid_from: now,
                                 valid_until: None,
                                 created_at: now,
-                            },
-                        )?;
-                        insert_root_attestation_in_tx(
-                            tx,
-                            &minted,
-                            AttestationStanding::Canon,
-                            None,
-                            now,
-                        )?;
-                        upsert_witness_if_source_node_in_tx(tx, &se.source_id, &minted, true, now)?;
-                        promoted_arrow_id = Some(minted);
+                            };
+                            let expected_id =
+                                super::densify::compute_expected_arrow_id(&candidate)?;
+                            if arrow_in_tx(tx, &expected_id)?.is_some() {
+                                continue;
+                            }
+                            let aid = insert_arrow_returning_id_in_tx(tx, &candidate)?;
+                            if is_canon_exemplar {
+                                insert_root_attestation_in_tx(
+                                    tx,
+                                    &aid,
+                                    AttestationStanding::Canon,
+                                    None,
+                                    now,
+                                )?;
+                            }
+                            upsert_witness_if_source_node_in_tx(tx, mid, &aid, true, now)?;
+                            newly_tagged += 1;
+                        }
+
+                        promoted_meme_id = Some(meme_id);
+                        tagged_member_count = Some(newly_tagged);
+                    } else {
+                        let edge_spec = match req.promote_edge {
+                            Some(se) => Some(se),
+                            None => finding_meta_val
+                                .as_ref()
+                                .and_then(|v| v.get("suggested_edge").cloned())
+                                .and_then(|v| serde_json::from_value::<SuggestedEdge>(v).ok()),
+                        };
+                        if let Some(se) = edge_spec {
+                            let (root_pubkey, _) = root_seed(tx)?;
+                            let minted = insert_arrow_returning_id_in_tx(
+                                tx,
+                                &NewArrow {
+                                    id: String::new(),
+                                    source_id: se.source_id.clone(),
+                                    target_id: se.target_id.clone(),
+                                    role: se.role,
+                                    arrow_type: se.arrow_type,
+                                    author_pubkey: root_pubkey,
+                                    status: ArrowStatus::Canon,
+                                    rationale: Some(se.rationale),
+                                    meta_json: Some(
+                                        json!({
+                                            "origin": format!("promoted_from_crawler:{species}"),
+                                            "finding_node_id": finding_node_id,
+                                        })
+                                        .to_string(),
+                                    ),
+                                    valid_from: now,
+                                    valid_until: None,
+                                    created_at: now,
+                                },
+                            )?;
+                            insert_root_attestation_in_tx(
+                                tx,
+                                &minted,
+                                AttestationStanding::Canon,
+                                None,
+                                now,
+                            )?;
+                            upsert_witness_if_source_node_in_tx(
+                                tx,
+                                &se.source_id,
+                                &minted,
+                                true,
+                                now,
+                            )?;
+                            promoted_arrow_id = Some(minted);
+                        }
                     }
                     tx.execute(
                         "UPDATE v8_inbox_markers \
@@ -1911,6 +2279,12 @@ impl Vault {
                     }
                 }
                 InboxAction::Dismiss => {
+                    if req.theme_label.is_some() {
+                        return Err(StoreError::InvalidInput(
+                            "theme_label is only valid when promoting a theme_proposal finding"
+                                .into(),
+                        ));
+                    }
                     // 1. Delete mutable crawler anchor arrows cleanly (cascades inbox markers).
                     for aid in &affected_arrows {
                         let _ = delete_arrow_in_tx(
@@ -1976,10 +2350,129 @@ impl Vault {
                 action: req.action,
                 affected_arrows,
                 promoted_arrow_id,
+                promoted_meme_id,
+                tagged_member_count,
                 planted_flags,
             })
         })
     }
+}
+
+fn is_readable_node_in_conn(conn: &Connection, node_id: &str) -> Result<bool, StoreError> {
+    let sql = format!(
+        "SELECT 1 \
+         FROM nodes n \
+         JOIN node_effective_visibility ev ON ev.node_id = n.id \
+         WHERE n.id = ?1 \
+           AND {READABLE_PREDICATE} \
+         LIMIT 1"
+    );
+    Ok(conn
+        .query_row(&sql, params![node_id], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn is_readable_meme_or_motif_in_conn(conn: &Connection, node_id: &str) -> Result<bool, StoreError> {
+    let sql = format!(
+        "SELECT 1 \
+         FROM nodes n \
+         JOIN node_effective_visibility ev ON ev.node_id = n.id \
+         WHERE n.id = ?1 \
+           AND n.kind IN ('meme', 'motif') \
+           AND {READABLE_PREDICATE} \
+         LIMIT 1"
+    );
+    Ok(conn
+        .query_row(&sql, params![node_id], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false))
+}
+
+pub(crate) fn is_promotable_theme_member_in_conn(
+    conn: &Connection,
+    node_id: &str,
+) -> Result<bool, StoreError> {
+    let sql = format!(
+        "SELECT 1 \
+         FROM nodes n \
+         JOIN node_effective_visibility ev ON ev.node_id = n.id \
+         WHERE n.id = ?1 \
+           AND n.kind IN ('block', 'turn_user', 'turn_assistant') \
+           AND {READABLE_PREDICATE} \
+           AND (n.kind <> 'turn_assistant' OR {ACTIVE_HUMAN_PREFERENCE_TARGET_EXISTS}) \
+         LIMIT 1"
+    );
+    Ok(conn
+        .query_row(&sql, params![node_id], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn has_active_edge_in_tx(
+    tx: &Transaction<'_>,
+    source_id: &str,
+    target_id: &str,
+    role: ArrowRole,
+    arrow_type: &str,
+) -> Result<bool, StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT 1 FROM arrows \
+             WHERE source_id = ?1 \
+               AND target_id = ?2 \
+               AND role = ?3 \
+               AND type = ?4 \
+               AND status <> 'pruned' \
+               AND valid_until IS NULL \
+             LIMIT 1",
+            params![source_id, target_id, role.as_str(), arrow_type],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn hasse_partial_order_would_cycle_in_tx(
+    tx: &Transaction<'_>,
+    source_id: &str,
+    target_id: &str,
+) -> Result<bool, StoreError> {
+    if source_id == target_id {
+        return Ok(true);
+    }
+    let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT source_id, target_id FROM arrows \
+             WHERE status <> 'pruned' \
+               AND valid_until IS NULL \
+               AND role IN ('associative', 'structural') \
+               AND type IN ('stet:entails', 'stet:premise_of', 'abstracts', 'member_of', 'supersedes', 'synthesizes')",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (s, t) = row?;
+            adj.entry(s).or_default().push(t);
+        }
+    }
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    visited.insert(target_id.to_owned());
+    queue.push_back(target_id.to_owned());
+    while let Some(cur) = queue.pop_front() {
+        if cur == source_id {
+            return Ok(true);
+        }
+        if let Some(nexts) = adj.get(&cur) {
+            for nxt in nexts {
+                if visited.insert(nxt.clone()) {
+                    queue.push_back(nxt.clone());
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Fail-closed privacy ratchet for crawler findings: whenever any node transitions to

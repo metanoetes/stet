@@ -454,7 +454,7 @@ pub(crate) fn is_noise_content_node(
     trimmed.chars().count() < MIN_MEME_LINK_CHARS
 }
 
-fn is_excluded_meme_label(label: &str) -> bool {
+pub(crate) fn is_excluded_meme_label(label: &str) -> bool {
     let trimmed = label.trim().trim_start_matches('#').trim();
     if trimmed.is_empty() {
         return true;
@@ -512,7 +512,7 @@ fn is_excluded_meme_label(label: &str) -> bool {
     false
 }
 
-fn unit_normalize_vec(raw: &[f32]) -> Option<Vec<f32>> {
+pub(crate) fn unit_normalize_vec(raw: &[f32]) -> Option<Vec<f32>> {
     if raw.len() != EMBEDDING_DIM {
         return None;
     }
@@ -531,7 +531,7 @@ fn unit_normalize_vec(raw: &[f32]) -> Option<Vec<f32>> {
     Some(raw.iter().map(|&x| (f64::from(x) * inv) as f32).collect())
 }
 
-fn unit_normalize_mean(vecs: &[&[f32]]) -> Option<Vec<f32>> {
+pub(crate) fn unit_normalize_mean(vecs: &[&[f32]]) -> Option<Vec<f32>> {
     let dim = vecs.first()?.len();
     if dim == 0 {
         return None;
@@ -589,7 +589,7 @@ fn unit_normalize_blend(a: &[f32], wa: f64, b: &[f32], wb: f64) -> Option<Vec<f3
 }
 
 #[inline]
-fn dot_product(a: &[f32], b: &[f32]) -> f64 {
+pub(crate) fn dot_product(a: &[f32], b: &[f32]) -> f64 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
     }
@@ -684,7 +684,7 @@ fn would_cycle_in_adj(adj: &BTreeMap<String, Vec<String>>, source: &str, target:
     false
 }
 
-fn compute_expected_arrow_id(input: &NewArrow) -> Result<String, StoreError> {
+pub(crate) fn compute_expected_arrow_id(input: &NewArrow) -> Result<String, StoreError> {
     let base = match &input.rationale {
         Some(r) => json!({ "rationale": r }),
         None => json!({}),
@@ -722,7 +722,7 @@ fn sort_session_partition(turns: &mut [SessionTurnRow]) {
 /// Only decodes rows whose `node_id` is in `needed_ids` (already filtered by `READABLE_PREDICATE`
 /// and verified in `v8_embedding_meta` for `expected_space`), avoiding O(N) individual `vec0`
 /// point-lookups on 39k-node vaults while never touching private or unattributed embeddings.
-fn load_semantic_vecs_bulk_for_readable_ids(
+pub(crate) fn load_semantic_vecs_bulk_for_readable_ids(
     conn: &Connection,
     needed_ids: &HashSet<String>,
     expected_space: &str,

@@ -734,6 +734,7 @@ fn crawlers_surface_unread_in_all_reads_and_exosome_silence_on_dismiss() {
             action: InboxAction::Dismiss,
             promote_edge: None,
             inhibit_ttl_ms: None,
+            theme_label: None,
         })
         .unwrap();
     assert!(!dismissed.planted_flags.is_empty());
@@ -752,6 +753,7 @@ fn crawlers_surface_unread_in_all_reads_and_exosome_silence_on_dismiss() {
             action: InboxAction::Promote,
             promote_edge: None,
             inhibit_ttl_ms: None,
+            theme_label: None,
         })
         .unwrap();
     let canon_aid = promoted
@@ -1388,6 +1390,7 @@ fn crawler_pauses_species_when_unread_inbox_is_full_and_resumes_after_triage() {
             action: InboxAction::Acknowledge,
             promote_edge: None,
             inhibit_ttl_ms: None,
+            theme_label: None,
         })
         .unwrap();
     let resumed_report = vault

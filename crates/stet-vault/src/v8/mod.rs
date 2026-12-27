@@ -55,6 +55,7 @@ pub mod settle_gate;
 pub mod signing;
 pub mod sleep;
 pub mod stances;
+pub mod themes;
 pub mod trace;
 mod writer;
 
@@ -183,6 +184,10 @@ pub use settle_gate::{
 };
 pub use sleep::{AlignMemesOutcome, AlignMemesRequest, AlignedMemePair};
 pub use stances::{CompileStancesOutcome, CompileStancesRequest, PRED_REFINES};
+pub use themes::{
+    CompileThemesOutcome, CompileThemesRequest, ThemeCandidatePreview, THEME_PROMOTER_SPECIES,
+    THEME_PROPOSAL_FINDING_SLUG,
+};
 
 /// Unix epoch milliseconds, or `0` if the clock is before the epoch.
 pub fn now_ms() -> i64 {

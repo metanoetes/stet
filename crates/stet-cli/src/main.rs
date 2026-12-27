@@ -48,8 +48,8 @@ use stet_vault::v8::privacy::{
 use stet_vault::v8::protocol::{ExportJsonlOutcome, PeerImportReport};
 use stet_vault::v8::signing::canonicalize_jcs;
 use stet_vault::v8::{
-    CompileOntologyOutcome, CompileStancesOutcome, CompileStancesRequest, DensifyGraphOutcome,
-    DensifyGraphRequest, Visibility,
+    CompileOntologyOutcome, CompileStancesOutcome, CompileStancesRequest, CompileThemesOutcome,
+    CompileThemesRequest, DensifyGraphOutcome, DensifyGraphRequest, Visibility,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -66,7 +66,7 @@ fn print_top_help() {
            ingest    Ingest agent turns, Markdown/Mermaid Credo, or Hermes/Antigravity prompts\n  \
            sensor    Run portable privacy-first prompt keystroke-timing sensor (macOS or --backend stdin)\n  \
            wrap      Zero-permission POSIX PTY wrapper for CLI agents (hermes, claude, codex, gemini)\n  \
-           compile   Run headless L2.5 self-wiring, --embed, --densify, --stances, --llm / --synthesize-memes, and --align sleep\n  \
+           compile   Run headless L2.5 self-wiring, --embed, --densify, --stances, --themes, --llm / --synthesize-memes, and --align sleep\n  \
            analyze   Decompose a single essay into a Thesis -> Premises -> Evidence -> Objections argument graph\n  \
            doctor    Run deterministic full-graph invariant health audit (and safe --fix repairs)\n  \
            crawl     Run epigenetic Markov crawlers (pioneer, logician, chiasma, repair, eraser, all)\n  \
@@ -1199,6 +1199,88 @@ fn print_stances_summary(outcome: &CompileStancesOutcome) {
     }
 }
 
+fn print_themes_summary(outcome: &CompileThemesOutcome) {
+    let dry_tag = if outcome.dry_run { " (dry-run)" } else { "" };
+    let model = outcome.model.as_deref().unwrap_or("(none)");
+    if outcome.paused_inbox_full {
+        println!(
+            "Theme promoter{dry_tag} [model={model}] PAUSED — inbox full ({}/{} unread; pending {} clusters, evaluated {}, +{} proposed, {} routine, {} existing-meme, {} capped; triage via `stet drone list`)",
+            outcome.inbox_unread,
+            stet_vault::v8::MAX_UNREAD_PER_SPECIES,
+            outcome.pending_clusters,
+            outcome.evaluated_clusters,
+            outcome.proposed_themes,
+            outcome.skipped_routine,
+            outcome.skipped_existing_meme,
+            outcome.skipped_capped,
+        );
+    } else if let Some(reason) = &outcome.skipped_reason {
+        println!(
+            "Theme promoter{dry_tag} [model={model}] skipped: {reason} (pending {} clusters, evaluated {}, +{} proposed, {} routine, {} existing-meme, {} capped, inbox_unread={})",
+            outcome.pending_clusters,
+            outcome.evaluated_clusters,
+            outcome.proposed_themes,
+            outcome.skipped_routine,
+            outcome.skipped_existing_meme,
+            outcome.skipped_capped,
+            outcome.inbox_unread,
+        );
+    } else {
+        println!(
+            "Compiled themes{dry_tag} [model={model}]: pending {} clusters, evaluated {}, +{} proposed, {} routine, {} existing-meme, {} capped (inbox_unread={})",
+            outcome.pending_clusters,
+            outcome.evaluated_clusters,
+            outcome.proposed_themes,
+            outcome.skipped_routine,
+            outcome.skipped_existing_meme,
+            outcome.skipped_capped,
+            outcome.inbox_unread,
+        );
+    }
+    if outcome.dry_run && !outcome.candidates.is_empty() {
+        for cand in &outcome.candidates {
+            let fp_short: String = cand.component_fingerprint.chars().take(12).collect();
+            let parents = if cand.top_parent_memes.is_empty() {
+                "(none)".to_owned()
+            } else {
+                cand.top_parent_memes
+                    .iter()
+                    .take(3)
+                    .map(|(a, b, sim)| {
+                        let raw_label = if a.len() == 64 && a.bytes().all(|c| c.is_ascii_hexdigit())
+                        {
+                            b.as_str()
+                        } else if b.len() == 64 && b.bytes().all(|c| c.is_ascii_hexdigit()) {
+                            a.as_str()
+                        } else {
+                            b.as_str()
+                        };
+                        let label = raw_label.trim_start_matches('#');
+                        format!("#{label} ({sim:.2})")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            println!(
+                "  • cluster {fp_short}: {} members, {} scopes, tagged {:.0}%, parents: {parents}",
+                cand.member_count,
+                cand.distinct_scopes,
+                cand.tagged_ratio * 100.0,
+            );
+            for excerpt in cand.sample_excerpts.iter().take(2) {
+                let flat: String = excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
+                let preview: String = flat.chars().take(120).collect();
+                let ellipsis = if flat.chars().count() > 120 {
+                    "…"
+                } else {
+                    ""
+                };
+                println!("      \"{preview}{ellipsis}\"");
+            }
+        }
+    }
+}
+
 fn run_compile_cmd(
     vault_override: Option<&Path>,
     json_out: bool,
@@ -1211,6 +1293,8 @@ fn run_compile_cmd(
     let mut embed = false;
     let mut densify = false;
     let mut stances = false;
+    let mut themes = false;
+    let mut min_scopes: Option<usize> = None;
     let mut prune_wrappers = false;
     let mut meme_sim_threshold: Option<f64> = None;
     let mut knn_sim_threshold: Option<f64> = None;
@@ -1221,7 +1305,7 @@ fn run_compile_cmd(
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: stet compile [--llm] [--synthesize-memes] [--embed] [--densify] [--prune-wrappers] [--meme-sim <F>] [--knn-sim <F>] [--stances] [--force] [--limit <N>] [--align] [--dry-run]"
+                    "Usage: stet compile [--llm] [--synthesize-memes] [--embed] [--densify] [--prune-wrappers] [--meme-sim <F>] [--knn-sim <F>] [--stances] [--themes] [--min-scopes <N>] [--force] [--limit <N>] [--align] [--dry-run]"
                 );
                 return Ok(());
             }
@@ -1252,6 +1336,24 @@ fn run_compile_cmd(
             "--stances" => {
                 stances = true;
                 i += 1;
+            }
+            "--themes" => {
+                themes = true;
+                i += 1;
+            }
+            "--min-scopes" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--min-scopes requires a positive integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --min-scopes `{v}`"))?;
+                if n == 0 {
+                    return Err("--min-scopes must be >= 1".into());
+                }
+                min_scopes = Some(n);
+                themes = true;
+                i += 2;
             }
             "--prune-wrappers" => {
                 prune_wrappers = true;
@@ -1317,8 +1419,15 @@ fn run_compile_cmd(
         dry_run,
         force,
     };
+    let build_themes_request = || CompileThemesRequest {
+        min_scopes,
+        max_tagged_ratio: None,
+        limit,
+        dry_run,
+        force,
+    };
     let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-    if stances && !densify && !embed && !llm && !synthesize_memes && !align {
+    if stances && !themes && !densify && !embed && !llm && !synthesize_memes && !align {
         let req = build_stances_request();
         let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
         let outcome: CompileStancesOutcome = if let Some(res) =
@@ -1338,7 +1447,27 @@ fn run_compile_cmd(
         }
         return Ok(());
     }
-    if densify && !embed && !llm && !synthesize_memes && !align && !stances {
+    if themes && !stances && !densify && !embed && !llm && !synthesize_memes && !align {
+        let req = build_themes_request();
+        let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+        let outcome: CompileThemesOutcome = if let Some(res) =
+            try_daemon_rpc_with_timeout(&cfg.socket_path, "compile_themes", req_json, None)
+        {
+            res?
+        } else {
+            let vault = open_configured_vault(&cfg)?;
+            let res = vault.compile_themes(req).map_err(|e| e.to_string());
+            let _ = vault.close();
+            res?
+        };
+        if json_out {
+            emit_json(&outcome)?;
+        } else {
+            print_themes_summary(&outcome);
+        }
+        return Ok(());
+    }
+    if densify && !embed && !llm && !synthesize_memes && !align && !stances && !themes {
         let req = build_densify_request();
         let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
         let outcome: DensifyGraphOutcome = if let Some(res) =
@@ -1358,7 +1487,7 @@ fn run_compile_cmd(
         }
         return Ok(());
     }
-    if embed && !densify && !llm && !synthesize_memes && !align && !stances {
+    if embed && !densify && !llm && !synthesize_memes && !align && !stances && !themes {
         let (model, total_embedded): (Option<String>, usize) = if let Some(space_res) =
             try_daemon_rpc::<Value>(&cfg.socket_path, "active_embedding_space", json!({}))
         {
@@ -1420,12 +1549,13 @@ fn run_compile_cmd(
         return Ok(());
     }
 
-    let (outcome, embedded_nodes, embed_model, densify_outcome, stances_outcome): (
+    let (outcome, embedded_nodes, embed_model, densify_outcome, stances_outcome, themes_outcome): (
         CompileOntologyOutcome,
         usize,
         Option<String>,
         Option<DensifyGraphOutcome>,
         Option<CompileStancesOutcome>,
+        Option<CompileThemesOutcome>,
     ) = if let Some(res) = try_daemon_rpc_with_timeout::<CompileOntologyOutcome>(
         &cfg.socket_path,
         "compile_ontology",
@@ -1495,12 +1625,27 @@ fn run_compile_cmd(
         } else {
             None
         };
+        let themes_outcome = if themes {
+            let req_json =
+                serde_json::to_value(build_themes_request()).map_err(|e| e.to_string())?;
+            let tres = try_daemon_rpc_with_timeout::<CompileThemesOutcome>(
+                &cfg.socket_path,
+                "compile_themes",
+                req_json,
+                None,
+            )
+            .ok_or_else(|| "stet-vaultd socket closed before compile_themes".to_owned())??;
+            Some(tres)
+        } else {
+            None
+        };
         (
             outcome,
             embedded_nodes,
             embed_model,
             densify_outcome,
             stances_outcome,
+            themes_outcome,
         )
     } else {
         let vault = open_configured_vault(&cfg)?;
@@ -1571,6 +1716,20 @@ fn run_compile_cmd(
         } else {
             None
         };
+        let themes_outcome = if themes {
+            match vault
+                .compile_themes(build_themes_request())
+                .map_err(|e| e.to_string())
+            {
+                Ok(t) => Some(t),
+                Err(err) => {
+                    let _ = vault.close();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
         let _ = vault.close();
         (
             outcome,
@@ -1578,10 +1737,11 @@ fn run_compile_cmd(
             embed_model,
             densify_outcome,
             stances_outcome,
+            themes_outcome,
         )
     };
     if json_out {
-        if densify_outcome.is_some() || stances_outcome.is_some() {
+        if densify_outcome.is_some() || stances_outcome.is_some() || themes_outcome.is_some() {
             let mut obj = serde_json::to_value(&outcome).map_err(|e| e.to_string())?;
             if let Value::Object(ref mut map) = obj {
                 if let Some(ref d) = densify_outcome {
@@ -1594,6 +1754,12 @@ fn run_compile_cmd(
                     map.insert(
                         "stances".into(),
                         serde_json::to_value(s).map_err(|e| e.to_string())?,
+                    );
+                }
+                if let Some(ref t) = themes_outcome {
+                    map.insert(
+                        "themes".into(),
+                        serde_json::to_value(t).map_err(|e| e.to_string())?,
                     );
                 }
             }
@@ -1642,6 +1808,9 @@ fn run_compile_cmd(
         }
         if let Some(ref s) = stances_outcome {
             print_stances_summary(s);
+        }
+        if let Some(ref t) = themes_outcome {
+            print_themes_summary(t);
         }
     }
     Ok(())
@@ -2943,6 +3112,34 @@ fn run_flag_cmd(
     }
 }
 
+/// Returns `true` ONLY when a `resolve_inbox_item(by_finding)` daemon RPC error indicates that
+/// the supplied identifier itself was not found as a finding node (`StoreError::PostNotFound(id)`
+/// mapped by `daemon.rs` + `try_daemon_rpc` to `"not_found: post not found: <id>"`).
+/// Validation (`invalid_params`), conflict (`edge_conflict`), missing secondary endpoints,
+/// authorship, and transport errors must NOT retry as `arrow_id`.
+fn should_retry_drone_resolve_as_arrow(err: &str, id: &str) -> bool {
+    let trimmed_id = id.trim();
+    !trimmed_id.is_empty()
+        && err
+            .strip_prefix("not_found:")
+            .map(str::trim_start)
+            .and_then(|msg| msg.strip_prefix("post not found:"))
+            .map(str::trim)
+            == Some(trimmed_id)
+}
+
+/// Returns `true` ONLY when a direct-vault `resolve_inbox_item(by_finding)` call failed with
+/// `StoreError::PostNotFound` for the supplied identifier itself, allowing fallback to `by_arrow`
+/// without swallowing `InvalidInput`, `EdgeConflict`, or any other `StoreError`.
+fn should_retry_drone_resolve_store_error(err: &stet_vault::store::StoreError, id: &str) -> bool {
+    let trimmed_id = id.trim();
+    !trimmed_id.is_empty()
+        && matches!(
+            err,
+            stet_vault::store::StoreError::PostNotFound(missing_id) if missing_id == trimmed_id
+        )
+}
+
 fn run_drone_cmd(
     vault_override: Option<&Path>,
     json_out: bool,
@@ -2955,7 +3152,8 @@ fn run_drone_cmd(
             println!(
                 "Usage:\n  \
                    stet drone list [--species <sp>] [--kind <logic_issue|unexplored_relation|graph_anomaly|forgotten_thread|chinese_gloss|custom>] [--anchor <id>] [--all] [--limit <N>]\n  \
-                   stet drone <ack|promote|dismiss> <finding_node_id_or_arrow_id>"
+                   stet drone <ack|dismiss> <finding_node_id_or_arrow_id>\n  \
+                   stet drone promote <finding_node_id_or_arrow_id> [--label <name>]"
             );
             Ok(())
         }
@@ -3041,6 +3239,25 @@ fn run_drone_cmd(
                 .first()
                 .ok_or("drone resolve requires <finding_node_id_or_arrow_id>")?
                 .clone();
+            let mut theme_label: Option<String> = None;
+            let mut i = 1usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--label" | "--rename" | "--theme-label" => {
+                        if action != stet_vault::v8::InboxAction::Promote {
+                            return Err(
+                                "--label/--rename is only valid with `stet drone promote`".into()
+                            );
+                        }
+                        let v = rest
+                            .get(i + 1)
+                            .ok_or_else(|| format!("{} requires a theme label", rest[i]))?;
+                        theme_label = Some(v.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown drone {sub} option `{other}`")),
+                }
+            }
             let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
             let by_finding = stet_vault::v8::ResolveInboxItemRequest {
                 arrow_id: None,
@@ -3048,13 +3265,15 @@ fn run_drone_cmd(
                 action,
                 promote_edge: None,
                 inhibit_ttl_ms: None,
+                theme_label: theme_label.clone(),
             };
             let by_arrow = stet_vault::v8::ResolveInboxItemRequest {
-                arrow_id: Some(id),
+                arrow_id: Some(id.clone()),
                 finding_node_id: None,
                 action,
                 promote_edge: None,
                 inhibit_ttl_ms: None,
+                theme_label,
             };
             let by_finding_json = serde_json::to_value(&by_finding).map_err(|e| e.to_string())?;
             let out: stet_vault::v8::ResolveInboxItemOutcome = if let Some(res) =
@@ -3062,19 +3281,23 @@ fn run_drone_cmd(
             {
                 match res {
                     Ok(o) => o,
-                    Err(_) => {
+                    Err(err) if should_retry_drone_resolve_as_arrow(&err, &id) => {
                         let by_arrow_json =
                             serde_json::to_value(&by_arrow).map_err(|e| e.to_string())?;
                         try_daemon_rpc(&cfg.socket_path, "resolve_inbox_item", by_arrow_json)
                             .ok_or_else(|| "stet-vaultd socket closed".to_owned())??
                     }
+                    Err(err) => return Err(err),
                 }
             } else {
                 let vault = open_configured_vault(&cfg)?;
                 let try_finding = vault.resolve_inbox_item(by_finding);
                 let res = match try_finding {
                     Ok(out) => Ok(out),
-                    Err(_) => vault.resolve_inbox_item(by_arrow),
+                    Err(err) if should_retry_drone_resolve_store_error(&err, &id) => {
+                        vault.resolve_inbox_item(by_arrow)
+                    }
+                    Err(err) => Err(err),
                 }
                 .map_err(|e| e.to_string());
                 let _ = vault.close();
@@ -3082,6 +3305,16 @@ fn run_drone_cmd(
             };
             if json_out {
                 emit_json(&out)?;
+            } else if let Some(meme_id) = out.promoted_meme_id.as_deref() {
+                println!(
+                    "Resolved finding {} via {} (promoted_meme={}, hasse_arrow={:?}, tagged_members={}, flags_planted={})",
+                    out.finding_node_id,
+                    out.action.as_str(),
+                    meme_id,
+                    out.promoted_arrow_id,
+                    out.tagged_member_count.unwrap_or(0),
+                    out.planted_flags.len()
+                );
             } else {
                 println!(
                     "Resolved finding {} via {} (arrows={}, promoted={:?}, flags_planted={})",
@@ -3431,4 +3664,137 @@ fn run() -> i32 {
 
 fn main() {
     std::process::exit(run());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stet_vault::store::StoreError;
+    use stet_vault::v8::daemon::RpcError;
+
+    fn format_rpc_error(err: StoreError) -> String {
+        let rpc = RpcError::from(err);
+        format!("{}: {}", rpc.code, rpc.message)
+    }
+
+    #[test]
+    fn drone_rpc_retry_only_for_matching_post_not_found() {
+        let missing_finding = format_rpc_error(StoreError::PostNotFound("arrow_123".into()));
+        assert!(should_retry_drone_resolve_as_arrow(
+            &missing_finding,
+            "arrow_123"
+        ));
+        assert!(should_retry_drone_resolve_as_arrow(
+            &missing_finding,
+            "  arrow_123  "
+        ));
+
+        // Missing secondary endpoint during promotion must NOT retry as arrow_id.
+        let missing_other = format_rpc_error(StoreError::PostNotFound("missing_endpoint".into()));
+        assert!(!should_retry_drone_resolve_as_arrow(
+            &missing_other,
+            "finding_1"
+        ));
+
+        // Other `not_found` errors (edge/actor) must NOT retry.
+        let missing_edge = format_rpc_error(StoreError::EdgeNotFound("arrow_123".into()));
+        assert!(!should_retry_drone_resolve_as_arrow(
+            &missing_edge,
+            "arrow_123"
+        ));
+        let missing_actor = format_rpc_error(StoreError::ActorNotFound("arrow_123".into()));
+        assert!(!should_retry_drone_resolve_as_arrow(
+            &missing_actor,
+            "arrow_123"
+        ));
+
+        // Validation (`invalid_params`), conflict (`edge_conflict`), authorship, and transport errors
+        // must propagate directly without retrying.
+        let invalid = format_rpc_error(StoreError::InvalidInput(
+            "invalid or excluded theme label `the`".into(),
+        ));
+        assert!(!should_retry_drone_resolve_as_arrow(&invalid, "finding_1"));
+
+        let conflict = format_rpc_error(StoreError::EdgeConflict("duplicate edge".into()));
+        assert!(!should_retry_drone_resolve_as_arrow(&conflict, "finding_1"));
+
+        assert!(!should_retry_drone_resolve_as_arrow(
+            "conflict: already resolved",
+            "finding_1"
+        ));
+        assert!(!should_retry_drone_resolve_as_arrow(
+            "authorship_forbidden: bot cannot promote",
+            "finding_1"
+        ));
+        assert!(!should_retry_drone_resolve_as_arrow(
+            "read daemon rpc `resolve_inbox_item` response: unexpected eof",
+            "finding_1"
+        ));
+        assert!(!should_retry_drone_resolve_as_arrow(
+            "not_found: post not found: ",
+            "   "
+        ));
+    }
+
+    #[test]
+    fn drone_direct_store_retry_only_for_matching_post_not_found() {
+        assert!(should_retry_drone_resolve_store_error(
+            &StoreError::PostNotFound("arrow_123".into()),
+            "arrow_123"
+        ));
+        assert!(should_retry_drone_resolve_store_error(
+            &StoreError::PostNotFound("arrow_123".into()),
+            " arrow_123 "
+        ));
+        assert!(!should_retry_drone_resolve_store_error(
+            &StoreError::PostNotFound("other_node".into()),
+            "finding_1"
+        ));
+        assert!(!should_retry_drone_resolve_store_error(
+            &StoreError::InvalidInput("invalid or excluded theme label".into()),
+            "finding_1"
+        ));
+        assert!(!should_retry_drone_resolve_store_error(
+            &StoreError::EdgeConflict("duplicate edge".into()),
+            "finding_1"
+        ));
+        assert!(!should_retry_drone_resolve_store_error(
+            &StoreError::EdgeNotFound("arrow_123".into()),
+            "arrow_123"
+        ));
+        assert!(!should_retry_drone_resolve_store_error(
+            &StoreError::PostNotFound(String::new()),
+            "   "
+        ));
+    }
+
+    #[test]
+    fn drone_rejects_label_flags_for_non_promote_actions() {
+        for action in ["ack", "acknowledge", "dismiss"] {
+            for flag in ["--label", "--rename", "--theme-label"] {
+                let args = vec![
+                    action.to_owned(),
+                    "finding_1".to_owned(),
+                    flag.to_owned(),
+                    "custom theme".to_owned(),
+                ];
+                let err = run_drone_cmd(None, false, &args)
+                    .expect_err("non-promote action must reject label flags");
+                assert_eq!(
+                    err,
+                    "--label/--rename is only valid with `stet drone promote`"
+                );
+
+                // Even without a trailing value, non-promote actions reject the flag immediately.
+                let missing_val_args =
+                    vec![action.to_owned(), "finding_1".to_owned(), flag.to_owned()];
+                let err = run_drone_cmd(None, false, &missing_val_args)
+                    .expect_err("non-promote action must reject bare label flag");
+                assert_eq!(
+                    err,
+                    "--label/--rename is only valid with `stet drone promote`"
+                );
+            }
+        }
+    }
 }

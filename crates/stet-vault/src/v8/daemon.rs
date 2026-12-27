@@ -68,6 +68,7 @@ use super::sensor_trace::StageSensorBurstRequest;
 use super::settle_gate::PreviewSettleRequest;
 use super::sleep::AlignMemesRequest;
 use super::stances::CompileStancesRequest;
+use super::themes::CompileThemesRequest;
 use super::trace::TraceCommitment;
 use super::{
     now_ms, DeleteArrowRequest, SessionTurnsRequest, SettleRequest, UpdateArrowRequest, Vault,
@@ -1113,6 +1114,16 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                 };
             let outcome = vault.compile_stances(request)?;
             to_rpc_json(outcome, "compile stances")
+        }
+        "compile_themes" => {
+            let request: CompileThemesRequest =
+                if params.is_null() || params.as_object().is_some_and(|map| map.is_empty()) {
+                    CompileThemesRequest::default()
+                } else {
+                    parse_params(params)?
+                };
+            let outcome = vault.compile_themes(request)?;
+            to_rpc_json(outcome, "compile themes")
         }
         "preview_settle_edition" | "previewSettleEdition" => {
             let request: PreviewSettleRequest = parse_params(params)?;

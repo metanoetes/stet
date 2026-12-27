@@ -167,7 +167,7 @@ fn pair_content_hash(user_content: &str, assistant_content: &str) -> String {
     sha256_hex(&bytes)
 }
 
-fn truncate_utf8_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_utf8_chars(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -186,7 +186,7 @@ fn truncate_utf8_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn escape_xml_delimiters(input: &str) -> String {
+pub(crate) fn escape_xml_delimiters(input: &str) -> String {
     if !input.contains(['<', '>']) {
         return input.to_owned();
     }
@@ -234,7 +234,7 @@ fn sanitize_rationale(raw: &str) -> Option<String> {
     Some(truncate_utf8_chars(&collapsed, MAX_RATIONALE_CHARS))
 }
 
-fn extract_json_payload(raw: &str) -> &str {
+pub(crate) fn extract_json_payload(raw: &str) -> &str {
     let trimmed = raw.trim();
     if let Some(fence_start) = trimmed.find("```") {
         let after_open = &trimmed[fence_start + 3..];
@@ -264,7 +264,7 @@ fn extract_json_payload(raw: &str) -> &str {
     trimmed
 }
 
-fn parse_delimited_json(cleaned: &str, open: char, close: char) -> Option<Value> {
+pub(crate) fn parse_delimited_json(cleaned: &str, open: char, close: char) -> Option<Value> {
     let start = cleaned.find(open)?;
     let end = cleaned.rfind(close)?;
     if end <= start {
@@ -400,7 +400,7 @@ fn build_stance_user_prompt(batch: &[StanceCandidatePair]) -> String {
     out
 }
 
-fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, StoreError> {
+pub(crate) fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, StoreError> {
     let exists: i64 = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         params![table_name],
