@@ -1097,6 +1097,7 @@ fn topic_brief_multi_hop_superseded_lineage_inline_excerpts_and_trace_gloss_filt
             as_of: Some(5_000),
             max_canon: Some(5),
             model: None,
+            exclude_session_id: None,
         })
         .unwrap();
     assert!(!brief.abstained);

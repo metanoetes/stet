@@ -1279,3 +1279,126 @@ fn legacy_inbox_markers_without_evidence_hash_upgrades_cleanly_on_open() {
         .unwrap();
     assert!(emitted.emitted);
 }
+
+#[test]
+fn crawler_pauses_species_when_unread_inbox_is_full_and_resumes_after_triage() {
+    let vault = open_mem(ENTROPY_SOLO);
+    let root = vault.root_actor().unwrap().pubkey;
+    // Create 26 distinct readable anchors so per-anchor cap (3) never trips before per-species cap (25).
+    let mut anchors = Vec::new();
+    for i in 0..26 {
+        let id = format!("doc_pause_{i}");
+        add_node(
+            &vault,
+            &id,
+            NodeKind::Block,
+            &root,
+            None,
+            &format!(
+                "Substantive engineering note number {i} analyzing helical rotary attention and memory consolidation across long horizons."
+            ),
+            Visibility::Staged,
+            1_798_000_000_000 + (i as i64) * 1_000,
+        );
+        anchors.push(id);
+    }
+
+    // Fill `pioneer` inbox to exact `MAX_UNREAD_PER_SPECIES` (25).
+    let mut first_finding_id = None;
+    for (idx, aid) in anchors.iter().take(v8::MAX_UNREAD_PER_SPECIES).enumerate() {
+        let out = vault
+            .emit_crawler_finding(v8::EmitCrawlerFindingRequest {
+                species: "pioneer".into(),
+                finding_kind: FindingKind::ForgottenThread,
+                salience: 0.72,
+                summary: format!("Pre-existing unread pioneer finding #{idx}"),
+                anchor_ids: vec![aid.clone()],
+                walk_path: vec![aid.clone()],
+                suggested_edge: None,
+                evidence_hash: format!("ev_full_{idx}"),
+                peer_slice_id: None,
+                model: None,
+                extra_meta: None,
+            })
+            .unwrap();
+        assert!(out.emitted, "finding #{idx} should emit before cap");
+        if first_finding_id.is_none() {
+            first_finding_id = out.finding_node_id;
+        }
+    }
+
+    // Running `all` when `pioneer` is full must pause `pioneer` (0 steps, 0 LLM calls, 0 flags)
+    // while `eraser` still executes homeostatic maintenance.
+    let paused_report = vault
+        .run_crawler(CrawlRequest {
+            species: Some("all".into()),
+            steps: Some(3),
+            max_findings: Some(4),
+            use_llm: Some(false),
+            dry_run: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let pioneer_rep = paused_report
+        .species_reports
+        .iter()
+        .find(|r| r.species == "pioneer")
+        .expect("pioneer report present");
+    assert!(pioneer_rep.paused_inbox_full);
+    assert_eq!(pioneer_rep.inbox_unread, v8::MAX_UNREAD_PER_SPECIES);
+    assert_eq!(pioneer_rep.steps_executed, 0);
+    assert_eq!(pioneer_rep.patches_inspected, 0);
+    assert_eq!(pioneer_rep.findings_emitted, 0);
+    assert_eq!(pioneer_rep.flags_planted, 0);
+    assert_eq!(pioneer_rep.llm_calls, 0);
+
+    let eraser_rep = paused_report
+        .species_reports
+        .iter()
+        .find(|r| r.species == "eraser")
+        .expect("eraser report present");
+    assert!(!eraser_rep.paused_inbox_full);
+    assert_eq!(eraser_rep.steps_executed, 1);
+
+    // `--dry-run` still previews without pausing so operators can inspect candidate patches.
+    let dry_report = vault
+        .run_crawler(CrawlRequest {
+            species: Some("pioneer".into()),
+            steps: Some(2),
+            max_findings: Some(2),
+            use_llm: Some(false),
+            dry_run: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!dry_report.species_reports[0].paused_inbox_full);
+    assert_eq!(
+        dry_report.species_reports[0].inbox_unread,
+        v8::MAX_UNREAD_PER_SPECIES
+    );
+
+    // Acknowledging 1 unread `pioneer` finding drops unread count to 24 and immediately unpauses
+    // `pioneer`, clamping newly emitted findings to the 1 remaining slot.
+    vault
+        .resolve_inbox_item(ResolveInboxItemRequest {
+            arrow_id: None,
+            finding_node_id: first_finding_id,
+            action: InboxAction::Acknowledge,
+            promote_edge: None,
+            inhibit_ttl_ms: None,
+        })
+        .unwrap();
+    let resumed_report = vault
+        .run_crawler(CrawlRequest {
+            species: Some("pioneer".into()),
+            steps: Some(3),
+            max_findings: Some(4),
+            use_llm: Some(false),
+            dry_run: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let resumed = &resumed_report.species_reports[0];
+    assert!(!resumed.paused_inbox_full);
+    assert!(resumed.findings_emitted <= 1);
+}

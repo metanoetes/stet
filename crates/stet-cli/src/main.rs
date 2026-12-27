@@ -47,7 +47,10 @@ use stet_vault::v8::privacy::{
 };
 use stet_vault::v8::protocol::{ExportJsonlOutcome, PeerImportReport};
 use stet_vault::v8::signing::canonicalize_jcs;
-use stet_vault::v8::{CompileOntologyOutcome, Visibility};
+use stet_vault::v8::{
+    CompileOntologyOutcome, CompileStancesOutcome, CompileStancesRequest, DensifyGraphOutcome,
+    DensifyGraphRequest, Visibility,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -63,7 +66,7 @@ fn print_top_help() {
            ingest    Ingest agent turns, Markdown/Mermaid Credo, or Hermes/Antigravity prompts\n  \
            sensor    Run portable privacy-first prompt keystroke-timing sensor (macOS or --backend stdin)\n  \
            wrap      Zero-permission POSIX PTY wrapper for CLI agents (hermes, claude, codex, gemini)\n  \
-           compile   Run headless L2.5 self-wiring, optional --llm / --synthesize-memes, and --align sleep\n  \
+           compile   Run headless L2.5 self-wiring, --embed, --densify, --stances, --llm / --synthesize-memes, and --align sleep\n  \
            analyze   Decompose a single essay into a Thesis -> Premises -> Evidence -> Objections argument graph\n  \
            doctor    Run deterministic full-graph invariant health audit (and safe --fix repairs)\n  \
            crawl     Run epigenetic Markov crawlers (pioneer, logician, chiasma, repair, eraser, all)\n  \
@@ -1147,6 +1150,55 @@ fn run_import_cmd(
     Ok(())
 }
 
+fn print_densify_summary(outcome: &DensifyGraphOutcome) {
+    let dry_tag = if outcome.dry_run { " (dry-run)" } else { "" };
+    let space = outcome
+        .active_embedding_space
+        .as_deref()
+        .unwrap_or("(none)");
+    println!(
+        "Densified graph{dry_tag} [space={space}]: scanned {} nodes ({} eligible, {} noise skipped), wrappers {}/{} pruned, +{} replies_to, {} episodes, +{} semantic #meme arrows, +{} mutual-kNN arrows, {} newly connected nodes",
+        outcome.scanned_nodes,
+        outcome.eligible_nodes,
+        outcome.skipped_noise_nodes,
+        outcome.wrappers_pruned,
+        outcome.wrappers_found,
+        outcome.replies_to_created,
+        outcome.episodes_built,
+        outcome.semantic_meme_arrows,
+        outcome.mutual_knn_arrows,
+        outcome.newly_connected_nodes,
+    );
+}
+
+fn print_stances_summary(outcome: &CompileStancesOutcome) {
+    let dry_tag = if outcome.dry_run { " (dry-run)" } else { "" };
+    let model = outcome.model.as_deref().unwrap_or("(none)");
+    if let Some(reason) = &outcome.skipped_reason {
+        println!(
+            "Stance compiler{dry_tag} [model={model}] skipped: {reason} (pending {} pairs, evaluated {}, +{} prefers, +{} rejects, +{} refines, {} none across {} batch(es))",
+            outcome.pending_pairs,
+            outcome.evaluated_pairs,
+            outcome.proposed_prefers,
+            outcome.proposed_rejects,
+            outcome.proposed_refines,
+            outcome.skipped_none,
+            outcome.batches,
+        );
+    } else {
+        println!(
+            "Compiled stances{dry_tag} [model={model}]: pending {} pairs, evaluated {}, +{} prefers, +{} rejects, +{} refines, {} none across {} batch(es)",
+            outcome.pending_pairs,
+            outcome.evaluated_pairs,
+            outcome.proposed_prefers,
+            outcome.proposed_rejects,
+            outcome.proposed_refines,
+            outcome.skipped_none,
+            outcome.batches,
+        );
+    }
+}
+
 fn run_compile_cmd(
     vault_override: Option<&Path>,
     json_out: bool,
@@ -1157,6 +1209,11 @@ fn run_compile_cmd(
     let mut llm = false;
     let mut synthesize_memes = false;
     let mut embed = false;
+    let mut densify = false;
+    let mut stances = false;
+    let mut prune_wrappers = false;
+    let mut meme_sim_threshold: Option<f64> = None;
+    let mut knn_sim_threshold: Option<f64> = None;
     let mut force = false;
     let mut limit: Option<usize> = None;
     let mut i = 0;
@@ -1164,7 +1221,7 @@ fn run_compile_cmd(
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: stet compile [--llm] [--synthesize-memes] [--embed] [--force] [--limit <N>] [--align] [--dry-run]"
+                    "Usage: stet compile [--llm] [--synthesize-memes] [--embed] [--densify] [--prune-wrappers] [--meme-sim <F>] [--knn-sim <F>] [--stances] [--force] [--limit <N>] [--align] [--dry-run]"
                 );
                 return Ok(());
             }
@@ -1188,6 +1245,43 @@ fn run_compile_cmd(
                 embed = true;
                 i += 1;
             }
+            "--densify" => {
+                densify = true;
+                i += 1;
+            }
+            "--stances" => {
+                stances = true;
+                i += 1;
+            }
+            "--prune-wrappers" => {
+                prune_wrappers = true;
+                densify = true;
+                i += 1;
+            }
+            "--meme-sim" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--meme-sim requires a cosine similarity threshold in [0.0, 1.0]")?;
+                let f: f64 = v.parse().map_err(|_| format!("invalid --meme-sim `{v}`"))?;
+                if !f.is_finite() || !(0.0..=1.0).contains(&f) {
+                    return Err("--meme-sim must be a finite number in [0.0, 1.0]".into());
+                }
+                meme_sim_threshold = Some(f);
+                densify = true;
+                i += 2;
+            }
+            "--knn-sim" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--knn-sim requires a cosine similarity threshold in [0.0, 1.0]")?;
+                let f: f64 = v.parse().map_err(|_| format!("invalid --knn-sim `{v}`"))?;
+                if !f.is_finite() || !(0.0..=1.0).contains(&f) {
+                    return Err("--knn-sim must be a finite number in [0.0, 1.0]".into());
+                }
+                knn_sim_threshold = Some(f);
+                densify = true;
+                i += 2;
+            }
             "--force" => {
                 force = true;
                 i += 1;
@@ -1206,8 +1300,65 @@ fn run_compile_cmd(
             other => return Err(format!("unknown compile flag `{other}`")),
         }
     }
+    let build_densify_request = || DensifyGraphRequest {
+        backfill_replies_to: true,
+        wire_semantic_memes: true,
+        wire_mutual_knn: true,
+        prune_wrappers,
+        dry_run,
+        meme_sim_threshold,
+        knn_sim_threshold,
+        max_memes_per_node: None,
+        max_knn_per_anchor: None,
+        limit,
+    };
+    let build_stances_request = || CompileStancesRequest {
+        limit,
+        dry_run,
+        force,
+    };
     let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
-    if embed && !llm && !synthesize_memes && !align {
+    if stances && !densify && !embed && !llm && !synthesize_memes && !align {
+        let req = build_stances_request();
+        let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+        let outcome: CompileStancesOutcome = if let Some(res) =
+            try_daemon_rpc_with_timeout(&cfg.socket_path, "compile_stances", req_json, None)
+        {
+            res?
+        } else {
+            let vault = open_configured_vault(&cfg)?;
+            let res = vault.compile_stances(req).map_err(|e| e.to_string());
+            let _ = vault.close();
+            res?
+        };
+        if json_out {
+            emit_json(&outcome)?;
+        } else {
+            print_stances_summary(&outcome);
+        }
+        return Ok(());
+    }
+    if densify && !embed && !llm && !synthesize_memes && !align && !stances {
+        let req = build_densify_request();
+        let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+        let outcome: DensifyGraphOutcome = if let Some(res) =
+            try_daemon_rpc_with_timeout(&cfg.socket_path, "densify_graph", req_json, None)
+        {
+            res?
+        } else {
+            let vault = open_configured_vault(&cfg)?;
+            let res = vault.densify_graph(req).map_err(|e| e.to_string());
+            let _ = vault.close();
+            res?
+        };
+        if json_out {
+            emit_json(&outcome)?;
+        } else {
+            print_densify_summary(&outcome);
+        }
+        return Ok(());
+    }
+    if embed && !densify && !llm && !synthesize_memes && !align && !stances {
         let (model, total_embedded): (Option<String>, usize) = if let Some(space_res) =
             try_daemon_rpc::<Value>(&cfg.socket_path, "active_embedding_space", json!({}))
         {
@@ -1269,81 +1420,187 @@ fn run_compile_cmd(
         return Ok(());
     }
 
-    let (outcome, embedded_nodes, embed_model): (CompileOntologyOutcome, usize, Option<String>) =
-        if let Some(res) = try_daemon_rpc_with_timeout::<CompileOntologyOutcome>(
-            &cfg.socket_path,
-            "compile_ontology",
-            json!({
-                "align": align,
-                "dry_run": dry_run,
-                "llm": llm,
-                "synthesize_memes": synthesize_memes,
-                "force": force,
-                "limit": limit,
-            }),
-            None,
-        ) {
-            let outcome = res?;
-            let mut embedded_nodes = 0usize;
-            if embed && !dry_run {
-                let max_total = limit.unwrap_or(usize::MAX);
-                while embedded_nodes < max_total {
-                    let batch = (max_total - embedded_nodes).min(32);
-                    let bres = try_daemon_rpc_with_timeout::<Value>(
-                        &cfg.socket_path,
-                        "backfill_semantic_embeddings",
-                        json!({ "limit": batch }),
-                        None,
-                    )
-                    .ok_or_else(|| "stet-vaultd socket closed mid-backfill".to_owned())??;
-                    let n = bres.get("written").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    embedded_nodes += n;
-                    if n == 0 {
-                        break;
-                    }
+    let (outcome, embedded_nodes, embed_model, densify_outcome, stances_outcome): (
+        CompileOntologyOutcome,
+        usize,
+        Option<String>,
+        Option<DensifyGraphOutcome>,
+        Option<CompileStancesOutcome>,
+    ) = if let Some(res) = try_daemon_rpc_with_timeout::<CompileOntologyOutcome>(
+        &cfg.socket_path,
+        "compile_ontology",
+        json!({
+            "align": align,
+            "dry_run": dry_run,
+            "llm": llm,
+            "synthesize_memes": synthesize_memes,
+            "force": force,
+            "limit": limit,
+        }),
+        None,
+    ) {
+        let outcome = res?;
+        let mut embedded_nodes = 0usize;
+        if embed && !dry_run {
+            let max_total = limit.unwrap_or(usize::MAX);
+            while embedded_nodes < max_total {
+                let batch = (max_total - embedded_nodes).min(32);
+                let bres = try_daemon_rpc_with_timeout::<Value>(
+                    &cfg.socket_path,
+                    "backfill_semantic_embeddings",
+                    json!({ "limit": batch }),
+                    None,
+                )
+                .ok_or_else(|| "stet-vaultd socket closed mid-backfill".to_owned())??;
+                let n = bres.get("written").and_then(Value::as_u64).unwrap_or(0) as usize;
+                embedded_nodes += n;
+                if n == 0 {
+                    break;
                 }
             }
-            let embed_model =
-                try_daemon_rpc::<Value>(&cfg.socket_path, "active_embedding_space", json!({}))
-                    .and_then(Result::ok)
-                    .and_then(|v| {
-                        v.get("configured_model")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    });
-            (outcome, embedded_nodes, embed_model)
+        }
+        let embed_model =
+            try_daemon_rpc::<Value>(&cfg.socket_path, "active_embedding_space", json!({}))
+                .and_then(Result::ok)
+                .and_then(|v| {
+                    v.get("configured_model")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+        let densify_outcome = if densify {
+            let req_json =
+                serde_json::to_value(build_densify_request()).map_err(|e| e.to_string())?;
+            let dres = try_daemon_rpc_with_timeout::<DensifyGraphOutcome>(
+                &cfg.socket_path,
+                "densify_graph",
+                req_json,
+                None,
+            )
+            .ok_or_else(|| "stet-vaultd socket closed before densify_graph".to_owned())??;
+            Some(dres)
         } else {
-            let vault = open_configured_vault(&cfg)?;
-            let res = vault
-                .compile_ontology(stet_vault::v8::CompileOntologyRequest {
-                    align,
-                    dry_run,
-                    llm,
-                    synthesize_memes,
-                    force,
-                    limit,
-                })
-                .map_err(|e| e.to_string());
-            let mut embedded_nodes = 0usize;
-            if embed && !dry_run && res.is_ok() {
-                let max_total = limit.unwrap_or(usize::MAX);
-                while embedded_nodes < max_total {
-                    let batch = (max_total - embedded_nodes).min(32);
-                    let n = vault
-                        .backfill_semantic_embeddings(Some(batch))
-                        .map_err(|e| e.to_string())?;
-                    embedded_nodes += n;
-                    if n == 0 {
-                        break;
+            None
+        };
+        let stances_outcome = if stances {
+            let req_json =
+                serde_json::to_value(build_stances_request()).map_err(|e| e.to_string())?;
+            let sres = try_daemon_rpc_with_timeout::<CompileStancesOutcome>(
+                &cfg.socket_path,
+                "compile_stances",
+                req_json,
+                None,
+            )
+            .ok_or_else(|| "stet-vaultd socket closed before compile_stances".to_owned())??;
+            Some(sres)
+        } else {
+            None
+        };
+        (
+            outcome,
+            embedded_nodes,
+            embed_model,
+            densify_outcome,
+            stances_outcome,
+        )
+    } else {
+        let vault = open_configured_vault(&cfg)?;
+        let outcome = match vault
+            .compile_ontology(stet_vault::v8::CompileOntologyRequest {
+                align,
+                dry_run,
+                llm,
+                synthesize_memes,
+                force,
+                limit,
+            })
+            .map_err(|e| e.to_string())
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let _ = vault.close();
+                return Err(err);
+            }
+        };
+        let mut embedded_nodes = 0usize;
+        if embed && !dry_run {
+            let max_total = limit.unwrap_or(usize::MAX);
+            while embedded_nodes < max_total {
+                let batch = (max_total - embedded_nodes).min(32);
+                let n = match vault
+                    .backfill_semantic_embeddings(Some(batch))
+                    .map_err(|e| e.to_string())
+                {
+                    Ok(n) => n,
+                    Err(err) => {
+                        let _ = vault.close();
+                        return Err(err);
                     }
+                };
+                embedded_nodes += n;
+                if n == 0 {
+                    break;
                 }
             }
-            let embed_model = vault.embedder_model();
-            let _ = vault.close();
-            (res?, embedded_nodes, embed_model)
+        }
+        let embed_model = vault.embedder_model();
+        let densify_outcome = if densify {
+            match vault
+                .densify_graph(build_densify_request())
+                .map_err(|e| e.to_string())
+            {
+                Ok(d) => Some(d),
+                Err(err) => {
+                    let _ = vault.close();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
         };
+        let stances_outcome = if stances {
+            match vault
+                .compile_stances(build_stances_request())
+                .map_err(|e| e.to_string())
+            {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    let _ = vault.close();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        let _ = vault.close();
+        (
+            outcome,
+            embedded_nodes,
+            embed_model,
+            densify_outcome,
+            stances_outcome,
+        )
+    };
     if json_out {
-        emit_json(&outcome)?;
+        if densify_outcome.is_some() || stances_outcome.is_some() {
+            let mut obj = serde_json::to_value(&outcome).map_err(|e| e.to_string())?;
+            if let Value::Object(ref mut map) = obj {
+                if let Some(ref d) = densify_outcome {
+                    map.insert(
+                        "densify".into(),
+                        serde_json::to_value(d).map_err(|e| e.to_string())?,
+                    );
+                }
+                if let Some(ref s) = stances_outcome {
+                    map.insert(
+                        "stances".into(),
+                        serde_json::to_value(s).map_err(|e| e.to_string())?,
+                    );
+                }
+            }
+            emit_json(&obj)?;
+        } else {
+            emit_json(&outcome)?;
+        }
     } else {
         println!(
             "Compiled ontology across {} readable nodes (+{} memes, +{} arrows, {} motifs promoted)",
@@ -1379,6 +1636,12 @@ fn run_compile_cmd(
                 a.aligned_pairs.len(),
                 a.decayed_arrow_ids.len() + a.retired_noise_arrow_ids.len()
             );
+        }
+        if let Some(ref d) = densify_outcome {
+            print_densify_summary(d);
+        }
+        if let Some(ref s) = stances_outcome {
+            print_stances_summary(s);
         }
     }
     Ok(())
@@ -2407,6 +2670,15 @@ fn run_crawl_cmd(
                 report.species_reports.len()
             );
             for sr in &report.species_reports {
+                if sr.paused_inbox_full {
+                    println!(
+                        "  [{}] PAUSED — inbox full ({}/{} unread; triage in DSH Stet › Memome or `stet drone list`)",
+                        sr.species,
+                        sr.inbox_unread,
+                        stet_vault::v8::MAX_UNREAD_PER_SPECIES
+                    );
+                    continue;
+                }
                 println!(
                     "  [{}] steps={} patches={} +findings={} (dedup={}) +flags={} -flags={} +motifs={} llm={}",
                     sr.species,

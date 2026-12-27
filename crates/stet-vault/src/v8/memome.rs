@@ -995,6 +995,22 @@ fn resolve_single_target_profile(
     }
 }
 
+/// Count distinct active (`unread` + `surfaced`) findings currently waiting in a species'
+/// subconscious inbox. Used both as the burst-cap check inside [`emit_crawler_finding_in_tx`]
+/// and as the pre-walk pause gate in [`Vault::run_crawler`].
+pub(crate) fn species_unread_inbox_count_in_conn(
+    conn: &Connection,
+    species: &str,
+) -> Result<usize, StoreError> {
+    let species_unread: i64 = conn.query_row(
+        "SELECT count(DISTINCT finding_node_id) FROM v8_inbox_markers \
+         WHERE species = ?1 AND inbox_state IN ('unread','surfaced')",
+        params![species],
+        |r| r.get(0),
+    )?;
+    Ok(species_unread.max(0) as usize)
+}
+
 /// Emit one immutable `trace_gloss` crawler finding + mutable anchor arrows + `v8_inbox_markers`
 /// inside an open transaction. Enforces unread burst caps and neighborhood-epoch `evidence_hash`
 /// deduplication.
@@ -1051,13 +1067,8 @@ pub(crate) fn emit_crawler_finding_in_tx(
     }
 
     // Burst cap per species & per anchor to prevent immutable `nodes` bloat.
-    let species_unread: i64 = tx.query_row(
-        "SELECT count(DISTINCT finding_node_id) FROM v8_inbox_markers \
-         WHERE species = ?1 AND inbox_state IN ('unread','surfaced')",
-        params![species],
-        |r| r.get(0),
-    )?;
-    if species_unread as usize >= MAX_UNREAD_PER_SPECIES {
+    let species_unread = species_unread_inbox_count_in_conn(tx, &species)?;
+    if species_unread >= MAX_UNREAD_PER_SPECIES {
         return Ok(EmitCrawlerFindingOutcome {
             emitted: false,
             deduplicated: false,

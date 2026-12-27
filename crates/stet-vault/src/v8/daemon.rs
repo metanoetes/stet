@@ -29,6 +29,7 @@ use super::census::{
 };
 use super::crawler::{CrawlRequest, MemomeStrandsRequest};
 use super::credo_prompts::{ChronologyFindingsRequest, MemeWebQueryRequest};
+use super::densify::DensifyGraphRequest;
 use super::doctor::DoctorRequest;
 use super::embedding::EmbedderConfig;
 use super::mcp_tools::{
@@ -58,15 +59,19 @@ use super::protocol::{
     LoadEssayAutomergeRequest, ProposeArrowRequest, SaveEssayDraftRequest, SettleEditionRequest,
 };
 use super::retrieval::{
-    ListUnembeddedNodesRequest, NodeSubgraph, SearchFieldRequest, SearchFieldResult,
-    UpsertEmbeddingRequest, WalkArrowsRequest, WalkArrowsResult,
+    CompactSearchFieldResult, ListUnembeddedNodesRequest, NodeSubgraph, SearchFieldExtendedRequest,
+    SearchFieldResult, TimelineQueryRequest, TimelineQueryResult, UpsertEmbeddingRequest,
+    WalkArrowsRequest, WalkArrowsResult,
 };
 use super::routing::SetModelRoutingRequest;
 use super::sensor_trace::StageSensorBurstRequest;
 use super::settle_gate::PreviewSettleRequest;
 use super::sleep::AlignMemesRequest;
+use super::stances::CompileStancesRequest;
 use super::trace::TraceCommitment;
-use super::{now_ms, DeleteArrowRequest, SettleRequest, UpdateArrowRequest, Vault};
+use super::{
+    now_ms, DeleteArrowRequest, SessionTurnsRequest, SettleRequest, UpdateArrowRequest, Vault,
+};
 use crate::lineage::ActiveProfile;
 use crate::store::{Key, StoreError};
 
@@ -593,6 +598,14 @@ fn optional_model_param(params: &Value) -> Result<Option<String>, RpcError> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RpcGetReadableNodesParams {
+    ids: Vec<String>,
+    #[serde(default)]
+    include_arrows: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RpcCognitiveProfileParams {
     scope: ProfileScope,
     #[serde(default)]
@@ -808,6 +821,11 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                 include_live_projections,
             )?)
         }
+        "get_readable_nodes_by_ids" | "get_nodes" => {
+            let request: RpcGetReadableNodesParams = parse_params(params)?;
+            Ok(vault
+                .get_readable_nodes_by_ids(&request.ids, request.include_arrows.unwrap_or(false))?)
+        }
         "list_compositions_summary" => {
             let limit = params
                 .get("limit")
@@ -818,13 +836,8 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             Ok(json!({ "compositions": compositions }))
         }
         "get_session_turns" => {
-            let session_id = string_param(&params, "session_id")?;
-            let limit = params
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|n| n as usize)
-                .unwrap_or(200);
-            Ok(vault.get_session_turns(&session_id, limit)?)
+            let request: SessionTurnsRequest = parse_params(params)?;
+            Ok(vault.get_session_turns_filtered(request)?)
         }
         "get_model_routing" | "getModelRouting" => {
             let routing = vault.get_model_routing()?;
@@ -952,9 +965,21 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             to_rpc_json(outcome, "burst graph")
         }
         "search_field" => {
-            let request: SearchFieldRequest = parse_params(params)?;
-            let value: SearchFieldResult = vault.search_field(request)?;
-            to_rpc_json(value, "search result")
+            let request: SearchFieldExtendedRequest = parse_params(params)?;
+            let compact = request.compact.unwrap_or(false);
+            let since = request.since;
+            let value: SearchFieldResult = vault.search_field_with_options(request)?;
+            if compact {
+                let projected = CompactSearchFieldResult::from_result(value, since);
+                to_rpc_json(projected, "compact search result")
+            } else {
+                to_rpc_json(value, "search result")
+            }
+        }
+        "query_timeline" => {
+            let request: TimelineQueryRequest = parse_params(params)?;
+            let value: TimelineQueryResult = vault.query_timeline(request)?;
+            to_rpc_json(value, "timeline query result")
         }
         "upsert_embedding" => {
             let request: UpsertEmbeddingRequest = parse_params(params)?;
@@ -1068,6 +1093,26 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             };
             let outcome = vault.compile_ontology(request)?;
             to_rpc_json(outcome, "compile ontology")
+        }
+        "densify_graph" => {
+            let request: DensifyGraphRequest =
+                if params.is_null() || params.as_object().is_some_and(|map| map.is_empty()) {
+                    DensifyGraphRequest::default()
+                } else {
+                    parse_params(params)?
+                };
+            let outcome = vault.densify_graph(request)?;
+            to_rpc_json(outcome, "densify graph")
+        }
+        "compile_stances" => {
+            let request: CompileStancesRequest =
+                if params.is_null() || params.as_object().is_some_and(|map| map.is_empty()) {
+                    CompileStancesRequest::default()
+                } else {
+                    parse_params(params)?
+                };
+            let outcome = vault.compile_stances(request)?;
+            to_rpc_json(outcome, "compile stances")
         }
         "preview_settle_edition" | "previewSettleEdition" => {
             let request: PreviewSettleRequest = parse_params(params)?;

@@ -1,21 +1,25 @@
 //! `stet ingest` — deterministic, idempotent RFC 8785 JCS content-addressed ingestion for harness
 //! turns, Markdown documents, and raw text streams.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use stet_vault::v8::credo_prompts::is_ops_polling_prompt;
 use stet_vault::v8::{
+    classify_micro_turn_stance, compact_assistant_proposal_excerpt,
     extract_inline_quote_attribution, extract_markdown_authored_at_ms, extract_markdown_provenance,
-    extract_mermaid_flowchart_block, is_credo_frontmatter, is_micro_prompt_text, now_ms,
-    parse_mermaid_credo, prompt_signal_class, read_hermes_user_prompts_readonly, AuthorRole,
-    NewNode, NodeKind, PreparedTurnNode, QuoteProvenance, Vault, Visibility,
+    extract_mermaid_flowchart_block, is_credo_frontmatter, is_micro_prompt_text,
+    is_substantive_assistant_proposal, now_ms, parse_mermaid_credo, prompt_signal_class,
+    read_hermes_user_prompts_readonly, AuthorRole, NewNode, NodeKind, PreparedTurnNode,
+    QuoteProvenance, Vault, Visibility,
 };
 
 /// Fixed deterministic epoch for idempotent content-addressed ingestion when input carries no
@@ -27,6 +31,9 @@ const INGEST_BASE_EPOCH_MS: i64 = 1_766_361_600_000;
 const DEFAULT_PROMPTS_ONLY_MIN_CHARS: usize = 0;
 /// Upper character bound for `--prompts-only` to skip accidental giant log/JSON pastes.
 const MAX_PROMPT_QUOTE_CHARS: usize = 16_000;
+/// Maximum character budget for selectively captured assistant proposals paired with a
+/// stance-bearing micro decision turn (`"yes"`, `"drop it"`, `"go with your rec"`, etc.).
+const SELECTIVE_ASSISTANT_PROPOSAL_MAX_CHARS: usize = 2_400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IngestFormat {
@@ -120,6 +127,10 @@ struct TurnRecord {
     #[serde(default)]
     created_at: Option<Value>,
     #[serde(default)]
+    response_timestamp: Option<Value>,
+    #[serde(default)]
+    response_timestamp_ms: Option<Value>,
+    #[serde(default)]
     host: Option<String>,
     #[serde(default)]
     modality: Option<String>,
@@ -152,6 +163,7 @@ struct NormalizedTurn {
     prompt: Option<String>,
     response: Option<String>,
     timestamp_ms: Option<i64>,
+    response_timestamp_ms: Option<i64>,
     host: Option<String>,
     modality: Option<String>,
 }
@@ -336,6 +348,7 @@ fn pair_voice_utterances(
                     prompt: Some(prev_prompt),
                     response: None,
                     timestamp_ms: prev_ts,
+                    response_timestamp_ms: None,
                     host: Some(host.to_owned()),
                     modality: Some("voice".to_owned()),
                 });
@@ -349,6 +362,7 @@ fn pair_voice_utterances(
                 prompt: Some(prev_prompt),
                 response: Some(text.clone()),
                 timestamp_ms: prev_ts.or(*ts_ms),
+                response_timestamp_ms: *ts_ms,
                 host: Some(host.to_owned()),
                 modality: Some("voice".to_owned()),
             });
@@ -360,6 +374,7 @@ fn pair_voice_utterances(
                 prompt: None,
                 response: Some(text.clone()),
                 timestamp_ms: *ts_ms,
+                response_timestamp_ms: *ts_ms,
                 host: Some(host.to_owned()),
                 modality: Some("voice".to_owned()),
             });
@@ -374,6 +389,7 @@ fn pair_voice_utterances(
             prompt: Some(prev_prompt),
             response: None,
             timestamp_ms: prev_ts,
+            response_timestamp_ms: None,
             host: Some(host.to_owned()),
             modality: Some("voice".to_owned()),
         });
@@ -632,6 +648,8 @@ fn parse_turns_with_options(
     for rec in records {
         let ts_ms = parse_flexible_timestamp_ms(rec.timestamp.as_ref())
             .or_else(|| parse_flexible_timestamp_ms(rec.created_at.as_ref()));
+        let resp_ts_ms = parse_flexible_timestamp_ms(rec.response_timestamp_ms.as_ref())
+            .or_else(|| parse_flexible_timestamp_ms(rec.response_timestamp.as_ref()));
         let norm_modality = rec
             .modality
             .as_deref()
@@ -666,6 +684,7 @@ fn parse_turns_with_options(
                     prompt: Some(prompt),
                     response: None,
                     timestamp_ms: Some(ts_ms.unwrap_or_else(now_ms)),
+                    response_timestamp_ms: None,
                     host: Some("antigravity".to_owned()),
                     modality: norm_modality,
                 });
@@ -699,12 +718,18 @@ fn parse_turns_with_options(
             if user_msg.is_some() || assistant_resp.is_some() {
                 let idx = rec.turn_index.unwrap_or(auto_idx);
                 auto_idx = idx + 1;
+                let effective_resp_ts = if assistant_resp.is_some() {
+                    resp_ts_ms
+                } else {
+                    None
+                };
                 out.push(NormalizedTurn {
                     session_id: sess,
                     turn_index: idx,
                     prompt: user_msg,
                     response: assistant_resp,
                     timestamp_ms: Some(ts_ms.unwrap_or_else(now_ms)),
+                    response_timestamp_ms: effective_resp_ts,
                     host: Some("hermes".to_owned()),
                     modality: norm_modality,
                 });
@@ -712,7 +737,7 @@ fn parse_turns_with_options(
             continue;
         }
 
-        // 3. Antigravity transcript.jsonl entry (`USER_INPUT` + `<voice_call_context>` `SYSTEM_MESSAGE`)
+        // 3. Antigravity transcript.jsonl entry (`USER_INPUT` + `PLANNER_RESPONSE` + `<voice_call_context>` `SYSTEM_MESSAGE`)
         if let Some(ref etype) = rec.entry_type {
             if etype == "USER_INPUT"
                 && rec
@@ -733,9 +758,49 @@ fn parse_turns_with_options(
                         prompt: Some(prompt),
                         response: None,
                         timestamp_ms: ts_ms,
+                        response_timestamp_ms: None,
                         host: Some("antigravity".to_owned()),
                         modality: norm_modality,
                     });
+                }
+            } else if etype == "PLANNER_RESPONSE"
+                && rec
+                    .source
+                    .as_deref()
+                    .is_none_or(|s| s == "MODEL" || s == "ASSISTANT" || s == "BOT")
+            {
+                if let Some(reply) = rec
+                    .content
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !s.starts_with("<SYSTEM_MESSAGE>")
+                            && !s.starts_with("<CONTEXT_SUMMARY>")
+                    })
+                    .map(ToOwned::to_owned)
+                {
+                    if let Some(last) = out
+                        .last_mut()
+                        .filter(|t| t.session_id == default_session && t.modality == norm_modality)
+                    {
+                        // Attach/overwrite with the latest assistant reply and its timestamp while
+                        // leaving `turn_index` and `timestamp_ms` untouched for JCS parity.
+                        last.response = Some(reply);
+                        last.response_timestamp_ms = ts_ms;
+                    } else {
+                        let idx = rec.step_index.or(rec.turn_index).unwrap_or(auto_idx);
+                        out.push(NormalizedTurn {
+                            session_id: default_session.to_owned(),
+                            turn_index: idx,
+                            prompt: None,
+                            response: Some(reply),
+                            timestamp_ms: ts_ms,
+                            response_timestamp_ms: ts_ms,
+                            host: Some("antigravity".to_owned()),
+                            modality: norm_modality,
+                        });
+                    }
                 }
             } else if include_voice_call_context
                 && etype == "SYSTEM_MESSAGE"
@@ -775,6 +840,7 @@ fn parse_turns_with_options(
                     prompt: Some(prev.prompt),
                     response: None,
                     timestamp_ms: prev.timestamp_ms,
+                    response_timestamp_ms: None,
                     host: prev.host,
                     modality: prev.modality,
                 });
@@ -782,12 +848,22 @@ fn parse_turns_with_options(
             }
             let idx = rec.turn_index.unwrap_or(auto_idx);
             auto_idx = idx + 1;
+            let prompt = rec.prompt.filter(|s| !s.trim().is_empty());
+            let response = rec.response.filter(|s| !s.trim().is_empty());
+            let effective_resp_ts = resp_ts_ms.or_else(|| {
+                if prompt.is_none() && response.is_some() {
+                    ts_ms
+                } else {
+                    None
+                }
+            });
             out.push(NormalizedTurn {
                 session_id: session,
                 turn_index: idx,
-                prompt: rec.prompt.filter(|s| !s.trim().is_empty()),
-                response: rec.response.filter(|s| !s.trim().is_empty()),
+                prompt,
+                response,
                 timestamp_ms: ts_ms,
+                response_timestamp_ms: effective_resp_ts,
                 host: rec.host,
                 modality: norm_modality,
             });
@@ -814,6 +890,7 @@ fn parse_turns_with_options(
                         prompt: Some(prev.prompt),
                         response: None,
                         timestamp_ms: prev.timestamp_ms,
+                        response_timestamp_ms: None,
                         host: prev.host,
                         modality: prev.modality,
                     });
@@ -835,6 +912,7 @@ fn parse_turns_with_options(
                         prompt: Some(prev.prompt),
                         response: Some(text),
                         timestamp_ms: prev.timestamp_ms.or(ts_ms),
+                        response_timestamp_ms: resp_ts_ms.or(ts_ms),
                         host: prev.host.or(rec.host),
                         modality: prev.modality.or(norm_modality),
                     });
@@ -845,6 +923,7 @@ fn parse_turns_with_options(
                         prompt: None,
                         response: Some(text),
                         timestamp_ms: ts_ms,
+                        response_timestamp_ms: resp_ts_ms.or(ts_ms),
                         host: rec.host,
                         modality: norm_modality,
                     });
@@ -862,6 +941,7 @@ fn parse_turns_with_options(
             prompt: Some(prev.prompt),
             response: None,
             timestamp_ms: prev.timestamp_ms,
+            response_timestamp_ms: None,
             host: prev.host,
             modality: prev.modality,
         });
@@ -1048,67 +1128,285 @@ fn collect_antigravity_voice_chats(root: &Path, out: &mut Vec<(String, PathBuf)>
     }
 }
 
-fn ingest_normalized_turns_batch(
-    vault: &Vault,
+#[derive(Debug, Deserialize)]
+struct HermesMessageRow {
+    session_id: String,
+    role: String,
+    content: String,
+    #[serde(default)]
+    timestamp: Option<Value>,
+}
+
+fn pair_hermes_message_rows(rows: Vec<HermesMessageRow>) -> Vec<NormalizedTurn> {
+    let mut turns: Vec<NormalizedTurn> = Vec::with_capacity(rows.len());
+    let mut last_turn_by_session: HashMap<String, usize> = HashMap::new();
+    let mut user_idx = 0usize;
+
+    for row in rows {
+        let trimmed = row.content.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed_ts_ms = parse_flexible_timestamp_ms(row.timestamp.as_ref());
+        let ts_ms = parsed_ts_ms.unwrap_or(0);
+        match row.role.trim().to_ascii_lowercase().as_str() {
+            "user" => {
+                let tidx = turns.len();
+                let sid = row.session_id;
+                turns.push(NormalizedTurn {
+                    session_id: sid.clone(),
+                    turn_index: user_idx,
+                    prompt: Some(row.content),
+                    response: None,
+                    timestamp_ms: Some(ts_ms),
+                    response_timestamp_ms: None,
+                    host: Some("hermes".to_owned()),
+                    modality: None,
+                });
+                last_turn_by_session.insert(sid, tidx);
+                user_idx += 1;
+            }
+            "assistant" => {
+                if let Some(&tidx) = last_turn_by_session.get(&row.session_id) {
+                    // Attach the latest assistant reply and its timestamp onto the preceding turn
+                    // of the same session without perturbing `turn_index` or `timestamp_ms`.
+                    turns[tidx].response = Some(trimmed.to_owned());
+                    turns[tidx].response_timestamp_ms = parsed_ts_ms;
+                } else {
+                    let tidx = turns.len();
+                    let sid = row.session_id;
+                    turns.push(NormalizedTurn {
+                        session_id: sid.clone(),
+                        turn_index: user_idx,
+                        prompt: None,
+                        response: Some(trimmed.to_owned()),
+                        timestamp_ms: Some(ts_ms),
+                        response_timestamp_ms: parsed_ts_ms,
+                        host: Some("hermes".to_owned()),
+                        modality: None,
+                    });
+                    last_turn_by_session.insert(sid, tidx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    turns
+}
+
+fn query_hermes_messages_sqlite_cli(db_path: &Path, sql: &str) -> Option<Vec<HermesMessageRow>> {
+    let output = Command::new("sqlite3")
+        .args(["-readonly", "-cmd", ".timeout 5000", "-json"])
+        .arg(db_path)
+        .arg(sql)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Some(Vec::new());
+    }
+    serde_json::from_str::<Vec<HermesMessageRow>>(trimmed).ok()
+}
+
+/// Read active `role IN ('user', 'assistant')` messages from a Hermes `state.db` SQLite file in
+/// strict read-only mode so endorsement-triggered selective capture can pair substantive assistant
+/// proposals with subsequent micro decision turns. Falls back to `read_hermes_user_prompts_readonly`
+/// when the `sqlite3` CLI is unavailable.
+fn read_hermes_turns_readonly(db_path: &Path) -> Result<Vec<NormalizedTurn>, String> {
+    if !db_path.is_file() {
+        return Err(format!(
+            "Hermes state database not found at {}",
+            db_path.display()
+        ));
+    }
+    const HERMES_SQL_WITH_TOOLS: &str = "\
+        SELECT session_id, role, content, timestamp \
+        FROM messages \
+        WHERE COALESCE(active, 1) = 1 \
+          AND content IS NOT NULL \
+          AND length(trim(content)) > 0 \
+          AND ( \
+            role = 'user' \
+            OR ( \
+              role = 'assistant' \
+              AND ( \
+                tool_calls IS NULL \
+                OR trim(tool_calls) IN ('', '[]', 'null') \
+                OR length(trim(content)) >= 120 \
+              ) \
+            ) \
+          ) \
+        ORDER BY timestamp ASC, id ASC";
+    const HERMES_SQL_FALLBACK: &str = "\
+        SELECT session_id, role, content, timestamp \
+        FROM messages \
+        WHERE role IN ('user', 'assistant') \
+          AND COALESCE(active, 1) = 1 \
+          AND content IS NOT NULL \
+          AND length(trim(content)) > 0 \
+        ORDER BY timestamp ASC, id ASC";
+
+    if let Some(rows) = query_hermes_messages_sqlite_cli(db_path, HERMES_SQL_WITH_TOOLS)
+        .or_else(|| query_hermes_messages_sqlite_cli(db_path, HERMES_SQL_FALLBACK))
+    {
+        return Ok(pair_hermes_message_rows(rows));
+    }
+
+    let rows = read_hermes_user_prompts_readonly(db_path)
+        .map_err(|e| format!("failed to read Hermes prompts: {e}"))?;
+    Ok(rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, r)| NormalizedTurn {
+            session_id: r.session_id,
+            turn_index: idx,
+            prompt: Some(r.content),
+            response: None,
+            timestamp_ms: Some(r.timestamp_ms),
+            response_timestamp_ms: None,
+            host: Some("hermes".to_owned()),
+            modality: None,
+        })
+        .collect())
+}
+
+fn turn_session_key(turn: &NormalizedTurn) -> String {
+    if turn.modality.as_deref() == Some("voice") {
+        format!("{}:voice", turn.session_id)
+    } else {
+        turn.session_id.clone()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_normalized_turns(
     turns: Vec<NormalizedTurn>,
     source_ref: &str,
     visibility: Visibility,
     options: &IngestOptions,
-    report: &mut IngestReport,
-) -> Result<(), String> {
-    let root = vault.root_actor().map_err(|e| e.to_string())?;
-    let bot = vault
-        .ensure_derived_actor(AuthorRole::Bot, "stet-ingest")
-        .map_err(|e| e.to_string())?;
+    root_pubkey: &str,
+    bot_pubkey: &str,
+    author_label: &str,
+    fallback_host: Option<&str>,
+) -> (Vec<PreparedTurnNode>, usize) {
     let min_chars = options.min_chars.unwrap_or(if options.prompts_only {
         DEFAULT_PROMPTS_ONLY_MIN_CHARS
     } else {
         0
     });
-    let author_label = options
-        .provenance_override
-        .as_ref()
-        .map(|(_, l)| l.clone())
-        .unwrap_or_else(|| "Peter Wei".to_owned());
+
+    let session_keys: Vec<String> = turns.iter().map(turn_session_key).collect();
+
+    // Map each turn to the immediately following turn within the same `session_key` so
+    // lookahead stays session- and modality-scoped even when multiple sessions are interleaved.
+    let mut next_in_session: Vec<Option<usize>> = vec![None; turns.len()];
+    let mut next_by_session: HashMap<&str, usize> = HashMap::new();
+    for i in (0..turns.len()).rev() {
+        let sk = session_keys[i].as_str();
+        next_in_session[i] = next_by_session.get(sk).copied();
+        next_by_session.insert(sk, i);
+    }
+
+    #[derive(Clone)]
+    enum SelectiveAssistantCapture {
+        MicroStance {
+            stance: &'static str,
+            compacted: String,
+        },
+        DialogueContext {
+            compacted: String,
+        },
+    }
+
+    let mut selective_capture: Vec<Option<SelectiveAssistantCapture>> = vec![None; turns.len()];
+    let mut micro_turn_stance: Vec<Option<&'static str>> = vec![None; turns.len()];
+    for i in 0..turns.len() {
+        let Some(next_idx) = next_in_session[i] else {
+            continue;
+        };
+        let Some(ref resp) = turns[i].response else {
+            continue;
+        };
+        let Some(ref next_prompt) = turns[next_idx].prompt else {
+            continue;
+        };
+        if !is_substantive_assistant_proposal(resp) {
+            continue;
+        }
+        if let Some(stance) = classify_micro_turn_stance(next_prompt) {
+            let stance_str = stance.as_str();
+            if options.prompts_only {
+                let compacted = compact_assistant_proposal_excerpt(
+                    resp,
+                    SELECTIVE_ASSISTANT_PROPOSAL_MAX_CHARS,
+                );
+                if !compacted.trim().is_empty() {
+                    selective_capture[i] = Some(SelectiveAssistantCapture::MicroStance {
+                        stance: stance_str,
+                        compacted,
+                    });
+                    micro_turn_stance[next_idx] = Some(stance_str);
+                }
+            } else {
+                micro_turn_stance[next_idx] = Some(stance_str);
+            }
+        } else if options.prompts_only
+            && !is_ops_polling_prompt(next_prompt)
+            && is_substantive_prompt(next_prompt, min_chars)
+        {
+            let compacted =
+                compact_assistant_proposal_excerpt(resp, SELECTIVE_ASSISTANT_PROPOSAL_MAX_CHARS);
+            if !compacted.trim().is_empty() {
+                selective_capture[i] =
+                    Some(SelectiveAssistantCapture::DialogueContext { compacted });
+            }
+        }
+    }
+
+    let resolved_ts: Vec<i64> = turns
+        .iter()
+        .map(|turn| {
+            turn.timestamp_ms.unwrap_or_else(|| {
+                if options.hook_mode {
+                    now_ms()
+                } else {
+                    INGEST_BASE_EPOCH_MS + (turn.turn_index as i64) * 2
+                }
+            })
+        })
+        .collect();
 
     let mut prepared: Vec<PreparedTurnNode> = Vec::with_capacity(turns.len() * 2);
-    let fallback_host = env::var("STET_WRAP_HOST")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let trimmed = source_ref.trim();
-            if trimmed.is_empty() || trimmed == "stdin" || trimmed.contains('/') {
-                None
-            } else {
-                Some(trimmed.to_owned())
-            }
-        });
-    for turn in turns {
-        let base_ts = turn.timestamp_ms.unwrap_or_else(|| {
-            if options.hook_mode {
-                now_ms()
-            } else {
-                INGEST_BASE_EPOCH_MS + (turn.turn_index as i64) * 2
-            }
-        });
+    let mut filtered_noise = 0usize;
+
+    for (idx, turn) in turns.into_iter().enumerate() {
+        let base_ts = resolved_ts[idx];
+        let next_ts = next_in_session[idx].map(|ni| resolved_ts[ni]);
         let effective_host = turn.host.clone().or_else(|| {
             if options.hook_mode {
-                fallback_host.clone()
+                fallback_host.map(ToOwned::to_owned)
             } else {
                 None
             }
         });
         let is_voice = turn.modality.as_deref() == Some("voice");
-        let session_key = if is_voice {
-            format!("{}:voice", turn.session_id)
-        } else {
-            turn.session_id.clone()
-        };
+        let session_key = session_keys[idx].clone();
+        let had_prompt = turn.prompt.is_some();
+        let prompt_stance = micro_turn_stance[idx];
 
         if let Some(prompt_text) = turn.prompt {
-            if options.prompts_only && !is_substantive_prompt(&prompt_text, min_chars) {
-                report.filtered_noise += 1;
+            // Never drop a stance-bearing micro decision turn paired with a substantive
+            // assistant proposal, even if `--min-chars > 0` was passed.
+            if options.prompts_only
+                && prompt_stance.is_none()
+                && !is_substantive_prompt(&prompt_text, min_chars)
+            {
+                filtered_noise += 1;
             } else {
                 let provenance_source = if is_voice {
                     "voice_transcript"
@@ -1130,16 +1428,18 @@ fn ingest_normalized_turns_batch(
                     meta_obj["host"] = json!(h);
                 }
                 let prompt_signal = prompt_signal_class(&prompt_text);
-                let local_meta_json = json!({
+                let mut local_meta_obj = json!({
                     "ui_state": "canon",
                     "prompt_signal": prompt_signal,
-                })
-                .to_string();
+                });
+                if let Some(stance_str) = prompt_stance {
+                    local_meta_obj["micro_stance"] = json!(stance_str);
+                }
                 prepared.push(PreparedTurnNode {
                     node: NewNode {
                         id: String::new(),
                         kind: NodeKind::TurnUser,
-                        author_pubkey: root.pubkey.clone(),
+                        author_pubkey: root_pubkey.to_owned(),
                         parent_id: None,
                         span: None,
                         content: prompt_text,
@@ -1149,50 +1449,143 @@ fn ingest_normalized_turns_batch(
                         meta_json: Some(meta_obj.to_string()),
                         created_at: base_ts,
                     },
-                    local_meta_json,
-                    replies_to_prev_in_session: !options.prompts_only,
+                    local_meta_json: local_meta_obj.to_string(),
+                    replies_to_prev_in_session: true,
                     session_key: session_key.clone(),
                 });
             }
         }
 
-        if !options.prompts_only {
-            if let Some(resp_text) = turn.response {
-                let mut meta_obj = json!({
-                    "source_ref": source_ref,
-                    "session_id": turn.session_id,
-                    "turn_index": turn.turn_index,
-                    "provenance_role": "bot",
-                    "provenance_label": "stet-ingest",
-                    "provenance_source": "actor_signature",
-                });
-                if let Some(ref m) = turn.modality {
-                    meta_obj["modality"] = json!(m);
+        let response_to_emit: Option<(String, Option<String>, bool)> = if !options.prompts_only {
+            turn.response.map(|resp_text| (resp_text, None, false))
+        } else {
+            selective_capture[idx].take().map(|cap| match cap {
+                SelectiveAssistantCapture::MicroStance { stance, compacted } => {
+                    (compacted, Some(format!("micro_{stance}")), false)
                 }
-                if let Some(ref h) = turn.host {
-                    meta_obj["host"] = json!(h);
+                SelectiveAssistantCapture::DialogueContext { compacted } => {
+                    (compacted, Some("dialogue_context".to_owned()), true)
                 }
-                prepared.push(PreparedTurnNode {
-                    node: NewNode {
-                        id: String::new(),
-                        kind: NodeKind::TurnAssistant,
-                        author_pubkey: bot.pubkey.clone(),
-                        parent_id: None,
-                        span: None,
-                        content: resp_text,
-                        visibility,
-                        publish_after: None,
-                        heads: vec![],
-                        meta_json: Some(meta_obj.to_string()),
-                        created_at: base_ts + 1,
-                    },
-                    local_meta_json: r#"{"ui_state":"canon"}"#.to_owned(),
-                    replies_to_prev_in_session: true,
-                    session_key,
-                });
+            })
+        };
+
+        if let Some((resp_text, selective_reason, is_context_only)) = response_to_emit {
+            let mut meta_obj = json!({
+                "source_ref": source_ref,
+                "session_id": turn.session_id,
+                "turn_index": turn.turn_index,
+                "provenance_role": "bot",
+                "provenance_label": "stet-ingest",
+                "provenance_source": "actor_signature",
+            });
+            if let Some(ref m) = turn.modality {
+                meta_obj["modality"] = json!(m);
             }
+            if let Some(ref h) = effective_host {
+                meta_obj["host"] = json!(h);
+            }
+            let desired = turn
+                .response_timestamp_ms
+                .filter(|&t| t > 0)
+                .unwrap_or_else(|| {
+                    if had_prompt {
+                        base_ts.saturating_add(1)
+                    } else {
+                        base_ts
+                    }
+                });
+            let assistant_ts = match next_ts {
+                Some(nt) => {
+                    if had_prompt && base_ts < nt {
+                        desired.clamp(base_ts + 1, nt)
+                    } else if had_prompt {
+                        nt
+                    } else {
+                        desired.min(nt)
+                    }
+                }
+                None => {
+                    if had_prompt {
+                        desired.max(base_ts.saturating_add(1))
+                    } else {
+                        desired
+                    }
+                }
+            };
+            let mut asst_local_meta_obj = json!({
+                "ui_state": "canon",
+            });
+            if is_context_only {
+                asst_local_meta_obj["context_only"] = json!(true);
+            }
+            if let Some(reason) = selective_reason {
+                asst_local_meta_obj["selective_capture_reason"] = json!(reason);
+            }
+            prepared.push(PreparedTurnNode {
+                node: NewNode {
+                    id: String::new(),
+                    kind: NodeKind::TurnAssistant,
+                    author_pubkey: bot_pubkey.to_owned(),
+                    parent_id: None,
+                    span: None,
+                    content: resp_text,
+                    visibility,
+                    publish_after: None,
+                    heads: vec![],
+                    meta_json: Some(meta_obj.to_string()),
+                    created_at: assistant_ts,
+                },
+                local_meta_json: asst_local_meta_obj.to_string(),
+                replies_to_prev_in_session: true,
+                session_key,
+            });
         }
     }
+
+    (prepared, filtered_noise)
+}
+
+fn ingest_normalized_turns_batch(
+    vault: &Vault,
+    turns: Vec<NormalizedTurn>,
+    source_ref: &str,
+    visibility: Visibility,
+    options: &IngestOptions,
+    report: &mut IngestReport,
+) -> Result<(), String> {
+    let root = vault.root_actor().map_err(|e| e.to_string())?;
+    let bot = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-ingest")
+        .map_err(|e| e.to_string())?;
+    let author_label = options
+        .provenance_override
+        .as_ref()
+        .map(|(_, l)| l.clone())
+        .unwrap_or_else(|| "Peter Wei".to_owned());
+
+    let fallback_host = env::var("STET_WRAP_HOST")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = source_ref.trim();
+            if trimmed.is_empty() || trimmed == "stdin" || trimmed.contains('/') {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
+    let (prepared, filtered_noise) = prepare_normalized_turns(
+        turns,
+        source_ref,
+        visibility,
+        options,
+        &root.pubkey,
+        &bot.pubkey,
+        &author_label,
+        fallback_host.as_deref(),
+    );
+    report.filtered_noise += filtered_noise;
 
     if prepared.is_empty() {
         return Ok(());
@@ -1229,8 +1622,7 @@ pub fn execute_ingest(
                 let db_path = target
                     .map(PathBuf::from)
                     .unwrap_or_else(|| home.join(".hermes").join("state.db"));
-                let rows = read_hermes_user_prompts_readonly(&db_path)
-                    .map_err(|e| format!("failed to read Hermes prompts: {e}"))?;
+                let turns = read_hermes_turns_readonly(&db_path)?;
                 let source_ref = explicit_source_ref
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| format!("hermes:{}", db_path.display()));
@@ -1246,19 +1638,6 @@ pub fn execute_ingest(
                     filtered_noise: 0,
                     root_node_ids: Vec::new(),
                 };
-                let turns: Vec<NormalizedTurn> = rows
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, r)| NormalizedTurn {
-                        session_id: r.session_id,
-                        turn_index: idx,
-                        prompt: Some(r.content),
-                        response: None,
-                        timestamp_ms: Some(r.timestamp_ms),
-                        host: Some("hermes".to_owned()),
-                        modality: None,
-                    })
-                    .collect();
                 ingest_normalized_turns_batch(
                     vault,
                     turns,
@@ -1756,10 +2135,15 @@ fn ingest_markdown_doc(
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_antigravity_voice_call_context, is_substantive_prompt,
-        parse_antigravity_voice_chat_file, parse_iso8601_ms, parse_turns, prompt_signal_class,
-        DEFAULT_PROMPTS_ONLY_MIN_CHARS,
+        extract_antigravity_voice_call_context, is_substantive_prompt, pair_hermes_message_rows,
+        parse_antigravity_voice_chat_file, parse_iso8601_ms, parse_turns, prepare_normalized_turns,
+        prompt_signal_class, HermesMessageRow, IngestOptions, NormalizedTurn,
+        DEFAULT_PROMPTS_ONLY_MIN_CHARS, SELECTIVE_ASSISTANT_PROPOSAL_MAX_CHARS,
     };
+    use serde_json::{json, Value};
+    use stet_vault::v8::credo_prompts::is_context_only_local_meta;
+    use stet_vault::v8::signing::compute_node_id;
+    use stet_vault::v8::{AuthorRole, NodeKind, Visibility};
 
     #[test]
     fn default_prompts_only_min_chars_is_lossless_zero() {
@@ -1937,5 +2321,812 @@ mod tests {
             Some("Distinct from phonetic scripts.")
         );
         assert_eq!(turns[1].modality.as_deref(), Some("voice"));
+    }
+
+    const SUBSTANTIVE_PROPOSAL: &str = "I recommend Option B over Option A for the retrieval pipeline. \
+Option A eagerly indexes every assistant reply, which bloats the encrypted SQLCipher vault and pollutes \
+stylometric taste signals. Option B keeps default prompts-only ingestion lean and selectively captures an \
+assistant proposal only when the immediately following human micro-turn explicitly endorses or rejects it, \
+recording a human-signed preference arrow without altering existing JCS node identities. Should we go with Option B?";
+
+    #[test]
+    fn prompts_only_skips_trailing_ops_and_code_dump_while_capturing_dialogue_context() {
+        let code_dump = concat!(
+            "```rust\n",
+            "fn main() {\n",
+            "    println!(\"hello world\");\n",
+            "}\n",
+            "```"
+        );
+        let turns = vec![
+            NormalizedTurn {
+                session_id: "sess-normal".to_owned(),
+                turn_index: 0,
+                prompt: Some("How should we structure selective capture?".to_owned()),
+                response: Some(SUBSTANTIVE_PROPOSAL.to_owned()),
+                timestamp_ms: Some(1_798_300_000_000),
+                response_timestamp_ms: Some(1_798_300_030_000),
+                host: Some("antigravity".to_owned()),
+                modality: None,
+            },
+            NormalizedTurn {
+                session_id: "sess-normal".to_owned(),
+                turn_index: 1,
+                prompt: Some("What benchmark dataset should we evaluate next?".to_owned()),
+                response: Some(SUBSTANTIVE_PROPOSAL.to_owned()),
+                timestamp_ms: Some(1_798_300_060_000),
+                response_timestamp_ms: Some(1_798_300_070_000),
+                host: Some("antigravity".to_owned()),
+                modality: None,
+            },
+            NormalizedTurn {
+                session_id: "sess-normal".to_owned(),
+                turn_index: 2,
+                prompt: Some("status?".to_owned()),
+                response: Some(code_dump.to_owned()),
+                timestamp_ms: Some(1_798_300_120_000),
+                response_timestamp_ms: Some(1_798_300_130_000),
+                host: Some("antigravity".to_owned()),
+                modality: None,
+            },
+            NormalizedTurn {
+                session_id: "sess-normal".to_owned(),
+                turn_index: 3,
+                prompt: Some("Now compare latency budgets across datasets.".to_owned()),
+                response: Some(SUBSTANTIVE_PROPOSAL.to_owned()),
+                timestamp_ms: Some(1_798_300_180_000),
+                response_timestamp_ms: Some(1_798_300_190_000),
+                host: Some("antigravity".to_owned()),
+                modality: None,
+            },
+        ];
+        let opts = IngestOptions {
+            prompts_only: true,
+            ..Default::default()
+        };
+        let (prepared, filtered) = prepare_normalized_turns(
+            turns,
+            "antigravity",
+            Visibility::Public,
+            &opts,
+            "root-pub",
+            "bot-pub",
+            "Peter Wei",
+            None,
+        );
+        assert_eq!(filtered, 0);
+        // Only turn 0's substantive reply (followed by a real user turn) is emitted as
+        // `context_only` dialogue context; turn 1 (before ops polling "status?"), turn 2
+        // (code dump), and turn 3 (trailing reply with no follow-up) are skipped.
+        assert_eq!(prepared.len(), 5);
+        assert_eq!(prepared[0].node.kind, NodeKind::TurnUser);
+        assert_eq!(prepared[1].node.kind, NodeKind::TurnAssistant);
+        assert_eq!(prepared[2].node.kind, NodeKind::TurnUser);
+        assert_eq!(prepared[3].node.kind, NodeKind::TurnUser);
+        assert_eq!(prepared[4].node.kind, NodeKind::TurnUser);
+
+        assert!(is_context_only_local_meta(&prepared[1].local_meta_json));
+        let asst_lm: Value = serde_json::from_str(&prepared[1].local_meta_json).unwrap();
+        assert_eq!(asst_lm["ui_state"], "canon");
+        assert_eq!(asst_lm["context_only"], true);
+        assert_eq!(asst_lm["selective_capture_reason"], "dialogue_context");
+        let asst_meta: Value =
+            serde_json::from_str(prepared[1].node.meta_json.as_deref().unwrap()).unwrap();
+        assert!(asst_meta.get("selective_capture_reason").is_none());
+        assert!(prepared[1].node.created_at <= prepared[2].node.created_at);
+
+        for p in prepared
+            .iter()
+            .filter(|p| p.node.kind == NodeKind::TurnUser)
+        {
+            let lm: Value = serde_json::from_str(&p.local_meta_json).unwrap();
+            assert!(lm.get("micro_stance").is_none());
+        }
+    }
+
+    #[test]
+    fn prompts_only_captures_dialogue_context_for_anaphoric_and_medium_turns() {
+        let anaphoric_prompts = [
+            "it clicks; hmm harder and cooler",
+            "yes, start with 1B text",
+            "set it up for stet",
+        ];
+
+        for next_prompt in anaphoric_prompts {
+            let same_ts = 1_798_305_000_000i64;
+            let turns = vec![
+                NormalizedTurn {
+                    session_id: "sess-dialogue-ctx".to_owned(),
+                    turn_index: 0,
+                    prompt: Some("Give me three directions for the experiment.".to_owned()),
+                    response: Some(SUBSTANTIVE_PROPOSAL.to_owned()),
+                    timestamp_ms: Some(same_ts),
+                    response_timestamp_ms: Some(same_ts + 50_000),
+                    host: Some("claude".to_owned()),
+                    modality: None,
+                },
+                NormalizedTurn {
+                    session_id: "sess-dialogue-ctx".to_owned(),
+                    turn_index: 1,
+                    prompt: Some(next_prompt.to_owned()),
+                    response: None,
+                    timestamp_ms: Some(same_ts),
+                    response_timestamp_ms: None,
+                    host: Some("claude".to_owned()),
+                    modality: None,
+                },
+            ];
+            let opts = IngestOptions {
+                prompts_only: true,
+                ..Default::default()
+            };
+            let (prepared, filtered) = prepare_normalized_turns(
+                turns,
+                "claude",
+                Visibility::Public,
+                &opts,
+                "root-pub",
+                "bot-pub",
+                "Peter Wei",
+                None,
+            );
+            assert_eq!(filtered, 0);
+            assert_eq!(
+                prepared.len(),
+                3,
+                "expected TurnUser -> context_only TurnAssistant -> TurnUser for `{next_prompt}`"
+            );
+            assert_eq!(prepared[0].node.kind, NodeKind::TurnUser);
+            assert_eq!(prepared[0].node.parent_id, None);
+            assert_eq!(prepared[1].node.kind, NodeKind::TurnAssistant);
+            assert!(is_context_only_local_meta(&prepared[1].local_meta_json));
+            let asst_lm: Value = serde_json::from_str(&prepared[1].local_meta_json).unwrap();
+            assert_eq!(asst_lm["ui_state"], "canon");
+            assert_eq!(asst_lm["context_only"], true);
+            assert_eq!(asst_lm["selective_capture_reason"], "dialogue_context");
+            let asst_meta: Value =
+                serde_json::from_str(prepared[1].node.meta_json.as_deref().unwrap()).unwrap();
+            assert!(asst_meta.get("selective_capture_reason").is_none());
+            assert!(
+                prepared[1].node.created_at <= prepared[2].node.created_at,
+                "Case B assistant_ts ({}) must clamp <= next_ts ({})",
+                prepared[1].node.created_at,
+                prepared[2].node.created_at
+            );
+
+            // JCS parity: TurnUser keeps parent_id=None, exact turn_index, timestamp, and no micro_stance.
+            assert_eq!(prepared[2].node.kind, NodeKind::TurnUser);
+            assert_eq!(prepared[2].node.parent_id, None);
+            assert_eq!(prepared[2].node.created_at, same_ts);
+            let u_meta: Value =
+                serde_json::from_str(prepared[2].node.meta_json.as_deref().unwrap()).unwrap();
+            assert_eq!(u_meta["turn_index"], 1);
+            assert_eq!(u_meta["provenance_source"], "prompt_capture");
+            let u_lm: Value = serde_json::from_str(&prepared[2].local_meta_json).unwrap();
+            assert!(u_lm.get("micro_stance").is_none());
+        }
+    }
+
+    #[test]
+    fn prompts_only_skips_ops_polling_followups() {
+        for ops_turn in [
+            "status",
+            "status?",
+            "eta",
+            "eta?",
+            "report",
+            "check",
+            "ping",
+            "?",
+            "thanks",
+            "thank you",
+        ] {
+            let turns = vec![
+                NormalizedTurn {
+                    session_id: "sess-ops".to_owned(),
+                    turn_index: 0,
+                    prompt: Some("Start the training run on H100.".to_owned()),
+                    response: Some(SUBSTANTIVE_PROPOSAL.to_owned()),
+                    timestamp_ms: Some(1_798_308_000_000),
+                    response_timestamp_ms: Some(1_798_308_005_000),
+                    host: Some("codex".to_owned()),
+                    modality: None,
+                },
+                NormalizedTurn {
+                    session_id: "sess-ops".to_owned(),
+                    turn_index: 1,
+                    prompt: Some(ops_turn.to_owned()),
+                    response: None,
+                    timestamp_ms: Some(1_798_308_060_000),
+                    response_timestamp_ms: None,
+                    host: Some("codex".to_owned()),
+                    modality: None,
+                },
+            ];
+            let opts = IngestOptions {
+                prompts_only: true,
+                ..Default::default()
+            };
+            let (prepared, _) = prepare_normalized_turns(
+                turns,
+                "codex",
+                Visibility::Public,
+                &opts,
+                "root-pub",
+                "bot-pub",
+                "Peter Wei",
+                None,
+            );
+            assert_eq!(
+                prepared.len(),
+                2,
+                "ops-polling turn `{ops_turn}` must not capture TurnAssistant"
+            );
+            assert!(prepared.iter().all(|p| p.node.kind == NodeKind::TurnUser));
+        }
+    }
+
+    #[test]
+    fn prompts_only_selectively_captures_substantive_proposals_and_stamps_micro_stance() {
+        let cases = [
+            ("drop it", "reject", "micro_reject"),
+            ("yes", "endorse", "micro_endorse"),
+            ("go with your rec", "endorse", "micro_endorse"),
+        ];
+
+        for (micro_reply, expected_stance, expected_reason) in cases {
+            let turns = vec![
+                NormalizedTurn {
+                    session_id: "sess-decide".to_owned(),
+                    turn_index: 0,
+                    prompt: Some("Compare Option A and Option B for selective capture.".to_owned()),
+                    response: Some(SUBSTANTIVE_PROPOSAL.to_owned()),
+                    timestamp_ms: Some(1_798_310_000_000),
+                    response_timestamp_ms: None,
+                    host: Some("claude".to_owned()),
+                    modality: None,
+                },
+                NormalizedTurn {
+                    session_id: "sess-decide".to_owned(),
+                    turn_index: 1,
+                    prompt: Some(micro_reply.to_owned()),
+                    response: None,
+                    timestamp_ms: Some(1_798_310_030_000),
+                    response_timestamp_ms: None,
+                    host: Some("claude".to_owned()),
+                    modality: None,
+                },
+            ];
+            let opts = IngestOptions {
+                prompts_only: true,
+                // Even with an explicit min_chars floor, stance-bearing micro decision turns
+                // paired with a substantive proposal must never be filtered out as noise.
+                min_chars: Some(20),
+                ..Default::default()
+            };
+            let (prepared, filtered) = prepare_normalized_turns(
+                turns,
+                "claude",
+                Visibility::Public,
+                &opts,
+                "root-pub",
+                "bot-pub",
+                "Peter Wei",
+                None,
+            );
+            assert_eq!(
+                filtered, 0,
+                "micro decision turn `{micro_reply}` must not be dropped"
+            );
+            assert_eq!(
+                prepared.len(),
+                3,
+                "expected TurnUser -> TurnAssistant -> TurnUser for `{micro_reply}`"
+            );
+            assert_eq!(prepared[0].node.kind, NodeKind::TurnUser);
+            assert_eq!(prepared[1].node.kind, NodeKind::TurnAssistant);
+            assert_eq!(prepared[1].node.author_pubkey, "bot-pub");
+            assert!(prepared[1].replies_to_prev_in_session);
+            assert_eq!(prepared[1].node.created_at, 1_798_310_000_001);
+            assert!(
+                prepared[1].node.content.chars().count() <= SELECTIVE_ASSISTANT_PROPOSAL_MAX_CHARS
+            );
+            let asst_meta: Value =
+                serde_json::from_str(prepared[1].node.meta_json.as_deref().unwrap()).unwrap();
+            assert_eq!(asst_meta["provenance_role"], "bot");
+            assert_eq!(asst_meta["provenance_label"], "stet-ingest");
+            assert_eq!(asst_meta["provenance_source"], "actor_signature");
+            assert_eq!(asst_meta["host"], "claude");
+            assert!(asst_meta.get("selective_capture_reason").is_none());
+            assert!(
+                !is_context_only_local_meta(&prepared[1].local_meta_json),
+                "Case A micro-stance TurnAssistant must NOT be marked context_only"
+            );
+            let asst_lm: Value = serde_json::from_str(&prepared[1].local_meta_json).unwrap();
+            assert_eq!(asst_lm["ui_state"], "canon");
+            assert_eq!(asst_lm["selective_capture_reason"], expected_reason);
+
+            assert_eq!(prepared[2].node.kind, NodeKind::TurnUser);
+            assert_eq!(prepared[2].node.content, micro_reply);
+            let micro_lm: Value = serde_json::from_str(&prepared[2].local_meta_json).unwrap();
+            assert_eq!(micro_lm["micro_stance"], expected_stance);
+        }
+    }
+
+    #[test]
+    fn prompts_only_skips_trivial_and_code_dump_assistant_replies_even_when_endorsed() {
+        let code_dump = concat!(
+            "```rust\n",
+            "fn add(a: i32, b: i32) -> i32 {\n",
+            "    a + b\n",
+            "}\n",
+            "fn sub(a: i32, b: i32) -> i32 {\n",
+            "    a - b\n",
+            "}\n",
+            "```"
+        );
+        let turns = vec![
+            NormalizedTurn {
+                session_id: "sess-trivial".to_owned(),
+                turn_index: 0,
+                prompt: Some("Run cargo check.".to_owned()),
+                response: Some("Done.".to_owned()),
+                timestamp_ms: Some(1_798_320_000_000),
+                response_timestamp_ms: None,
+                host: Some("codex".to_owned()),
+                modality: None,
+            },
+            NormalizedTurn {
+                session_id: "sess-trivial".to_owned(),
+                turn_index: 1,
+                prompt: Some("yes".to_owned()),
+                response: Some(code_dump.to_owned()),
+                timestamp_ms: Some(1_798_320_010_000),
+                response_timestamp_ms: None,
+                host: Some("codex".to_owned()),
+                modality: None,
+            },
+            NormalizedTurn {
+                session_id: "sess-trivial".to_owned(),
+                turn_index: 2,
+                prompt: Some("yes".to_owned()),
+                response: None,
+                timestamp_ms: Some(1_798_320_020_000),
+                response_timestamp_ms: None,
+                host: Some("codex".to_owned()),
+                modality: None,
+            },
+        ];
+        let opts = IngestOptions {
+            prompts_only: true,
+            ..Default::default()
+        };
+        let (prepared, _) = prepare_normalized_turns(
+            turns,
+            "codex",
+            Visibility::Public,
+            &opts,
+            "root-pub",
+            "bot-pub",
+            "Peter Wei",
+            None,
+        );
+        assert_eq!(prepared.len(), 3);
+        assert!(prepared.iter().all(|p| p.node.kind == NodeKind::TurnUser));
+        for p in &prepared {
+            let lm: Value = serde_json::from_str(&p.local_meta_json).unwrap();
+            assert!(lm.get("micro_stance").is_none());
+        }
+    }
+
+    #[test]
+    fn prompts_only_handles_standalone_assistant_turn_before_micro_decision() {
+        let turns = vec![
+            NormalizedTurn {
+                session_id: "sess-standalone".to_owned(),
+                turn_index: 0,
+                prompt: None,
+                response: Some(SUBSTANTIVE_PROPOSAL.to_owned()),
+                timestamp_ms: Some(1_798_330_000_000),
+                response_timestamp_ms: None,
+                host: Some("hermes".to_owned()),
+                modality: None,
+            },
+            NormalizedTurn {
+                session_id: "sess-standalone".to_owned(),
+                turn_index: 1,
+                prompt: Some("drop it".to_owned()),
+                response: None,
+                timestamp_ms: Some(1_798_330_015_000),
+                response_timestamp_ms: None,
+                host: Some("hermes".to_owned()),
+                modality: None,
+            },
+        ];
+        let opts = IngestOptions {
+            prompts_only: true,
+            ..Default::default()
+        };
+        let (prepared, _) = prepare_normalized_turns(
+            turns,
+            "hermes",
+            Visibility::Public,
+            &opts,
+            "root-pub",
+            "bot-pub",
+            "Peter Wei",
+            None,
+        );
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(prepared[0].node.kind, NodeKind::TurnAssistant);
+        assert_eq!(prepared[0].node.created_at, 1_798_330_000_000);
+        let asst_meta: Value =
+            serde_json::from_str(prepared[0].node.meta_json.as_deref().unwrap()).unwrap();
+        assert!(asst_meta.get("selective_capture_reason").is_none());
+        let asst_lm: Value = serde_json::from_str(&prepared[0].local_meta_json).unwrap();
+        assert_eq!(asst_lm["ui_state"], "canon");
+        assert_eq!(asst_lm["selective_capture_reason"], "micro_reject");
+        assert_eq!(prepared[1].node.kind, NodeKind::TurnUser);
+        let micro_lm: Value = serde_json::from_str(&prepared[1].local_meta_json).unwrap();
+        assert_eq!(micro_lm["micro_stance"], "reject");
+    }
+
+    #[test]
+    fn antigravity_planner_response_and_hermes_pairing_preserve_response_for_selective_capture() {
+        let agy_jsonl = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-26T10:00:00Z",
+                "content": "<USER_REQUEST>\nCompare Option A and Option B.\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-26T10:00:05Z",
+                "content": "Checking the codebase first..."
+            }),
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-26T10:00:10Z",
+                "content": SUBSTANTIVE_PROPOSAL
+            }),
+            json!({
+                "step_index": 3,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-26T10:00:25Z",
+                "content": "<USER_REQUEST>\ngo with your rec\n</USER_REQUEST>"
+            }),
+        );
+        let agy_turns = parse_turns(&agy_jsonl, "conv-agy", true).unwrap();
+        assert_eq!(agy_turns.len(), 2);
+        assert_eq!(agy_turns[0].turn_index, 0);
+        assert_eq!(agy_turns[0].response.as_deref(), Some(SUBSTANTIVE_PROPOSAL));
+        assert_eq!(agy_turns[1].turn_index, 3);
+        assert_eq!(agy_turns[1].prompt.as_deref(), Some("go with your rec"));
+
+        // Hermes sequential pairing preserves per-user turn_index even across interleaved sessions.
+        let hermes_rows = vec![
+            HermesMessageRow {
+                session_id: "h-1".to_owned(),
+                role: "user".to_owned(),
+                content: "Compare Option A and Option B.".to_owned(),
+                timestamp: Some(json!(1_798_340_000.0)),
+            },
+            HermesMessageRow {
+                session_id: "h-2".to_owned(),
+                role: "user".to_owned(),
+                content: "Unrelated session turn.".to_owned(),
+                timestamp: Some(json!(1_798_340_005.0)),
+            },
+            HermesMessageRow {
+                session_id: "h-1".to_owned(),
+                role: "assistant".to_owned(),
+                content: SUBSTANTIVE_PROPOSAL.to_owned(),
+                timestamp: Some(json!(1_798_340_010.0)),
+            },
+            HermesMessageRow {
+                session_id: "h-1".to_owned(),
+                role: "user".to_owned(),
+                content: "drop it".to_owned(),
+                timestamp: Some(json!(1_798_340_020.0)),
+            },
+        ];
+        let hermes_turns = pair_hermes_message_rows(hermes_rows);
+        assert_eq!(hermes_turns.len(), 3);
+        assert_eq!(hermes_turns[0].turn_index, 0);
+        assert_eq!(
+            hermes_turns[0].response.as_deref(),
+            Some(SUBSTANTIVE_PROPOSAL)
+        );
+        assert_eq!(hermes_turns[1].turn_index, 1);
+        assert_eq!(hermes_turns[2].turn_index, 2);
+
+        let opts = IngestOptions {
+            prompts_only: true,
+            ..Default::default()
+        };
+        let (prepared, _) = prepare_normalized_turns(
+            hermes_turns,
+            "hermes",
+            Visibility::Public,
+            &opts,
+            "root-pub",
+            "bot-pub",
+            "Peter Wei",
+            None,
+        );
+        assert_eq!(prepared.len(), 4);
+        assert_eq!(prepared[0].node.kind, NodeKind::TurnUser);
+        assert_eq!(prepared[1].node.kind, NodeKind::TurnAssistant);
+        assert_eq!(prepared[2].node.kind, NodeKind::TurnUser);
+        assert_eq!(prepared[3].node.kind, NodeKind::TurnUser);
+        let lm: Value = serde_json::from_str(&prepared[3].local_meta_json).unwrap();
+        assert_eq!(lm["micro_stance"], "reject");
+    }
+
+    #[test]
+    fn equal_timestamp_turns_clamp_assistant_at_or_before_next_user_turn() {
+        let same_ts = 1_798_350_000_000i64;
+        for prompts_only in [true, false] {
+            let turns = vec![
+                NormalizedTurn {
+                    session_id: "sess-grok-equal".to_owned(),
+                    turn_index: 0,
+                    prompt: Some("Compare Option A and Option B for selective capture.".to_owned()),
+                    response: Some(SUBSTANTIVE_PROPOSAL.to_owned()),
+                    timestamp_ms: Some(same_ts),
+                    response_timestamp_ms: None,
+                    host: Some("grok".to_owned()),
+                    modality: None,
+                },
+                NormalizedTurn {
+                    session_id: "sess-grok-equal".to_owned(),
+                    turn_index: 1,
+                    prompt: Some("yes".to_owned()),
+                    response: None,
+                    timestamp_ms: Some(same_ts),
+                    response_timestamp_ms: None,
+                    host: Some("grok".to_owned()),
+                    modality: None,
+                },
+            ];
+            let opts = IngestOptions {
+                prompts_only,
+                ..Default::default()
+            };
+            let (prepared, _) = prepare_normalized_turns(
+                turns,
+                "grok",
+                Visibility::Public,
+                &opts,
+                "root-pub",
+                "bot-pub",
+                "Peter Wei",
+                None,
+            );
+            assert_eq!(prepared.len(), 3);
+            assert_eq!(prepared[0].node.kind, NodeKind::TurnUser);
+            assert_eq!(prepared[1].node.kind, NodeKind::TurnAssistant);
+            assert_eq!(prepared[2].node.kind, NodeKind::TurnUser);
+            assert_eq!(prepared[0].node.created_at, same_ts);
+            assert_eq!(prepared[2].node.created_at, same_ts);
+            assert!(
+                prepared[1].node.created_at <= prepared[2].node.created_at,
+                "prompts_only={prompts_only}: TurnAssistant ts ({}) must never exceed next TurnUser ts ({})",
+                prepared[1].node.created_at,
+                prepared[2].node.created_at
+            );
+            assert_eq!(prepared[1].node.created_at, same_ts);
+        }
+    }
+
+    #[test]
+    fn planner_response_and_jsonl_preserve_real_assistant_timestamp_between_turns() {
+        let u0_ts = parse_iso8601_ms("2026-12-26T10:00:00Z").unwrap();
+        let resp_ts = parse_iso8601_ms("2026-12-26T10:20:00Z").unwrap();
+        let u1_ts = parse_iso8601_ms("2026-12-26T10:21:00Z").unwrap();
+        assert_eq!(resp_ts - u0_ts, 20 * 60 * 1_000);
+        assert_eq!(u1_ts - resp_ts, 60 * 1_000);
+
+        let agy_jsonl = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-26T10:00:00Z",
+                "content": "<USER_REQUEST>\nCompare Option A and Option B.\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-26T10:05:00Z",
+                "content": "Checking the codebase first..."
+            }),
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-26T10:20:00Z",
+                "content": SUBSTANTIVE_PROPOSAL
+            }),
+            json!({
+                "step_index": 3,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-26T10:21:00Z",
+                "content": "<USER_REQUEST>\ngo with your rec\n</USER_REQUEST>"
+            }),
+        );
+        let agy_turns = parse_turns(&agy_jsonl, "conv-long-work", true).unwrap();
+        assert_eq!(agy_turns.len(), 2);
+        assert_eq!(agy_turns[0].turn_index, 0);
+        assert_eq!(agy_turns[0].timestamp_ms, Some(u0_ts));
+        assert_eq!(agy_turns[0].response_timestamp_ms, Some(resp_ts));
+        assert_eq!(agy_turns[1].turn_index, 3);
+        assert_eq!(agy_turns[1].timestamp_ms, Some(u1_ts));
+
+        let opts = IngestOptions {
+            prompts_only: true,
+            ..Default::default()
+        };
+        let (prepared, _) = prepare_normalized_turns(
+            agy_turns,
+            "antigravity",
+            Visibility::Public,
+            &opts,
+            "root-pub",
+            "bot-pub",
+            "Peter Wei",
+            None,
+        );
+        assert_eq!(prepared.len(), 3);
+        assert_eq!(prepared[0].node.kind, NodeKind::TurnUser);
+        assert_eq!(prepared[0].node.created_at, u0_ts);
+        assert_eq!(prepared[1].node.kind, NodeKind::TurnAssistant);
+        assert_eq!(prepared[1].node.created_at, resp_ts);
+        assert_eq!(prepared[2].node.kind, NodeKind::TurnUser);
+        assert_eq!(prepared[2].node.created_at, u1_ts);
+
+        // JSONL turn records carrying `response_timestamp_ms` (from sync_all.py) also preserve it.
+        let sync_jsonl = format!(
+            "{}\n{}\n",
+            json!({
+                "session_id": "sess-sync",
+                "turn_index": 0,
+                "timestamp": u0_ts,
+                "response_timestamp_ms": resp_ts,
+                "host": "claude",
+                "prompt": "Compare Option A and Option B.",
+                "response": SUBSTANTIVE_PROPOSAL
+            }),
+            json!({
+                "session_id": "sess-sync",
+                "turn_index": 1,
+                "timestamp": u1_ts,
+                "host": "claude",
+                "prompt": "yes"
+            }),
+        );
+        let sync_turns = parse_turns(&sync_jsonl, "claude", true).unwrap();
+        assert_eq!(sync_turns.len(), 2);
+        assert_eq!(sync_turns[0].timestamp_ms, Some(u0_ts));
+        assert_eq!(sync_turns[0].response_timestamp_ms, Some(resp_ts));
+        let (sync_prepared, _) = prepare_normalized_turns(
+            sync_turns,
+            "claude",
+            Visibility::Public,
+            &opts,
+            "root-pub",
+            "bot-pub",
+            "Peter Wei",
+            None,
+        );
+        assert_eq!(sync_prepared.len(), 3);
+        assert_eq!(sync_prepared[0].node.created_at, u0_ts);
+        assert_eq!(sync_prepared[1].node.created_at, resp_ts);
+        assert_eq!(sync_prepared[2].node.created_at, u1_ts);
+    }
+
+    #[test]
+    fn turn_assistant_meta_json_and_jcs_id_are_identical_between_case_a_and_case_b() {
+        let base_ts = 1_798_360_000_000i64;
+        let resp_ts = 1_798_360_020_000i64;
+        let next_ts = 1_798_360_040_000i64;
+
+        let make_turns = |followup: &str| {
+            vec![
+                NormalizedTurn {
+                    session_id: "sess-jcs-parity".to_owned(),
+                    turn_index: 7,
+                    prompt: Some("Compare Option A and Option B for selective capture.".to_owned()),
+                    response: Some(SUBSTANTIVE_PROPOSAL.to_owned()),
+                    timestamp_ms: Some(base_ts),
+                    response_timestamp_ms: Some(resp_ts),
+                    host: Some("antigravity".to_owned()),
+                    modality: Some("voice".to_owned()),
+                },
+                NormalizedTurn {
+                    session_id: "sess-jcs-parity".to_owned(),
+                    turn_index: 8,
+                    prompt: Some(followup.to_owned()),
+                    response: None,
+                    timestamp_ms: Some(next_ts),
+                    response_timestamp_ms: None,
+                    host: Some("antigravity".to_owned()),
+                    modality: Some("voice".to_owned()),
+                },
+            ]
+        };
+
+        let opts = IngestOptions {
+            prompts_only: true,
+            ..Default::default()
+        };
+        let (case_a, _) = prepare_normalized_turns(
+            make_turns("yes"),
+            "antigravity",
+            Visibility::Public,
+            &opts,
+            "root-pub",
+            "bot-pub",
+            "Peter Wei",
+            None,
+        );
+        let (case_b, _) = prepare_normalized_turns(
+            make_turns("yes, start with 1B text"),
+            "antigravity",
+            Visibility::Public,
+            &opts,
+            "root-pub",
+            "bot-pub",
+            "Peter Wei",
+            None,
+        );
+
+        assert_eq!(case_a.len(), 3);
+        assert_eq!(case_b.len(), 3);
+        let asst_a = &case_a[1];
+        let asst_b = &case_b[1];
+        assert_eq!(asst_a.node.kind, NodeKind::TurnAssistant);
+        assert_eq!(asst_b.node.kind, NodeKind::TurnAssistant);
+
+        let meta_a_str = asst_a.node.meta_json.as_deref().unwrap();
+        let meta_b_str = asst_b.node.meta_json.as_deref().unwrap();
+        assert_eq!(
+            meta_a_str, meta_b_str,
+            "signed TurnAssistant meta_json must be identical between Case A and Case B"
+        );
+        let meta_a: Value = serde_json::from_str(meta_a_str).unwrap();
+        assert!(meta_a.get("selective_capture_reason").is_none());
+        assert_eq!(meta_a["session_id"], "sess-jcs-parity");
+        assert_eq!(meta_a["turn_index"], 7);
+        assert_eq!(meta_a["host"], "antigravity");
+        assert_eq!(meta_a["modality"], "voice");
+
+        let id_a = compute_node_id(&asst_a.node, AuthorRole::Bot, meta_a_str);
+        let id_b = compute_node_id(&asst_b.node, AuthorRole::Bot, meta_b_str);
+        assert_eq!(
+            id_a, id_b,
+            "TurnAssistant JCS content-addressed ID must stay 100% identical across Case A and Case B"
+        );
+
+        let lm_a: Value = serde_json::from_str(&asst_a.local_meta_json).unwrap();
+        assert_eq!(lm_a["ui_state"], "canon");
+        assert_eq!(lm_a["selective_capture_reason"], "micro_endorse");
+        assert!(lm_a.get("context_only").is_none());
+
+        let lm_b: Value = serde_json::from_str(&asst_b.local_meta_json).unwrap();
+        assert_eq!(lm_b["ui_state"], "canon");
+        assert_eq!(lm_b["context_only"], true);
+        assert_eq!(lm_b["selective_capture_reason"], "dialogue_context");
     }
 }

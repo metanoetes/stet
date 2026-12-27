@@ -628,6 +628,7 @@ fn wp_u4_and_u5_topic_brief_folds_supersedes_invalidates_distills_and_settle_gat
             as_of: None,
             max_canon: Some(5),
             model: None,
+            exclude_session_id: None,
         })
         .unwrap();
     assert!(!brief1.abstained);
@@ -694,6 +695,7 @@ fn wp_u4_and_u5_topic_brief_folds_supersedes_invalidates_distills_and_settle_gat
             as_of: None,
             max_canon: Some(5),
             model: None,
+            exclude_session_id: None,
         })
         .unwrap();
     assert_eq!(
@@ -760,6 +762,7 @@ fn wp_u4_and_u5_topic_brief_folds_supersedes_invalidates_distills_and_settle_gat
             as_of: None,
             max_canon: Some(5),
             model: None,
+            exclude_session_id: None,
         })
         .unwrap();
     assert_ne!(

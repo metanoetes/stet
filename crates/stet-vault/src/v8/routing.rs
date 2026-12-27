@@ -1517,14 +1517,18 @@ impl Vault {
 
         let (pending_nodes, existing_memes, prior_pool, root_titles) =
             self.read_only(move |conn| {
-                // Fail-closed `vault_only` boundary: never transmit `vault_only`, pruned,
-                // off-the-record, or reply-pruned nodes over any HTTP compiler socket.
+                // Fail-closed `vault_only` & quarantine boundary: never transmit `vault_only`,
+                // pruned, off-the-record, reply-pruned, or quarantined `context_only` assistant
+                // nodes over any HTTP compiler socket.
                 let readable_pred = super::retrieval::READABLE_PREDICATE;
+                let not_quarantined_pred =
+                    super::retrieval::NOT_QUARANTINED_CONTEXT_ASSISTANT_PREDICATE;
                 let sql = format!(
                     "SELECT {NODE_COLUMNS} FROM nodes n \
                      JOIN node_effective_visibility ev ON ev.node_id = n.id \
                      LEFT JOIN v8_compile_meta cm ON cm.node_id = n.id \
                      WHERE {readable_pred} \
+                       AND {not_quarantined_pred} \
                        AND n.kind IN ('block','turn_user','turn_assistant') \
                        AND length(trim(n.content)) >= 32 \
                        AND (n.parent_id IS NULL OR NOT EXISTS ( \

@@ -4,6 +4,8 @@
 //! never talks to the network, and exposes no human-decision operations. Both the standalone
 //! `stet-mcp` binary and `stet mcp` invoke [`run_mcp_stdio`].
 
+#![recursion_limit = "256"]
+
 use std::env;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -17,6 +19,14 @@ const SERVER_NAME: &str = "stet-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_PROTOCOL: &str = "2025-11-25";
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const SERVER_INSTRUCTIONS: &str = "\
+Stet is a local, bi-temporal ontological memory vault. Prefer 1-2 targeted calls over broad sweeps:\n\
+- Topic synthesis & active canon: call `get_topic_brief` (pass `exclude_session_id` to skip the active session; use `lens: \"spar\"` for tensions, `\"lineage\"` for supersessions, `\"crossover\"` for cross-domain bridges).\n\
+- Position shifts & chronological arcs: call `query_timeline` (deduplicated chronological matches plus adjacent ±N session neighbors in one call).\n\
+- Adjacent turns inside a known session: call `get_session_turns` (supports `around_node_id`, `window`, `dedup`, `compact`, `include_assistant`).\n\
+- Targeted lookups: call `search_field` with `compact: true` (plus optional `since`, `session_id`, `exclude_session_id`, `provenance_role`, `sort`, `dedup`).\n\
+- Full untruncated hydration: call `get_nodes` with specific IDs from compact search/timeline hits.\n\
+- Credo argument webs & diachronic shifts: call `get_meme_web` and `get_chronology_findings`.";
 
 const NODE_KINDS: &[&str] = &[
     "turn_user",
@@ -39,6 +49,15 @@ const ARROW_ROLES: &[&str] = &[
 const PROPOSE_ARROW_ROLES: &[&str] = &["causal", "compilation", "associative", "preference"];
 const PROPOSE_NODE_ARROW_ROLES: &[&str] = &["causal", "compilation", "associative"];
 const TOPOLOGY_LENSES: &[&str] = &["default", "spar", "crossover", "lineage"];
+const PROVENANCE_ROLES: &[&str] = &[
+    "human",
+    "bot",
+    "unverified",
+    "human_accepted_ai",
+    "external",
+    "proxy_sim",
+];
+const SEARCH_SORTS: &[&str] = &["relevance", "chronological", "newest"];
 const ARROW_TYPE_PATTERN: &str = "^(replies_to|forks_from|merges|contains|span_of|member_of|compiles_from|interprets|distills|tagged_with|aliases|supports|contradicts|synthesizes|abstracts|supersedes|prefers|rejects|[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*)$";
 const PROPOSE_ARROW_TYPE_PATTERN: &str = "^(forks_from|merges|compiles_from|interprets|distills|tagged_with|aliases|supports|contradicts|synthesizes|abstracts|supersedes|prefers|rejects|[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*)$";
 
@@ -46,7 +65,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "search_field",
-            "description": "3-way hybrid entry (FTS5 BM25 + homogeneous sqlite-vec KNN + active meme tags) fused with RRF over macro/semantic nodes (excludes raw l2_burst snapshots and tool_run logs unless explicitly requested in kinds). Applies the vault_only/prune gates and abstains below min_score.",
+            "description": "3-way hybrid entry (FTS5 BM25 + homogeneous sqlite-vec KNN + active meme tags) fused with RRF over macro/semantic nodes (excludes raw l2_burst snapshots and tool_run logs unless explicitly requested in kinds). Supports optional temporal (`since`/`as_of`), `session_id`, `exclude_session_id`, and `provenance_role` filters, `sort` (`relevance`|`chronological`|`newest`), `dedup`, and `compact` projection (800-char content cap, omitting signatures/raw metadata). Applies the vault_only/prune gates and abstains below min_score.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -56,9 +75,73 @@ fn tools() -> Value {
                     "slice_id": {"type": "string", "default": "solo"},
                     "kinds": {"type": "array", "minItems": 1, "maxItems": 9, "uniqueItems": true,
                                "items": {"enum": NODE_KINDS}},
+                    "since": {"type": "integer", "minimum": 0},
                     "as_of": {"type": "integer", "minimum": 0},
+                    "session_id": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "exclude_session_id": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "provenance_role": {"enum": PROVENANCE_ROLES},
+                    "sort": {"enum": SEARCH_SORTS, "default": "relevance"},
+                    "dedup": {"type": "boolean", "default": false},
+                    "compact": {"type": "boolean", "default": false},
                     "min_score": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.20},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "query_timeline",
+            "description": "Chronological arc & position-shift retrieval in one call: runs 3-way hybrid search (BM25 + vector KNN + meme tags) with self-echo guard and deduplication, optionally expands ±N adjacent readable TurnUser neighbors from matched sessions (catching short follow-ups), and returns compact chronological records. Strictly fail-closed against vault_only, off_the_record, shredded, and pruned nodes.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "since": {"type": "integer", "minimum": 0},
+                    "until": {"type": "integer", "minimum": 0},
+                    "kinds": {"type": "array", "minItems": 1, "maxItems": 9, "uniqueItems": true,
+                              "items": {"enum": NODE_KINDS}},
+                    "provenance_role": {"enum": PROVENANCE_ROLES},
+                    "exclude_session_id": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "expand_session_neighbors": {"type": "integer", "minimum": 0, "maximum": 3, "default": 1},
+                    "dedup": {"type": "boolean", "default": true},
+                    "min_score": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.05},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 25}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "get_session_turns",
+            "description": "Fetch readable turns from one conversation session in chronological order, optionally windowed around a node_id (`around_node_id`/`window`), deduplicated (`dedup`), projected compactly (`compact`), or filtered to user turns only (`include_assistant: false`). Strictly excludes vault_only, off_the_record, shredded, and pruned turns.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["session_id"],
+                "properties": {
+                    "session_id": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "around_node_id": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "window": {"type": "integer", "minimum": 1, "maximum": 50, "default": 5},
+                    "dedup": {"type": "boolean", "default": false},
+                    "compact": {"type": "boolean", "default": false},
+                    "include_assistant": {"type": "boolean", "default": true},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "get_nodes",
+            "description": "Hydrate full untruncated content and metadata for up to 50 readable nodes by ID, with optional incident readable arrows. Fail-closed: vault_only, off_the_record, shredded, pruned, and unknown IDs are silently omitted.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ids"],
+                "properties": {
+                    "ids": {"type": "array", "minItems": 1, "maxItems": 50, "uniqueItems": true,
+                            "items": {"type": "string", "minLength": 1, "maxLength": 4096}},
+                    "include_arrows": {"type": "boolean", "default": false}
                 }
             },
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
@@ -110,7 +193,8 @@ fn tools() -> Value {
                     "lens": {"enum": TOPOLOGY_LENSES, "default": "default"},
                     "as_of": {"type": "integer", "minimum": 0},
                     "max_canon": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
-                    "model": {"type": "string", "minLength": 1, "maxLength": 128}
+                    "model": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "exclude_session_id": {"type": "string", "minLength": 1, "maxLength": 256}
                 }
             },
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
@@ -425,10 +509,33 @@ fn validate_string(value: &Value, name: &str, max_len: usize) -> Result<(), Stri
     }
 }
 
+fn parse_non_neg_i64(value: &Value, name: &str) -> Result<i64, String> {
+    match value.as_i64() {
+        Some(v) if v >= 0 => Ok(v),
+        _ => Err(format!("{name} must be a non-negative integer")),
+    }
+}
+
 fn validate_search(args: &Value) -> Result<(), String> {
     let object = args.as_object().ok_or("arguments must be an object")?;
     for key in object.keys() {
-        if !["query", "slice_id", "kinds", "as_of", "min_score", "limit"].contains(&key.as_str()) {
+        if ![
+            "query",
+            "slice_id",
+            "kinds",
+            "since",
+            "as_of",
+            "session_id",
+            "exclude_session_id",
+            "provenance_role",
+            "sort",
+            "dedup",
+            "compact",
+            "min_score",
+            "limit",
+        ]
+        .contains(&key.as_str())
+        {
             return Err(format!("unknown argument: {key}"));
         }
     }
@@ -449,21 +556,57 @@ fn validate_search(args: &Value) -> Result<(), String> {
             || items.len() > 9
             || items
                 .iter()
-                .any(|v| v.as_str().map(|s| !NODE_KINDS.contains(&s)).unwrap_or(true))
+                .any(|v| v.as_str().is_none_or(|s| !NODE_KINDS.contains(&s)))
         {
             return Err("kinds contains an unknown node kind".into());
         }
     }
-    if let Some(as_of) = object.get("as_of") {
-        if as_of.as_u64().is_none() {
-            return Err("as_of must be a non-negative integer".into());
+    let since_val = match object.get("since") {
+        Some(v) => Some(parse_non_neg_i64(v, "since")?),
+        None => None,
+    };
+    let as_of_val = match object.get("as_of") {
+        Some(v) => Some(parse_non_neg_i64(v, "as_of")?),
+        None => None,
+    };
+    if let (Some(since), Some(as_of)) = (since_val, as_of_val) {
+        if since > as_of {
+            return Err("since must be <= as_of".into());
+        }
+    }
+    if let Some(sid) = object.get("session_id") {
+        validate_string(sid, "session_id", 256)?;
+    }
+    if let Some(ex) = object.get("exclude_session_id") {
+        validate_string(ex, "exclude_session_id", 256)?;
+    }
+    if let Some(prov) = object.get("provenance_role") {
+        let s = prov.as_str().ok_or("provenance_role must be a string")?;
+        if !PROVENANCE_ROLES.contains(&s) {
+            return Err(format!("unknown provenance_role `{s}`"));
+        }
+    }
+    if let Some(sort) = object.get("sort") {
+        let s = sort.as_str().ok_or("sort must be a string")?;
+        if !SEARCH_SORTS.contains(&s) {
+            return Err("sort must be one of relevance, chronological, newest".into());
+        }
+    }
+    if let Some(dedup) = object.get("dedup") {
+        if !dedup.is_boolean() {
+            return Err("dedup must be a boolean".into());
+        }
+    }
+    if let Some(compact) = object.get("compact") {
+        if !compact.is_boolean() {
+            return Err("compact must be a boolean".into());
         }
     }
     if let Some(min_score) = object.get("min_score") {
         let Some(value) = min_score.as_f64() else {
             return Err("min_score must be a number".into());
         };
-        if !(0.0..=1.0).contains(&value) {
+        if !(value.is_finite() && (0.0..=1.0).contains(&value)) {
             return Err("min_score must be in [0, 1]".into());
         }
     }
@@ -473,6 +616,172 @@ fn validate_search(args: &Value) -> Result<(), String> {
         };
         if !(1..=100).contains(&value) {
             return Err("limit must be in 1..=100".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_query_timeline(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(
+        object,
+        &[
+            "query",
+            "since",
+            "until",
+            "kinds",
+            "provenance_role",
+            "exclude_session_id",
+            "expand_session_neighbors",
+            "dedup",
+            "min_score",
+            "limit",
+        ],
+    )?;
+    validate_string(
+        object
+            .get("query")
+            .ok_or_else(|| invalid("query is required"))?,
+        "query",
+        4096,
+    )
+    .map_err(invalid)?;
+    let since_val = match object.get("since") {
+        Some(v) => Some(parse_non_neg_i64(v, "since").map_err(invalid)?),
+        None => None,
+    };
+    let until_val = match object.get("until") {
+        Some(v) => Some(parse_non_neg_i64(v, "until").map_err(invalid)?),
+        None => None,
+    };
+    if let (Some(since), Some(until)) = (since_val, until_val) {
+        if since > until {
+            return Err(invalid("since must be <= until"));
+        }
+    }
+    if let Some(kinds) = object.get("kinds") {
+        let items = kinds
+            .as_array()
+            .ok_or_else(|| invalid("kinds must be an array"))?;
+        if items.is_empty()
+            || items.len() > 9
+            || items
+                .iter()
+                .any(|v| v.as_str().is_none_or(|s| !NODE_KINDS.contains(&s)))
+        {
+            return Err(invalid("kinds contains an unknown node kind"));
+        }
+    }
+    if let Some(prov) = object.get("provenance_role") {
+        let s = prov
+            .as_str()
+            .ok_or_else(|| invalid("provenance_role must be a string"))?;
+        if !PROVENANCE_ROLES.contains(&s) {
+            return Err(invalid(format!("unknown provenance_role `{s}`")));
+        }
+    }
+    if let Some(ex) = object.get("exclude_session_id") {
+        validate_string(ex, "exclude_session_id", 256).map_err(invalid)?;
+    }
+    if let Some(expand) = object.get("expand_session_neighbors") {
+        match expand.as_u64() {
+            Some(v) if v <= 3 => {}
+            _ => {
+                return Err(invalid(
+                    "expand_session_neighbors must be an integer in 0..=3",
+                ));
+            }
+        }
+    }
+    if let Some(dedup) = object.get("dedup") {
+        if !dedup.is_boolean() {
+            return Err(invalid("dedup must be a boolean"));
+        }
+    }
+    if let Some(min_score) = object.get("min_score") {
+        match min_score.as_f64() {
+            Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => {}
+            _ => return Err(invalid("min_score must be in [0, 1]")),
+        }
+    }
+    if let Some(limit) = object.get("limit") {
+        match limit.as_u64() {
+            Some(v) if (1..=50).contains(&v) => {}
+            _ => return Err(invalid("limit must be an integer in 1..=50")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_session_turns(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(
+        object,
+        &[
+            "session_id",
+            "around_node_id",
+            "window",
+            "dedup",
+            "compact",
+            "include_assistant",
+            "limit",
+        ],
+    )?;
+    validate_string(
+        object
+            .get("session_id")
+            .ok_or_else(|| invalid("session_id is required"))?,
+        "session_id",
+        256,
+    )
+    .map_err(invalid)?;
+    if let Some(around) = object.get("around_node_id") {
+        validate_string(around, "around_node_id", 4096).map_err(invalid)?;
+    }
+    if let Some(window) = object.get("window") {
+        match window.as_u64() {
+            Some(v) if (1..=50).contains(&v) => {}
+            _ => return Err(invalid("window must be an integer in 1..=50")),
+        }
+    }
+    for flag in ["dedup", "compact", "include_assistant"] {
+        if let Some(val) = object.get(flag) {
+            if !val.is_boolean() {
+                return Err(invalid(format!("{flag} must be a boolean")));
+            }
+        }
+    }
+    if let Some(limit) = object.get("limit") {
+        match limit.as_u64() {
+            Some(v) if (1..=500).contains(&v) => {}
+            _ => return Err(invalid("limit must be an integer in 1..=500")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_get_nodes(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(object, &["ids", "include_arrows"])?;
+    let ids = object
+        .get("ids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("ids is required and must be an array of strings"))?;
+    if ids.is_empty() || ids.len() > 50 {
+        return Err(invalid("ids must contain between 1 and 50 entries"));
+    }
+    for item in ids {
+        validate_string(item, "ids[]", 4096).map_err(invalid)?;
+    }
+    if let Some(flag) = object.get("include_arrows") {
+        if !flag.is_boolean() {
+            return Err(invalid("include_arrows must be a boolean"));
         }
     }
     Ok(())
@@ -832,6 +1141,7 @@ fn validate_topic_brief(args: &Value) -> Validation {
             "as_of",
             "max_canon",
             "model",
+            "exclude_session_id",
         ],
     )?;
     validate_string(
@@ -864,9 +1174,7 @@ fn validate_topic_brief(args: &Value) -> Validation {
         }
     }
     if let Some(as_of) = object.get("as_of") {
-        if as_of.as_u64().is_none() {
-            return Err(invalid("as_of must be a non-negative integer"));
-        }
+        parse_non_neg_i64(as_of, "as_of").map_err(invalid)?;
     }
     if let Some(max_canon) = object.get("max_canon") {
         match max_canon.as_u64() {
@@ -876,6 +1184,9 @@ fn validate_topic_brief(args: &Value) -> Validation {
     }
     if let Some(model) = object.get("model") {
         validate_model_arg(model).map_err(invalid)?;
+    }
+    if let Some(ex) = object.get("exclude_session_id") {
+        validate_string(ex, "exclude_session_id", 256).map_err(invalid)?;
     }
     Ok(())
 }
@@ -1450,6 +1761,9 @@ fn handle_call(socket_override: Option<&Path>, id: &Value, params: &Value) -> Va
         .unwrap_or_else(|| json!({}));
     let validation: Result<(), (&'static str, String)> = match name {
         "search_field" => validate_search(&args).map_err(|message| ("invalid_params", message)),
+        "query_timeline" => validate_query_timeline(&args),
+        "get_session_turns" => validate_session_turns(&args),
+        "get_nodes" => validate_get_nodes(&args),
         "walk_arrows" => validate_walk(&args).map_err(|message| ("invalid_params", message)),
         "get_node_subgraph" => {
             validate_subgraph(&args).map_err(|message| ("invalid_params", message))
@@ -1506,6 +1820,7 @@ fn handle_call(socket_override: Option<&Path>, id: &Value, params: &Value) -> Va
     let daemon_method = match name {
         "list_memome_flags" => "list_memome_flags_mcp",
         "set_memome_flag" => "set_memome_flag_mcp",
+        "get_nodes" => "get_readable_nodes_by_ids",
         other => other,
     };
     match daemon_call(socket_override, daemon_method, forwarded) {
@@ -1535,7 +1850,8 @@ fn handle_message(socket_override: Option<&Path>, message: &Value) -> Option<Val
                 json!({
                     "protocolVersion": protocol_version(requested),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}
+                    "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                    "instructions": SERVER_INSTRUCTIONS
                 }),
             ))
         }

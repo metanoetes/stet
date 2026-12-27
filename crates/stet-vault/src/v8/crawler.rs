@@ -30,9 +30,9 @@ use super::autowire::stem_word;
 use super::embedding::{cosine_similarity, hash_embedding_384, vector_from_blob, EMBEDDING_DIM};
 use super::memome::{
     emit_crawler_finding_in_tx, excerpt_clean, flag_decay_factor, is_crawler_anchor_type,
-    resolve_binding_profiles_in_conn, set_memome_flag_in_tx, EmitCrawlerFindingRequest,
-    FindingKind, FlagMarkKind, FlagPolarity, FlagSource, MemomeFlag, ResolvedBindingProfile,
-    SetMemomeFlagRequest, SuggestedEdge,
+    resolve_binding_profiles_in_conn, set_memome_flag_in_tx, species_unread_inbox_count_in_conn,
+    EmitCrawlerFindingRequest, FindingKind, FlagMarkKind, FlagPolarity, FlagSource, MemomeFlag,
+    ResolvedBindingProfile, SetMemomeFlagRequest, SuggestedEdge, MAX_UNREAD_PER_SPECIES,
 };
 use super::model::{ArrowRole, ArrowStatus, ArrowType, NodeKind};
 use super::protocol::promote_recurring_motifs_in_tx;
@@ -42,6 +42,7 @@ use super::routing::{
 };
 use super::{now_ms, schema, Vault};
 
+const ONE_HOUR_MS: i64 = 60 * 60 * 1_000;
 const TWELVE_HOURS_MS: i64 = 12 * 60 * 60 * 1_000;
 const SEVENTY_TWO_HOURS_MS: i64 = 72 * 60 * 60 * 1_000;
 const FOURTEEN_DAYS_MS: i64 = 14 * 24 * 60 * 60 * 1_000;
@@ -149,6 +150,8 @@ pub struct PatchNode {
     pub stance: String,
     pub score: f64,
     pub is_ep_loop: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// Assembled TAD + Enhancer–Promoter receptive field held in view by a bound crawler.
@@ -319,6 +322,10 @@ pub struct SpeciesCrawlReport {
     pub flags_pruned: usize,
     pub motifs_promoted: usize,
     pub llm_calls: usize,
+    #[serde(default)]
+    pub paused_inbox_full: bool,
+    #[serde(default)]
+    pub inbox_unread: usize,
     pub findings: Vec<CrawlerFindingSummary>,
 }
 
@@ -777,6 +784,47 @@ fn est_tokens(text: &str) -> usize {
     (text.chars().count() / 4).max(8)
 }
 
+fn extract_session_id_from_meta(meta_json: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(meta_json).ok()?;
+    val.get("session_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            val.get("dsh")
+                .and_then(|d| d.get("session_id"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn root_doc_id(snapshot: &TopologySnapshot, node_id: &str, now: i64) -> Option<String> {
+    let meta = snapshot.readable_node_at(node_id, now)?;
+    if !matches!(meta.kind, NodeKind::Block | NodeKind::Span) {
+        return None;
+    }
+    let mut cur_id = meta.id.as_str();
+    let mut visited = BTreeSet::new();
+    visited.insert(cur_id);
+    for _ in 0..8 {
+        let Some(cur_meta) = snapshot.readable_node_at(cur_id, now) else {
+            break;
+        };
+        let Some(ref pid) = cur_meta.parent_id else {
+            return Some(cur_meta.id.clone());
+        };
+        if !visited.insert(pid.as_str()) {
+            return Some(cur_meta.id.clone());
+        }
+        if snapshot.readable_node_at(pid, now).is_some() {
+            cur_id = pid.as_str();
+        } else {
+            return Some(cur_meta.id.clone());
+        }
+    }
+    Some(cur_id.to_owned())
+}
+
 fn load_node_vector_in_conn(
     conn: &Connection,
     node_id: &str,
@@ -1170,22 +1218,23 @@ pub(crate) fn build_receptive_patch_in_conn(
     }
 
     // Stage 4: MMR sublinear token packing.
-    let mut content_cache: HashMap<String, (NodeKind, String, i64, [f32; EMBEDDING_DIM])> =
-        HashMap::new();
-    let mut hydrate_one = |id: &str| -> Option<(NodeKind, String, i64, [f32; EMBEDDING_DIM])> {
+    type HydratedPatchEntry = (NodeKind, String, i64, [f32; EMBEDDING_DIM], Option<String>);
+    let mut content_cache: HashMap<String, HydratedPatchEntry> = HashMap::new();
+    let mut hydrate_one = |id: &str| -> Option<HydratedPatchEntry> {
         if let Some(v) = content_cache.get(id) {
             return Some(v.clone());
         }
         let meta = snapshot.readable_node_at(id, now)?;
-        let content: String = conn
+        let (content, meta_json): (String, String) = conn
             .query_row(
-                "SELECT content FROM nodes WHERE id = ?1",
+                "SELECT content, meta_json FROM nodes WHERE id = ?1",
                 params![id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .ok()?;
         let vec = hash_embedding_384(&content);
-        let entry = (meta.kind, content, meta.created_at, vec);
+        let session_id = extract_session_id_from_meta(&meta_json);
+        let entry = (meta.kind, content, meta.created_at, vec, session_id);
         content_cache.insert(id.to_owned(), entry.clone());
         Some(entry)
     };
@@ -1203,7 +1252,7 @@ pub(crate) fn build_receptive_patch_in_conn(
 
     // Pack promoter anchors first unconditionally.
     for aid in anchor_ids {
-        if let Some((kind, content, created_at, vec)) = hydrate_one(aid) {
+        if let Some((kind, content, created_at, vec, session_id)) = hydrate_one(aid) {
             let ex = excerpt_clean(&content, 600);
             let toks = est_tokens(&ex);
             used_tad_tokens += toks;
@@ -1217,6 +1266,7 @@ pub(crate) fn build_receptive_patch_in_conn(
                 stance: "endorsed".into(),
                 score: 1.0,
                 is_ep_loop: false,
+                session_id,
             });
         }
     }
@@ -1233,7 +1283,7 @@ pub(crate) fn build_receptive_patch_in_conn(
         let mut best_idx = None;
         let mut best_u = budget.min_marginal_score;
         for (idx, (id, mass, stance)) in remaining_tad.iter().enumerate() {
-            let Some((_, content, _, vec)) = hydrate_one(id) else {
+            let Some((_, content, _, vec, _)) = hydrate_one(id) else {
                 continue;
             };
             let toks = est_tokens(&excerpt_clean(&content, 480)).max(16) as f64;
@@ -1256,7 +1306,7 @@ pub(crate) fn build_receptive_patch_in_conn(
             break;
         };
         let (id, mass, stance) = remaining_tad.remove(idx);
-        if let Some((kind, content, created_at, vec)) = hydrate_one(&id) {
+        if let Some((kind, content, created_at, vec, session_id)) = hydrate_one(&id) {
             let ex = excerpt_clean(&content, 480);
             used_tad_tokens += est_tokens(&ex);
             chosen_ids.insert(id.clone());
@@ -1269,6 +1319,7 @@ pub(crate) fn build_receptive_patch_in_conn(
                 stance: stance.as_str().to_owned(),
                 score: (mass * 10_000.0).round() / 10_000.0,
                 is_ep_loop: false,
+                session_id,
             });
         }
     }
@@ -1285,7 +1336,7 @@ pub(crate) fn build_receptive_patch_in_conn(
         let mut best_idx = None;
         let mut best_u = budget.min_marginal_score;
         for (idx, (id, sim)) in remaining_ep.iter().enumerate() {
-            let Some((_, content, _, vec)) = hydrate_one(id) else {
+            let Some((_, content, _, vec, _)) = hydrate_one(id) else {
                 continue;
             };
             let toks = est_tokens(&excerpt_clean(&content, 480)).max(16) as f64;
@@ -1303,7 +1354,7 @@ pub(crate) fn build_receptive_patch_in_conn(
             break;
         };
         let (id, sim) = remaining_ep.remove(idx);
-        if let Some((kind, content, created_at, vec)) = hydrate_one(&id) {
+        if let Some((kind, content, created_at, vec, session_id)) = hydrate_one(&id) {
             let ex = excerpt_clean(&content, 480);
             used_ep_tokens += est_tokens(&ex);
             chosen_ids.insert(id.clone());
@@ -1316,6 +1367,7 @@ pub(crate) fn build_receptive_patch_in_conn(
                 stance: "endorsed".into(),
                 score: (sim * 10_000.0).round() / 10_000.0,
                 is_ep_loop: true,
+                session_id,
             });
         }
     }
@@ -1693,31 +1745,107 @@ impl Vault {
                 continue;
             }
 
+            // Pause finding-emitting crawlers BEFORE walking or calling any LLM when this
+            // species' subconscious inbox is already at `MAX_UNREAD_PER_SPECIES`.
+            let sp_name = species.as_str().to_owned();
+            let sp_for_unread = sp_name.clone();
+            let species_unread = self
+                .read_only(move |conn| species_unread_inbox_count_in_conn(conn, &sp_for_unread))?;
+            if !dry_run && species_unread >= MAX_UNREAD_PER_SPECIES {
+                species_reports.push(SpeciesCrawlReport {
+                    species: sp_name,
+                    steps_executed: 0,
+                    patches_inspected: 0,
+                    visited_ids: Vec::new(),
+                    findings_emitted: 0,
+                    findings_deduplicated: 0,
+                    flags_planted: 0,
+                    flags_pruned: 0,
+                    motifs_promoted: 0,
+                    llm_calls: 0,
+                    paused_inbox_full: true,
+                    inbox_unread: species_unread,
+                    findings: Vec::new(),
+                });
+                continue;
+            }
+            let max_findings = if dry_run {
+                max_findings
+            } else {
+                max_findings.min(MAX_UNREAD_PER_SPECIES.saturating_sub(species_unread))
+            };
+
             let snapshot = self.topology_snapshot()?;
             let (active_indices, plan_data) = analyze_topology_for_crawl(&snapshot, now);
 
             // Resolve epigenetic binding profiles + optional LLM endpoint on ReaderPool (no writer lock!).
-            let sp_name = species.as_str().to_owned();
             let dark_clone = plan_data.dark_matter_ids.clone();
             let parent_clone = plan_data.parent_children.clone();
-            let (profiles, audit_ep, compile_ep) = self.read_only(move |conn| {
-                let profiles = resolve_binding_profiles_in_conn(
-                    conn,
-                    &sp_name,
-                    &dark_clone,
-                    &parent_clone,
-                    now,
-                )?;
-                let (audit_ep, compile_ep) = if use_llm {
-                    let cfg = load_model_routing_in_conn(conn)?;
-                    let a = HttpChatEndpoint::resolve_for_audit(&cfg).ok().flatten();
-                    let c = HttpChatEndpoint::resolve_for_compile(&cfg).ok().flatten();
-                    (a, c)
-                } else {
-                    (None, None)
-                };
-                Ok((profiles, audit_ep, compile_ep))
-            })?;
+            let recent_dark_turn_ids: Vec<String> = if species == CrawlerSpecies::Logician {
+                snapshot
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        n.readable
+                            && !n.is_crawler_finding
+                            && !n.is_l2_burst
+                            && n.kind == NodeKind::TurnUser
+                            && plan_data.dark_matter_ids.contains(&n.id)
+                            && n.created_at <= now
+                            && now.saturating_sub(n.created_at) <= FOURTEEN_DAYS_MS
+                    })
+                    .map(|n| n.id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let (profiles, audit_ep, compile_ep, recent_substantive_turns) =
+                self.read_only(move |conn| {
+                    let profiles = resolve_binding_profiles_in_conn(
+                        conn,
+                        &sp_name,
+                        &dark_clone,
+                        &parent_clone,
+                        now,
+                    )?;
+                    let (audit_ep, compile_ep) = if use_llm {
+                        let cfg = load_model_routing_in_conn(conn)?;
+                        let a = HttpChatEndpoint::resolve_for_audit(&cfg).ok().flatten();
+                        let c = HttpChatEndpoint::resolve_for_compile(&cfg).ok().flatten();
+                        (a, c)
+                    } else {
+                        (None, None)
+                    };
+                    let mut substantive = BTreeSet::new();
+                    for tid in &recent_dark_turn_ids {
+                        let is_substantive = conn
+                            .query_row(
+                                "SELECT content, meta_json, local_meta_json FROM nodes WHERE id = ?1",
+                                params![tid],
+                                |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, String>(2)?,
+                                    ))
+                                },
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|(content, meta_json, local_meta_json)| {
+                                !super::credo_prompts::is_micro_turn_node(
+                                    &content,
+                                    &meta_json,
+                                    &local_meta_json,
+                                )
+                            });
+                        if is_substantive {
+                            substantive.insert(tid.clone());
+                        }
+                    }
+                    Ok((profiles, audit_ep, compile_ep, substantive))
+                })?;
 
             let mut visited_ids: Vec<String> = Vec::new();
             let mut visited_set: BTreeSet<String> = BTreeSet::new();
@@ -1937,10 +2065,26 @@ impl Vault {
                             }
                             p
                         });
-                        if prof.binding_mult <= 0.0 || (is_dark && prof.binding_mult < 0.2) {
+                        let effective_binding = if prof.binding_mult <= 0.0 {
                             continue;
-                        }
-                        let mut w = prof.binding_mult;
+                        } else if is_dark && prof.binding_mult < 0.2 {
+                            // Allow recent substantive `turn_user` dark-matter prompts into
+                            // Logician's seed pool (unless inhibited or on refractory cooldown)
+                            // so fresh cross-session pivots surface without waiting for Pioneer.
+                            if recent_substantive_turns.contains(&n.id)
+                                && !prof.human_inhibited
+                                && prof.refractory >= 0.99
+                                && prof.binding_mult
+                                    >= super::memome::DARK_MATTER_ACCESSIBILITY_BASELINE - 1e-9
+                            {
+                                0.5
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            prof.binding_mult
+                        };
+                        let mut w = effective_binding;
                         if plan_data.unbacked_load_ids.contains(&n.id) {
                             w *= 2.5;
                         }
@@ -2012,16 +2156,77 @@ impl Vault {
                             .tad_nodes
                             .iter()
                             .find(|n| plan_data.unbacked_load_ids.contains(&n.node_id));
-                        // 3) Cross-epoch semantic tension inside patch (distant timestamp >= 7d).
+                        // 3) Cross-epoch (>= 7d) or cross-session / cross-document (>= 1h) semantic
+                        //    tension inside patch, skipping exact-duplicate captures.
                         let cross_epoch_pair = patch.tad_nodes.first().and_then(|a| {
-                            patch.ep_loop_nodes.iter().find(|b| {
-                                b.score >= 0.55
-                                    && (a.created_at - b.created_at).abs() >= SEVEN_DAYS_MS
+                            let a_norm = a
+                                .excerpt
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                                .to_lowercase();
+                            let a_root = root_doc_id(&snapshot, &a.node_id, now);
+                            patch.ep_loop_nodes.iter().find_map(|b| {
+                                if b.score < 0.55 {
+                                    return None;
+                                }
+                                let b_norm = b
+                                    .excerpt
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                                    .to_lowercase();
+                                let is_dup = a_norm == b_norm
+                                    || (b_norm.chars().count() > 480
+                                        && b_norm
+                                            .strip_suffix('…')
+                                            .is_some_and(|prefix| a_norm.starts_with(prefix)));
+                                if is_dup {
+                                    return None;
+                                }
+                                let dt = a.created_at.abs_diff(b.created_at);
+                                if dt >= SEVEN_DAYS_MS as u64 {
+                                    return Some((
+                                        b,
+                                        "Cross-epoch",
+                                        "link cross-epoch semantic evolution",
+                                    ));
+                                }
+                                if dt >= ONE_HOUR_MS as u64 {
+                                    let distinct_sessions = match (&a.session_id, &b.session_id) {
+                                        (Some(sa), Some(sb)) => {
+                                            !sa.is_empty() && !sb.is_empty() && sa != sb
+                                        }
+                                        _ => false,
+                                    };
+                                    if distinct_sessions {
+                                        return Some((
+                                            b,
+                                            "Cross-session",
+                                            "link cross-session semantic evolution",
+                                        ));
+                                    }
+                                    let b_root = root_doc_id(&snapshot, &b.node_id, now);
+                                    let distinct_docs = match (a_root.as_deref(), b_root.as_deref())
+                                    {
+                                        (Some(ra), Some(rb)) => ra != rb,
+                                        _ => false,
+                                    };
+                                    if distinct_docs {
+                                        return Some((
+                                            b,
+                                            "Cross-document",
+                                            "link cross-document semantic evolution",
+                                        ));
+                                    }
+                                }
+                                None
                             })
                         });
 
                         let mut flags = Vec::new();
                         let mut finding = None;
+                        let mut llm_judged = false;
 
                         if let Some((_, src, dst)) = open_contra {
                             let s_ex = patch
@@ -2109,10 +2314,11 @@ impl Vault {
                             };
                             if gate.released() {
                                 llm_calls += 1;
+                                llm_judged = true;
                                 if let Some((summary, sal)) = try_llm_logician_judgment(ep, &patch)
                                 {
                                     let mut anchors = vec![chosen.clone()];
-                                    if let Some(other) = cross_epoch_pair {
+                                    if let Some((other, _, _)) = cross_epoch_pair {
                                         anchors.push(other.node_id.clone());
                                     }
                                     finding = Some(EmitCrawlerFindingRequest {
@@ -2130,30 +2336,36 @@ impl Vault {
                                     });
                                 }
                             }
-                        } else if let Some(other) = cross_epoch_pair {
-                            let anchor_ex = patch
-                                .tad_nodes
-                                .first()
-                                .map(|n| n.excerpt.as_str())
-                                .unwrap_or("");
+                        }
+                        if let Some((other, scope_label, edge_rationale)) =
+                            cross_epoch_pair.filter(|_| finding.is_none() && !llm_judged)
+                        {
+                            let anchor_node = patch.tad_nodes.first();
+                            let anchor_ex = anchor_node.map(|n| n.excerpt.as_str()).unwrap_or("");
+                            let anchor_ts = anchor_node.map(|n| n.created_at).unwrap_or(0);
+                            let (newer_id, older_id) = if other.created_at > anchor_ts {
+                                (other.node_id.clone(), chosen.clone())
+                            } else {
+                                (chosen.clone(), other.node_id.clone())
+                            };
                             finding = Some(EmitCrawlerFindingRequest {
                                 species: "logician".into(),
                                 finding_kind: FindingKind::LogicIssue,
                                 salience: 0.64,
                                 summary: format!(
-                                    "Cross-epoch semantic overlap (sim {:.2}) without lineage link between \"{}\" and \"{}\": verify whether your view shifted or needs `supersedes`.",
+                                    "{scope_label} semantic overlap (sim {:.2}) without lineage link between \"{}\" and \"{}\": verify whether your view shifted or needs `supersedes`.",
                                     other.score,
                                     excerpt_clean(anchor_ex, 100),
                                     excerpt_clean(&other.excerpt, 100)
                                 ),
-                                anchor_ids: vec![chosen.clone(), other.node_id.clone()],
+                                anchor_ids: vec![newer_id.clone(), older_id.clone()],
                                 walk_path: patch.core_ids.clone(),
                                 suggested_edge: Some(SuggestedEdge {
-                                    source_id: chosen.clone(),
-                                    target_id: other.node_id.clone(),
+                                    source_id: newer_id,
+                                    target_id: older_id,
                                     role: ArrowRole::Associative,
                                     arrow_type: ArrowType::Supersedes,
-                                    rationale: "link cross-epoch semantic evolution".into(),
+                                    rationale: edge_rationale.into(),
                                 }),
                                 evidence_hash: patch.evidence_hash.clone(),
                                 peer_slice_id: None,
@@ -2508,6 +2720,8 @@ impl Vault {
                 flags_pruned: 0,
                 motifs_promoted: 0,
                 llm_calls,
+                paused_inbox_full: false,
+                inbox_unread: species_unread.saturating_add(findings_emitted),
                 findings: finding_summaries,
             });
         }
@@ -2728,6 +2942,8 @@ impl Vault {
                 flags_pruned: expired_cnt,
                 motifs_promoted: 0,
                 llm_calls: 0,
+                paused_inbox_full: false,
+                inbox_unread: 0,
                 findings: Vec::new(),
             });
         }
@@ -2832,6 +3048,8 @@ impl Vault {
             flags_pruned: pruned_flags,
             motifs_promoted,
             llm_calls: 0,
+            paused_inbox_full: false,
+            inbox_unread: 0,
             findings: Vec::new(),
         })
     }

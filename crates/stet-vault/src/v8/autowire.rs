@@ -36,6 +36,165 @@ const ONE_HOUR_MS: i64 = 60 * 60 * 1_000;
 const MAX_EXPLICIT_MEMES_PER_NODE: usize = 12;
 const MAX_STEM_MEMES_PER_NODE: usize = 6;
 const MAX_PROPOSED_ARROWS_PER_BOT_NODE: usize = 8;
+const MAX_CACHED_CANON_MEMES: usize = 512;
+const MAX_STEM_AUTOWIRE_HUB_DEGREE: i64 = 64;
+
+const STOPWORD_MEME_LABELS: &[&str] = &[
+    "about",
+    "after",
+    "all",
+    "also",
+    "and",
+    "any",
+    "are",
+    "because",
+    "been",
+    "before",
+    "between",
+    "both",
+    "but",
+    "can",
+    "could",
+    "did",
+    "does",
+    "draft",
+    "drafts",
+    "each",
+    "either",
+    "file",
+    "files",
+    "for",
+    "from",
+    "had",
+    "has",
+    "have",
+    "her",
+    "here",
+    "hers",
+    "him",
+    "his",
+    "how",
+    "idea",
+    "ideas",
+    "if",
+    "into",
+    "is",
+    "item",
+    "items",
+    "its",
+    "just",
+    "link",
+    "links",
+    "may",
+    "might",
+    "misc",
+    "more",
+    "most",
+    "must",
+    "neither",
+    "nor",
+    "not",
+    "note",
+    "notes",
+    "now",
+    "off",
+    "once",
+    "only",
+    "our",
+    "ours",
+    "out",
+    "over",
+    "own",
+    "page",
+    "pages",
+    "part",
+    "parts",
+    "plan",
+    "plans",
+    "question",
+    "questions",
+    "review",
+    "same",
+    "she",
+    "should",
+    "some",
+    "status",
+    "still",
+    "such",
+    "summary",
+    "test",
+    "tests",
+    "than",
+    "that",
+    "the",
+    "their",
+    "theirs",
+    "them",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "those",
+    "through",
+    "todo",
+    "todos",
+    "too",
+    "under",
+    "until",
+    "update",
+    "updates",
+    "very",
+    "was",
+    "were",
+    "what",
+    "when",
+    "where",
+    "whether",
+    "which",
+    "while",
+    "who",
+    "whom",
+    "whose",
+    "why",
+    "will",
+    "wip",
+    "with",
+    "would",
+    "you",
+    "your",
+    "yours",
+];
+
+/// Return `true` when `label` is a stopword, generic meta-tag, single short token (`< 3` chars),
+/// or opaque date-prefixed filename meme that must never trigger L2.5 stem autowiring.
+pub fn is_stopword_meme_label(label: &str) -> bool {
+    let trimmed = label.trim().trim_start_matches('#').trim();
+    if trimmed.is_empty() || super::routing::is_opaque_filename_meme(trimmed) {
+        return true;
+    }
+    let tokens: Vec<String> = trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    let normalized = tokens.join(" ");
+    if BLOCKED_META_MEMES.contains(&normalized.as_str()) {
+        return true;
+    }
+    if tokens.len() == 1 {
+        let tok = &tokens[0];
+        return tok.chars().count() < 3 || STOPWORD_MEME_LABELS.contains(&tok.as_str());
+    }
+    // Reject multi-word phrases consisting solely of short tokens or stopwords (e.g. "how to",
+    // "how-to", "to-do", "in-the").
+    tokens
+        .iter()
+        .all(|tok| tok.chars().count() < 3 || STOPWORD_MEME_LABELS.contains(&tok.as_str()))
+}
 
 const BLOCKED_META_MEMES: &[&str] = &[
     "assistant",
@@ -439,26 +598,38 @@ fn load_canon_memes_with_stems_in_tx(
     tx: &Transaction<'_>,
 ) -> Result<Vec<(String, BTreeSet<String>)>, StoreError> {
     let mut stmt = tx.prepare(
-        "SELECT m.id, m.content \
+        "SELECT m.id, m.content, count(a.id) AS canon_count, max(a.created_at) AS last_witness_at \
          FROM nodes m \
          JOIN node_effective_visibility ev ON ev.node_id = m.id \
+         JOIN arrows a ON a.target_id = m.id \
+           AND a.role = 'associative' \
+           AND a.type = 'tagged_with' \
+           AND a.status = 'canon' \
+           AND a.valid_until IS NULL \
          WHERE m.kind = 'meme' \
            AND ev.effective_visibility <> 'vault_only' \
            AND COALESCE(json_extract(m.meta_json, '$.ui_state'), '') <> 'pruned' \
            AND COALESCE(json_extract(m.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-           AND (SELECT count(*) FROM arrows a \
-                WHERE a.target_id = m.id AND a.role = 'associative' \
-                  AND a.type = 'tagged_with' AND a.status = 'canon' \
-                  AND a.valid_until IS NULL) >= 2 \
-         ORDER BY m.created_at, m.id LIMIT 256",
+         GROUP BY m.id, m.content, m.created_at \
+         HAVING count(a.id) BETWEEN 2 AND ?1 \
+         ORDER BY canon_count DESC, last_witness_at DESC, m.created_at DESC, m.id DESC \
+         LIMIT 1024",
     )?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let rows = stmt.query_map(params![MAX_STEM_AUTOWIRE_HUB_DEGREE], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
     let mut out = Vec::new();
     for pair in rows {
         let (meme_id, meme_label) = pair?;
+        if is_stopword_meme_label(&meme_label) {
+            continue;
+        }
         let stems = prose_stems(&meme_label);
         if !stems.is_empty() {
             out.push((meme_id, stems));
+            if out.len() >= MAX_CACHED_CANON_MEMES {
+                break;
+            }
         }
     }
     Ok(out)
@@ -498,6 +669,18 @@ pub(crate) fn autowire_node_in_tx(
     autowire_node_with_cache_in_tx(tx, node_id, now, &mut canon_memes)
 }
 
+fn is_quarantined_context_assistant_in_tx(
+    tx: &Transaction<'_>,
+    node: &Node,
+) -> Result<bool, StoreError> {
+    if node.kind != NodeKind::TurnAssistant
+        || !super::credo_prompts::is_context_only_local_meta(&node.local_meta_json)
+    {
+        return Ok(false);
+    }
+    Ok(!super::retrieval::has_active_human_preference_target_in_conn(tx, &node.id)?)
+}
+
 fn autowire_node_with_cache_in_tx(
     tx: &Transaction<'_>,
     node_id: &str,
@@ -515,6 +698,12 @@ fn autowire_node_with_cache_in_tx(
         node.kind,
         NodeKind::Meme | NodeKind::Motif | NodeKind::ToolRun | NodeKind::Snapshot
     ) {
+        return Ok(report);
+    }
+
+    // Quarantine guard: unendorsed `context_only` `TurnAssistant` turns never mint `#meme` hubs
+    // or `tagged_with` arrows unless targeted by an active human-signed `canon` preference arrow.
+    if is_quarantined_context_assistant_in_tx(tx, &node)? {
         return Ok(report);
     }
 
@@ -657,7 +846,8 @@ fn autowire_node_with_cache_in_tx(
         if created {
             report.created_arrows += 1;
             if by_human
-                && canon_memes.len() < 256
+                && canon_memes.len() < MAX_CACHED_CANON_MEMES
+                && !is_stopword_meme_label(label)
                 && !canon_memes.iter().any(|(id, _)| id == &meme_id)
             {
                 let canon_count: i64 = tx.query_row(
@@ -668,7 +858,7 @@ fn autowire_node_with_cache_in_tx(
                     params![meme_id],
                     |r| r.get(0),
                 )?;
-                if canon_count >= 2 {
+                if (2..=MAX_STEM_AUTOWIRE_HUB_DEGREE).contains(&canon_count) {
                     let stems = prose_stems(label);
                     if !stems.is_empty() {
                         canon_memes.push((meme_id.clone(), stems));
@@ -1405,15 +1595,19 @@ impl Vault {
                 let ids: Vec<String> = if request.dry_run {
                     Vec::new()
                 } else {
-                    let mut stmt = tx.prepare(
+                    let not_quarantined_pred =
+                        super::retrieval::NOT_QUARANTINED_CONTEXT_ASSISTANT_PREDICATE;
+                    let sql = format!(
                         "SELECT n.id FROM nodes n \
                          JOIN node_effective_visibility ev ON ev.node_id = n.id \
                          WHERE ev.effective_visibility <> 'vault_only' \
                            AND n.kind IN ('turn_user','turn_assistant','block','span','trace_gloss') \
                            AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
                            AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
-                         ORDER BY n.created_at, n.id",
-                    )?;
+                           AND {not_quarantined_pred} \
+                         ORDER BY n.created_at, n.id"
+                    );
+                    let mut stmt = tx.prepare(&sql)?;
                     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
                     rows.collect::<rusqlite::Result<Vec<_>>>()?
                 };

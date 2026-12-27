@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use stet_vault::store::Key;
 use stet_vault::v8::{
-    NewLiveProjection, NewNode, NodeKind, ProjectionKind, RootEntropy, Vault, Visibility,
+    now_ms, AuthorRole, NewLiveProjection, NewNode, NodeKind, ProjectionKind, RootEntropy, Vault,
+    Visibility,
 };
 
 const KEY: [u8; 32] = [0x61; 32];
@@ -77,6 +78,21 @@ impl Mcp {
             response["result"]["protocolVersion"].as_str(),
             Some("2025-11-25")
         );
+        let instructions = response["result"]["instructions"]
+            .as_str()
+            .expect("initialize must include server instructions");
+        for expected_tool in [
+            "get_topic_brief",
+            "query_timeline",
+            "get_session_turns",
+            "get_nodes",
+            "search_field",
+        ] {
+            assert!(
+                instructions.contains(expected_tool),
+                "initialize instructions should guide callers to {expected_tool}: {instructions}"
+            );
+        }
         self.stdin
             .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
             .unwrap();
@@ -158,8 +174,11 @@ fn seed_vault(path: &Path) {
     vault.close().unwrap();
 }
 
-const TOOL_NAMES: [&str; 18] = [
+const TOOL_NAMES: [&str; 21] = [
     "search_field",
+    "query_timeline",
+    "get_session_turns",
+    "get_nodes",
     "walk_arrows",
     "get_node_subgraph",
     "get_topic_brief",
@@ -701,4 +720,1012 @@ fn mcp_exposes_the_section_10_2_tools_fail_closed_through_the_daemon() {
             "private text leaked: {text}"
         );
     }
+}
+
+#[test]
+fn mcp_pass1_search_timeline_session_and_get_nodes_fail_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault_path = temp.path().join("vault.db");
+    let socket = temp.path().join("vault.sock");
+
+    let long_body = format!("paper 2prime long treatise {}", "x".repeat(900));
+    {
+        let vault = Vault::open_with_entropy(
+            &vault_path,
+            Key::from_bytes(KEY),
+            RootEntropy::from_bytes(ENTROPY),
+        )
+        .expect("create v8 vault");
+        let root = vault.root_actor().unwrap().pubkey;
+        let bot = vault
+            .ensure_derived_actor(AuthorRole::Bot, "test:assistant")
+            .unwrap()
+            .pubkey;
+
+        let nodes = [
+            NewNode {
+                id: "visible".into(),
+                kind: NodeKind::Block,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: "alpha visible content".into(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: None,
+                created_at: 1_000,
+            },
+            NewNode {
+                id: "private".into(),
+                kind: NodeKind::Block,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: "alpha private content".into(),
+                visibility: Visibility::VaultOnly,
+                publish_after: None,
+                heads: vec![],
+                meta_json: None,
+                created_at: 1_000,
+            },
+            NewNode {
+                id: "long-visible".into(),
+                kind: NodeKind::Block,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: long_body.clone(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: None,
+                created_at: 1_200,
+            },
+            NewNode {
+                id: "unverified-note".into(),
+                kind: NodeKind::Block,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: "paper 2prime external import note".into(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(json!({"provenance_role": "unverified"}).to_string()),
+                created_at: 1_300,
+            },
+            NewNode {
+                id: "turn-1".into(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: "is paper 2prime legit?".into(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({
+                        "session_id": "sess-paper",
+                        "host": "hermes",
+                        "turn_index": 1,
+                        "provenance_role": "human"
+                    })
+                    .to_string(),
+                ),
+                created_at: 2_000,
+            },
+            NewNode {
+                id: "turn-1-dup".into(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: "  IS  paper   2prime  legit?  ".into(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({
+                        "session_id": "sess-paper",
+                        "host": "hermes",
+                        "turn_index": 2,
+                        "provenance_role": "human"
+                    })
+                    .to_string(),
+                ),
+                created_at: 2_010,
+            },
+            NewNode {
+                id: "turn-1-secret".into(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: "vault_only secret about paper 2prime".into(),
+                visibility: Visibility::VaultOnly,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({
+                        "session_id": "sess-paper",
+                        "host": "hermes",
+                        "turn_index": 3,
+                        "provenance_role": "human"
+                    })
+                    .to_string(),
+                ),
+                created_at: 2_050,
+            },
+            NewNode {
+                id: "turn-2-followup".into(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: "drop it".into(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({
+                        "session_id": "sess-paper",
+                        "host": "hermes",
+                        "turn_index": 4,
+                        "provenance_role": "human"
+                    })
+                    .to_string(),
+                ),
+                created_at: 2_100,
+            },
+            NewNode {
+                id: "turn-2-reply".into(),
+                kind: NodeKind::TurnAssistant,
+                author_pubkey: bot,
+                parent_id: Some("turn-2-followup".into()),
+                span: None,
+                content: "Understood, dropping paper 2prime.".into(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({
+                        "session_id": "sess-paper",
+                        "host": "hermes",
+                        "turn_index": 4,
+                        "provenance_role": "bot"
+                    })
+                    .to_string(),
+                ),
+                created_at: 2_150,
+            },
+            NewNode {
+                id: "turn-3-revisit".into(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: "actually paper 2prime holds up under scrutiny".into(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({
+                        "session_id": "sess-later",
+                        "host": "hermes",
+                        "turn_index": 1,
+                        "provenance_role": "human"
+                    })
+                    .to_string(),
+                ),
+                created_at: 5_000,
+            },
+            NewNode {
+                id: "turn-echo".into(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: "paper 2prime".into(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({
+                        "session_id": "sess-active",
+                        "host": "hermes",
+                        "turn_index": 1,
+                        "provenance_role": "human"
+                    })
+                    .to_string(),
+                ),
+                created_at: 9_995,
+            },
+        ];
+        for node in nodes {
+            vault.insert_node(node).unwrap();
+        }
+        for index in 0..8 {
+            vault
+                .insert_node(NewNode {
+                    id: format!("filler-{index}"),
+                    kind: NodeKind::Block,
+                    author_pubkey: root.clone(),
+                    parent_id: None,
+                    span: None,
+                    content: "unrelated filler text".into(),
+                    visibility: Visibility::Public,
+                    publish_after: None,
+                    heads: vec![],
+                    meta_json: None,
+                    created_at: 1_000,
+                })
+                .unwrap();
+        }
+        vault.close().unwrap();
+    }
+
+    let mut h = start(&vault_path, &socket);
+    let mut seen: Vec<String> = Vec::new();
+
+    // 1. `search_field` with `compact: true`, `since`, `sort: "chronological"`, `dedup: true`.
+    let resp = h.call(
+        100,
+        "search_field",
+        json!({
+            "query": "paper 2prime",
+            "since": 1500,
+            "as_of": 6000,
+            "sort": "chronological",
+            "dedup": true,
+            "compact": true,
+            "min_score": 0.01,
+            "limit": 20
+        }),
+    );
+    seen.push(text_of(&resp));
+    let compact_search = payload_of(&resp);
+    assert_eq!(compact_search["compact"], true);
+    assert_eq!(compact_search["abstained"], false);
+    let items = compact_search["items"].as_array().unwrap();
+    let ids: Vec<&str> = items.iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["turn-1", "turn-2-reply", "turn-3-revisit"]);
+    for item in items {
+        assert!(item.get("node").is_none());
+        assert!(item.get("author_pubkey").is_none());
+        assert!(item.get("author_sig").is_none());
+        assert!(item.get("meta_json").is_none());
+        assert!(item.get("local_meta_json").is_none());
+        assert!(item["date_iso"].as_str().is_some());
+        assert!(item["provenance_role"].as_str().is_some());
+        assert_eq!(item["content_truncated"], false);
+    }
+
+    // `search_field` newest sort + `session_id` + `provenance_role` + 800-char truncation.
+    let newest = payload_of(&h.call(
+        101,
+        "search_field",
+        json!({
+            "query": "paper 2prime",
+            "since": 1500,
+            "as_of": 6000,
+            "sort": "newest",
+            "dedup": true,
+            "compact": true,
+            "min_score": 0.01
+        }),
+    ));
+    let newest_ids: Vec<&str> = newest["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(newest_ids, vec!["turn-3-revisit", "turn-2-reply", "turn-1"]);
+
+    let by_session_resp = h.call(
+        102,
+        "search_field",
+        json!({
+            "query": "paper 2prime",
+            "session_id": "sess-paper",
+            "dedup": true,
+            "compact": true,
+            "min_score": 0.01
+        }),
+    );
+    seen.push(text_of(&by_session_resp));
+    let by_session = payload_of(&by_session_resp);
+    for item in by_session["items"].as_array().unwrap() {
+        assert_eq!(item["session_id"], "sess-paper");
+        assert_ne!(item["id"], "turn-1-secret");
+    }
+
+    let by_prov = payload_of(&h.call(
+        103,
+        "search_field",
+        json!({
+            "query": "paper 2prime",
+            "provenance_role": "unverified",
+            "compact": true,
+            "min_score": 0.01
+        }),
+    ));
+    let prov_ids: Vec<&str> = by_prov["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(prov_ids, vec!["unverified-note"]);
+    assert_eq!(by_prov["items"][0]["provenance_role"], "unverified");
+
+    let trunc = payload_of(&h.call(
+        104,
+        "search_field",
+        json!({
+            "query": "long treatise",
+            "compact": true,
+            "min_score": 0.01
+        }),
+    ));
+    assert_eq!(trunc["items"][0]["id"], "long-visible");
+    assert_eq!(trunc["items"][0]["content_truncated"], true);
+    assert_eq!(
+        trunc["items"][0]["content"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count(),
+        800
+    );
+
+    // 2. `query_timeline`: chronological arc + `is_neighbor: true` follow-up + self-echo guard + fail-closed `vault_only`.
+    let tl_resp = h.call(
+        110,
+        "query_timeline",
+        json!({
+            "query": "paper 2prime",
+            "until": 10000,
+            "expand_session_neighbors": 1,
+            "dedup": true,
+            "min_score": 0.01
+        }),
+    );
+    seen.push(text_of(&tl_resp));
+    let tl = payload_of(&tl_resp);
+    assert_eq!(tl["abstained"], false);
+    let tl_items = tl["items"].as_array().unwrap();
+    let tl_ids: Vec<&str> = tl_items.iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert!(
+        tl_ids.contains(&"turn-1"),
+        "primary matched turn missing: {tl_ids:?}"
+    );
+    assert!(
+        tl_ids.contains(&"turn-2-followup"),
+        "adjacent neighbor follow-up ('drop it') must be expanded: {tl_ids:?}"
+    );
+    assert!(
+        tl_ids.contains(&"turn-3-revisit"),
+        "later shift turn missing: {tl_ids:?}"
+    );
+    assert!(
+        !tl_ids.contains(&"turn-1-secret"),
+        "vault_only turn in same session must never leak: {tl_ids:?}"
+    );
+    assert!(
+        !tl_ids.contains(&"turn-1-dup"),
+        "duplicate turn must be deduplicated: {tl_ids:?}"
+    );
+    assert!(
+        !tl_ids.contains(&"turn-echo"),
+        "self-echo within 15s of until must be skipped: {tl_ids:?}"
+    );
+    // Strict chronological order across all returned items.
+    let timestamps: Vec<i64> = tl_items
+        .iter()
+        .map(|i| i["created_at"].as_i64().unwrap())
+        .collect();
+    assert!(
+        timestamps.windows(2).all(|w| w[0] <= w[1]),
+        "query_timeline must be chronologically sorted: {timestamps:?}"
+    );
+    let neighbor_item = tl_items
+        .iter()
+        .find(|i| i["id"] == "turn-2-followup")
+        .unwrap();
+    assert_eq!(neighbor_item["is_neighbor"], true);
+    assert_eq!(neighbor_item["content"], "drop it");
+    let primary_item = tl_items.iter().find(|i| i["id"] == "turn-1").unwrap();
+    assert_eq!(primary_item["is_neighbor"], false);
+
+    let tl_excluded = payload_of(&h.call(
+        111,
+        "query_timeline",
+        json!({
+            "query": "paper 2prime",
+            "until": 10000,
+            "exclude_session_id": "sess-later",
+            "min_score": 0.01
+        }),
+    ));
+    assert!(
+        tl_excluded["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["id"] != "turn-3-revisit"),
+        "exclude_session_id must exclude sess-later"
+    );
+
+    // 3. `get_session_turns`: chronological readable turns, dedup, compact, `include_assistant`, and fail-closed `vault_only`.
+    let sess_resp = h.call(
+        120,
+        "get_session_turns",
+        json!({"session_id": "sess-paper", "dedup": true, "include_assistant": true}),
+    );
+    seen.push(text_of(&sess_resp));
+    let sess = payload_of(&sess_resp);
+    let sess_ids: Vec<&str> = sess["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(sess_ids, vec!["turn-1", "turn-2-followup", "turn-2-reply"]);
+
+    let sess_user_compact = payload_of(&h.call(
+        121,
+        "get_session_turns",
+        json!({
+            "session_id": "sess-paper",
+            "dedup": true,
+            "compact": true,
+            "include_assistant": false
+        }),
+    ));
+    assert_eq!(sess_user_compact["compact"], true);
+    let user_ids: Vec<&str> = sess_user_compact["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(user_ids, vec!["turn-1", "turn-2-followup"]);
+    assert!(sess_user_compact["nodes"][0].get("author_pubkey").is_none());
+
+    let around_secret = h.call(
+        122,
+        "get_session_turns",
+        json!({"session_id": "sess-paper", "around_node_id": "turn-1-secret", "window": 2}),
+    );
+    let around_missing = h.call(
+        123,
+        "get_session_turns",
+        json!({"session_id": "sess-paper", "around_node_id": "missing-turn", "window": 2}),
+    );
+    seen.push(text_of(&around_secret));
+    assert_eq!(
+        payload_of(&around_secret)["nodes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        text_of(&around_secret),
+        text_of(&around_missing),
+        "around_node_id on vault_only turn must be indistinguishable from unknown"
+    );
+
+    // 4. `get_nodes`: full untruncated hydration for visible nodes; fail-closed silent omission for `vault_only`.
+    let nodes_with_priv = h.call(
+        130,
+        "get_nodes",
+        json!({"ids": ["visible", "long-visible", "private"]}),
+    );
+    seen.push(text_of(&nodes_with_priv));
+    let hydrated = payload_of(&nodes_with_priv);
+    let hydrated_ids: Vec<&str> = hydrated["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(hydrated_ids, vec!["visible", "long-visible"]);
+    assert!(
+        hydrated["effective_visibility_by_id"]
+            .get("private")
+            .is_none(),
+        "private id must never appear in effective_visibility_by_id"
+    );
+    assert_eq!(
+        hydrated["nodes"][1]["content"].as_str().unwrap(),
+        long_body,
+        "get_nodes must return full untruncated content"
+    );
+
+    let with_priv_only = h.call(131, "get_nodes", json!({"ids": ["visible", "private"]}));
+    let with_unknown = h.call(
+        132,
+        "get_nodes",
+        json!({"ids": ["visible", "no-such-node"]}),
+    );
+    assert_eq!(
+        text_of(&with_priv_only),
+        text_of(&with_unknown),
+        "get_nodes must make vault_only and missing IDs byte-identical"
+    );
+
+    // 5. Invalid args rejected at the MCP boundary (`additionalProperties: false` & range checks).
+    for (req_id, tool, bad_args) in [
+        (
+            140,
+            "search_field",
+            json!({"query": "alpha", "bogus": true}),
+        ),
+        (
+            141,
+            "search_field",
+            json!({"query": "alpha", "since": 5000, "as_of": 1000}),
+        ),
+        (
+            142,
+            "search_field",
+            json!({"query": "alpha", "sort": "random"}),
+        ),
+        (
+            143,
+            "search_field",
+            json!({"query": "alpha", "provenance_role": "alien"}),
+        ),
+        (
+            144,
+            "query_timeline",
+            json!({"query": "alpha", "unknown_flag": 1}),
+        ),
+        (
+            145,
+            "query_timeline",
+            json!({"query": "alpha", "expand_session_neighbors": 4}),
+        ),
+        (
+            146,
+            "query_timeline",
+            json!({"query": "alpha", "since": 5000, "until": 1000}),
+        ),
+        (
+            147,
+            "get_session_turns",
+            json!({"session_id": "sess-paper", "bogus": true}),
+        ),
+        (
+            148,
+            "get_session_turns",
+            json!({"session_id": "sess-paper", "window": 0}),
+        ),
+        (
+            149,
+            "get_nodes",
+            json!({"ids": ["visible"], "include_children": true}),
+        ),
+        (150, "get_nodes", json!({"ids": []})),
+        (
+            151,
+            "get_nodes",
+            json!({"ids": (0..51).map(|i| format!("id-{i}")).collect::<Vec<_>>()}),
+        ),
+    ] {
+        let bad = h.call(req_id, tool, bad_args);
+        assert_eq!(
+            error_code(&bad),
+            "invalid_params",
+            "expected invalid_params for {tool} #{req_id}: {bad}"
+        );
+    }
+
+    for text in &seen {
+        assert!(
+            !text.contains("alpha private content") && !text.contains("vault_only secret"),
+            "private text leaked: {text}"
+        );
+    }
+}
+
+#[test]
+fn mcp_pass1_windowed_dedup_resolved_turn_index_and_filtered_search() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault_path = temp.path().join("vault.db");
+    let socket = temp.path().join("vault.sock");
+
+    {
+        let vault = Vault::open_with_entropy(
+            &vault_path,
+            Key::from_bytes(KEY),
+            RootEntropy::from_bytes(ENTROPY),
+        )
+        .expect("create v8 vault");
+        let root = vault.root_actor().unwrap().pubkey;
+
+        // 1. Repeated identical operational prompt ("go") at Turn 1 (t=1_000) and Turn 4
+        // (t=500_000, >120s apart) plus a hook-vs-backfill duplicate within 120s of Turn 4
+        // (t=505_000, turn_index=0) and a whitespace-variant self-echo near until=600_000.
+        let session_nodes = [
+            ("rep-turn-1", "go", 1, 1_000, "sess-repeat"),
+            (
+                "rep-turn-2",
+                "early setup before long pause",
+                2,
+                2_000,
+                "sess-repeat",
+            ),
+            (
+                "rep-turn-3",
+                "before late pivot zeta_marker",
+                3,
+                499_000,
+                "sess-repeat",
+            ),
+            ("rep-turn-4", "go", 4, 500_000, "sess-repeat"),
+            ("rep-turn-4-dup", "  GO  ", 0, 505_000, "sess-repeat"),
+            (
+                "rep-turn-5",
+                "after late verification",
+                5,
+                506_000,
+                "sess-repeat",
+            ),
+            (
+                "rep-echo",
+                "  zeta_marker\n\t ",
+                1,
+                599_000,
+                "sess-active-echo",
+            ),
+            (
+                "turn-resolved",
+                "resolved turn marker omega_signal",
+                0,
+                300_000,
+                "sess-resolved",
+            ),
+            (
+                "recent-target",
+                "starvation_token recent note",
+                1,
+                450_000,
+                "sess-recent-target",
+            ),
+        ];
+        for (id, content, turn_index, created_at, session_id) in session_nodes {
+            vault
+                .insert_node(NewNode {
+                    id: id.into(),
+                    kind: NodeKind::TurnUser,
+                    author_pubkey: root.clone(),
+                    parent_id: None,
+                    span: None,
+                    content: content.into(),
+                    visibility: Visibility::Public,
+                    publish_after: None,
+                    heads: vec![],
+                    meta_json: Some(
+                        json!({
+                            "session_id": session_id,
+                            "host": "hermes",
+                            "turn_index": turn_index,
+                            "provenance_role": "human"
+                        })
+                        .to_string(),
+                    ),
+                    created_at,
+                })
+                .unwrap();
+        }
+        vault
+            .update_local_meta("turn-resolved", json!({ "resolved_turn_index": 7 }))
+            .unwrap();
+
+        // 270 older filler matches (> old 256 BM25/KNN cap) with higher term frequency so an
+        // unpushed query would completely starve `recent-target`.
+        for idx in 0..270i64 {
+            vault
+                .insert_node(NewNode {
+                    id: format!("old-filler-{idx:03}"),
+                    kind: NodeKind::TurnUser,
+                    author_pubkey: root.clone(),
+                    parent_id: None,
+                    span: None,
+                    content: "starvation_token starvation_token old filler".into(),
+                    visibility: Visibility::Public,
+                    publish_after: None,
+                    heads: vec![],
+                    meta_json: Some(
+                        json!({
+                            "session_id": "sess-old-filler",
+                            "host": "hermes",
+                            "turn_index": idx + 1,
+                            "provenance_role": "human"
+                        })
+                        .to_string(),
+                    ),
+                    created_at: 10_000 + idx,
+                })
+                .unwrap();
+        }
+        vault.close().unwrap();
+    }
+
+    let mut h = start(&vault_path, &socket);
+
+    // A. `get_session_turns(dedup=true)` keeps BOTH `"go"` turns (>120s apart) in chronological
+    // order while collapsing `rep-turn-4-dup` (5s after `rep-turn-4`, <=120s).
+    let full_sess = payload_of(&h.call(
+        200,
+        "get_session_turns",
+        json!({
+            "session_id": "sess-repeat",
+            "dedup": true,
+            "include_assistant": false
+        }),
+    ));
+    let full_ids: Vec<&str> = full_sess["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        full_ids,
+        vec![
+            "rep-turn-1",
+            "rep-turn-2",
+            "rep-turn-3",
+            "rep-turn-4",
+            "rep-turn-5"
+        ]
+    );
+
+    // `get_session_turns(dedup=true, around_node_id="rep-turn-4", window=1)` slices neighbors
+    // around Turn 4 (NOT Turn 1).
+    let around_t4 = payload_of(&h.call(
+        201,
+        "get_session_turns",
+        json!({
+            "session_id": "sess-repeat",
+            "dedup": true,
+            "around_node_id": "rep-turn-4",
+            "window": 1,
+            "include_assistant": false
+        }),
+    ));
+    let around_ids: Vec<&str> = around_t4["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(around_ids, vec!["rep-turn-3", "rep-turn-4", "rep-turn-5"]);
+
+    // `query_timeline` on `"go"` keeps BOTH distinct `"go"` turns in chronological order and
+    // expands neighbors around both Turn 1 and Turn 4 while skipping `rep-turn-4-dup`.
+    let tl_go = payload_of(&h.call(
+        202,
+        "query_timeline",
+        json!({
+            "query": "go",
+            "until": 600_000,
+            "expand_session_neighbors": 1,
+            "dedup": true,
+            "min_score": 0.01
+        }),
+    ));
+    let tl_go_items = tl_go["items"].as_array().unwrap();
+    let tl_go_ids: Vec<&str> = tl_go_items
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tl_go_ids,
+        vec![
+            "rep-turn-1",
+            "rep-turn-2",
+            "rep-turn-3",
+            "rep-turn-4",
+            "rep-turn-5"
+        ]
+    );
+    let tl_go_primary_ids: Vec<&str> = tl_go_items
+        .iter()
+        .filter(|i| i["is_neighbor"] == false)
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    let tl_go_neighbor_ids: Vec<&str> = tl_go_items
+        .iter()
+        .filter(|i| i["is_neighbor"] == true)
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(tl_go_primary_ids, vec!["rep-turn-1", "rep-turn-4"]);
+    assert_eq!(
+        tl_go_neighbor_ids,
+        vec!["rep-turn-2", "rep-turn-3", "rep-turn-5"]
+    );
+
+    // `query_timeline` on `"zeta_marker"` expands `rep-turn-4` (`"go"` at t=500_000) as Turn 3's
+    // +1 neighbor (proving Turn 4 did not collapse into Turn 1) and skips whitespace-variant echo
+    // `rep-echo` within 15s of `until=600_000`.
+    let tl_zeta = payload_of(&h.call(
+        203,
+        "query_timeline",
+        json!({
+            "query": "zeta_marker",
+            "until": 600_000,
+            "expand_session_neighbors": 1,
+            "dedup": true,
+            "min_score": 0.01
+        }),
+    ));
+    let tl_zeta_ids: Vec<&str> = tl_zeta["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(tl_zeta_ids, vec!["rep-turn-2", "rep-turn-3", "rep-turn-4"]);
+    assert!(
+        !tl_zeta_ids.contains(&"rep-echo"),
+        "whitespace-variant self-echo must be skipped"
+    );
+
+    // B. `resolved_turn_index` in `local_meta_json` overrides placeholder `meta_json.turn_index == 0`
+    // across `search_field(compact=true)`, `query_timeline`, and `get_session_turns(compact=true)`.
+    let resolved_search = payload_of(&h.call(
+        204,
+        "search_field",
+        json!({
+            "query": "omega_signal",
+            "compact": true,
+            "min_score": 0.01
+        }),
+    ));
+    assert_eq!(resolved_search["items"][0]["id"], "turn-resolved");
+    assert_eq!(resolved_search["items"][0]["turn_index"], 7);
+
+    let resolved_tl = payload_of(&h.call(
+        205,
+        "query_timeline",
+        json!({
+            "query": "omega_signal",
+            "until": 600_000,
+            "expand_session_neighbors": 0,
+            "min_score": 0.01
+        }),
+    ));
+    assert_eq!(resolved_tl["items"][0]["id"], "turn-resolved");
+    assert_eq!(resolved_tl["items"][0]["turn_index"], 7);
+
+    let resolved_sess = payload_of(&h.call(
+        206,
+        "get_session_turns",
+        json!({
+            "session_id": "sess-resolved",
+            "compact": true
+        }),
+    ));
+    assert_eq!(resolved_sess["nodes"][0]["id"], "turn-resolved");
+    assert_eq!(resolved_sess["nodes"][0]["turn_index"], 7);
+
+    // C. Filtered `search_field` over 270 older higher-TF filler matches must not starve:
+    // verify `since`, `exclude_session_id`, and `session_id` (with `slice_id: "solo"`).
+    for (req_id, args) in [
+        (
+            207,
+            json!({
+                "query": "starvation_token",
+                "since": 400_000,
+                "compact": true,
+                "min_score": 0.01,
+                "limit": 5
+            }),
+        ),
+        (
+            208,
+            json!({
+                "query": "starvation_token",
+                "exclude_session_id": "sess-old-filler",
+                "compact": true,
+                "min_score": 0.01,
+                "limit": 5
+            }),
+        ),
+        (
+            209,
+            json!({
+                "query": "starvation_token",
+                "slice_id": "solo",
+                "session_id": "sess-recent-target",
+                "compact": true,
+                "min_score": 0.01,
+                "limit": 5
+            }),
+        ),
+    ] {
+        let res = payload_of(&h.call(req_id, "search_field", args));
+        assert_eq!(res["abstained"], false, "req #{req_id}: {res}");
+        let items = res["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "req #{req_id}: {res}");
+        assert_eq!(items[0]["id"], "recent-target", "req #{req_id}: {res}");
+        let routes: Vec<&str> = items[0]["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["route"].as_str().unwrap())
+            .collect();
+        assert!(
+            routes.contains(&"bm25"),
+            "req #{req_id} must surface recent-target via pushed-down BM25: {routes:?}"
+        );
+        assert!(
+            routes.contains(&"vector"),
+            "req #{req_id} must surface recent-target via vector route: {routes:?}"
+        );
+    }
+
+    // D. MCP boundary strictness: `get_topic_brief` rejects `as_of > i64::MAX`, and
+    // `search_field` rejects blank `exclude_session_id`.
+    let huge_as_of = h.call(
+        210,
+        "get_topic_brief",
+        json!({"query": "omega_signal", "as_of": u64::MAX}),
+    );
+    assert_eq!(error_code(&huge_as_of), "invalid_params");
+
+    let empty_ex = h.call(
+        211,
+        "search_field",
+        json!({"query": "omega_signal", "exclude_session_id": "   "}),
+    );
+    assert_eq!(error_code(&empty_ex), "invalid_params");
+}
+
+#[test]
+fn mcp_pass2_query_timeline_future_since_abstains_cleanly() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault_path = temp.path().join("vault.db");
+    let socket = temp.path().join("vault.sock");
+    seed_vault(&vault_path);
+
+    let mut h = start(&vault_path, &socket);
+
+    // Baseline: the seeded visible node matches when `since` is omitted.
+    let baseline = payload_of(&h.call(
+        2,
+        "query_timeline",
+        json!({"query": "alpha", "min_score": 0.01}),
+    ));
+    assert_eq!(baseline["abstained"], false, "{baseline}");
+    assert!(
+        baseline["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == "visible"),
+        "expected visible node in baseline timeline: {baseline}"
+    );
+
+    // Future `since` with omitted `until` abstains cleanly (`isError: false`, `abstained: true`, `items: []`).
+    let future_since = now_ms() + 86_400_000;
+    let resp = h.call(
+        3,
+        "query_timeline",
+        json!({"query": "alpha", "since": future_since}),
+    );
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    let payload = payload_of(&resp);
+    assert_eq!(payload["abstained"], true, "{payload}");
+    assert_eq!(payload["items"], json!([]), "{payload}");
+    assert_eq!(payload["primary_count"], 0, "{payload}");
+    assert_eq!(payload["neighbor_count"], 0, "{payload}");
+    assert_eq!(payload["since"], future_since, "{payload}");
 }

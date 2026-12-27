@@ -986,6 +986,7 @@ fn settle_edition_quoted_block_has_no_human_trace_and_resolves_external_provenan
             as_of: Some(now_ms() + 10_000),
             max_canon: Some(10),
             model: None,
+            exclude_session_id: None,
         })
         .unwrap();
     assert!(
@@ -3560,6 +3561,7 @@ fn bot_pruned_replies_to_cannot_censor_human_node_and_propose_arrow_forbids_repl
             as_of: Some(now_ms() + 10_000),
             max_canon: Some(5),
             model: None,
+            exclude_session_id: None,
         })
         .unwrap();
     assert!(
@@ -4248,6 +4250,7 @@ fn bot_proposed_supersedes_never_erases_human_live_canon_or_pollutes_pivots() {
             max_canon: Some(10),
             peer_slice_id: None,
             model: None,
+            exclude_session_id: None,
         })
         .unwrap();
     assert!(
@@ -4315,6 +4318,7 @@ fn bot_proposed_supersedes_never_erases_human_live_canon_or_pollutes_pivots() {
             max_canon: Some(10),
             peer_slice_id: None,
             model: None,
+            exclude_session_id: None,
         })
         .unwrap();
     assert!(
@@ -4401,6 +4405,7 @@ fn reply_pruned_and_off_the_record_nodes_excluded_from_prompts_proposals_and_wit
             max_canon: Some(10),
             peer_slice_id: None,
             model: None,
+            exclude_session_id: None,
         })
         .unwrap();
     assert!(
