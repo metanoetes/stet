@@ -920,6 +920,28 @@ def harvest_cursor(state: Dict[str, Any], prompts_only: bool) -> Tuple[List[Dict
 # ---- 8. Obsidian (`~/wokshop/obsidian/**/*.md`) --------------------------------------------
 
 
+def _is_excluded_ml_artifact_md(rel_path: Path) -> bool:
+    """Strictly keep ML training logs, eval logs, and preregistration artifacts out of vault.db."""
+    dir_parts = {p.lower() for p in rel_path.parts[:-1]}
+    if dir_parts & {"training_logs", "train_logs", "preregistrations", "checkpoints", "eval_logs", "wandb"}:
+        return True
+    name = rel_path.name.lower()
+    return any(
+        tok in name
+        for tok in (
+            "preregistration",
+            "prereg_",
+            "prereg-",
+            "training_log",
+            "training-log",
+            "train_log",
+            "train-log",
+            "eval_log",
+            "eval-log",
+        )
+    )
+
+
 def harvest_obsidian(state: Dict[str, Any]) -> Tuple[List[Path], Dict[str, str]]:
     seen: Dict[str, str] = dict(state.get("obsidian_files", {}))
     updated_seen = dict(seen)
@@ -928,8 +950,11 @@ def harvest_obsidian(state: Dict[str, Any]) -> Tuple[List[Path], Dict[str, str]]
         return changed, updated_seen
 
     for md in sorted(OBSIDIAN_DIR.rglob("*.md")):
-        parts = set(md.relative_to(OBSIDIAN_DIR).parts)
+        rel = md.relative_to(OBSIDIAN_DIR)
+        parts = set(rel.parts)
         if parts & {".obsidian", ".trash", ".git", "node_modules"}:
+            continue
+        if _is_excluded_ml_artifact_md(rel):
             continue
         key = str(md)
         sig = file_sig(md)
