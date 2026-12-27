@@ -322,6 +322,98 @@ class TestGeneValidationAndSecurity(unittest.TestCase):
         self.assertIsNotNone(extracted)
         self.assertEqual(extracted["species"], "wen")
 
+    def test_actuate_gene_and_wen_pause_before_llm_when_inbox_full(self) -> None:
+        spec = harness.default_wen_gene_spec()
+        g_node = make_gene_node("g_wen", spec)
+        m_topic = {
+            "id": "m_topic",
+            "kind": "meme",
+            "content": "silence and sovereign listening",
+            "author_pubkey": ROOT_PK,
+            "author_role": "human",
+            "visibility": "staged",
+            "parent_id": None,
+            "created_at": 1_798_100_000_000,
+            "meta_json": "{}",
+            "local_meta_json": None,
+        }
+        b_essay = {
+            "id": "b_essay",
+            "kind": "block",
+            "content": "Genuine listening requires suspending our immediate editorial reflex long enough to hear divergence cleanly.",
+            "author_pubkey": ROOT_PK,
+            "author_role": "human",
+            "visibility": "staged",
+            "parent_id": None,
+            "created_at": 1_798_100_000_000,
+            "meta_json": "{}",
+            "local_meta_json": None,
+        }
+        graph = wen.build_memome_graph(
+            [g_node, m_topic, b_essay],
+            [make_arrow("a1", "b_essay", "m_topic", "tagged_with")],
+            [],
+            wen.now_ms(),
+        )
+        dg = next(d for d in harness.discover_crawler_genes(graph, ROOT_PK) if d.node_id == "g_wen")
+
+        class FullInboxClient(FakePlantAndEmitClient):
+            def try_call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Optional[Any]:
+                self.calls.append(("try_call", method, params))
+                if method == "get_subconscious_inbox":
+                    return {
+                        "unread_count": 100,
+                        "surfaced_count": 0,
+                        "total_returned": wen.MAX_UNREAD_PER_SPECIES,
+                        "items": [
+                            {
+                                "finding_node_id": f"f_{i}",
+                                "species": "wen",
+                                "inbox_state": "unread",
+                            }
+                            for i in range(wen.MAX_UNREAD_PER_SPECIES)
+                        ],
+                    }
+                return None
+
+        llm_calls = []
+
+        def fail_if_called(_s: str, _u: str) -> str:
+            llm_calls.append(1)
+            raise AssertionError("LLM must not be invoked when inbox is full")
+
+        with tempfile.TemporaryDirectory() as td:
+            client = FullInboxClient()
+            rep = harness.actuate_gene(
+                dg=dg,
+                graph=graph,
+                state_dir=Path(td),
+                llm_call=fail_if_called,
+                model_name="deepseek-chat",
+                steps_override=2,
+                emit=True,
+                client=client,
+            )
+            self.assertEqual(rep["status"], "paused_inbox_full")
+            self.assertTrue(rep["paused_inbox_full"])
+            self.assertEqual(rep["inbox_unread"], wen.MAX_UNREAD_PER_SPECIES)
+            self.assertEqual(len(llm_calls), 0)
+
+            # Direct `wen.run_crawl` also pauses with zero LLM calls when emit=True.
+            st = wen.WenStateStore(Path(td), species="wen")
+            rep_direct = wen.run_crawl(
+                graph=graph,
+                state=st,
+                llm_call=fail_if_called,
+                model_name="deepseek-chat",
+                steps=2,
+                emit=True,
+                client=client,
+            )
+            self.assertEqual(rep_direct["status"], "paused_inbox_full")
+            self.assertEqual(rep_direct["steps_attempted"], 0)
+            self.assertEqual(len(llm_calls), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

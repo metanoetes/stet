@@ -74,6 +74,8 @@ DEFAULT_PATCH_MAX_CHARS = 6000
 MIN_GLOSS_SALIENCE = 0.55
 MAX_CARD_CHARS = 960
 RECENT_MEMORY_WINDOW = 40
+# Mirrors `stet_vault::v8::MAX_UNREAD_PER_SPECIES` so crawlers pause before calling the LLM.
+MAX_UNREAD_PER_SPECIES = 25
 
 # Epistemic arrow types that signal genuine conceptual load-bearing structure
 EPISTEMIC_ARROW_TYPES: Set[str] = {
@@ -2282,6 +2284,32 @@ def fetch_graph_from_daemon(
     return graph, None
 
 
+def check_species_inbox_unread(
+    client: Optional[StetSocketClient],
+    species: str,
+) -> Optional[int]:
+    """Return distinct unread/surfaced findings for `species` via `get_subconscious_inbox`, or None if unavailable."""
+    if client is None:
+        return None
+    sp = (species or "").strip().lower()
+    if not sp:
+        return None
+    resp = client.try_call("get_subconscious_inbox", {"species": sp, "limit": 200})
+    if not isinstance(resp, dict):
+        return None
+    items = resp.get("items")
+    if not isinstance(items, list):
+        return None
+    finding_ids = {
+        str(it.get("finding_node_id"))
+        for it in items
+        if isinstance(it, dict)
+        and it.get("finding_node_id")
+        and it.get("inbox_state") in ("unread", "surfaced")
+    }
+    return len(finding_ids)
+
+
 def run_crawl(
     graph: MemomeGraph,
     state: WenStateStore,
@@ -2315,6 +2343,35 @@ def run_crawl(
 ) -> Dict[str, Any]:
     """Run `steps` hotspot-biased Markov steps and return structured crawl report."""
     now = now_ms()
+    inbox_unread: Optional[int] = None
+    if emit and client is not None:
+        inbox_unread = check_species_inbox_unread(client, species)
+        if inbox_unread is not None and inbox_unread >= MAX_UNREAD_PER_SPECIES:
+            return {
+                "species": species,
+                "gene_node_id": gene_node_id,
+                "predicate": predicate,
+                "model": model_name,
+                "emit": emit,
+                "status": "paused_inbox_full",
+                "paused_inbox_full": True,
+                "inbox_unread": inbox_unread,
+                "inbox_cap": MAX_UNREAD_PER_SPECIES,
+                "reason": (
+                    f"inbox full ({inbox_unread}/{MAX_UNREAD_PER_SPECIES} unread for species `{species}`); "
+                    "triage in DSH Stet › Memome or `stet drone list`"
+                ),
+                "steps_attempted": 0,
+                "glosses_generated": 0,
+                "emitted_count": 0,
+                "graph_readable_nodes": len(graph.nodes),
+                "graph_active_arrows": len(graph.arrows),
+                "insulated_hubs": len(graph.insulated_ids),
+                "results": [],
+            }
+        if inbox_unread is not None:
+            steps = min(steps, max(1, MAX_UNREAD_PER_SPECIES - inbox_unread))
+
     rng = random.Random(seed if seed is not None else now)
     sys_prompt = system_prompt_override.strip() if system_prompt_override else build_system_prompt(lang)
     visited_this_run: Set[str] = set()
@@ -2576,6 +2633,11 @@ def run_crawl(
                 "emit": emit_info,
             }
         )
+        if emit and (
+            status == "capped"
+            or (inbox_unread is not None and inbox_unread + emitted_count >= MAX_UNREAD_PER_SPECIES)
+        ):
+            break
 
     if emit or update_cooldowns:
         state.save()
@@ -2600,6 +2662,10 @@ def run_crawl(
 
 
 def print_crawl_pretty(report: Dict[str, Any]) -> None:
+    if report.get("paused_inbox_full") or report.get("status") == "paused_inbox_full":
+        sp = report.get("species", SPECIES)
+        print(f"{sp} memome crawler — PAUSED: {report.get('reason', 'inbox full')}\n")
+        return
     mode_lbl = "EMIT (writing proposed arrows)" if report["emit"] else "DRY-RUN (preview only; pass --emit to anchor)"
     print(
         f"wen (文) memome crawler — {mode_lbl}\n"

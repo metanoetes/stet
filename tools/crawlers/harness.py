@@ -615,8 +615,31 @@ def actuate_gene(
             "gene_node_id": dg.node_id,
             "status": "silenced",
             "reason": "gene node is hard-inhibited by human epigenetic flag",
+            "gene_lineage_depth": len(dg.lineage_ancestors) + 1,
+            "gene_epigenetic_affinity": dg.epigenetic_affinity,
+            "gene_trust_status": dg.trust_status,
             "results": [],
         }
+
+    if emit and client is not None:
+        unread = wen.check_species_inbox_unread(client, dg.species)
+        if unread is not None and unread >= wen.MAX_UNREAD_PER_SPECIES:
+            return {
+                "species": dg.species,
+                "gene_node_id": dg.node_id,
+                "status": "paused_inbox_full",
+                "paused_inbox_full": True,
+                "inbox_unread": unread,
+                "inbox_cap": wen.MAX_UNREAD_PER_SPECIES,
+                "reason": (
+                    f"inbox full ({unread}/{wen.MAX_UNREAD_PER_SPECIES} unread for species `{dg.species}`); "
+                    "triage in DSH Stet › Memome or `stet drone list`"
+                ),
+                "gene_lineage_depth": len(dg.lineage_ancestors) + 1,
+                "gene_epigenetic_affinity": dg.epigenetic_affinity,
+                "gene_trust_status": dg.trust_status,
+                "results": [],
+            }
 
     spec = dg.spec
     steps = max(1, min(12, steps_override)) if steps_override is not None else max(1, dg.effective_steps)
@@ -963,6 +986,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 if rep.get("status") == "silenced":
                     print(f"   Silenced: {rep.get('reason')}\n")
+                elif rep.get("status") == "paused_inbox_full" or rep.get("paused_inbox_full"):
+                    print(f"   Paused: {rep.get('reason')}\n")
                 else:
                     wen.print_crawl_pretty(rep)
         return 0
