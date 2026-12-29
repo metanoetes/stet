@@ -5,9 +5,14 @@
   "packageManager": "pnpm@10.30.3",
   "type": "module",
   "scripts": {
-    "build": "tsc --noEmit && node packages/dsh-plugin-stet/build-client.mjs",
+    "setup": "node scripts/setup.mjs",
+    "start": "node scripts/start.mjs",
+    "build": "tsc --noEmit && pnpm run build:clients",
+    "build:clients": "node plugins/dsh-draft/build-client.mjs && node plugins/dsh-console/build-client.mjs && node plugins/dsh-cjk/build-client.mjs",
     "test": "vitest run",
+    "test:plugins": "node --test --test-force-exit packages/ui-shared/tests/*.test.mjs plugins/*/tests/*.test.mjs scripts/tests/*.test.mjs",
     "test:workspace": "pnpm -r --if-present test",
+    "check:dsh-compat": "node scripts/check-dsh-compat.mjs",
     "cargo:workspace": "cargo test --workspace"
   },
   "dependencies": {

@@ -1,5 +1,21 @@
 # STATUS — DSH-first disk handoff
 
+## Single-Repo Clone-and-Run Daily Driver & 6-Plugin Modular DSH Architecture (2026-12-29)
+
+- **6 Independently Usable DSH Plugins (`plugins/`):** Replaced the monolithic `packages/dsh-plugin-stet` and retired pre-v7 `integrations/dsh` with 6 clean, `engines.dsh: "^0.3.0-rc.4"` lockstep plugins:
+  - `plugins/dsh-core` (`@stet/dsh-core`, **0 KB browser JS**): Host-only `stet-vaultd` + `/api/stet-v8`, DSH turn capture, `<stet_collisions>`, `stet_field`, embedder backfill, Active Mode, and Cordis `stetHost` service provider.
+  - `plugins/dsh-draft` (`@stet/dsh-draft`, `5.3 MB` CM6 + Automerge WASM): native right-panel `sidebarRight` `Draft` tab, `/api/stet-essay` `.md` file bridge, `stet_composition` tools, and cross-plugin `draft-bridge`.
+  - `plugins/dsh-console` (`@stet/dsh-console`, **`146 KB`** pure React + SVG, zero CM6/WASM): 4-tab `Stet` Console (Memome Radial Hasse, Field & Arrows, Genesis Census v1, Credo & Wire).
+  - `plugins/dsh-focus-monitor` (`@stet/dsh-focus-monitor`): highlight-to-memome attention sensor preferring `stetHost.getSocketPath()` with standalone `vault.sock` fallback.
+  - `plugins/dsh-cjk` (`@stet/dsh-cjk`, **`33 KB`**, 100% Stet-independent): offline CJK phrase/pinyin/gloss annotator (`/api/stet-cjk`, `cjk-lexicon.json.gz`, DOM observer, `window.__STET_CJK_BRIDGE__`); `crates/stet-cli/src/cjk.rs` checks `plugins/dsh-cjk/data/cjk-lexicon.json.gz` first.
+  - `plugins/dsh-brand` (`@stet/dsh-brand`, 100% Stet-independent): Stet mark, favicons, obsidian/alabaster & gold palette — including burnished gold overrides for `--dsw-alias-label-deep-diving` (`#D4AF37` / `#8E6D18`), `--dsw-alias-label-deep-diving-shimmer` (`#F3DC86` / `#CFA93B`), `--dsw-alias-link`, `--dsw-alias-bg-document-selection`, and `--dsw-alias-trajectory-accent`.
+- **Shared Zero-WASM Helpers & Clone-and-Run Tooling (`packages/ui-shared/`, `profiles/`, `scripts/`, `LICENSE`):**
+  - Added `@stet/ui-shared` (`v8-field`, `v8-burst-map`, `head-mode`, `cjk-bridge`, `draft-bridge`), `profiles/stet` + `profiles/stet-minimal`, `scripts/{setup,start,check-dsh-compat}.mjs`, root `LICENSE` (MIT), README Quickstart, and generic-first vault discovery in `tools/sync_all.py`.
+- **Verification Gates (measured 2026-12-29):**
+  - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`: **exit 0 (0 warnings)**.
+  - `python3 .agents/skills/verify-stet/scripts/verify_stet.py`: **ALL 4 GATES PASSED** (`Gate 1` 7/7, `Gate 2` 4/4 + 7/7, `Gate 3a` `pnpm build` exit 0, `Gate 3b` Vitest 12/12 files, `Gate 3c` **165/165** modular plugin & script tests, `Gate 4a` 0 secret-log matches, `Gate 4b` full `cargo test --workspace` + doctests).
+  - `pnpm run check:dsh-compat`: **6/6 plugins in lockstep (`^0.3.0-rc.4`)**, compatible with local `dsh 0.3.0-rc.4`; `dsh --profile stet --dump-config` and `dsh --profile stet-minimal --dump-config` both compose cleanly.
+
 ## Stet v8.2 — 3-Plane Architecture (Plane 2 Project Memory, Plane 3 `stet-code`, Code Embeddings/SCIP & Remote Split-Engine MCP) (2026-12-29)
 
 - **Plane 2 — Isolated Project Memory (`crates/stet-vault/src/v8/project.rs`, `v8/{mod,autowire,brief,retrieval,active,mcp_tools,daemon}.rs`, `stet-cli/src/project.rs`, `stet-mcp`):**

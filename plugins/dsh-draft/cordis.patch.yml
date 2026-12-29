@@ -1,0 +1,3 @@
+- insert:
+    - id: stet-draft
+      name: '@stet/dsh-draft'

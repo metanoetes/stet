@@ -1,0 +1,10 @@
+# Replace official DeepSeek visual branding and DeepSeek-specific chrome with Stet.
+- id: ui-brand-official
+  disabled: true
+- id: deepseek-chat-import
+  disabled: true
+- id: ui-account-notifications
+  disabled: true
+- insert:
+    - id: stet-brand
+      name: '@stet/dsh-brand'

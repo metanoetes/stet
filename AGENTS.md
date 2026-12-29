@@ -1,10 +1,10 @@
 # Stet — Agent & Code-Intelligence Guide
 
-Stet (`/Users/peterwei/wokshop/stet`) is a local-first 3-plane memory and writing instrument (`@stet/trace` L0 browser trace → `stet-vault` L1 SQLCipher store / L2 burst / L3 lineage + Plane 2 isolated project memory + `stet-code` Plane 3 disposable code engine + `stet-mcp` + `stet-cli` → `@stet/dsh-plugin-stet` sole GUI head). Read `SPEC.md`, `docs/STATUS.md`, `docs/PROTOCOL.md`, `docs/TASTE.md`, and `docs/SECURITY.md` before changing protocol, schema, security boundaries, or authorship rules.
+Stet (`/Users/peterwei/wokshop/stet`) is a local-first 3-plane memory and writing instrument (`@stet/trace` L0 browser trace → `stet-vault` L1 SQLCipher store / L2 burst / L3 lineage + Plane 2 isolated project memory + `stet-code` Plane 3 disposable code engine + `stet-mcp` + `stet-cli` → 6 modular DSH plugins under `plugins/dsh-{core,draft,console,focus-monitor,cjk,brand}`). Read `SPEC.md`, `docs/STATUS.md`, `docs/PROTOCOL.md`, `docs/TASTE.md`, and `docs/SECURITY.md` before changing protocol, schema, security boundaries, or authorship rules.
 
 ## Verification Before Shipping
 
-Run the `verify-stet` skill (`python3 .agents/skills/verify-stet/scripts/verify_stet.py`, documented in `.agents/skills/verify-stet/SKILL.md`) before committing or shipping changes across `crates/`, `packages/`, or `contract/`.
+Run the `verify-stet` skill (`python3 .agents/skills/verify-stet/scripts/verify_stet.py`, documented in `.agents/skills/verify-stet/SKILL.md`) before committing or shipping changes across `crates/`, `packages/`, `plugins/`, or `contract/`.
 
 ## Stet v8.2 Code-Graph & Project Memory Guidance
 

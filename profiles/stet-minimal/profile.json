@@ -1,0 +1,14 @@
+{
+  "name": "stet-minimal",
+  "description": "Minimal memory-only Stet DSH head (Host-only @stet/dsh-core: vault daemon, turn capture, <stet_collisions>, agent tools; 0 KB browser bundle, stock DSH UI).",
+  "dshRange": "^0.3.0-rc.4",
+  "coreBundles": [
+    "@deepseek-ai/dsh-base",
+    "@deepseek-ai/dsh-web-app"
+  ],
+  "stetPlugins": [
+    "dsh-core"
+  ],
+  "optionalPlugins": [],
+  "trailingBundles": []
+}

@@ -1,0 +1,41 @@
+{
+  "name": "@stet/dsh-cjk",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Standalone offline CJK phrase grouping, tone-marked pinyin, hover-gloss popover, and optional LLM gloss fallback for DeepSeek Harness (works with or without Stet).",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20",
+    "dsh": "^0.3.0-rc.4"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./host/cjk-lexicon": "./host/cjk-lexicon.js",
+    "./host/cjk-route": "./host/cjk-route.js",
+    "./cm6": "./src/cjk-cm6.js"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "host",
+    "data/cjk-lexicon.json.gz",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node ./build-client.mjs",
+    "build:client": "node ./build-client.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}

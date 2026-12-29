@@ -1,0 +1,42 @@
+{
+  "name": "@stet/dsh-brand",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Stet editorial brand, proofreader mark, warm paper & obsidian palette, and HTML title/favicon identity for DSH Web.",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./core": "./brand-core.js"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "brand-core.js",
+    "cordis.patch.yml",
+    "README.md",
+    "tests"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-theme"
+      ]
+    }
+  }
+}

@@ -1,0 +1,5 @@
+- insert:
+    - id: stet-core
+      name: '@stet/dsh-core'
+      config:
+        v8Field: true

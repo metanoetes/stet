@@ -17,8 +17,8 @@ import { dirname, join } from "node:path";
 import {
   GENESIS_CENSUS_MANIFEST,
   GENESIS_CENSUS_PROMPTS,
-} from "../packages/dsh-plugin-stet/src/v8-census.js";
-import { normalizeMemeLabel } from "../packages/dsh-plugin-stet/host/v8-ontology.js";
+} from "../plugins/dsh-console/src/v8-census.js";
+import { normalizeMemeLabel } from "../plugins/dsh-core/host/v8-ontology.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const vectorsPath = join(__dirname, "stet-core-v1-vectors.json");

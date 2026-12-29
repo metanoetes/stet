@@ -1,0 +1,45 @@
+{
+  "name": "@stet/dsh-draft",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Right-panel traced Draft studio for DeepSeek Harness: CodeMirror 6 + Automerge 3.5.0 + @stet/trace, atomic .md disk mirror (/api/stet-essay), and stet_composition foreground AI tools.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20",
+    "dsh": "^0.3.0-rc.4"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./host/essay-file": "./host/essay-file.js",
+    "./host/composition-tools": "./host/composition-tools.js"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "host",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node ./build-client.mjs",
+    "build:client": "node ./build-client.mjs",
+    "test": "node --test --test-force-exit tests/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-session"
+      ]
+    }
+  }
+}

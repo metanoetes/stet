@@ -1,0 +1,24 @@
+{
+  "name": "stet",
+  "description": "Default Stet daily-driver DSH studio profile: core vault & agent memory, traced right-panel Draft, 4-tab Console, highlight focus monitor, optional CJK annotator, and Stet editorial brand.",
+  "dshRange": "^0.3.0-rc.4",
+  "coreBundles": [
+    "@deepseek-ai/dsh-base",
+    "@deepseek-ai/dsh-web-app"
+  ],
+  "stetPlugins": [
+    "dsh-core",
+    "dsh-draft",
+    "dsh-console",
+    "dsh-focus-monitor",
+    "dsh-brand"
+  ],
+  "optionalPlugins": [
+    "dsh-cjk"
+  ],
+  "trailingBundles": [
+    "@deepseek-ai/dsh-read-aloud-bundle",
+    "@deepseek-ai/dsh-experimental-voice-input-bundle",
+    "@deepseek-ai/dsh-experimental-session-titles-bundle"
+  ]
+}

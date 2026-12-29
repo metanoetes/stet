@@ -38,8 +38,19 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 _RELEASE_STET = Path(os.path.expanduser("~/.stet/bin/stet"))
 _DEBUG_STET = Path(__file__).resolve().parent.parent / "target/debug/stet"
 STET_BIN = Path(os.environ.get("STET_BIN", str(_RELEASE_STET if _RELEASE_STET.is_file() else _DEBUG_STET)))
-VAULT_DB = Path(os.environ.get("STET_VAULT_DB", os.path.expanduser("~/.dsh/profiles/web/stet/vault.db")))
-VAULT_KEY = Path(os.environ.get("STET_VAULT_KEY_FILE", os.path.expanduser("~/.dsh/profiles/web/stet/vault.key")))
+
+def _default_vault_dir() -> Path:
+    stet_home = Path(os.path.expanduser(os.environ.get("STET_HOME", "~/.stet")))
+    dsh_web = Path(os.path.expanduser("~/.dsh/profiles/web/stet"))
+    if (stet_home / "vault.db").is_file():
+        return stet_home
+    if (dsh_web / "vault.db").is_file():
+        return dsh_web
+    return stet_home
+
+_DEFAULT_VAULT_DIR = _default_vault_dir()
+VAULT_DB = Path(os.environ.get("STET_VAULT_DB", str(_DEFAULT_VAULT_DIR / "vault.db")))
+VAULT_KEY = Path(os.environ.get("STET_VAULT_KEY_FILE", str(_DEFAULT_VAULT_DIR / "vault.key")))
 OBSIDIAN_DIR = Path(os.environ.get("STET_OBSIDIAN_DIR", os.path.expanduser("~/wokshop/obsidian")))
 STATE_FILE = Path(os.path.expanduser("~/.stet/sync_state.json"))
 LOCK_FILE = Path(os.path.expanduser("~/.stet/sync_all.lock"))

@@ -1,0 +1,8 @@
+# User patch layer for this Stet DSH profile (applied after all plugin bundles).
+# Customize your LLM providers, default model, permissions, or plugin options here.
+# Running `pnpm run setup` will never overwrite this file once created.
+- id: stet-core
+  config:
+    vaultPath: "__STET_VAULT_DB__"
+    keyPath: "__STET_VAULT_KEY__"
+    ipcSocket: "__STET_IPC_SOCKET__"

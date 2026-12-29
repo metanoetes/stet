@@ -1,0 +1,41 @@
+{
+  "name": "@stet/dsh-focus-monitor",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Tracks non-idle reading, highlighting, prompter, and composer attention in DSH and flags matched #memes in Stet's memome for synthesis and analysis crawlers.",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./core": "./core.js"
+  },
+  "files": [
+    "index.js",
+    "host.js",
+    "core.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "tests"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat"
+      ]
+    }
+  }
+}

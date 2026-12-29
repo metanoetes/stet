@@ -1,0 +1,21 @@
+{
+  "name": "@stet/ui-shared",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared zero-WASM UI model, burst-map SVG widget, and optional cross-plugin bridges for Stet DSH plugins.",
+  "license": "MIT",
+  "exports": {
+    "./v8-field": "./src/v8-field.js",
+    "./v8-burst-map": "./src/v8-burst-map.js",
+    "./head-mode": "./src/head-mode.js",
+    "./cjk-bridge": "./src/cjk-bridge.js",
+    "./draft-bridge": "./src/draft-bridge.js"
+  },
+  "scripts": {
+    "test": "node --test tests/v8-burst-map.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

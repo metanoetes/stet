@@ -72,7 +72,9 @@ console.log("Adversarial JCS & domain-tag probes: 4/4 invariants held.");
 def gate4_security_static_scan() -> None:
     print("\n==> [Gate 4a: SECURITY.md Secret-Logging Hygiene Scan]", flush=True)
     hits: list[str] = []
-    for root_dir in (STET_ROOT / "crates", STET_ROOT / "packages"):
+    for root_dir in (STET_ROOT / "crates", STET_ROOT / "packages", STET_ROOT / "plugins"):
+        if not root_dir.exists():
+            continue
         for path in root_dir.rglob("*"):
             if not path.is_file() or path.suffix not in {".rs", ".ts", ".js", ".mjs"}:
                 continue
@@ -103,14 +105,18 @@ def main() -> int:
     # Gate 2: Adversarial JCS & domain-tag break-it probes
     gate2_adversarial_jcs_probes()
 
-    # Gate 3: TypeScript build + Vitest + DSH plugin node:test suites
+    # Gate 3: TypeScript build + Vitest + modular DSH plugin & script node:test suites
     run_step("Gate 3a: TypeScript & DSH Client Bundle Build", ["pnpm", "build"])
     run_step("Gate 3b: Vitest Suite", ["pnpm", "test"])
-    plugin_tests = sorted(glob.glob(str(STET_ROOT / "packages/dsh-plugin-stet/tests/*.test.mjs")))
+    plugin_tests = sorted(
+        glob.glob(str(STET_ROOT / "packages/ui-shared/tests/*.test.mjs"))
+        + glob.glob(str(STET_ROOT / "plugins/*/tests/*.test.mjs"))
+        + glob.glob(str(STET_ROOT / "scripts/tests/*.test.mjs"))
+    )
     if plugin_tests:
         rel_tests = [str(Path(p).relative_to(STET_ROOT)) for p in plugin_tests]
         run_step(
-            "Gate 3c: DSH Plugin Node Tests",
+            "Gate 3c: Modular DSH Plugin & Script Node Tests",
             ["node", "--test", "--test-force-exit", "--test-timeout=30000", *rel_tests],
         )
 

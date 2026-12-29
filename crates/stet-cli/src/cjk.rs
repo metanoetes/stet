@@ -206,6 +206,7 @@ fn locate_lexicon_path() -> Option<PathBuf> {
     }
     let mut candidates = vec![
         user_data_dir().join("cjk-lexicon.json.gz"),
+        PathBuf::from("plugins/dsh-cjk/data/cjk-lexicon.json.gz"),
         PathBuf::from("packages/dsh-plugin-stet/data/cjk-lexicon.json.gz"),
     ];
     if let Ok(exe) = std::env::current_exe() {
@@ -213,6 +214,7 @@ fn locate_lexicon_path() -> Option<PathBuf> {
             candidates.push(dir.join("cjk-lexicon.json.gz"));
             candidates.push(dir.join("../share/stet/cjk-lexicon.json.gz"));
             if let Some(repo) = dir.parent().and_then(Path::parent) {
+                candidates.push(repo.join("plugins/dsh-cjk/data/cjk-lexicon.json.gz"));
                 candidates.push(repo.join("packages/dsh-plugin-stet/data/cjk-lexicon.json.gz"));
             }
         }

@@ -4,11 +4,11 @@
 
 | Field | Value |
 | --- | --- |
-| Primary GUI bundle | `@stet/dsh-plugin-stet` (`packages/dsh-plugin-stet/package.json`) |
+| Primary Host bundle | `@stet/dsh-core` (`plugins/dsh-core/package.json`) |
+| Modular DSH plugins (lockstep) | `plugins/dsh-{core,draft,console,focus-monitor,cjk,brand}` |
 | Declared `engines.dsh` | `^0.3.0-rc.4` (allows `>=0.3.0-rc.4 <0.4.0-0`, prereleases included) |
 | Last verified `dsh` runtime | `0.3.0-rc.4` |
-| Companion local bundles (lockstep) | sibling `/Users/peterwei/wokshop/dsh/*` bundles linked in `~/.dsh/profiles/web/package.json` |
-| Legacy prototype (frozen) | `integrations/dsh` (`dsh-stet`, `>=0.2.0 <0.3.0` — retired pre-v7 trace-only module) |
+| Compatibility checker | `pnpm run check:dsh-compat` (`scripts/check-dsh-compat.mjs`) |
 
 ## Policy: Minor-Locked Range + Deliberate Minor Bumps
 

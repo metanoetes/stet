@@ -1,0 +1,42 @@
+{
+  "name": "@stet/dsh-core",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Host-only Stet engine bridge for DeepSeek Harness: SQLCipher vault daemon, /api/stet-v8, DSH turn capture, <stet_collisions> memory loop, agent read/proposal tools, embedder, and Active Mode.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20",
+    "dsh": "^0.3.0-rc.4"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./host/binary-resolver": "./host/binary-resolver.js",
+    "./host/v8-route": "./host/v8-route.js",
+    "./host/v8-ontology": "./host/v8-ontology.js",
+    "./host/active-llm": "./host/active-llm.js",
+    "./host/active-orchestrator": "./host/active-orchestrator.js",
+    "./host/vault": "./host/vault.js"
+  },
+  "optionalDependencies": {
+    "@stet/bin-darwin-arm64": "workspace:0.1.0",
+    "@stet/bin-darwin-x64": "workspace:0.1.0",
+    "@stet/bin-linux-arm64": "workspace:0.1.0",
+    "@stet/bin-linux-x64": "workspace:0.1.0",
+    "@stet/bin-win32-x64": "workspace:0.1.0"
+  },
+  "files": [
+    "index.js",
+    "host",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test --test-force-exit tests/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

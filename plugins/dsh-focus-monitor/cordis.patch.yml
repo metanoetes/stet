@@ -1,0 +1,3 @@
+- insert:
+    - id: focus-monitor
+      name: '@stet/dsh-focus-monitor'

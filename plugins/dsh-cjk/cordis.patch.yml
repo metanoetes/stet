@@ -1,0 +1,3 @@
+- insert:
+    - id: stet-cjk
+      name: '@stet/dsh-cjk'

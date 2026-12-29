@@ -4,6 +4,9 @@ import { defineConfig } from "vitest/config";
 const traceFile = (rel: string) =>
   decodeURIComponent(new URL(`./packages/trace/src/${rel}`, import.meta.url).pathname);
 
+const uiSharedFile = (rel: string) =>
+  decodeURIComponent(new URL(`./packages/ui-shared/src/${rel}`, import.meta.url).pathname);
+
 // No vite-plugin-wasm, no top-level await.
 export default defineConfig({
   plugins: [react()],
@@ -15,6 +18,7 @@ export default defineConfig({
       { find: /^@stet\/trace\/stet-codemirror-trace$/, replacement: traceFile("stet-codemirror-trace.ts") },
       { find: /^@stet\/trace\/trace$/, replacement: traceFile("trace.ts") },
       { find: /^@stet\/trace\/types$/, replacement: traceFile("types.ts") },
+      { find: /^@stet\/ui-shared\/(.+)$/, replacement: uiSharedFile("$1.js") },
     ],
   },
   build: { target: "es2022" },
@@ -22,7 +26,8 @@ export default defineConfig({
     environment: "node",
     include: [
       "packages/trace/**/*.test.ts",
-      "packages/dsh-plugin-stet/src/**/*.test.mjs",
+      "packages/ui-shared/src/**/*.test.mjs",
+      "plugins/*/src/**/*.test.mjs",
     ],
   },
 });
