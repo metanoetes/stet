@@ -435,6 +435,14 @@ fn collect_v8_taste_corpus(
 ) -> Result<CollectedV8TasteCorpus, StoreError> {
     let mut readable_docs: BTreeMap<String, (String, String, String, String, i64)> =
         BTreeMap::new();
+    let hidden_project_ids: BTreeSet<String> = if super::project::project_tables_exist(conn)? {
+        let mut pstmt =
+            conn.prepare("SELECT node_id FROM v8_project_nodes WHERE thought_field_visible = 0")?;
+        let prows = pstmt.query_map([], |r| r.get::<_, String>(0))?;
+        prows.collect::<rusqlite::Result<BTreeSet<_>>>()?
+    } else {
+        BTreeSet::new()
+    };
     {
         let mut stmt = conn.prepare(&format!(
             "SELECT n.id, n.kind, n.content, n.meta_json, n.local_meta_json, n.created_at \
@@ -449,6 +457,7 @@ fn collect_v8_taste_corpus(
                    NOT IN ('unverified', 'bot', 'external', 'human_accepted_ai') \
                AND json_extract(n.meta_json, '$.external_source') IS NULL \
                AND COALESCE(json_extract(n.meta_json, '$.settled_from.quoted'), 0) <> 1 \
+               AND COALESCE(json_extract(n.local_meta_json, '$.taste_exclude'), 0) = 0 \
              ORDER BY n.created_at, n.id",
             super::retrieval::READABLE_PREDICATE
         ))?;
@@ -464,6 +473,9 @@ fn collect_v8_taste_corpus(
         })?;
         for row in rows {
             let (id, kind, content, meta_json, local_meta_json, created_at) = row?;
+            if hidden_project_ids.contains(&id) {
+                continue;
+            }
             let board = doc_board_from_meta(&meta_json, &local_meta_json);
             if board == "burst" {
                 continue;

@@ -118,7 +118,7 @@ fn typing_run(dwells: &[i64], flights: &[i64]) -> Vec<BurstEvent> {
 #[test]
 fn thresholds_defaults_and_field_names_match_the_contract() {
     let thresholds = BurstThresholds::default();
-    assert_eq!(thresholds.pause_us, 4_000_000);
+    assert_eq!(thresholds.pause_us, 8_000_000);
     assert_eq!(thresholds.big_delete_chars, 20);
     assert_eq!(thresholds.rewrite_window_us, 600_000_000);
     assert_eq!(thresholds.stall_gap_us, 1_500_000);
@@ -135,7 +135,7 @@ fn thresholds_defaults_and_field_names_match_the_contract() {
     assert_eq!(
         json,
         serde_json::json!({
-            "pause_us": 4000000,
+            "pause_us": 8000000,
             "big_delete_chars": 20,
             "rewrite_window_us": 600000000,
             "stall_gap_us": 1500000,
@@ -166,7 +166,7 @@ fn thresholds_defaults_and_field_names_match_the_contract() {
     .validate()
     .is_err());
     assert!(BurstThresholds {
-        pause_us: 5_000_001,
+        pause_us: 15_000_001,
         ..thresholds
     }
     .validate()

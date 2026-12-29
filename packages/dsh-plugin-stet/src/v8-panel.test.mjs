@@ -127,7 +127,7 @@ describe('v8 Field composer', () => {
     const originalFetch = globalThis.fetch
     globalThis.fetch = vault.fetchImpl
     try {
-      await render(React.createElement(V8FieldPage))
+      await render(React.createElement(V8FieldPage, { initialTab: 'field' }))
       expect(container.textContent).toMatch(/No nodes yet/)
 
       // New document -> create_document
@@ -180,7 +180,7 @@ describe('v8 Field composer', () => {
     const originalFetch = globalThis.fetch
     globalThis.fetch = vault.fetchImpl
     try {
-      await render(React.createElement(V8FieldPage))
+      await render(React.createElement(V8FieldPage, { initialTab: 'field' }))
       const draftCard = container.querySelector('[data-stet-v8-draft="doc:n_0"]')
       expect(draftCard.textContent).toContain('Migrated block')
 
@@ -214,7 +214,7 @@ describe('v8 Field composer', () => {
     const originalFetch = globalThis.fetch
     globalThis.fetch = vault.fetchImpl
     try {
-      await render(React.createElement(V8FieldPage))
+      await render(React.createElement(V8FieldPage, { initialTab: 'field' }))
       await act(async () => { setValue(container.querySelector('[data-stet-v8-new-document]'), '   ') })
       expect(buttonByText(container, 'Create document').disabled).toBe(true)
       await act(async () => { setValue(container.querySelector('[data-stet-v8-new-document]'), 'Valid') })
@@ -242,7 +242,7 @@ describe('v8 Field composer', () => {
     const originalFetch = globalThis.fetch
     globalThis.fetch = vault.fetchImpl
     try {
-      await render(React.createElement(V8FieldPage))
+      await render(React.createElement(V8FieldPage, { initialTab: 'field' }))
       await act(async () => { buttonByText(container, 'Reader Mode').click() })
       expect(container.querySelector('[data-stet-v8-new-document]')).toBeNull()
       expect(container.querySelector('.stet-v8-newDoc')).toBeNull()

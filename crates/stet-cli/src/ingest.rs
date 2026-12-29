@@ -1604,6 +1604,61 @@ fn ingest_normalized_turns_batch(
     Ok(())
 }
 
+/// Pre-parsed turns produced by [`preflight_hook_turns_from_stdin`] before opening SQLCipher.
+pub struct PreparsedHookTurns {
+    source_ref: String,
+    turns: Vec<NormalizedTurn>,
+}
+
+/// Fast-path preflight for `stet ingest --hook` reading turns from stdin.
+///
+/// Parses the hook payload *before* unlocking SQLCipher so follow-up Antigravity `PreInvocation`
+/// calls (`invocationNum > 0`), empty payloads, or non-capturable system events exit in <1 ms
+/// with `{}` and zero database/keychain I/O.
+pub fn preflight_hook_turns_from_stdin(
+    explicit_source_ref: Option<&str>,
+) -> Result<Option<PreparsedHookTurns>, String> {
+    let (inferred_source, content) = read_input_text(Some("-"))?;
+    let source_ref = explicit_source_ref
+        .unwrap_or(inferred_source.as_str())
+        .to_owned();
+    let turns = parse_turns(&content, &source_ref, true)?;
+    if turns.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(PreparsedHookTurns { source_ref, turns }))
+}
+
+/// Ingest turns already parsed by [`preflight_hook_turns_from_stdin`] without re-reading stdin.
+pub fn execute_ingest_preparsed_turns(
+    vault: &Vault,
+    preparsed: PreparsedHookTurns,
+    visibility: Visibility,
+    options: IngestOptions,
+) -> Result<IngestReport, String> {
+    let mut report = IngestReport {
+        format: IngestFormat::Turns.as_str().to_owned(),
+        source_ref: preparsed.source_ref.clone(),
+        visibility: visibility.as_str().to_owned(),
+        ingested_nodes: 0,
+        ingested_arrows: 0,
+        skipped_duplicates: 0,
+        autowired_memes: 0,
+        autowired_arrows: 0,
+        filtered_noise: 0,
+        root_node_ids: Vec::new(),
+    };
+    ingest_normalized_turns_batch(
+        vault,
+        preparsed.turns,
+        &preparsed.source_ref,
+        visibility,
+        &options,
+        &mut report,
+    )?;
+    Ok(report)
+}
+
 pub fn execute_ingest(
     vault: &Vault,
     explicit_format: Option<IngestFormat>,

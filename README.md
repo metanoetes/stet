@@ -86,6 +86,9 @@ The root package is the pnpm workspace root (`packages/trace`, `packages/dsh-plu
 | file | what it is |
 |---|---|
 | [`SPEC.md`](SPEC.md) | binding v8 architecture, data model, layers, invariants, work packages |
+| [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | `stet-core/v1` + `stet-trace/v1` wire spec, NIP-06 identity, transport ladder, Genesis Census |
+| [`docs/SECURITY.md`](docs/SECURITY.md) | protected assets, B1–B4 trust boundaries, and explicit non-goals |
+| [`docs/AGGREGATION.md`](docs/AGGREGATION.md) | multi-user meme-graph overlap, decentralized signing vs. curated aggregation, and Observatory overlays |
 | [`docs/TRACE_SCHEMA.md`](docs/TRACE_SCHEMA.md) | exact L0 trace envelope, timing, ring buffer, DiffSnapshot and biometric metrics |
 | [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md) | locked SQL schema: posts tree, post_edges, Automerge changes, pulse/burst rows, v2 taste ledger |
 | [`docs/TASTE.md`](docs/TASTE.md) | WP4 Author Taste Profile: positive diction/style evidence, explicit pinned rules, full-corpus reanalysis |
@@ -93,6 +96,7 @@ The root package is the pnpm workspace root (`packages/trace`, `packages/dsh-plu
 | [`docs/RUNNER.md`](docs/RUNNER.md) | deterministic Active Mode recipes, reply validation, and G1–G4 guardrail runner |
 | [`docs/ACTIVE_MODE.md`](docs/ACTIVE_MODE.md) | priority-ordered recipes, profiles, four runner guardrails; replaces lowercase file |
 | [`docs/WP3_HOST_PORT.md`](docs/WP3_HOST_PORT.md) | WP3 sidecar, HTTP host-port methods, and browser-ui boundary |
+| [`docs/DSH_COMPATIBILITY.md`](docs/DSH_COMPATIBILITY.md) | DeepSeek Harness (`dsh`) minor-lock policy, seam checklist, and deliberate minor-upgrade ritual |
 | [`docs/STATUS.md`](docs/STATUS.md) | the only disk-truth handoff: files, tests, and next step |
 | [`docs/PROPOSAL.md`](docs/PROPOSAL.md) | approved pre-core-first compatibility findings and schema history; do not re-verify versions |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | historical rulings with a top-level supersession note |

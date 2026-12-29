@@ -12,19 +12,23 @@ import { createHash, randomBytes } from 'node:crypto'
 import {
   closeSync,
   fstatSync,
+  mkdirSync,
   openSync,
+  readdirSync,
   readSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { isAbsolute, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 export const STET_ESSAY_API_PATH = '/api/stet-essay'
 export const DEFAULT_MAX_ESSAY_BYTES = 8 * 1024 * 1024
+export const NOTE_FILE_PATTERN = /\.(md|markdown|txt)$/i
 
-export const ESSAY_METHODS = Object.freeze(['read', 'write'])
+export const ESSAY_METHODS = Object.freeze(['read', 'write', 'stat', 'create', 'list'])
 
 const METHOD_SET = new Set(ESSAY_METHODS)
 
@@ -53,19 +57,45 @@ function looksLikeHash(value) {
   return typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value)
 }
 
-/** Validate the path parameter: an absolute, normalized path to a `.md`/`.markdown` file. */
+function expandHome(rawPath) {
+  if (rawPath === '~') return homedir()
+  if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
+    return join(homedir(), rawPath.slice(2))
+  }
+  return rawPath
+}
+
+/** Validate the path parameter: an absolute (or ~/), normalized path to a `.md`/`.markdown`/`.txt` file. */
 export function normalizeEssayPath(value) {
   if (typeof value !== 'string' || value.trim() === '') {
-    throw new EssayApiError('invalid_params', 'params.path must be a non-empty absolute Markdown file path.', 400)
+    throw new EssayApiError('invalid_params', 'params.path must be a non-empty absolute Markdown or text file path.', 400)
   }
-  const path = value.trim()
+  const path = expandHome(value.trim())
   if (!isAbsolute(path)) {
-    throw new EssayApiError('invalid_params', 'params.path must be an absolute Markdown file path.', 400)
+    throw new EssayApiError('invalid_params', 'params.path must be an absolute Markdown or text file path.', 400)
   }
-  if (/\.(md|markdown)$/i.test(path) === false) {
-    throw new EssayApiError('invalid_params', 'Essay files must end in .md or .markdown.', 400)
+  if (NOTE_FILE_PATTERN.test(path) === false) {
+    throw new EssayApiError('invalid_params', 'Note files must end in .md, .markdown, or .txt.', 400)
   }
   return resolve(path)
+}
+
+export function normalizeBrowseDir(value) {
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) {
+    try {
+      return resolve(process.cwd())
+    } catch {
+      return resolve(homedir())
+    }
+  }
+  if (typeof value !== 'string') {
+    throw new EssayApiError('invalid_params', 'params.dir must be a directory path string.', 400)
+  }
+  const expanded = expandHome(value.trim())
+  if (!isAbsolute(expanded)) {
+    throw new EssayApiError('invalid_params', 'params.dir must be an absolute directory path.', 400)
+  }
+  return resolve(expanded)
 }
 
 function describe(path, stats) {
@@ -118,7 +148,7 @@ function decodeUtf8(buffer) {
   return text
 }
 
-async function readEssay(params) {
+export async function readEssay(params) {
   const path = normalizeEssayPath(params.path)
   const bytes = readCurrentBytes(path, DEFAULT_MAX_ESSAY_BYTES)
   const text = decodeUtf8(bytes)
@@ -126,7 +156,103 @@ async function readEssay(params) {
   return { ...describe(path, stats), sha256: sha256Hex(bytes), text }
 }
 
-async function writeEssay(params) {
+export async function statEssay(params) {
+  const path = normalizeEssayPath(params.path)
+  const bytes = readCurrentBytes(path, DEFAULT_MAX_ESSAY_BYTES)
+  const stats = statSync(path)
+  return { ...describe(path, stats), sha256: sha256Hex(bytes) }
+}
+
+export async function createEssay(params) {
+  const path = normalizeEssayPath(params.path)
+  const text = params.text === undefined ? '' : params.text
+  if (typeof text !== 'string') {
+    throw new EssayApiError('invalid_params', 'params.text must be a string.', 400)
+  }
+  const bytes = Buffer.from(text, 'utf8')
+  if (bytes.byteLength > DEFAULT_MAX_ESSAY_BYTES) {
+    throw new EssayApiError('file_too_large', 'The note text is too large to write.', 413)
+  }
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, bytes, { flag: 'wx' })
+  } catch (error) {
+    if (error && error.code === 'EEXIST') {
+      throw new EssayApiError('file_exists', 'A file already exists at that path. Open it instead or pick a different filename.', 409)
+    }
+    throw new EssayApiError('io', 'The note file could not be created: ' + (error && error.message ? error.message : String(error)), 500)
+  }
+  return { ...describe(path, statSync(path)), sha256: sha256Hex(bytes), text }
+}
+
+export async function listEssayFiles(params = {}) {
+  const dir = normalizeBrowseDir(params.dir)
+  const includeHidden = params.includeHidden === true
+  let dirStats
+  try {
+    dirStats = statSync(dir)
+  } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      throw new EssayApiError('file_not_found', 'That directory does not exist.', 404)
+    }
+    throw new EssayApiError('io', 'The directory could not be read: ' + (error && error.message ? error.message : String(error)), 500)
+  }
+  if (!dirStats.isDirectory()) {
+    throw new EssayApiError('not_a_directory', 'That path is not a directory.', 400)
+  }
+
+  let rawEntries
+  try {
+    rawEntries = readdirSync(dir, { withFileTypes: true })
+  } catch (error) {
+    throw new EssayApiError('io', 'The directory could not be listed: ' + (error && error.message ? error.message : String(error)), 500)
+  }
+
+  const dirs = []
+  const files = []
+  for (const entry of rawEntries) {
+    const name = entry.name
+    if (!includeHidden && (name.startsWith('.') || name === 'node_modules')) continue
+    const fullPath = join(dir, name)
+    let isDir = entry.isDirectory()
+    let isFile = entry.isFile()
+    if (entry.isSymbolicLink()) {
+      try {
+        const target = statSync(fullPath)
+        isDir = target.isDirectory()
+        isFile = target.isFile()
+      } catch {
+        continue
+      }
+    }
+    if (isDir) {
+      dirs.push({ name, path: fullPath, kind: 'dir' })
+    } else if (isFile && NOTE_FILE_PATTERN.test(name)) {
+      let size = 0
+      let mtimeMs = 0
+      try {
+        const st = statSync(fullPath)
+        size = st.size
+        mtimeMs = st.mtimeMs
+      } catch {
+        // Keep minimal metadata when stat fails mid-listing.
+      }
+      files.push({ name, path: fullPath, kind: 'file', size, mtimeMs })
+    }
+  }
+
+  dirs.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
+  files.sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
+
+  const parent = dirname(dir)
+  return {
+    dir,
+    parentDir: parent && parent !== dir ? parent : null,
+    entries: [...dirs, ...files].slice(0, 300),
+  }
+}
+
+export async function writeEssay(params) {
   const path = normalizeEssayPath(params.path)
   if (typeof params.text !== 'string') {
     throw new EssayApiError('invalid_params', 'params.text must be a string.', 400)
@@ -167,10 +293,22 @@ async function writeEssay(params) {
   return { ...describe(path, statSync(path)), sha256: sha256Hex(next) }
 }
 
-/** Wrap the two operations in the stable protocol envelope. */
-export function createEssayApiHandler({ logger = console, readFile, writeFile }) {
-  const read = typeof readFile === 'function' ? readFile : readEssay
-  const write = typeof writeFile === 'function' ? writeFile : writeEssay
+/** Wrap the file bridge operations in the stable protocol envelope. */
+export function createEssayApiHandler({
+  logger = console,
+  readFile,
+  writeFile,
+  statFile,
+  createFile,
+  listFiles,
+}) {
+  const ops = {
+    read: typeof readFile === 'function' ? readFile : readEssay,
+    write: typeof writeFile === 'function' ? writeFile : writeEssay,
+    stat: typeof statFile === 'function' ? statFile : statEssay,
+    create: typeof createFile === 'function' ? createFile : createEssay,
+    list: typeof listFiles === 'function' ? listFiles : listEssayFiles,
+  }
   return async function call(method, params) {
     if (typeof method !== 'string' || method.length === 0) {
       return errorEnvelope('invalid_request', 'An essay method name is required.')
@@ -183,7 +321,7 @@ export function createEssayApiHandler({ logger = console, readFile, writeFile })
       return errorEnvelope('invalid_request', 'params must be a JSON object.')
     }
     try {
-      const value = method === 'read' ? await read(normalized) : await write(normalized)
+      const value = await ops[method](normalized)
       return { ok: true, value: value === undefined ? null : value }
     } catch (error) {
       if (error instanceof EssayApiError) {
@@ -286,11 +424,20 @@ export function createEssayHandler({ call, maxBodyBytes = DEFAULT_MAX_ESSAY_BYTE
  * Register `/api/stet-essay` on the DSH webServer. Disposal unregisters the route and is
  * idempotent.
  */
-export function createEssayFileRoute({ webServer, logger = console, maxBodyBytes, readFile, writeFile } = {}) {
+export function createEssayFileRoute({
+  webServer,
+  logger = console,
+  maxBodyBytes,
+  readFile,
+  writeFile,
+  statFile,
+  createFile,
+  listFiles,
+} = {}) {
   if (webServer === undefined || webServer === null || typeof webServer.register !== 'function') {
     throw new Error('createEssayFileRoute requires a DSH webServer service')
   }
-  const call = createEssayApiHandler({ logger, readFile, writeFile })
+  const call = createEssayApiHandler({ logger, readFile, writeFile, statFile, createFile, listFiles })
   const handler = createEssayHandler({ call, maxBodyBytes, logger })
   const unregister = webServer.register({
     kind: 'exact',

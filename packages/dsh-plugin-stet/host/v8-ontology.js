@@ -1010,6 +1010,12 @@ export function createV8OntologyCompiler({
   let disposed = false
   const glossedBursts = new Set()
   let latestCollisionsText = '<stet_collisions count="0" />'
+  let lastPreStepCacheKey = null
+  let lastPreStepCollisions = []
+
+  function invalidatePreStepCache() {
+    lastPreStepCacheKey = null
+  }
 
   const resolveHostCall = () => (typeof getHostCall === 'function' ? getHostCall() : null)
 
@@ -1718,10 +1724,22 @@ export function createV8OntologyCompiler({
     return { action: totalWrote > 0 ? 'COMPILE' : 'NO_OP', wrote: totalWrote }
   }
 
-  async function refreshPreStepCollisions({ promptText = '', activeDocId = null, sessionId = null } = {}) {
+  async function refreshPreStepCollisions({
+    promptText = '',
+    activeDocId = null,
+    sessionId = null,
+    cacheKey = null,
+    force = false,
+  } = {}) {
+    const normalizedKey = typeof cacheKey === 'string' && cacheKey.length > 0 ? cacheKey : null
+    if (!force && normalizedKey !== null && normalizedKey === lastPreStepCacheKey) {
+      return lastPreStepCollisions
+    }
     const hostCall = resolveHostCall()
     if (typeof hostCall !== 'function') {
       latestCollisionsText = '<stet_collisions count="0" />'
+      lastPreStepCollisions = []
+      lastPreStepCacheKey = normalizedKey
       return []
     }
     try {
@@ -1733,9 +1751,13 @@ export function createV8OntologyCompiler({
         semanticEmbedder,
       })
       latestCollisionsText = formatCollisionsPromptContext(collisions)
+      lastPreStepCollisions = collisions
+      lastPreStepCacheKey = normalizedKey
       return collisions
     } catch {
       latestCollisionsText = '<stet_collisions count="0" />'
+      lastPreStepCollisions = []
+      lastPreStepCacheKey = null
       return []
     }
   }
@@ -1746,32 +1768,44 @@ export function createV8OntologyCompiler({
     getCollisionsPromptText() {
       return latestCollisionsText
     },
+    invalidatePreStepCache,
     refreshPreStepCollisions,
     enqueueTurn(payload) {
+      invalidatePreStepCache()
       semanticEmbedder?.scheduleBackfill?.()
       return enqueueTask(async () => {
         const out = await compileTurnNow(payload)
+        invalidatePreStepCache()
         semanticEmbedder?.scheduleBackfill?.()
         return out
       })
     },
     enqueueCommittedEdition(payload) {
+      invalidatePreStepCache()
       semanticEmbedder?.scheduleBackfill?.()
       return enqueueTask(async () => {
         const out = await compileCommittedEditionNow(payload)
+        invalidatePreStepCache()
         semanticEmbedder?.scheduleBackfill?.()
         return out
       })
     },
     enqueueMintedBursts(payload) {
+      invalidatePreStepCache()
       return enqueueTask(async () => {
         const out = await compileMintedBurstsNow(payload)
+        invalidatePreStepCache()
         semanticEmbedder?.scheduleBackfill?.()
         return out
       })
     },
     enqueuePulseFriction(payload) {
-      return enqueueTask(() => compileFrictionBurstsNow(payload))
+      invalidatePreStepCache()
+      return enqueueTask(async () => {
+        const out = await compileFrictionBurstsNow(payload)
+        invalidatePreStepCache()
+        return out
+      })
     },
     async dispose() {
       disposed = true

@@ -10,7 +10,11 @@
 //! - `stet setup`    : One-command MCP host configuration (`claude-code`, `cursor`, `antigravity`, `codex`, `dsh`)
 //! - `stet serve`    : Standalone localhost web studio & `/api/stet-v8` HTTP host
 
+mod cjk;
+#[cfg(feature = "code")]
+mod code;
 mod ingest;
+mod project;
 mod sensor;
 mod serve;
 mod setup;
@@ -29,9 +33,12 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use ingest::{execute_ingest, IngestFormat, IngestOptions, PromptBackfillSource};
+use ingest::{
+    execute_ingest, execute_ingest_preparsed_turns, preflight_hook_turns_from_stdin, IngestFormat,
+    IngestOptions, PromptBackfillSource,
+};
 use serve::{run_serve, ServeOptions};
-use setup::{execute_setup, McpHost};
+use setup::{execute_setup_with_options, McpHost, SetupOptions};
 use stet_vault::store::Key;
 use stet_vault::v8::census::{
     diff_census_jsonl, find_census_prompt, CensusAnswerMode, CensusAnswerOutcome,
@@ -66,7 +73,9 @@ fn print_top_help() {
            daemon    Start the encrypted SQLCipher vault daemon over vault.sock\n  \
            mcp       Start the zero-key stdio MCP gatekeeper\n  \
            models    Inspect or configure role-based model routing (gate, compile, audit, draft, embed)\n  \
-           ingest    Ingest agent turns, Markdown/Mermaid Credo, or Hermes/Antigravity prompts\n  \
+           ingest    Ingest agent turns, Markdown/Mermaid Credo, Hermes/Antigravity prompts, or --source gstack\n  \
+           project   Manage Plane 2 project/engineering memory (init, record, brief, list, export-md, promote, demote)\n  \
+           code      Plane 3 disposable code intelligence (daemon, sync, status, prune, search, def, refs, callers, callees, blast, context, embed, import-scip)\n  \
            sensor    Run portable privacy-first prompt keystroke-timing sensor (macOS or --backend stdin)\n  \
            wrap      Zero-permission POSIX PTY wrapper for CLI agents (hermes, claude, codex, gemini)\n  \
            compile   Run headless L2.5 self-wiring, --embed, --densify, --stances, --themes, --llm / --synthesize-memes, and --align sleep\n  \
@@ -304,6 +313,8 @@ fn run_ingest_cmd(
     let mut min_chars: Option<usize> = None;
     let mut hook_mode = false;
     let mut source_kind: Option<PromptBackfillSource> = None;
+    let mut gstack_source = false;
+    let mut gstack_project: Option<String> = None;
     let mut positional: Option<String> = None;
 
     let mut i = 0;
@@ -312,7 +323,7 @@ fn run_ingest_cmd(
             "-h" | "--help" => {
                 println!(
                     "Usage: stet ingest [--format <turns|markdown|mermaid|text>] \
-                     [--source <hermes|antigravity>] [--prompts-only] [--min-chars <N>] [--hook] \
+                     [--source <hermes|antigravity|gstack>] [--project <slug>] [--prompts-only] [--min-chars <N>] [--hook] \
                      [--source-ref <ref>] [--visibility <staged|public|vault_only>] \
                      [--author-role <human|human_accepted_ai|bot>] \
                      [--author <name> | --model <model_name>] [<path_or_dash>]"
@@ -329,10 +340,19 @@ fn run_ingest_cmd(
             "--source" => {
                 let val = args
                     .get(i + 1)
-                    .ok_or("--source requires hermes|antigravity")?;
-                source_kind = Some(PromptBackfillSource::parse(val).ok_or_else(|| {
-                    format!("unknown --source `{val}` (expected hermes|antigravity)")
-                })?);
+                    .ok_or("--source requires hermes|antigravity|gstack")?;
+                if val.eq_ignore_ascii_case("gstack") {
+                    gstack_source = true;
+                } else {
+                    source_kind = Some(PromptBackfillSource::parse(val).ok_or_else(|| {
+                        format!("unknown --source `{val}` (expected hermes|antigravity|gstack)")
+                    })?);
+                }
+                i += 2;
+            }
+            "--project" => {
+                let val = args.get(i + 1).ok_or("--project requires a slug")?;
+                gstack_project = Some(val.clone());
                 i += 2;
             }
             "--prompts-only" => {
@@ -411,6 +431,26 @@ fn run_ingest_cmd(
         }
     }
 
+    if gstack_source {
+        let dir_override = positional.as_deref().map(Path::new);
+        let report = project::import_gstack_artifacts(
+            vault_override,
+            dir_override,
+            gstack_project.as_deref(),
+        )?;
+        if json_out {
+            return emit_json(&report);
+        }
+        println!(
+            "Imported {} gstack artifacts ({} duplicates skipped, {} empty skipped) across projects: {}",
+            report.imported,
+            report.skipped_duplicates,
+            report.skipped_empty,
+            report.projects.join(", ")
+        );
+        return Ok(());
+    }
+
     let provenance_override = match (author_role_arg, author_label_arg) {
         (Some(role), Some(lbl)) => Some((role, lbl)),
         (Some(role), None) => Some((role, role.as_str().to_owned())),
@@ -425,22 +465,47 @@ fn run_ingest_cmd(
         (None, None) => None,
     };
 
+    let ingest_options = IngestOptions {
+        prompts_only,
+        min_chars,
+        hook_mode,
+        source_kind,
+        provenance_override,
+    };
+
+    // Zero-vault fast-exit for hook mode reading turns from stdin: parse stdin BEFORE touching
+    // SQLCipher or Keychain so Antigravity follow-up `PreInvocation` calls (`invocationNum > 0`)
+    // and empty payloads exit in <1 ms with `{}`.
+    let preparsed_hook = if hook_mode
+        && source_kind.is_none()
+        && matches!(format, None | Some(IngestFormat::Turns))
+        && matches!(positional.as_deref(), None | Some("-"))
+    {
+        match preflight_hook_turns_from_stdin(source_ref.as_deref())? {
+            None => {
+                println!("{{}}");
+                return Ok(());
+            }
+            Some(preparsed) => Some(preparsed),
+        }
+    } else {
+        None
+    };
+
     let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
     let vault = open_configured_vault(&cfg)?;
-    let report = execute_ingest(
-        &vault,
-        format,
-        source_ref.as_deref(),
-        visibility,
-        positional.as_deref(),
-        IngestOptions {
-            prompts_only,
-            min_chars,
-            hook_mode,
-            source_kind,
-            provenance_override,
-        },
-    )?;
+    let report = if let Some(preparsed) = preparsed_hook {
+        execute_ingest_preparsed_turns(&vault, preparsed, visibility, ingest_options)?
+    } else {
+        execute_ingest(
+            &vault,
+            format,
+            source_ref.as_deref(),
+            visibility,
+            positional.as_deref(),
+            ingest_options,
+        )?
+    };
     vault.close().map_err(|e| e.to_string())?;
 
     if hook_mode {
@@ -2098,9 +2163,10 @@ fn run_models_cmd(
                     &overview.effective.audit,
                     &overview.effective.draft,
                     &overview.effective.embed,
+                    &overview.effective.code_embed,
                 ] {
                     println!(
-                        "{:<8} enabled={:<5} route={:<32} source={:<18} endpoint={} key_env={}",
+                        "{:<10} enabled={:<5} route={:<32} source={:<18} endpoint={} key_env={}",
                         eff.role.as_str(),
                         eff.enabled,
                         eff.route.as_deref().unwrap_or("(unset)"),
@@ -2117,11 +2183,11 @@ fn run_models_cmd(
             Ok(())
         }
         "set" => {
-            let role_raw = rest
-                .first()
-                .ok_or("models set requires <gate|compile|audit|draft|embed> and <route>")?;
+            let role_raw = rest.first().ok_or(
+                "models set requires <gate|compile|audit|draft|embed|code_embed> and <route>",
+            )?;
             let role = ModelRole::parse(role_raw).ok_or_else(|| {
-                format!("unknown model role `{role_raw}` (expected gate|compile|audit|draft|embed)")
+                format!("unknown model role `{role_raw}` (expected gate|compile|audit|draft|embed|code_embed)")
             })?;
             let mut route: Option<String> = None;
             let mut endpoint: Option<String> = None;
@@ -2180,6 +2246,7 @@ fn run_models_cmd(
                 ModelRole::Audit => req.audit = Some(slot),
                 ModelRole::Draft => req.draft = Some(slot),
                 ModelRole::Embed => req.embed = Some(slot),
+                ModelRole::CodeEmbed => req.code_embed = Some(slot),
             }
             let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
             let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
@@ -2203,12 +2270,12 @@ fn run_models_cmd(
         "clear" => {
             let target = rest
                 .first()
-                .ok_or("models clear requires <gate|compile|audit|draft|embed|all>")?;
+                .ok_or("models clear requires <gate|compile|audit|draft|embed|code_embed|all>")?;
             let roles = if target.eq_ignore_ascii_case("all") {
                 ModelRole::ALL.to_vec()
             } else {
                 vec![ModelRole::parse(target).ok_or_else(|| {
-                    format!("unknown model role `{target}` (expected gate|compile|audit|draft|embed|all)")
+                    format!("unknown model role `{target}` (expected gate|compile|audit|draft|embed|code_embed|all)")
                 })?]
             };
             let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
@@ -2282,6 +2349,8 @@ fn run_setup_cmd(
     let mut target_dir: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut with_hooks = false;
+    let mut with_skills = false;
+    let mut advertise: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -2289,7 +2358,7 @@ fn run_setup_cmd(
             "-h" | "--help" => {
                 println!(
                     "Usage: stet setup [--host <all|claude-code|cursor|antigravity|codex|dsh|hermes>] \
-                     [--target-dir <dir>] [--with-hooks] [--dry-run]"
+                     [--target-dir <dir>] [--with-hooks] [--with-skills] [--advertise <core|full>] [--dry-run]"
                 );
                 return Ok(());
             }
@@ -2308,6 +2377,15 @@ fn run_setup_cmd(
             "--with-hooks" => {
                 with_hooks = true;
                 i += 1;
+            }
+            "--with-skills" => {
+                with_skills = true;
+                i += 1;
+            }
+            "--advertise" => {
+                let v = args.get(i + 1).ok_or("--advertise requires core or full")?;
+                advertise = Some(v.clone());
+                i += 2;
             }
             "--dry-run" => {
                 dry_run = true;
@@ -2336,7 +2414,17 @@ fn run_setup_cmd(
         })
     })?;
 
-    let report = execute_setup(&cfg, &hosts, target_dir.as_deref(), dry_run, with_hooks)?;
+    let report = execute_setup_with_options(
+        &cfg,
+        &hosts,
+        target_dir.as_deref(),
+        SetupOptions {
+            dry_run,
+            with_hooks,
+            with_skills,
+            advertise,
+        },
+    )?;
     if json_out {
         emit_json(&report)?;
     } else {
@@ -4306,9 +4394,77 @@ fn run() -> i32 {
                         .join("vault.sock")
                 }
             });
-            return stet_mcp::run_mcp_stdio_with_socket(sock);
+            let mut opts = stet_mcp::McpRunOptions::from_env();
+            if sock.is_some() {
+                opts.vault_socket = sock;
+            }
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--surface" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!("stet mcp: --surface requires thought|code|all");
+                            return 1;
+                        };
+                        let Some(surf) = stet_mcp::McpSurface::parse(val) else {
+                            eprintln!(
+                                "stet mcp: unknown --surface `{val}` (expected thought|code|all)"
+                            );
+                            return 1;
+                        };
+                        opts.surface = surf;
+                        i += 2;
+                    }
+                    "--advertise" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!("stet mcp: --advertise requires core|full");
+                            return 1;
+                        };
+                        let Some(mode) = stet_mcp::McpAdvertiseMode::parse(val) else {
+                            eprintln!("stet mcp: unknown --advertise `{val}` (expected core|full)");
+                            return 1;
+                        };
+                        opts.advertise = mode;
+                        i += 2;
+                    }
+                    "--code-socket" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!("stet mcp: --code-socket requires a path");
+                            return 1;
+                        };
+                        opts.code_socket = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--remote" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!(
+                                "stet mcp: --remote requires an https:// (or loopback http://) URL"
+                            );
+                            return 1;
+                        };
+                        opts.remote_url = Some(val.clone());
+                        i += 2;
+                    }
+                    "--token-env" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!("stet mcp: --token-env requires an env var name");
+                            return 1;
+                        };
+                        opts.remote_token_env = Some(val.clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("stet mcp: unknown flag `{other}`");
+                        return 1;
+                    }
+                }
+            }
+            return stet_mcp::run_mcp_stdio_with_options(opts);
         }
         "ingest" => run_ingest_cmd(vault_override.as_deref(), json_out, rest),
+        "project" => project::run_project_cmd(vault_override.as_deref(), json_out, rest),
+        #[cfg(feature = "code")]
+        "code" => code::run_code_cmd(vault_override.as_deref(), json_out, rest),
         "sensor" => sensor::run_sensor_cmd(vault_override.as_deref(), json_out, rest),
         "wrap" => return wrap::run_wrap_cmd(vault_override.as_deref(), json_out, rest),
         "compile" => run_compile_cmd(vault_override.as_deref(), json_out, rest),

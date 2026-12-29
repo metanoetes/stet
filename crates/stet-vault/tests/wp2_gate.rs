@@ -87,7 +87,7 @@ fn an_analyzer_draft_persists_through_the_vault_and_reloads_with_a_matching_burs
         event(tx1, 1_000_000, "hello"),
         event(tx2, 1_200_000, " world"),
     ];
-    let snapshots = analyze(&events, &BurstThresholds::default(), 6_000_000);
+    let snapshots = analyze(&events, &BurstThresholds::default(), 10_000_000);
     assert_eq!(snapshots.len(), 1);
     let snapshot = &snapshots[0];
     assert_eq!(snapshot.post_id, post_id);

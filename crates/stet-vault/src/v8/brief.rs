@@ -557,7 +557,7 @@ fn hydrate_nodes_map(
     Ok(out)
 }
 
-fn compute_subgraph_watermark(
+pub(crate) fn compute_subgraph_watermark(
     node_ids: &BTreeSet<String>,
     arrow_ids: &BTreeSet<String>,
     taste_watermark: Option<&str>,
@@ -629,6 +629,16 @@ fn find_valid_cached_distillation(
 impl Vault {
     /// Fold a topic neighborhood in one read-only pass into a witness-cited [`TopicBrief`] (`WP-U4`).
     pub fn get_topic_brief(&self, request: TopicBriefRequest) -> Result<TopicBrief, McpToolError> {
+        self.get_topic_brief_with_options(request, false)
+    }
+
+    /// Fold a topic neighborhood into a [`TopicBrief`], optionally including repo-tagged Plane 1
+    /// human prompts when `slice_id` is `"project:<slug>"`.
+    pub fn get_topic_brief_with_options(
+        &self,
+        request: TopicBriefRequest,
+        include_human_prompts: bool,
+    ) -> Result<TopicBrief, McpToolError> {
         let query = request.query.trim().to_owned();
         if query.is_empty() || query.chars().count() > 4096 {
             return Err(StoreError::InvalidInput(
@@ -636,16 +646,8 @@ impl Vault {
             )
             .into());
         }
-        let slice_id = request
-            .slice_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("solo")
-            .to_owned();
-        if slice_id != "solo" {
-            return Err(McpToolError::SliceUnavailable);
-        }
+        let slice_scope = super::project::SliceScope::parse_mcp(request.slice_id.as_deref())?;
+        let slice_id = slice_scope.as_wire();
         let peer_slice_id = request
             .peer_slice_id
             .as_deref()
@@ -687,16 +689,20 @@ impl Vault {
             }
         }
 
-        let search = self.search_field_with_options(SearchFieldExtendedRequest {
-            query: query.clone(),
-            kinds: None,
-            as_of: Some(as_of),
-            exclude_session_id: exclude_session_id.clone(),
-            dedup: Some(true),
-            min_score: Some(0.05),
-            limit: Some(24),
-            ..SearchFieldExtendedRequest::default()
-        })?;
+        let search = self.search_field_in_slice(
+            SearchFieldExtendedRequest {
+                query: query.clone(),
+                kinds: None,
+                as_of: Some(as_of),
+                exclude_session_id: exclude_session_id.clone(),
+                dedup: Some(true),
+                min_score: Some(0.05),
+                limit: Some(24),
+                ..SearchFieldExtendedRequest::default()
+            },
+            Some(&slice_id),
+            include_human_prompts,
+        )?;
 
         if search.items.is_empty() {
             let m_clone = clean_model.clone();
@@ -773,20 +779,24 @@ impl Vault {
         let (walk_nodes, unbacked_claims) = if seed_ids.is_empty() {
             (Vec::new(), Vec::new())
         } else {
-            let walk = self.walk_arrows(WalkArrowsRequest {
-                seed_ids: seed_ids.clone(),
-                roles: Some(vec![
-                    ArrowRole::Causal,
-                    ArrowRole::Structural,
-                    ArrowRole::Associative,
-                    ArrowRole::Preference,
-                ]),
-                types: None,
-                lens: Some(lens),
-                as_of: Some(as_of),
-                min_score: Some(0.005),
-                limit: Some(48),
-            })?;
+            let walk = self.walk_arrows_in_slice(
+                WalkArrowsRequest {
+                    seed_ids: seed_ids.clone(),
+                    roles: Some(vec![
+                        ArrowRole::Causal,
+                        ArrowRole::Structural,
+                        ArrowRole::Associative,
+                        ArrowRole::Preference,
+                    ]),
+                    types: None,
+                    lens: Some(lens),
+                    as_of: Some(as_of),
+                    min_score: Some(0.005),
+                    limit: Some(48),
+                },
+                Some(&slice_id),
+                include_human_prompts,
+            )?;
             (walk.nodes, walk.unbacked_claims)
         };
 

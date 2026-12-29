@@ -21,8 +21,8 @@ const STAGED_SENSOR_TTL_MS: i64 = 5 * 60 * 1_000;
 const MATCH_LOOKBACK_MS: i64 = 30_000;
 const MATCH_LOOKAHEAD_MS: i64 = 5_000;
 const MAX_STAGED_SENSOR_ROWS: i64 = 64;
-/// Pause boundary (4.1 seconds) separating keystroke bursts and driving throttled checkpoints.
-pub const BURST_PAUSE_US: u64 = 4_100_000;
+/// Pause boundary (8.2 seconds) separating keystroke bursts and driving throttled checkpoints.
+pub const BURST_PAUSE_US: u64 = 8_200_000;
 /// Lossless keystroke floor: any non-empty genuinely typed burst (`>= 1` char, `paste_ratio <= 0.50`)
 /// qualifies for a `stet.trace.v1` commitment, while bare `Enter` presses with 0 keys never stage.
 const MIN_SENSOR_TYPED_CHARS: u32 = 1;

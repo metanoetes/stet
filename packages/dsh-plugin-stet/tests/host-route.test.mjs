@@ -399,13 +399,15 @@ test('apply registers the route and stet_link tool, and its effects dispose both
     },
   }
   plugin.apply(ctx, {})
-  assert.equal(webServer.registrations.length, 2)
+  assert.equal(webServer.registrations.length, 3)
   assert.equal(webServer.registrations[0].path, '/api/stet')
   assert.equal(webServer.registrations[0].auth, 'required')
-  // Essay mode's file bridge rides along and is disposed with the same effect.
+  // Essay mode's file bridge and local CJK route ride along and are disposed with the same effect.
   assert.equal(webServer.registrations[1].path, '/api/stet-essay')
   assert.equal(webServer.registrations[1].auth, 'required')
-  assert.equal(webServer.active, webServer.registrations[1])
+  assert.equal(webServer.registrations[2].path, '/api/stet-cjk')
+  assert.equal(webServer.registrations[2].auth, 'required')
+  assert.equal(webServer.active, webServer.registrations[2])
   assert.equal(effects.length, 8)
   assert.equal(typeof effects[0].cleanup, 'function')
   assert.deepEqual(toolDefs.map((tool) => tool.name), [

@@ -97,7 +97,7 @@ pub struct StagedBurstBatch {
 /// Throttling model:
 /// - Keystrokes accumulate strictly in RAM (zero IPC/SQLite writes while actively typing).
 /// - A write fires only at a **burst boundary**: `Submit`, app switch (flushing any dirty draft
-///   instead of discarding it), or a `>= 4.1s` (`BURST_PAUSE_US`) idle pause checkpoint.
+///   instead of discarding it), or a `>= 8.2s` (`BURST_PAUSE_US`) idle pause checkpoint.
 /// - Idle checkpoints keep the buffer intact under the same `session_id` so multi-burst prompts
 ///   stay unified into a single multi-leaf `TraceCommitment` when `Submit` arrives, while mouse-
 ///   submitted or abandoned drafts are never lost.

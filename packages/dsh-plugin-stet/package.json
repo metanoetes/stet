@@ -14,6 +14,7 @@
     "./client": "./client.js",
     "./host/binary-resolver": "./host/binary-resolver.js",
     "./host/v8-route": "./host/v8-route.js",
+    "./host/cjk-route": "./host/cjk-route.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
@@ -27,6 +28,7 @@
   "files": [
     "index.js",
     "client.js",
+    "data",
     "src",
     "vite.client.config.mjs",
     "build-client.mjs",
@@ -39,7 +41,8 @@
   "scripts": {
     "test": "node --test tests/*.test.mjs",
     "build": "node ./build-client.mjs",
-    "build:client": "node ./build-client.mjs"
+    "build:client": "node ./build-client.mjs",
+    "check:dsh-compat": "node ./scripts/check-dsh-compat.mjs"
   },
   "dsh": {
     "bundle": {
@@ -51,6 +54,7 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-session"
       ]

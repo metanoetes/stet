@@ -205,7 +205,7 @@ test('real sidecar: host route round-trip, concurrent requests, burst persistenc
 
   const first = keydown(1, 1_000_000)
   const second = keyup(2, 1_050_000)
-  const third = keydown(3, 7_000_000)
+  const third = keydown(3, 10_000_000)
   for (const event of [first, second, third]) {
     event.doc_id = postId
     event.node_id = nodeId
@@ -216,7 +216,7 @@ test('real sidecar: host route round-trip, concurrent requests, burst persistenc
     doc_id: postId,
     batch_seq: 1,
     adapter: 'dsh-slot',
-    flushed_at_hw_us: 7_100_000,
+    flushed_at_hw_us: 10_100_000,
     close_reason: 'manual',
     events: [first, second, third],
     dropped: [],

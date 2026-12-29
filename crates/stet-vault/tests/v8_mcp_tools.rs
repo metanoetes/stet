@@ -17,10 +17,12 @@ use stet_vault::lineage::{LineageKind, NewLineageNode, ReanalysisPolicy};
 use stet_vault::store::{CloseReason, Key, NewBurst, NodeKind as V7NodeKind, StoreError};
 use stet_vault::v8::mcp_tools::MAX_OPEN_PROPOSALS_PER_NODE;
 use stet_vault::v8::{
-    ArrowRole, ArrowStatus, ArrowType, AuthorRole, CognitiveProfileRequest, FrictionRequest,
-    LineageRequest, MarginCardAction, McpToolError, NewArrow, NewArrowWitness, NewLiveProjection,
-    NewMarginCardProposal, NewNode, NodeKind, ProfileScope, ProjectionKind, RootEntropy,
-    SuperpositionRequest, TimeWindow, TopicBriefRequest, Vault, Visibility,
+    ArrowRole, ArrowStatus, ArrowType, AttestArrowRequest, AttestationStanding, AuthorRole,
+    CognitiveProfileRequest, EssayDraftBlockInput, FrictionRequest, LineageRequest,
+    MarginCardAction, MarginCardDecision, McpToolError, NewArrow, NewArrowWitness,
+    NewLiveProjection, NewMarginCardProposal, NewNode, NodeKind, ProfileScope, ProjectionKind,
+    ResolveMarginCardRequest, RootEntropy, SaveEssayDraftRequest, SuperpositionRequest, TimeWindow,
+    TopicBriefRequest, Vault, Visibility,
 };
 
 use common::retrieval::Fixture;
@@ -1166,4 +1168,454 @@ fn topic_brief_multi_hop_superseded_lineage_inline_excerpts_and_trace_gloss_filt
     assert!(!wire.contains("node_z"));
     assert!(!wire.contains("PRUNED_GLOSS_MUST_NOT_APPEAR"));
     assert!(!wire.contains("FUTURE_GLOSS_AFTER_AS_OF"));
+}
+
+#[test]
+fn cognitive_profile_axes_resist_turn_user_dilution_meme_reuse_and_saturation() {
+    let vault = fresh_vault();
+    let root = vault.root_actor().unwrap().pubkey;
+
+    // 1. Seed 5 public essays reusing 2 memes (`meme_a` 4x, `meme_b` 2x -> 2 novel vs 4 reuses),
+    //    plus 1 `Supersedes`, 1 `Contradicts`, 1 `Supports`, and 2 L2 burst snapshots (1 high friction).
+    for id in ["meme_a", "meme_b"] {
+        vault
+            .insert_node(node(
+                id,
+                NodeKind::Meme,
+                &root,
+                None,
+                &format!("#{id}"),
+                Visibility::Public,
+            ))
+            .unwrap();
+    }
+    for idx in 0..5 {
+        let doc_id = format!("essay_{idx}");
+        vault
+            .insert_node(NewNode {
+                id: doc_id.clone(),
+                kind: NodeKind::Block,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: format!("Visible essay paragraph {idx}."),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: None,
+                created_at: 1_000 + idx * 100,
+            })
+            .unwrap();
+        if idx < 4 {
+            vault
+                .insert_arrow(NewArrow {
+                    id: format!("tag_a_{idx}"),
+                    source_id: doc_id.clone(),
+                    target_id: "meme_a".into(),
+                    role: ArrowRole::Associative,
+                    arrow_type: ArrowType::TaggedWith,
+                    author_pubkey: root.clone(),
+                    status: ArrowStatus::Canon,
+                    rationale: None,
+                    meta_json: None,
+                    valid_from: 2_000 + idx * 10,
+                    valid_until: None,
+                    created_at: 2_000 + idx * 10,
+                })
+                .unwrap();
+        }
+        if idx >= 3 {
+            vault
+                .insert_arrow(NewArrow {
+                    id: format!("tag_b_{idx}"),
+                    source_id: doc_id.clone(),
+                    target_id: "meme_b".into(),
+                    role: ArrowRole::Associative,
+                    arrow_type: ArrowType::TaggedWith,
+                    author_pubkey: root.clone(),
+                    status: ArrowStatus::Canon,
+                    rationale: None,
+                    meta_json: None,
+                    valid_from: 2_100 + idx * 10,
+                    valid_until: None,
+                    created_at: 2_100 + idx * 10,
+                })
+                .unwrap();
+        }
+    }
+
+    // Epistemic arrows: 1 Contradicts, 1 Supports, 1 Supersedes.
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr_contradicts".into(),
+            source_id: "essay_1".into(),
+            target_id: "essay_0".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Contradicts,
+            author_pubkey: root.clone(),
+            status: ArrowStatus::Canon,
+            rationale: None,
+            meta_json: None,
+            valid_from: 3_000,
+            valid_until: None,
+            created_at: 3_000,
+        })
+        .unwrap();
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr_supports".into(),
+            source_id: "essay_2".into(),
+            target_id: "essay_1".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Supports,
+            author_pubkey: root.clone(),
+            status: ArrowStatus::Canon,
+            rationale: None,
+            meta_json: None,
+            valid_from: 3_100,
+            valid_until: None,
+            created_at: 3_100,
+        })
+        .unwrap();
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr_supersedes".into(),
+            source_id: "essay_4".into(),
+            target_id: "essay_0".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Supersedes,
+            author_pubkey: root.clone(),
+            status: ArrowStatus::Canon,
+            rationale: None,
+            meta_json: None,
+            valid_from: 3_200,
+            valid_until: None,
+            created_at: 3_200,
+        })
+        .unwrap();
+
+    // 5 witness days -> old formula saturated multi_day_factor near max at 4 days; new curve must not peg at 1.0.
+    for day_idx in 1..=5 {
+        vault
+            .upsert_arrow_witness(NewArrowWitness {
+                arrow_id: "tag_a_0".into(),
+                content_node_id: "essay_0".into(),
+                session_day: format!("2026-12-0{day_idx}"),
+                survived: true,
+                created_at: 4_000 + day_idx * 100,
+            })
+            .unwrap();
+    }
+
+    // Two visible L2 bursts (1 high friction, 1 fluent) + 1 hidden vault_only high-friction burst.
+    vault
+        .insert_node(NewNode {
+            id: "burst_hf".into(),
+            kind: NodeKind::Snapshot,
+            author_pubkey: root.clone(),
+            parent_id: Some("essay_0".into()),
+            span: None,
+            content: "revised sentence".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(
+                json!({"snapshot_role": "l2_burst", "burst": {"high_friction": true, "is_revision": true}})
+                    .to_string(),
+            ),
+            created_at: 5_000,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "burst_fluent".into(),
+            kind: NodeKind::Snapshot,
+            author_pubkey: root.clone(),
+            parent_id: Some("essay_0".into()),
+            span: None,
+            content: "fluent sentence".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(
+                json!({"snapshot_role": "l2_burst", "burst": {"high_friction": false, "is_revision": false}})
+                    .to_string(),
+            ),
+            created_at: 5_100,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "burst_hidden".into(),
+            kind: NodeKind::Snapshot,
+            author_pubkey: root.clone(),
+            parent_id: None,
+            span: None,
+            content: "SECRET_HIDDEN_BURST_NEVER_LEAK".into(),
+            visibility: Visibility::VaultOnly,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(
+                json!({"snapshot_role": "l2_burst", "burst": {"high_friction": true, "is_revision": true}})
+                    .to_string(),
+            ),
+            created_at: 5_200,
+        })
+        .unwrap();
+
+    let before = vault
+        .get_cognitive_profile(CognitiveProfileRequest {
+            scope: ProfileScope::Own,
+            pubkey: None,
+        })
+        .unwrap();
+
+    // Divergence vs Convergence:
+    //   div = 2 novel tags (tag_a_0, tag_b_3) + 1 contradicts = 3
+    //   conv = 4 repeat tags (tag_a_1..3, tag_b_4) + 1 supersedes = 5
+    assert_eq!(before.axes.divergence_vs_convergence.sample_size, 8);
+    assert_eq!(before.axes.divergence_vs_convergence.score, -0.25);
+    assert_eq!(before.axes.divergence_vs_convergence.posture, "convergent");
+
+    // Epistemic Friction:
+    //   2 bursts (1 friction) + 3 epistemic arrows (contradicts + supersedes = 2 friction, supports = 0)
+    //   => 3 / 5 = 0.60 (`high_friction_deliberate`), zero hidden burst leakage.
+    assert_eq!(before.axes.epistemic_friction.sample_size, 5);
+    assert_eq!(before.axes.epistemic_friction.score, 0.6);
+    assert_eq!(
+        before.axes.epistemic_friction.posture,
+        "high_friction_deliberate"
+    );
+
+    // AI Posture with zero AI interactions: `insufficient_signal`, NOT `sovereign_skeptical`.
+    assert_eq!(before.axes.ai_posture.sample_size, 0);
+    assert_eq!(before.axes.ai_posture.score, 0.0);
+    assert_eq!(before.axes.ai_posture.posture, "insufficient_signal");
+
+    // Temporal Plasticity at 5 witness days & 1/9 semantic turnover must not trivially peg at 1.0.
+    assert!(before.axes.temporal_plasticity.score > 0.10);
+    assert!(before.axes.temporal_plasticity.score < 0.50);
+
+    // 2. Bulk-import 200 `TurnUser` chat prompts + `RepliesTo` chain (simulating `--prompts-only`).
+    //    NONE of the 4 repaired axes may be distorted by imported human chat prompts.
+    for i in 0..200 {
+        let turn_id = format!("turn_user_{i}");
+        vault
+            .insert_node(NewNode {
+                id: turn_id.clone(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: format!("Imported prompt number {i}"),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: None,
+                created_at: 10_000 + i,
+            })
+            .unwrap();
+        if i > 0 {
+            vault
+                .insert_arrow(NewArrow {
+                    id: format!("reply_{i}"),
+                    source_id: turn_id,
+                    target_id: format!("turn_user_{}", i - 1),
+                    role: ArrowRole::Causal,
+                    arrow_type: ArrowType::RepliesTo,
+                    author_pubkey: root.clone(),
+                    status: ArrowStatus::Canon,
+                    rationale: None,
+                    meta_json: None,
+                    valid_from: 10_000 + i,
+                    valid_until: None,
+                    created_at: 10_000 + i,
+                })
+                .unwrap();
+        }
+    }
+
+    let after_prompts = vault
+        .get_cognitive_profile(CognitiveProfileRequest {
+            scope: ProfileScope::Own,
+            pubkey: None,
+        })
+        .unwrap();
+    assert_eq!(
+        after_prompts.axes.divergence_vs_convergence, before.axes.divergence_vs_convergence,
+        "imported TurnUser prompts & RepliesTo must not skew divergence_vs_convergence"
+    );
+    assert_eq!(
+        after_prompts.axes.epistemic_friction, before.axes.epistemic_friction,
+        "imported TurnUser prompts must not dilute epistemic_friction denominator"
+    );
+    assert_eq!(
+        after_prompts.axes.ai_posture, before.axes.ai_posture,
+        "imported TurnUser prompts must never count as AI overrides"
+    );
+    assert_eq!(
+        after_prompts.axes.temporal_plasticity.score, before.axes.temporal_plasticity.score,
+        "imported RepliesTo arrows must not distort temporal_plasticity"
+    );
+
+    // 3. Add real AI interaction signals via a derived bot actor (`dsh:test-model`) and confirm
+    //    aggregate `axes.ai_posture` matches `ai_posture_by_model["test-model"]` and ignores
+    //    unreviewed proposed arrows and hidden `vault_only` endpoints.
+    let bot = vault
+        .ensure_derived_actor(AuthorRole::Bot, "dsh:test-model")
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "bot_turn_1".into(),
+            kind: NodeKind::TurnAssistant,
+            author_pubkey: bot.pubkey.clone(),
+            parent_id: Some("turn_user_0".into()),
+            span: None,
+            content: "Assistant reply".into(),
+            visibility: Visibility::Public,
+            publish_after: None,
+            heads: vec![],
+            meta_json: None,
+            created_at: 20_000,
+        })
+        .unwrap();
+    for (idx, decision) in [
+        (0, MarginCardDecision::Dismiss),
+        (1, MarginCardDecision::Dismiss),
+        (2, MarginCardDecision::Accept),
+    ] {
+        let doc_id = format!("essay_{idx}");
+        vault
+            .save_essay_draft(SaveEssayDraftRequest {
+                doc_id: doc_id.clone(),
+                blocks: vec![EssayDraftBlockInput {
+                    block_id: "b0".into(),
+                    ordinal: Some(0),
+                    kind: None,
+                    content: format!("Visible essay paragraph {idx}."),
+                }],
+                head_hash: None,
+                automerge_doc_base64: None,
+                local_meta: None,
+            })
+            .unwrap();
+        let anchor = vault
+            .replay_node_lineage(LineageRequest {
+                doc_id: doc_id.clone(),
+                block_id: "b0".into(),
+            })
+            .unwrap()
+            .current_anchor
+            .value;
+        let prop = vault
+            .propose_margin_card_for_model(
+                NewMarginCardProposal {
+                    node_id: doc_id,
+                    target_block_id: "b0".into(),
+                    anchor_tx_id: anchor,
+                    action: MarginCardAction::Comment,
+                    rationale: "test".into(),
+                    body: "suggestion".into(),
+                },
+                "dsh",
+                Some("test-model"),
+            )
+            .unwrap();
+        vault
+            .resolve_margin_card(ResolveMarginCardRequest {
+                card_id: prop.card.card_id,
+                decision,
+                modified_text: None,
+            })
+            .unwrap();
+    }
+    // Also verify a `vault_only` bot turn is never counted or leaked, and bot arrows targeting
+    // `vault_only` nodes fail closed.
+    vault
+        .insert_node(NewNode {
+            id: "bot_turn_hidden".into(),
+            kind: NodeKind::TurnAssistant,
+            author_pubkey: bot.pubkey.clone(),
+            parent_id: None,
+            span: None,
+            content: "SECRET_HIDDEN_BOT_TURN_NEVER_LEAK".into(),
+            visibility: Visibility::VaultOnly,
+            publish_after: None,
+            heads: vec![],
+            meta_json: None,
+            created_at: 20_100,
+        })
+        .unwrap();
+    assert!(vault
+        .insert_arrow(NewArrow {
+            id: "bot_arrow_to_hidden".into(),
+            source_id: "essay_3".into(),
+            target_id: "burst_hidden".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Supports,
+            author_pubkey: bot.pubkey.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: None,
+            meta_json: None,
+            valid_from: 22_000,
+            valid_until: None,
+            created_at: 22_000,
+        })
+        .is_err());
+
+    for (aid, prune) in [
+        ("bot_pruned_1", true),
+        ("bot_pruned_2", true),
+        ("bot_pruned_3", true),
+        ("bot_proposed_ignored", false),
+    ] {
+        vault
+            .insert_arrow(NewArrow {
+                id: aid.into(),
+                source_id: "essay_3".into(),
+                target_id: "essay_2".into(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::Supports,
+                author_pubkey: bot.pubkey.clone(),
+                status: ArrowStatus::Proposed,
+                rationale: None,
+                meta_json: None,
+                valid_from: 22_000,
+                valid_until: None,
+                created_at: 22_000,
+            })
+            .unwrap();
+        if prune {
+            vault
+                .attest_arrow(AttestArrowRequest {
+                    arrow_id: aid.into(),
+                    standing: AttestationStanding::Pruned,
+                    valid_until: None,
+                })
+                .unwrap();
+        }
+    }
+
+    let with_ai = vault
+        .get_cognitive_profile(CognitiveProfileRequest {
+            scope: ProfileScope::Own,
+            pubkey: None,
+        })
+        .unwrap();
+    let per_model = with_ai
+        .ai_posture_by_model
+        .get("test-model")
+        .expect("per-model entry present");
+    // 2 visible dismissed cards + 3 visible pruned arrows = 5 overrides vs 1 accepted card + 1 visible bot turn = 2 adoptions.
+    // (`bot_turn_hidden` and `bot_proposed_ignored` must both be excluded.)
+    assert_eq!(with_ai.axes.ai_posture.sample_size, 7);
+    assert_eq!(with_ai.axes.ai_posture.score, per_model.score);
+    assert_eq!(with_ai.axes.ai_posture.posture, "sovereign_skeptical");
+    assert_eq!(per_model.posture, "sovereign_skeptical");
+
+    let wire = serialized(&with_ai);
+    assert!(!wire.contains("SECRET_HIDDEN_BURST_NEVER_LEAK"));
+    assert!(!wire.contains("SECRET_HIDDEN_BOT_TURN_NEVER_LEAK"));
+    assert!(!wire.contains("burst_hidden"));
+    assert!(!wire.contains("bot_turn_hidden"));
 }

@@ -1,6 +1,6 @@
 # Stet Protocol (`stet/v1`) — Draft Specification & Distribution Architecture
 
-**Status:** Implemented in `crates/stet-vault/src/v8/` and `packages/dsh-plugin-stet/` (2026-12-22). Sits alongside [STAGE1_PROPOSAL.md](./STAGE1_PROPOSAL.md) (Stage 1 graph foundation) and [STATUS.md](./STATUS.md) (live workspace state & measured gates).
+**Status:** Implemented in `crates/stet-vault/src/v8/` and `packages/dsh-plugin-stet/` (2026-12-22). Sits alongside [STAGE1_PROPOSAL.md](./STAGE1_PROPOSAL.md) (Stage 1 graph foundation), [AGGREGATION.md](./AGGREGATION.md) (multi-user meme-graph overlap & curated Observatory overlays), and [STATUS.md](./STATUS.md) (live workspace state & measured gates).
 
 ---
 

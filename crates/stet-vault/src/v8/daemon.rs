@@ -49,6 +49,10 @@ use super::privacy::{
     parse_keychain_sentinel, read_key_from_macos_keychain, BackupVaultRequest,
     SetOffTheRecordRequest, ShredScratchpadRequest,
 };
+use super::project::{
+    ProjectCodeDecisionsRequest, RecordProjectNoteRequest, RenderProjectMarkdownRequest,
+    SetProjectThoughtFieldVisibilityRequest,
+};
 use super::prompt_essay::{
     EngagedEssayRef, ImportDshTurnEngagement, ImportedToolEvent, MintQuoteSpanRequest,
     StagePromptTraceRequest,
@@ -84,6 +88,35 @@ use crate::store::{Key, StoreError};
 pub struct RpcError {
     pub code: &'static str,
     pub message: String,
+}
+
+fn take_slice_options(
+    params: &mut Value,
+    take_slice_id: bool,
+) -> Result<(Option<String>, bool), RpcError> {
+    let Some(map) = params.as_object_mut() else {
+        return Ok((None, false));
+    };
+    let slice_id = if take_slice_id {
+        match map.remove("slice_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s),
+            Some(_) => return Err(RpcError::new("invalid_params", "slice_id must be a string")),
+        }
+    } else {
+        None
+    };
+    let include_human_prompts = match map.remove("include_human_prompts") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => b,
+        Some(_) => {
+            return Err(RpcError::new(
+                "invalid_params",
+                "include_human_prompts must be a boolean",
+            ))
+        }
+    };
+    Ok((slice_id, include_human_prompts))
 }
 
 impl RpcError {
@@ -772,6 +805,47 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                     "model_posture": vault.get_model_posture_policies()?,
                     "model_routing": vault.get_model_routing()?,
                 }))
+            } else if scope == Some("console") {
+                let include_dsh_turns = params
+                    .get("include_dsh_turns")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let include_bursts = params
+                    .get("include_bursts")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let node_limit = params
+                    .get("node_limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(400);
+                let arrow_limit = params
+                    .get("arrow_limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(600);
+                let (nodes, arrows, counts) = vault.list_console_graph(
+                    include_dsh_turns,
+                    include_bursts,
+                    node_limit,
+                    arrow_limit,
+                )?;
+                Ok(json!({
+                    "author_pubkey": root.pubkey,
+                    "schema_version": vault.schema_version()?,
+                    "active_profile": vault.active_profile().as_str(),
+                    "scoped": "console",
+                    "counts": counts,
+                    "nodes": nodes,
+                    "arrows": arrows,
+                    "live_projections": vault.list_live_projections()?,
+                    "margin_cards": vault.list_margin_cards()?,
+                    "delegations": vault.list_delegations()?,
+                    "attestations": [],
+                    "dpo_pairs": vault.list_dpo_pairs()?,
+                    "model_posture": vault.get_model_posture_policies()?,
+                    "model_routing": vault.get_model_routing()?,
+                }))
             } else {
                 Ok(json!({
                     "author_pubkey": root.pubkey,
@@ -969,10 +1043,13 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             to_rpc_json(outcome, "burst graph")
         }
         "search_field" => {
-            let request: SearchFieldExtendedRequest = parse_params(params)?;
+            let mut p = params;
+            let (slice_id, include_human_prompts) = take_slice_options(&mut p, true)?;
+            let request: SearchFieldExtendedRequest = parse_params(p)?;
             let compact = request.compact.unwrap_or(false);
             let since = request.since;
-            let value: SearchFieldResult = vault.search_field_with_options(request)?;
+            let value: SearchFieldResult =
+                vault.search_field_in_slice(request, slice_id.as_deref(), include_human_prompts)?;
             if compact {
                 let projected = CompactSearchFieldResult::from_result(value, since);
                 to_rpc_json(projected, "compact search result")
@@ -981,8 +1058,14 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             }
         }
         "query_timeline" => {
-            let request: TimelineQueryRequest = parse_params(params)?;
-            let value: TimelineQueryResult = vault.query_timeline(request)?;
+            let mut p = params;
+            let (slice_id, include_human_prompts) = take_slice_options(&mut p, true)?;
+            let request: TimelineQueryRequest = parse_params(p)?;
+            let value: TimelineQueryResult = vault.query_timeline_in_slice(
+                request,
+                slice_id.as_deref(),
+                include_human_prompts,
+            )?;
             to_rpc_json(value, "timeline query result")
         }
         "upsert_embedding" => {
@@ -1062,8 +1145,11 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             to_rpc_json(outcome, "backup vault")
         }
         "walk_arrows" => {
-            let request: WalkArrowsRequest = parse_params(params)?;
-            let value: WalkArrowsResult = vault.walk_arrows(request)?;
+            let mut p = params;
+            let (slice_id, include_human_prompts) = take_slice_options(&mut p, true)?;
+            let request: WalkArrowsRequest = parse_params(p)?;
+            let value: WalkArrowsResult =
+                vault.walk_arrows_in_slice(request, slice_id.as_deref(), include_human_prompts)?;
             to_rpc_json(value, "walk result")
         }
         "get_node_subgraph" => {
@@ -1075,14 +1161,40 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             }
         }
         "get_topic_brief" => {
-            let request: TopicBriefRequest = parse_params(params)?;
-            let brief = vault.get_topic_brief(request)?;
+            let mut p = params;
+            let (_, include_human_prompts) = take_slice_options(&mut p, false)?;
+            let request: TopicBriefRequest = parse_params(p)?;
+            let brief = vault.get_topic_brief_with_options(request, include_human_prompts)?;
             to_rpc_json(brief, "topic brief")
         }
         "propose_node" => {
             let request: ProposeNodeRequest = parse_params(params)?;
             let outcome = vault.propose_node(request)?;
             to_rpc_json(outcome, "proposed node")
+        }
+        "record_project_note" => {
+            let request: RecordProjectNoteRequest = parse_params(params)?;
+            let outcome = vault.record_project_note(request)?;
+            to_rpc_json(outcome, "project note")
+        }
+        "list_projects" => {
+            let outcome = vault.list_projects()?;
+            to_rpc_json(outcome, "projects")
+        }
+        "project_decisions_for_code" => {
+            let request: ProjectCodeDecisionsRequest = parse_params(params)?;
+            let outcome = vault.project_decisions_for_code(request)?;
+            to_rpc_json(outcome, "project code decisions")
+        }
+        "render_project_markdown" => {
+            let request: RenderProjectMarkdownRequest = parse_params(params)?;
+            let outcome = vault.render_project_markdown(request)?;
+            to_rpc_json(outcome, "project markdown")
+        }
+        "set_project_thought_field_visibility" => {
+            let request: SetProjectThoughtFieldVisibilityRequest = parse_params(params)?;
+            let node = vault.set_project_thought_field_visibility(request)?;
+            to_rpc_json(node, "node")
         }
         "autowire_node" => {
             let node_id = string_param(&params, "node_id")?;
@@ -1693,7 +1805,7 @@ fn now_epoch_ms_u64() -> u64 {
 }
 
 fn handle_client(
-    mut stream: UnixStream,
+    stream: UnixStream,
     vault: Arc<Vault>,
     active_clients: Arc<AtomicUsize>,
     last_activity_ms: Arc<AtomicU64>,
@@ -1721,6 +1833,7 @@ fn handle_client(
         Ok(s) => s,
         Err(_) => return,
     };
+    let writer_stream = Arc::new(std::sync::Mutex::new(stream));
     let reader = BufReader::new(reader_stream);
     for line in reader.lines() {
         let Ok(line) = line else { break };
@@ -1734,9 +1847,67 @@ fn handle_client(
                 let method = request
                     .get("method")
                     .and_then(Value::as_str)
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .to_owned();
                 let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
-                match dispatch_value(&vault, method, params) {
+                let emit_progress = request
+                    .get("progress")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let done_flag = Arc::new(AtomicBool::new(false));
+                let progress_handle = if emit_progress {
+                    let done_clone = Arc::clone(&done_flag);
+                    let ws_clone = Arc::clone(&writer_stream);
+                    let id_clone = id.clone();
+                    let method_clone = method.clone();
+                    Some(thread::spawn(move || {
+                        let started = Instant::now();
+                        let mut tick = 0u64;
+                        while !done_clone.load(Ordering::Acquire) {
+                            // Poll in 100 ms increments so fast calls finish with zero delay.
+                            for _ in 0..50 {
+                                if done_clone.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                thread::sleep(Duration::from_millis(100));
+                            }
+                            if done_clone.load(Ordering::Acquire) {
+                                return;
+                            }
+                            tick += 1;
+                            let frame = json!({
+                                "id": id_clone,
+                                "event": "progress",
+                                "method": method_clone,
+                                "tick": tick,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                            });
+                            if let Ok(text) = serde_json::to_string(&frame) {
+                                let Ok(mut guard) = ws_clone.lock() else {
+                                    return;
+                                };
+                                if done_clone.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                if guard.write_all(text.as_bytes()).is_err()
+                                    || guard.write_all(b"\n").is_err()
+                                    || guard.flush().is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }))
+                } else {
+                    None
+                };
+
+                let dispatched = dispatch_value(&vault, &method, params);
+                done_flag.store(true, Ordering::Release);
+                if let Some(handle) = progress_handle {
+                    let _ = handle.join();
+                }
+                match dispatched {
                     Ok(value) => json!({"id": id, "ok": true, "value": value}),
                     Err(error) => json!({"id": id, "ok": false, "error": error}),
                 }
@@ -1747,9 +1918,12 @@ fn handle_client(
             }),
         };
         if let Ok(text) = serde_json::to_string(&response) {
-            if stream.write_all(text.as_bytes()).is_err()
-                || stream.write_all(b"\n").is_err()
-                || stream.flush().is_err()
+            let Ok(mut guard) = writer_stream.lock() else {
+                break;
+            };
+            if guard.write_all(text.as_bytes()).is_err()
+                || guard.write_all(b"\n").is_err()
+                || guard.flush().is_err()
             {
                 break;
             }

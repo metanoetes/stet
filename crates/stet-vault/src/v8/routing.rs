@@ -92,17 +92,20 @@ pub enum ModelRole {
     Audit,
     /// Mid/strong Active Mode margin-card drafter (post-gate) & topic distillation writer.
     Draft,
-    /// Semantic vector backfill & query embedding model.
+    /// Semantic vector backfill & query embedding model (Plane 1/2 prose).
     Embed,
+    /// Dedicated code embedding model for Plane 3 `stet-code` (`code_vec`), disjoint from `Embed`.
+    CodeEmbed,
 }
 
 impl ModelRole {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Gate,
         Self::Compile,
         Self::Audit,
         Self::Draft,
         Self::Embed,
+        Self::CodeEmbed,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -112,6 +115,7 @@ impl ModelRole {
             Self::Audit => "audit",
             Self::Draft => "draft",
             Self::Embed => "embed",
+            Self::CodeEmbed => "code_embed",
         }
     }
 
@@ -122,6 +126,7 @@ impl ModelRole {
             "audit" | "judge" => Some(Self::Audit),
             "draft" => Some(Self::Draft),
             "embed" | "embedding" => Some(Self::Embed),
+            "code_embed" | "code-embed" | "code_embedding" => Some(Self::CodeEmbed),
             _ => None,
         }
     }
@@ -269,6 +274,8 @@ pub struct ModelRoutingConfig {
     pub draft: ModelRoleSlot,
     #[serde(default)]
     pub embed: ModelRoleSlot,
+    #[serde(default)]
+    pub code_embed: ModelRoleSlot,
     /// Allow `draft` (low-frequency Active Mode card writer) to fall back to the host's active chat
     /// model when `draft.route` is unset. `gate`, `compile`, and `audit` NEVER fall back to the chat model.
     #[serde(default = "default_true")]
@@ -283,6 +290,7 @@ impl Default for ModelRoutingConfig {
             audit: ModelRoleSlot::default(),
             draft: ModelRoleSlot::default(),
             embed: ModelRoleSlot::default(),
+            code_embed: ModelRoleSlot::default(),
             allow_chat_fallback_for_draft: true,
         }
     }
@@ -296,6 +304,7 @@ impl ModelRoutingConfig {
             ModelRole::Audit => &self.audit,
             ModelRole::Draft => &self.draft,
             ModelRole::Embed => &self.embed,
+            ModelRole::CodeEmbed => &self.code_embed,
         }
     }
 
@@ -306,6 +315,7 @@ impl ModelRoutingConfig {
             ModelRole::Audit => &mut self.audit,
             ModelRole::Draft => &mut self.draft,
             ModelRole::Embed => &mut self.embed,
+            ModelRole::CodeEmbed => &mut self.code_embed,
         }
     }
 }
@@ -324,6 +334,8 @@ pub struct SetModelRoutingRequest {
     pub draft: Option<ModelRoleSlot>,
     #[serde(default)]
     pub embed: Option<ModelRoleSlot>,
+    #[serde(default)]
+    pub code_embed: Option<ModelRoleSlot>,
     #[serde(default)]
     pub allow_chat_fallback_for_draft: Option<bool>,
     #[serde(default)]
@@ -352,6 +364,7 @@ pub struct EffectiveRoutingTable {
     pub audit: EffectiveRoleRoute,
     pub draft: EffectiveRoleRoute,
     pub embed: EffectiveRoleRoute,
+    pub code_embed: EffectiveRoleRoute,
 }
 
 /// Overview returned by `get_model_routing` and `set_model_routing`.
@@ -583,12 +596,23 @@ pub fn resolve_effective_routing(cfg: &ModelRoutingConfig) -> EffectiveRoutingTa
         "local_hash_fallback",
     );
 
+    let code_embed = resolve_slot_with_env(
+        ModelRole::CodeEmbed,
+        &cfg.code_embed,
+        "STET_CODE_EMBED_URL",
+        "STET_CODE_EMBED_MODEL",
+        "STET_CODE_EMBED_API_KEY",
+        false,
+        "lexical_fts_only",
+    );
+
     EffectiveRoutingTable {
         gate,
         compile,
         audit,
         draft,
         embed,
+        code_embed,
     }
 }
 
@@ -1456,6 +1480,11 @@ impl Vault {
             .as_ref()
             .map(|s| s.sanitize(ModelRole::Embed))
             .transpose()?;
+        let next_code_embed = request
+            .code_embed
+            .as_ref()
+            .map(|s| s.sanitize(ModelRole::CodeEmbed))
+            .transpose()?;
         let allow_fallback = request.allow_chat_fallback_for_draft;
 
         let config = self.writer.write_value(move |tx| {
@@ -1477,6 +1506,9 @@ impl Vault {
             }
             if let Some(slot) = next_embed {
                 cfg.embed = slot;
+            }
+            if let Some(slot) = next_code_embed {
+                cfg.code_embed = slot;
             }
             if let Some(flag) = allow_fallback {
                 cfg.allow_chat_fallback_for_draft = flag;

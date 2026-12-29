@@ -288,6 +288,13 @@ function createConsoleVault() {
     assert.equal(url, FIELD_API)
     const { method, params } = JSON.parse(init.body)
     calls.push({ method, params })
+    if (!methods[method]) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: false, error: { code: 'unknown_method', message: `Unknown v8 Field method: ${method}` } }),
+      }
+    }
     return {
       ok: true,
       status: 200,
@@ -365,7 +372,15 @@ test('V8FieldPage 3-tab Console: Field & Arrows curation, Genesis Census v1 resp
     el.dispatchEvent(new dom.window.Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
   }
 
-  // --- TAB 1: Field & Arrows ---
+  // Default landing tab is the streamlined Memome · Radial Hasse view; Burst & Semantic Map tab is removed.
+  assert.ok(container.querySelector('[data-stet-v8-memome-map]'), 'Memome Radial Hasse mounts by default')
+  assert.equal(container.querySelector('[data-stet-v8-tab="graph"]'), null, 'Burst & Semantic Map tab is cut')
+  assert.ok(container.querySelector('[data-stet-hasse-svg]'), 'Radial Hasse falls back cleanly to field_state')
+
+  // Switch to Field & Arrows tab for curation assertions
+  await act(async () => { click(container.querySelector('[data-stet-v8-tab="field"]')); await sleep(25) })
+
+  // --- TAB 2: Field & Arrows ---
   // DSH turns are hidden by default (`Show DSH turns (2)`)
   const dshToggle = container.querySelector('[data-stet-v8-toggle-dsh]')
   assert.match(dshToggle.textContent, /Show DSH turns \(2\)/)
@@ -579,4 +594,128 @@ test('Tier 3 Inner Chamber Census responses always default to vault_only, and V8
   for (const call of t3Creates) {
     assert.equal(call.params.visibility, 'vault_only', `every T3.01 node must be vault_only (${JSON.stringify(call.params)})`)
   }
+})
+
+test('Field & Arrows stays responsive on large vaults, caps pickers, paginates roots/arrows, and survives reachable cycles & merges', async (t) => {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', {
+    url: 'http://127.0.0.1:3080/',
+    pretendToBeVisual: true,
+  })
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true })
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const { createRoot } = require('react-dom/client')
+
+  // Build 110 roots, a reachable causal cycle (root_0 -> cyc_a -> cyc_b -> cyc_a), a multi-parent
+  // merge diamond, and 95 arrows (including 3 proposed arrows).
+  const nodes = []
+  const arrows = []
+  for (let i = 0; i < 110; i += 1) {
+    nodes.push({
+      id: `root_${String(i).padStart(3, '0')}`,
+      kind: 'block',
+      author_pubkey: '11'.repeat(32),
+      author_role: 'human',
+      parent_id: null,
+      content: `Claim number ${i}`,
+      visibility: 'public',
+      meta_json: '{}',
+      local_meta_json: '{}',
+      created_at: 1000 + i,
+    })
+  }
+  nodes.push(
+    { id: 'cyc_a', kind: 'block', author_pubkey: '11'.repeat(32), author_role: 'human', parent_id: 'root_000', content: 'Cycle node A', visibility: 'public', meta_json: '{}', local_meta_json: '{}', created_at: 2000 },
+    { id: 'cyc_b', kind: 'block', author_pubkey: '11'.repeat(32), author_role: 'human', parent_id: 'cyc_a', content: 'Cycle node B', visibility: 'public', meta_json: '{}', local_meta_json: '{}', created_at: 2001 },
+    { id: 'merge_child', kind: 'block', author_pubkey: '11'.repeat(32), author_role: 'human', parent_id: 'root_000', content: 'Merged synthesis', visibility: 'public', meta_json: '{}', local_meta_json: '{}', created_at: 2002 },
+  )
+  arrows.push(
+    { id: 'arr_cycle_back', source_id: 'cyc_a', target_id: 'cyc_b', role: 'causal', type: 'replies_to', status: 'canon', created_at: 2005, meta_json: '{}' },
+    { id: 'arr_merge', source_id: 'merge_child', target_id: 'root_001', role: 'causal', type: 'merges', status: 'canon', created_at: 2006, meta_json: '{}' },
+  )
+  for (let i = 0; i < 95; i += 1) {
+    arrows.push({
+      id: `arr_${i}`,
+      source_id: `root_${String(i).padStart(3, '0')}`,
+      target_id: `root_${String((i + 1) % 110).padStart(3, '0')}`,
+      role: 'associative',
+      type: 'supports',
+      status: i < 3 ? 'proposed' : 'canon',
+      created_at: 3000 + i,
+      meta_json: '{}',
+    })
+  }
+
+  const calls = []
+  const fetchImpl = async (_url, init) => {
+    const { method, params } = JSON.parse(init.body)
+    calls.push({ method, params })
+    if (method === 'field_state') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          value: {
+            author_pubkey: '11'.repeat(32),
+            schema_version: 8,
+            scoped: 'console',
+            counts: {
+              dsh_turn_count: 1200,
+              burst_count: 50,
+              total_matching_nodes: nodes.length,
+              total_matching_arrows: arrows.length,
+              truncated_nodes: false,
+              truncated_arrows: false,
+            },
+            nodes,
+            arrows,
+            live_projections: [],
+            margin_cards: [],
+          },
+        }),
+      }
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+  }
+
+  const V8FieldPage = createV8FieldPanel(React, { fetchImpl })
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    dom.window.close()
+  })
+
+  await act(async () => {
+    root.render(React.createElement(V8FieldPage, { initialTab: 'field' }))
+    await sleep(30)
+  })
+
+  // Requests bounded console scope (never an unbounded full dump)
+  const fsCall = calls.find((c) => c.method === 'field_state')
+  assert.equal(fsCall.params.scope, 'console')
+  assert.equal(fsCall.params.include_dsh_turns, false)
+  assert.match(container.querySelector('[data-stet-v8-toggle-dsh]').textContent, /Show DSH turns \(1200\)/)
+
+  // Roots paginated at 30 instead of dumping all 110 roots
+  assert.equal(container.querySelectorAll('.stet-v8-thread > [data-node-id]').length, 30)
+  assert.ok(container.querySelector('[data-stet-v8-roots-show-more]'))
+
+  // Multi-parent merge renders full card under primary parent and compact merge ref under secondary parent
+  assert.ok(container.querySelector('[data-node-id="merge_child"]'))
+  assert.ok(container.querySelector('[data-node-merge-ref="merge_child"]'))
+
+  // Node pickers capped at <= 81 options (80 nodes + placeholder) and filter input present
+  assert.ok(container.querySelector('[data-stet-v8-arrow-picker-filter]'))
+  assert.ok(container.querySelectorAll('[data-stet-v8-arrow-source] option').length <= 81)
+  assert.ok(container.querySelectorAll('[data-stet-v8-arrow-target] option').length <= 81)
+
+  // Arrows paginated at 40 with proposed arrows sorted first
+  const renderedArrows = [...container.querySelectorAll('[data-stet-v8-arrow]')]
+  assert.equal(renderedArrows.length, 40)
+  assert.equal(renderedArrows[0].getAttribute('data-stet-v8-arrow-status'), 'proposed')
+  assert.ok(container.querySelector('[data-stet-v8-arrows-show-more]'))
 })

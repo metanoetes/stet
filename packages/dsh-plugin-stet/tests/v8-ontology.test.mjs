@@ -884,3 +884,67 @@ test('v8-embedder.js guards remote embedQuery fail-closed unless allowRemoteQuer
   assert.equal(fetchCalls, 2)
   localLoopback.dispose()
 })
+
+test('refreshPreStepCollisions freezes intra-turn context when cacheKey is unchanged (KV prompt-cache stability)', async () => {
+  let rpcCount = 0
+  const hostCall = async (method) => {
+    rpcCount += 1
+    if (method === 'search_field') {
+      return {
+        ok: true,
+        value: {
+          items: [
+            {
+              score: 0.9,
+              node: {
+                id: 'old_turn_1',
+                kind: 'turn_user',
+                content: 'Earlier thought about cache prefix stability.',
+                created_at: 1000,
+                meta_json: JSON.stringify({ session_id: 'sess_prev' }),
+                local_meta_json: '{}',
+              },
+            },
+          ],
+        },
+      }
+    }
+    if (method === 'walk_arrows') {
+      return { ok: true, value: { nodes: [], arrows: [], witnesses: [] } }
+    }
+    return { ok: true, value: {} }
+  }
+
+  const compiler = createV8OntologyCompiler({ getHostCall: () => hostCall })
+  const key = 'sess_now\u00001\u0000Explain KV prefix stability\u0000doc_1\u00000'
+
+  const first = await compiler.refreshPreStepCollisions({
+    promptText: 'Explain KV prefix stability',
+    activeDocId: 'doc_1',
+    sessionId: 'sess_now',
+    cacheKey: key,
+  })
+  const firstPrompt = compiler.getCollisionsPromptText()
+  const callsAfterFirst = rpcCount
+  assert.ok(callsAfterFirst >= 1, 'initial turn step must query vault')
+
+  // Follow-up intra-turn tool step with the same cacheKey must NOT re-query or mutate prompt text.
+  const second = await compiler.refreshPreStepCollisions({
+    promptText: 'Explain KV prefix stability',
+    activeDocId: 'doc_1',
+    sessionId: 'sess_now',
+    cacheKey: key,
+  })
+  assert.equal(rpcCount, callsAfterFirst, 'intra-turn follow-up step must hit memo without extra RPCs')
+  assert.equal(compiler.getCollisionsPromptText(), firstPrompt)
+  assert.deepEqual(second, first)
+
+  // A new turn (different cacheKey) or explicit force refreshes cleanly.
+  await compiler.refreshPreStepCollisions({
+    promptText: 'Explain KV prefix stability',
+    activeDocId: 'doc_1',
+    sessionId: 'sess_now',
+    cacheKey: 'sess_now\u00002\u0000New follow-up prompt\u0000doc_1\u00000',
+  })
+  assert.ok(rpcCount > callsAfterFirst, 'new user turn must refresh collisions')
+})

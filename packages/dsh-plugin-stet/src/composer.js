@@ -24,6 +24,7 @@ import {
 } from '@stet/trace/codemirror'
 import { attachTrace } from '@stet/trace'
 import { attachTraceToStetEditor } from '@stet/trace/stet-codemirror-trace'
+import { createCjkCm6Extension } from './cjk/cjk-cm6.js'
 
 export { attachTrace as attachPromptTrace }
 
@@ -295,6 +296,7 @@ export function createComposer(React, helpers) {
             stetExtensions({ mint: mint }),
             history(),
             markdown(),
+            ...createCjkCm6Extension(),
             keymap.of([...defaultKeymap, ...historyKeymap]),
             EditorView.lineWrapping,
             placeholder(mode === 'root' ? 'Write the first post\u2026' : mode === 'edit' ? 'Edit this post\u2026' : 'Write a reply\u2026'),
@@ -643,7 +645,7 @@ export function createV8TraceBridge(callFieldHost, docId, options = {}) {
     : 400
   const burstSealIdleMs = Number.isFinite(options.burstSealIdleMs) && options.burstSealIdleMs >= 0
     ? options.burstSealIdleMs
-    : 4100
+    : 8200
   const sessionTag = `cm6_l1_${Math.random().toString(36).slice(2, 10)}`
 
   const stats = {
@@ -1266,7 +1268,8 @@ export async function mountV8EssayEditor({
   onSaveShortcut,
   onPulseStats,
   onBurstActivityChange,
-  placeholderText = 'Write your essay in Markdown…',
+  onSelectionChange,
+  placeholderText = 'Write notes, fragments, or drafts in Markdown…',
 }) {
   await ensureReady()
   const pendingSeedIds = Array.isArray(anchorIds)
@@ -1291,18 +1294,27 @@ export async function mountV8EssayEditor({
     initialDoc = initDoc(docId)
   }
   const docRef = { doc: initialDoc }
+  const callbacks = {
+    onDocChange: typeof onDocChange === 'function' ? onDocChange : null,
+    onSaveShortcut: typeof onSaveShortcut === 'function' ? onSaveShortcut : null,
+    onPulseStats: typeof onPulseStats === 'function' ? onPulseStats : null,
+    onBurstActivityChange: typeof onBurstActivityChange === 'function' ? onBurstActivityChange : null,
+    onSelectionChange: typeof onSelectionChange === 'function' ? onSelectionChange : null,
+  }
   const bridge = createV8TraceBridge(callFieldHost, docId)
-  if (typeof onPulseStats === 'function') bridge.setStatsListener(onPulseStats)
-  if (typeof onBurstActivityChange === 'function') bridge.setBurstListener(onBurstActivityChange)
+  if (callbacks.onPulseStats) bridge.setStatsListener(callbacks.onPulseStats)
+  if (callbacks.onBurstActivityChange) bridge.setBurstListener(callbacks.onBurstActivityChange)
 
   let booting = true
   let applyingExternal = false
+  let lastHasSelection = false
   let pendingDomModality = null
   let pendingDomModalityUntilMs = 0
   const extensions = [
     stetExtensions({ mint }),
     history(),
     markdown(),
+    ...createCjkCm6Extension(),
     EditorView.domEventHandlers({
       beforeinput(ev) {
         if (ev && ev.inputType === 'insertFromDictation') {
@@ -1321,7 +1333,7 @@ export async function mountV8EssayEditor({
       {
         key: 'Mod-s',
         run: () => {
-          if (typeof onSaveShortcut === 'function') onSaveShortcut()
+          if (typeof callbacks.onSaveShortcut === 'function') callbacks.onSaveShortcut()
           return true
         },
       },
@@ -1345,6 +1357,16 @@ export async function mountV8EssayEditor({
       'data-stet-v8-cm-content': docId,
     }),
     EditorView.updateListener.of((update) => {
+      if (!booting && (update.selectionSet || update.docChanged)) {
+        const sel = update.state.selection.main
+        const hasSel = sel.from !== sel.to
+        if (hasSel !== lastHasSelection) {
+          lastHasSelection = hasSel
+          if (typeof callbacks.onSelectionChange === 'function') {
+            callbacks.onSelectionChange(hasSel)
+          }
+        }
+      }
       if (booting || applyingExternal || !update.docChanged) return
       const nextDocText = update.state.doc.toString()
       try {
@@ -1404,8 +1426,8 @@ export async function mountV8EssayEditor({
       } catch {
         // Never allow L1 telemetry capture to disrupt live prose editing.
       }
-      if (typeof onDocChange === 'function') {
-        onDocChange(nextDocText)
+      if (typeof callbacks.onDocChange === 'function') {
+        callbacks.onDocChange(nextDocText)
       }
     }),
   ]
@@ -1686,7 +1708,42 @@ export async function mountV8EssayEditor({
         },
       })
       bridge.flushPendingEdits('manual', true, 'external_file_diff')
-      if (typeof onDocChange === 'function') onDocChange(normalized)
+      if (typeof callbacks.onDocChange === 'function') callbacks.onDocChange(normalized)
+      return true
+    },
+    setCallbacks(next = {}) {
+      if ('onDocChange' in next) {
+        callbacks.onDocChange = typeof next.onDocChange === 'function' ? next.onDocChange : null
+      }
+      if ('onSaveShortcut' in next) {
+        callbacks.onSaveShortcut = typeof next.onSaveShortcut === 'function' ? next.onSaveShortcut : null
+      }
+      if ('onPulseStats' in next) {
+        callbacks.onPulseStats = typeof next.onPulseStats === 'function' ? next.onPulseStats : null
+        bridge.setStatsListener(callbacks.onPulseStats)
+      }
+      if ('onBurstActivityChange' in next) {
+        callbacks.onBurstActivityChange = typeof next.onBurstActivityChange === 'function' ? next.onBurstActivityChange : null
+        bridge.setBurstListener(callbacks.onBurstActivityChange)
+      }
+      if ('onSelectionChange' in next) {
+        callbacks.onSelectionChange = typeof next.onSelectionChange === 'function' ? next.onSelectionChange : null
+      }
+    },
+    attachTo(nextParent) {
+      if (disposed || !nextParent || !editor?.view?.dom) return false
+      if (editor.view.dom.parentNode !== nextParent && typeof nextParent.appendChild === 'function') {
+        nextParent.appendChild(editor.view.dom)
+      }
+      try { editor.view.requestMeasure?.() } catch { /* ignore */ }
+      return true
+    },
+    detach() {
+      if (disposed || !editor?.view?.dom) return false
+      try { bridge.flushPendingEdits('detach', false) } catch { /* ignore */ }
+      if (editor.view.dom.parentNode && typeof editor.view.dom.remove === 'function') {
+        editor.view.dom.remove()
+      }
       return true
     },
     async flushPulse() {

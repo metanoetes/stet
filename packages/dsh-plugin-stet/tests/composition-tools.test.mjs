@@ -534,3 +534,207 @@ test('buildVaultOnlyIdSet and stet_composition strictly exclude vault_only, off_
   }
   assert.equal(draftSaves.length, savesBefore, 'no vault_only essay was mutated')
 })
+
+test('stet_composition writes mirror automatically to linked mirror_path .txt/.md files on disk', async (t) => {
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { sha256Hex } = await import('../host/essay-file.js')
+
+  const dir = mkdtempSync(join(tmpdir(), 'stet-comp-mirror-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const filePath = join(dir, 'notes.txt')
+  const initial = '# Notes\n\nOriginal point about Sally.'
+  writeFileSync(filePath, initial, 'utf8')
+
+  const { hostCall } = createInMemoryHostVault()
+  const doc = (await hostCall('create_document', {
+    text: initial,
+    kind: 'motif',
+    visibility: 'public',
+    local_meta: {
+      essay: true,
+      pinned: true,
+      title: 'Notes',
+      mirror_path: filePath,
+      mirror_sha256: sha256Hex(Buffer.from(initial, 'utf8')),
+    },
+  })).value
+
+  const bridge = createCompositionBridge({ getHostCall: () => hostCall })
+  bridge.setActiveFromBrowser(doc.id)
+  await bridge.refreshFromVault({ force: true })
+
+  // Prompt context advertises the linked file path
+  assert.match(bridge.getPromptContextText(), /file=".*notes\.txt"/)
+
+  const tool = createStetCompositionTool(bridge)
+  const replaced = await tool.execute({ action: 'replace', find: 'Sally', replace: 'Susan' })
+  assert.equal(replaced.ok, true)
+  assert.match(replaced.message, /Synced to .*notes\.txt/)
+  assert.equal(readFileSync(filePath, 'utf8'), '# Notes\n\nOriginal point about Susan.')
+
+  const written = await tool.execute({ action: 'write', markdown: '# Notes\n\nRewritten section.' })
+  assert.equal(written.ok, true)
+  assert.equal(readFileSync(filePath, 'utf8'), '# Notes\n\nRewritten section.')
+})
+
+test('per-session Draft binding isolates <stet_composition>, stet_composition, and turn touches across threads while supporting shared docs and fail-closed vault_only', async () => {
+  const { hostCall } = createInMemoryHostVault()
+  const docA = (await hostCall('create_document', {
+    text: '# Thread A Essay\n\nAlpha prose.',
+    kind: 'motif',
+    visibility: 'public',
+    local_meta: { essay: true, pinned: true, title: 'Thread A Essay' },
+  })).value
+  const docPriv = (await hostCall('create_document', {
+    text: '# Private Diary\n\nTop secret note.',
+    kind: 'motif',
+    visibility: 'vault_only',
+    local_meta: { essay: true, pinned: true, title: 'Private Diary' },
+  })).value
+
+  const bridge = createCompositionBridge({ getHostCall: () => hostCall })
+  await bridge.refreshFromVault({ force: true })
+
+  // Bind Thread A and Thread C to shared docA; Thread Priv to vault_only docPriv; Thread B remains unbound.
+  await bridge.bindSessionDoc('sess_a', docA.id)
+  await bridge.bindSessionDoc('sess_c', docA.id)
+  await bridge.bindSessionDoc('sess_priv', docPriv.id)
+  await bridge.refreshFromVault({ force: true })
+
+  // 1. Prompt contexts are strictly scoped per session (zero leakage into unbound Thread B or vault_only Thread Priv)
+  const ctxA = bridge.getPromptContextText('sess_a')
+  const ctxB = bridge.getPromptContextText('sess_b')
+  const ctxC = bridge.getPromptContextText('sess_c')
+  const ctxPriv = bridge.getPromptContextText('sess_priv')
+  assert.match(ctxA, /Alpha prose\./)
+  assert.match(ctxC, /Alpha prose\./)
+  assert.match(ctxB, /active_doc_id="none"/)
+  assert.equal(ctxB.includes('Alpha prose'), false)
+  assert.match(ctxPriv, /active_doc_id="none"/)
+  assert.equal(ctxPriv.includes('Top secret'), false)
+
+  // Local browser syncSnapshot still reveals the private doc's binding to the human UI
+  assert.equal(bridge.syncSnapshot('sess_priv').bound_doc_id, docPriv.id)
+
+  // 2. stet_composition read on unbound Thread B refuses without leaking Thread A's doc
+  const tool = createStetCompositionTool(bridge)
+  const readB = await tool.execute({ action: 'read' }, { agent: { session: { id: 'sess_b' } } })
+  assert.equal(readB.ok, false)
+  assert.match(readB.message, /Draft is blank/i)
+
+  // 3. stet_composition write on unbound Thread B lazily creates and binds a new Draft for Thread B
+  const writeB = await tool.execute(
+    { action: 'write', markdown: '# Thread B Notes\n\nBeta prose.' },
+    { agent: { session: { id: 'sess_b' } } },
+  )
+  assert.equal(writeB.ok, true)
+  assert.ok(writeB.doc_id)
+  assert.notEqual(writeB.doc_id, docA.id)
+  assert.equal(bridge.getSessionDocId('sess_b'), writeB.doc_id)
+  assert.equal(bridge.getSessionDocId('sess_a'), docA.id)
+  assert.match(bridge.getPromptContextText('sess_b'), /Beta prose\./)
+  assert.equal(bridge.getPromptContextText('sess_a').includes('Beta prose'), false)
+
+  // 4. Shared doc revision bump notifies both Thread A and Thread C
+  const revBefore = bridge.syncSnapshot('sess_c').agent_revision
+  const editA = await tool.execute(
+    { action: 'replace', find: 'Alpha', replace: 'Omega' },
+    { agent: { session: { id: 'sess_a' } } },
+  )
+  assert.equal(editA.ok, true)
+  assert.ok(bridge.syncSnapshot('sess_c').agent_revision > revBefore)
+
+  // 5. Turn touches isolate per session and auto-attach bound_draft provenance
+  const drainedA = bridge.drainTurnTouches({ sessionId: 'sess_a', startedAtMs: 0, endedAtMs: Date.now() + 1000 })
+  assert.ok(drainedA.engaged_refs.some((r) => r.doc_id === docA.id && r.kind === 'composition_edit'))
+  assert.equal(drainedA.engaged_refs.some((r) => r.doc_id === writeB.doc_id), false)
+  const drainedC = bridge.drainTurnTouches({ sessionId: 'sess_c', startedAtMs: 0, endedAtMs: Date.now() + 1000 })
+  assert.deepEqual(drainedC.engaged_refs, [{ doc_id: docA.id, kind: 'bound_draft' }])
+})
+
+test('stet_composition supports thread-driven open_file, save_file, mount, and clear without losing vault history', async (t) => {
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  const dir = mkdtempSync(join(tmpdir(), 'stet-comp-thread-ops-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const sourceFile = join(dir, 'outline.md')
+  const exportFile = join(dir, 'exported.md')
+  writeFileSync(sourceFile, '# Spec Outline\n\nHuman-authored draft from disk.', 'utf8')
+
+  const { hostCall, state } = createInMemoryHostVault()
+  const vaultNote = (await hostCall('create_document', {
+    text: '# Existing Vault Note\n\nPrior thinking.',
+    kind: 'motif',
+    visibility: 'public',
+    local_meta: { essay: true, pinned: true, title: 'Existing Vault Note' },
+  })).value
+  const secretNote = (await hostCall('create_document', {
+    text: '# Secret Note\n\nPrivate.',
+    kind: 'motif',
+    visibility: 'vault_only',
+    local_meta: { essay: true, pinned: true, title: 'Secret Note' },
+  })).value
+
+  const bridge = createCompositionBridge({ getHostCall: () => hostCall })
+  await bridge.refreshFromVault({ force: true })
+  const tool = createStetCompositionTool(bridge)
+  const exec1 = { agent: { session: { id: 'sess_ops_1', cwd: dir } } }
+  const exec2 = { agent: { session: { id: 'sess_ops_2', cwd: dir } } }
+
+  // 1. open_file loads a workspace-relative .md file, links mirror_path, and stamps zero agent_blocks
+  const opened = await tool.execute({ action: 'open_file', path: 'outline.md' }, exec1)
+  assert.equal(opened.ok, true)
+  assert.equal(opened.action, 'open_file')
+  assert.equal(opened.path, sourceFile)
+  assert.equal(opened.title, 'Spec Outline')
+  assert.equal(bridge.getSessionDocId('sess_ops_1'), opened.doc_id)
+  const openedNode = state.nodes.find((n) => n.id === opened.doc_id)
+  const openedMeta = JSON.parse(openedNode.local_meta_json)
+  assert.equal(openedMeta.mirror_path, sourceFile)
+  assert.equal(openedMeta.agent_blocks, undefined, 'open_file preserves human authorship (no agent_blocks)')
+
+  // Reopening the same file from another thread reuses the linked vault node instead of duplicating it
+  const reopened = await tool.execute({ action: 'open_file', path: sourceFile }, exec2)
+  assert.equal(reopened.ok, true)
+  assert.equal(reopened.doc_id, opened.doc_id)
+
+  // 2. clear detaches sess_ops_1 back to a blank scratchpad, bumps revision, and preserves the doc in vault
+  const revBeforeClear = bridge.syncSnapshot('sess_ops_1').agent_revision
+  const cleared = await tool.execute({ action: 'clear' }, exec1)
+  assert.equal(cleared.ok, true)
+  assert.equal(cleared.doc_id, opened.doc_id)
+  assert.equal(bridge.getSessionDocId('sess_ops_1'), null)
+  assert.equal(bridge.syncSnapshot('sess_ops_1').bound_doc_id, null)
+  assert.ok(bridge.syncSnapshot('sess_ops_1').agent_revision > revBeforeClear)
+  assert.equal(bridge.getSessionDocId('sess_ops_2'), opened.doc_id, 'clearing sess_ops_1 leaves sess_ops_2 untouched')
+  assert.ok(state.nodes.some((n) => n.id === opened.doc_id), 'cleared draft remains safe in Stet vault')
+
+  // 3. mount binds an existing public vault note by title, and refuses vault_only notes
+  const deniedMount = await tool.execute({ action: 'mount', doc_id: secretNote.id }, exec1)
+  assert.equal(deniedMount.ok, false)
+  const mounted = await tool.execute({ action: 'mount', doc_id: 'Existing Vault Note' }, exec1)
+  assert.equal(mounted.ok, true)
+  assert.equal(mounted.doc_id, vaultNote.id)
+  assert.equal(bridge.getSessionDocId('sess_ops_1'), vaultNote.id)
+
+  // 4. save_file writes & links to a new disk file, guards against accidental overwrite, and allows overwrite: true
+  const saved = await tool.execute({ action: 'save_file', path: 'exported.md' }, exec1)
+  assert.equal(saved.ok, true)
+  assert.equal(saved.path, exportFile)
+  assert.equal(readFileSync(exportFile, 'utf8'), '# Existing Vault Note\n\nPrior thinking.')
+
+  const otherFile = join(dir, 'other.md')
+  writeFileSync(otherFile, 'Existing unrelated content', 'utf8')
+  const blockedOverwrite = await tool.execute({ action: 'save_file', path: otherFile }, exec1)
+  assert.equal(blockedOverwrite.ok, false)
+  assert.match(blockedOverwrite.message, /already exists/i)
+  assert.equal(readFileSync(otherFile, 'utf8'), 'Existing unrelated content')
+
+  const forcedOverwrite = await tool.execute({ action: 'save_file', path: otherFile, overwrite: true }, exec1)
+  assert.equal(forcedOverwrite.ok, true)
+  assert.equal(readFileSync(otherFile, 'utf8'), '# Existing Vault Note\n\nPrior thinking.')
+})

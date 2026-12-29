@@ -90,6 +90,42 @@ const WEB_V8_METHODS: &[&str] = &[
     "replay_node_lineage",
     "get_recent_friction_events",
     "promote_motifs",
+    "record_project_note",
+    "list_projects",
+    "project_decisions_for_code",
+    "render_project_markdown",
+    "set_project_thought_field_visibility",
+];
+
+/// Strict fail-closed MCP allowlist exposed on `POST /mcp` for remote split-engine clients
+/// (`stet mcp --remote ...`, Planes 1–2 only). NEVER exposes human-only mutation routes such as
+/// `create_document`, `set_visibility`, `prune_node`, or `export_jsonl`.
+const MCP_REMOTE_METHODS: &[&str] = &[
+    "ping",
+    "search_field",
+    "query_timeline",
+    "get_session_turns",
+    "get_readable_nodes_by_ids",
+    "walk_arrows",
+    "get_node_subgraph",
+    "get_topic_brief",
+    "propose_arrow",
+    "propose_node",
+    "replay_node_lineage",
+    "get_recent_friction_events",
+    "get_taste_profile",
+    "get_cognitive_profile",
+    "compute_superposition",
+    "propose_margin_card",
+    "get_meme_web",
+    "get_chronology_findings",
+    "get_subconscious_inbox",
+    "get_memome_strands",
+    "list_memome_flags_mcp",
+    "set_memome_flag_mcp",
+    "record_project_note",
+    "project_decisions_for_code",
+    "list_projects",
 ];
 
 pub struct ServeOptions {
@@ -520,6 +556,170 @@ fn handle_http_connection(
                 return;
             }
             let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+            match dispatch_value(vault, method, params) {
+                Ok(value) => write_json_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &json!({"ok": true, "value": value}),
+                ),
+                Err(error) => write_json_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &json!({"ok": false, "error": error}),
+                ),
+            }
+        }
+        ("POST", "/api/stet-cjk") => {
+            if let Some(sfs) = req.headers.get("sec-fetch-site") {
+                let sfs_val = sfs.trim();
+                if !sfs_val.eq_ignore_ascii_case("same-origin")
+                    && !sfs_val.eq_ignore_ascii_case("none")
+                {
+                    write_json_response(
+                        &mut stream,
+                        403,
+                        "Forbidden",
+                        &json!({"ok": false, "error": {"code": "forbidden_origin", "message": "cross-site request rejected"}}),
+                    );
+                    return;
+                }
+            }
+            if !allow_remote {
+                if let Some(origin) = req.headers.get("origin") {
+                    if !is_allowed_loopback_origin(origin, bound_port) {
+                        write_json_response(
+                            &mut stream,
+                            403,
+                            "Forbidden",
+                            &json!({"ok": false, "error": {"code": "forbidden_origin", "message": "cross-origin request rejected"}}),
+                        );
+                        return;
+                    }
+                }
+            }
+            if !is_json_content_type(&req) {
+                write_json_response(
+                    &mut stream,
+                    415,
+                    "Unsupported Media Type",
+                    &json!({"ok": false, "error": {"code": "unsupported_media_type", "message": "Content-Type must be application/json"}}),
+                );
+                return;
+            }
+            let parsed: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(err) => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": {"code": "invalid_request", "message": format!("invalid JSON: {err}")}}),
+                    );
+                    return;
+                }
+            };
+            let Some(obj) = parsed.as_object() else {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({"ok": false, "error": {"code": "invalid_request", "message": "body must be a JSON object"}}),
+                );
+                return;
+            };
+            let Some(method) = obj.get("method").and_then(Value::as_str) else {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({"ok": false, "error": {"code": "invalid_request", "message": "method is required"}}),
+                );
+                return;
+            };
+            let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+            match crate::cjk::dispatch_cjk_rpc(method, &params) {
+                Ok(value) => write_json_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &json!({"ok": true, "value": value}),
+                ),
+                Err(error) => write_json_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &json!({"ok": false, "error": error}),
+                ),
+            }
+        }
+        ("POST", "/mcp") => {
+            // Remote MCP requires explicit Bearer/token auth (never unauthenticated remote writes).
+            if allow_remote && expected_token.is_none() {
+                write_json_response(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &json!({"ok": false, "error": {"code": "auth_required", "message": "remote /mcp requires an explicit Bearer token"}}),
+                );
+                return;
+            }
+            if !is_json_content_type(&req) {
+                write_json_response(
+                    &mut stream,
+                    415,
+                    "Unsupported Media Type",
+                    &json!({"ok": false, "error": {"code": "unsupported_media_type", "message": "Content-Type must be application/json"}}),
+                );
+                return;
+            }
+            let parsed: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(err) => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": {"code": "invalid_request", "message": format!("invalid JSON: {err}")}}),
+                    );
+                    return;
+                }
+            };
+            let Some(obj) = parsed.as_object() else {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({"ok": false, "error": {"code": "invalid_request", "message": "body must be a JSON object"}}),
+                );
+                return;
+            };
+            let Some(method) = obj.get("method").and_then(Value::as_str) else {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({"ok": false, "error": {"code": "invalid_request", "message": "method is required"}}),
+                );
+                return;
+            };
+            if !MCP_REMOTE_METHODS.contains(&method) {
+                write_json_response(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &json!({"ok": false, "error": {"code": "unknown_method", "message": format!("method `{method}` is not permitted on /mcp")}}),
+                );
+                return;
+            }
+            let mut params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+            if method == "record_project_note" {
+                if let Some(map) = params.as_object_mut() {
+                    map.insert("as_human".into(), json!(false));
+                    map.insert("thought_field_visible".into(), json!(false));
+                }
+            }
             match dispatch_value(vault, method, params) {
                 Ok(value) => write_json_response(
                     &mut stream,

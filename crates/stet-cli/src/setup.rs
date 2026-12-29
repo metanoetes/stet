@@ -88,7 +88,8 @@ impl McpHost {
                 McpHost::Cursor => Some(dir.join(".cursor").join("hooks.json")),
                 McpHost::Codex => Some(dir.join(".codex").join("hooks.json")),
                 McpHost::Antigravity => Some(dir.join(".gemini").join("hooks.json")),
-                McpHost::Dsh | McpHost::Hermes => None,
+                McpHost::Hermes => Some(dir.join(".hermes").join("stet-hooks.json")),
+                McpHost::Dsh => None,
             };
         }
         let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
@@ -97,9 +98,40 @@ impl McpHost {
             McpHost::Cursor => Some(home.join(".cursor").join("hooks.json")),
             McpHost::Codex => Some(home.join(".codex").join("hooks.json")),
             McpHost::Antigravity => Some(home.join(".gemini").join("config").join("hooks.json")),
-            McpHost::Dsh | McpHost::Hermes => None,
+            McpHost::Hermes => Some(home.join(".hermes").join("stet-hooks.json")),
+            McpHost::Dsh => None,
         }
     }
+
+    fn skills_dir(self, target_dir: Option<&Path>) -> Option<PathBuf> {
+        if let Some(dir) = target_dir {
+            return match self {
+                McpHost::ClaudeCode => Some(dir.join(".claude").join("skills")),
+                McpHost::Cursor => Some(dir.join(".cursor").join("skills")),
+                McpHost::Codex => Some(dir.join(".codex").join("skills")),
+                McpHost::Antigravity => Some(dir.join(".gemini").join("skills")),
+                McpHost::Hermes => Some(dir.join(".hermes").join("skills")),
+                McpHost::Dsh => None,
+            };
+        }
+        let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
+        match self {
+            McpHost::ClaudeCode => Some(home.join(".claude").join("skills")),
+            McpHost::Cursor => Some(home.join(".cursor").join("skills")),
+            McpHost::Codex => Some(home.join(".codex").join("skills")),
+            McpHost::Antigravity => Some(home.join(".gemini").join("config").join("skills")),
+            McpHost::Hermes => Some(home.join(".hermes").join("skills")),
+            McpHost::Dsh => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SetupOptions {
+    pub dry_run: bool,
+    pub with_hooks: bool,
+    pub with_skills: bool,
+    pub advertise: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -111,12 +143,18 @@ pub struct HostSetupEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hook_config_path: Option<String>,
     pub hook_written: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills_written: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SetupReport {
     pub dry_run: bool,
     pub with_hooks: bool,
+    #[serde(default)]
+    pub with_skills: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertise: Option<String>,
     pub command: String,
     pub vault_db: String,
     pub key_file: String,
@@ -124,10 +162,40 @@ pub struct SetupReport {
     pub hosts: Vec<HostSetupEntry>,
 }
 
-fn build_stet_server_entry(stet_exe: &Path, runtime: &VaultRuntimeConfig) -> Value {
+const PORTABLE_SKILLS: &[(&str, &str)] = &[
+    (
+        "stet-topic-brief",
+        "---\nname: stet-topic-brief\ndescription: >-\n  Consult the user's Stet bi-temporal vault for active canon, evolving beliefs,\n  contradictions, and Credo argument webs before answering personal, philosophical,\n  or conceptual questions.\n---\n\n# Stet Topic Brief Workflow\n\n1. Start with one call to `get_topic_brief` (`lens: \"default\"` for active canon, `\"spar\"` for tensions/objections, `\"lineage\"` for supersessions, `\"crossover\"` for structural bridges).\n2. Pass `exclude_session_id` when available to suppress echo of the active turn.\n3. For chronological shifts across time, follow up with `query_timeline` or `get_chronology_findings`; for structured `#meme` entailments, call `get_meme_web`.\n4. Always distinguish provenance honestly (`human_traced` / `human_voiced` vs. `coauthored`, `bot`, or `unverified`) and keep superseded history visible alongside active canon.\n",
+    ),
+    (
+        "stet-voice-edit",
+        "---\nname: stet-voice-edit\ndescription: >-\n  Draft, critique, or edit prose in the user's authentic voice using Stet's Author\n  Taste Profile, pinned rules, negative-space contrasts, and margin-only authorship\n  boundaries.\n---\n\n# Stet Voice & Editing Workflow\n\n1. Read negative space and pinned rules first via `get_taste_profile` (and `get_topic_brief` for domain canon and `negative_space_signals`).\n2. Never violate explicit pinned taste rules or re-propose phrasing rejected in `dpo_contrasts` / `ghost_memes`.\n3. Preserve the strict authorship boundary: never silently overwrite human prose; propose margin cards (`propose_margin_card`) or explicit alternatives with grounded evidence IDs.\n",
+    ),
+    (
+        "stet-project-memory",
+        "---\nname: stet-project-memory\ndescription: >-\n  Query and update Stet Plane 2 project/engineering memory and Plane 3 local code\n  intelligence (`code_context`, `code_symbol`, `record_project_note`) without\n  polluting the user's personal thought-field.\n---\n\n# Stet Project Memory & Code Context\n\n1. Before refactoring a symbol or subsystem, call `code_context` (joins Plane 3 local definitions/callers/callees with Plane 2 live & superseded architectural decisions).\n2. Scope engineering queries to `slice_id: \"project:<slug>\"` on `get_topic_brief`, `search_field`, or `query_timeline`.\n3. After landing a major decision, invariant, experiment outcome, or retro, record it via `record_project_note` with `code_refs` and optional `supersedes` pointers (stays isolated from Plane 1 `solo` thought-field).\n",
+    ),
+    (
+        "stet-memome-triage",
+        "---\nname: stet-memome-triage\ndescription: >-\n  Inspect unread Stet subconscious crawler findings, memome strands, and chromatin\n  flags, and plant soft promote/inhibit binding hints without overwriting human\n  epistasis.\n---\n\n# Stet Memome Triage\n\n1. Call `get_subconscious_inbox` (or `request_tools` with `toolsets: [\"memome\"]` when running in `--advertise core` mode) to review unread findings from `pioneer`, `logician`, `chiasma`, `repair`, `eraser`, and declarative genes like `wen`.\n2. Inspect broader cluster topology via `get_memome_strands` and active marks via `list_memome_flags`.\n3. Plant soft crawler-sourced binding hints via `set_memome_flag` or grounded observations via `propose_node` only when explicitly asked.\n",
+    ),
+];
+
+fn build_stet_server_entry(
+    stet_exe: &Path,
+    runtime: &VaultRuntimeConfig,
+    advertise: Option<&str>,
+) -> Value {
+    let mut args = vec![Value::String("mcp".to_owned())];
+    if let Some(mode) = advertise {
+        if mode == "core" {
+            args.push(Value::String("--advertise".to_owned()));
+            args.push(Value::String("core".to_owned()));
+        }
+    }
     json!({
         "command": stet_exe.display().to_string(),
-        "args": ["mcp"],
+        "args": args,
         "env": {
             "STET_VAULT_DB": runtime.db_path.display().to_string(),
             "STET_VAULT_KEY_FILE": runtime.key_file.display().to_string(),
@@ -240,6 +308,26 @@ fn merge_antigravity_hook_config(
     Ok(root)
 }
 
+fn merge_hermes_hook_config(
+    existing: Option<&str>,
+    path: &Path,
+    hook_cmd: &str,
+) -> Result<Value, String> {
+    let mut root = parse_existing_json_object(existing, path)?;
+    let root_obj = root.as_object_mut().expect("object");
+    root_obj.insert(
+        "stet-prompt-capture".to_owned(),
+        json!({
+            "pre_llm_call": [{
+                "type": "command",
+                "command": hook_cmd,
+                "timeout": 10
+            }]
+        }),
+    );
+    Ok(root)
+}
+
 fn is_stet_ingest_command(cmd: &str) -> bool {
     cmd.to_ascii_lowercase().contains("stet") && cmd.contains("ingest")
 }
@@ -306,15 +394,30 @@ fn merge_hook_config(existing: Option<&str>, path: &Path, hook_cmd: &str) -> Res
     Ok(root)
 }
 
-pub fn execute_setup(
+pub fn execute_setup_with_options(
     runtime: &VaultRuntimeConfig,
     hosts: &[McpHost],
     target_dir: Option<&Path>,
-    dry_run: bool,
-    with_hooks: bool,
+    options: SetupOptions,
 ) -> Result<SetupReport, String> {
+    let normalized_advertise = match options.advertise.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "core" => Some("core".to_owned()),
+            "full" => Some("full".to_owned()),
+            other => {
+                return Err(format!(
+                    "unknown --advertise `{other}` (expected core|full)"
+                ))
+            }
+        },
+    };
+    let dry_run = options.dry_run;
+    let with_hooks = options.with_hooks;
+    let with_skills = options.with_skills;
+
     let stet_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("stet"));
-    let server_entry = build_stet_server_entry(&stet_exe, runtime);
+    let server_entry = build_stet_server_entry(&stet_exe, runtime, normalized_advertise.as_deref());
 
     let mut entries = Vec::with_capacity(hosts.len());
     for &host in hosts {
@@ -349,10 +452,14 @@ pub fn execute_setup(
         if with_hooks {
             if let Some(hpath) = host.hook_target_path(target_dir) {
                 let is_agy = host == McpHost::Antigravity;
-                let hook_cmd = build_hook_ingest_cmd(&stet_exe, runtime, host.as_str(), is_agy);
+                let is_hermes = host == McpHost::Hermes;
+                let hook_cmd =
+                    build_hook_ingest_cmd(&stet_exe, runtime, host.as_str(), is_agy || is_hermes);
                 let prev = read_existing_config(&hpath)?;
                 let merged_hook = if is_agy {
                     merge_antigravity_hook_config(prev.as_deref(), &hpath, &hook_cmd)?
+                } else if is_hermes {
+                    merge_hermes_hook_config(prev.as_deref(), &hpath, &hook_cmd)?
                 } else {
                     merge_hook_config(prev.as_deref(), &hpath, &hook_cmd)?
                 };
@@ -376,6 +483,29 @@ pub fn execute_setup(
             }
         }
 
+        let mut skills_written = Vec::new();
+        if with_skills {
+            if let Some(skills_root) = host.skills_dir(target_dir) {
+                for &(skill_name, content) in PORTABLE_SKILLS {
+                    let skill_file = skills_root.join(skill_name).join("SKILL.md");
+                    if !dry_run {
+                        if let Some(parent) = skill_file.parent() {
+                            fs::create_dir_all(parent).map_err(|e| {
+                                format!(
+                                    "failed to create skill directory {}: {e}",
+                                    parent.display()
+                                )
+                            })?;
+                        }
+                        fs::write(&skill_file, content).map_err(|e| {
+                            format!("failed to write skill {}: {e}", skill_file.display())
+                        })?;
+                    }
+                    skills_written.push(skill_file.display().to_string());
+                }
+            }
+        }
+
         entries.push(HostSetupEntry {
             host: host.as_str().to_owned(),
             config_path: path.display().to_string(),
@@ -383,12 +513,15 @@ pub fn execute_setup(
             config: merged,
             hook_config_path,
             hook_written,
+            skills_written,
         });
     }
 
     Ok(SetupReport {
         dry_run,
         with_hooks,
+        with_skills,
+        advertise: normalized_advertise,
         command: stet_exe.display().to_string(),
         vault_db: runtime.db_path.display().to_string(),
         key_file: runtime.key_file.display().to_string(),

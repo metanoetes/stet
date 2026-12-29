@@ -80,6 +80,10 @@ export const STET_V8_METHODS = Object.freeze([
   'clear_memome_flag',
   'list_memome_flags',
   'get_subconscious_inbox',
+  'resolve_inbox_item',
+  'get_memome_strands',
+  'get_meme_web',
+  'get_chronology_findings',
   'promote_motifs',
   'align_memes',
   'set_off_the_record',
@@ -272,6 +276,162 @@ export function projectPaletteFieldState(raw, activeDocId = null) {
     arrows: keptArrows,
     attestations: [],
     scoped: 'palette',
+  }
+}
+
+function isConsoleTurnNode(node) {
+  if (!node || typeof node !== 'object') return false
+  if (node.kind === 'turn_user' || node.kind === 'turn_assistant') return true
+  const local = parseJsonObjectSafe(node.local_meta_json !== undefined ? node.local_meta_json : node.local_meta)
+  if (local.board === 'dsh') return true
+  const meta = parseJsonObjectSafe(node.meta_json)
+  return meta.board === 'dsh'
+}
+
+function isConsoleBurstNode(node) {
+  if (!node || typeof node !== 'object' || node.kind !== 'snapshot') return false
+  const meta = parseJsonObjectSafe(node.meta_json)
+  if (meta.snapshot_role === 'l2_burst' || meta.burst) return true
+  const local = parseJsonObjectSafe(node.local_meta_json !== undefined ? node.local_meta_json : node.local_meta)
+  return local.board === 'burst'
+}
+
+/**
+ * Host-side fallback projection for `field_state({ scope: 'console', ... })` when talking to an
+ * older `stet-vaultd` binary that ignores `scope: 'console'` and returns the full vault.
+ * Strips bulk turns/bursts (unless requested) and bounds nodes/arrows before sending JSON over
+ * HTTP to the WebView so opening `Field & Arrows` never freezes or OOMs on large vaults.
+ */
+export function projectConsoleFieldState(raw, params = {}) {
+  if (!isRecord(raw) || !Array.isArray(raw.nodes) || raw.scoped === 'console') {
+    return raw
+  }
+  const includeDshTurns = Boolean(params?.include_dsh_turns)
+  const includeBursts = Boolean(params?.include_bursts)
+  const rawNodeLimit = Number(params?.node_limit)
+  const rawArrowLimit = Number(params?.arrow_limit)
+  const nodeLimit = Number.isFinite(rawNodeLimit) && rawNodeLimit > 0
+    ? Math.min(2000, Math.max(1, Math.floor(rawNodeLimit)))
+    : 400
+  const arrowLimit = Number.isFinite(rawArrowLimit) && rawArrowLimit > 0
+    ? Math.min(2000, Math.max(1, Math.floor(rawArrowLimit)))
+    : 600
+
+  const allNodes = raw.nodes.filter((n) => n && typeof n.id === 'string')
+  const allArrows = Array.isArray(raw.arrows)
+    ? raw.arrows.filter((a) => a && typeof a.id === 'string' && typeof a.source_id === 'string' && typeof a.target_id === 'string')
+    : []
+  const liveDocIds = new Set(
+    (Array.isArray(raw.live_projections) ? raw.live_projections : [])
+      .map((lp) => lp?.doc_id)
+      .filter((id) => typeof id === 'string'),
+  )
+  const cardNodeIds = new Set(
+    (Array.isArray(raw.margin_cards) ? raw.margin_cards : [])
+      .filter((c) => c && (c.status || 'proposed') === 'proposed')
+      .map((c) => c.node_id)
+      .filter((id) => typeof id === 'string'),
+  )
+
+  let dshTurnCount = 0
+  let burstCount = 0
+  const allowedNodes = []
+  const allowedById = new Map()
+  for (const node of allNodes) {
+    if (isConsoleTurnNode(node)) {
+      dshTurnCount += 1
+      if (!includeDshTurns) continue
+    } else if (isConsoleBurstNode(node)) {
+      burstCount += 1
+      if (!includeBursts) continue
+    }
+    allowedNodes.push(node)
+    allowedById.set(node.id, node)
+  }
+
+  const totalMatchingNodes = allowedNodes.length
+  const nodePriority = (node) => {
+    if (liveDocIds.has(node.id) || cardNodeIds.has(node.id)) return 0
+    const local = parseJsonObjectSafe(node.local_meta_json !== undefined ? node.local_meta_json : node.local_meta)
+    const meta = parseJsonObjectSafe(node.meta_json)
+    if (local.census_code || meta.census_code) return 1
+    if (!node.parent_id && (node.kind === 'motif' || local.essay === true || meta.essay === true)) return 2
+    if (!node.parent_id && node.kind !== 'meme' && node.kind !== 'trace_gloss' && node.kind !== 'tool_run') return 3
+    if (node.parent_id && node.kind === 'block') return 4
+    if (node.kind === 'meme') return 5
+    return 6
+  }
+
+  const ranked = allowedNodes.slice().sort((a, b) =>
+    nodePriority(a) - nodePriority(b)
+    || (Number(b.created_at) || 0) - (Number(a.created_at) || 0)
+    || String(b.id).localeCompare(String(a.id)),
+  )
+  const keptById = new Map()
+  for (const node of ranked.slice(0, nodeLimit)) {
+    keptById.set(node.id, node)
+  }
+
+  // Hydrate missing direct parents (up to +128) so kept children stay connected
+  const parentQueue = [...keptById.values()]
+    .map((n) => n.parent_id)
+    .filter((pid) => typeof pid === 'string' && pid && !keptById.has(pid))
+  let extraParents = 0
+  while (parentQueue.length > 0 && extraParents < 128) {
+    const pid = parentQueue.pop()
+    if (keptById.has(pid)) continue
+    const parent = allowedById.get(pid)
+    if (!parent) continue
+    keptById.set(parent.id, parent)
+    extraParents += 1
+    if (parent.parent_id && !keptById.has(parent.parent_id)) parentQueue.push(parent.parent_id)
+  }
+
+  // Hydrate endpoints of top proposed arrows (up to +128)
+  const proposedArrows = allArrows
+    .filter((a) => a.status === 'proposed' && !a.valid_until && allowedById.has(a.source_id) && allowedById.has(a.target_id))
+    .sort((a, b) => (Number(b.created_at) || 0) - (Number(a.created_at) || 0) || String(b.id).localeCompare(String(a.id)))
+    .slice(0, Math.min(arrowLimit, 128))
+  let extraEndpoints = 0
+  for (const arrow of proposedArrows) {
+    for (const eid of [arrow.source_id, arrow.target_id]) {
+      if (!keptById.has(eid) && extraEndpoints < 128) {
+        const ep = allowedById.get(eid)
+        if (ep) {
+          keptById.set(ep.id, ep)
+          extraEndpoints += 1
+        }
+      }
+    }
+  }
+
+  const matchingArrows = allArrows.filter((a) => keptById.has(a.source_id) && keptById.has(a.target_id))
+  const totalMatchingArrows = matchingArrows.length
+  const rankedArrows = matchingArrows.slice().sort((a, b) =>
+    Number(b.status === 'proposed') - Number(a.status === 'proposed')
+    || (Number(b.created_at) || 0) - (Number(a.created_at) || 0)
+    || String(b.id).localeCompare(String(a.id)),
+  )
+  const truncatedArrows = totalMatchingArrows > arrowLimit
+  const keptArrows = (truncatedArrows ? rankedArrows.slice(0, arrowLimit) : rankedArrows)
+    .sort((a, b) => (Number(a.created_at) || 0) - (Number(b.created_at) || 0) || String(a.id).localeCompare(String(b.id)))
+  const keptNodes = [...keptById.values()]
+    .sort((a, b) => (Number(a.created_at) || 0) - (Number(b.created_at) || 0) || String(a.id).localeCompare(String(b.id)))
+
+  return {
+    ...raw,
+    nodes: keptNodes,
+    arrows: keptArrows,
+    attestations: [],
+    scoped: 'console',
+    counts: {
+      dsh_turn_count: dshTurnCount,
+      burst_count: burstCount,
+      total_matching_nodes: totalMatchingNodes,
+      total_matching_arrows: totalMatchingArrows,
+      truncated_nodes: totalMatchingNodes > keptNodes.length,
+      truncated_arrows: truncatedArrows,
+    },
   }
 }
 
@@ -652,7 +812,9 @@ export function createStetV8Route({
     const activeDocId = typeof params?.active_doc_id === 'string' && params.active_doc_id.trim()
       ? params.active_doc_id.trim()
       : null
-    const key = `${scope || 'full'}\0${activeDocId || ''}`
+    const key = scope === 'console'
+      ? `console\0${Boolean(params?.include_dsh_turns)}\0${Boolean(params?.include_bursts)}\0${Number(params?.node_limit) || 400}\0${Number(params?.arrow_limit) || 600}`
+      : `${scope || 'full'}\0${activeDocId || ''}`
     const existing = inFlightFieldState.get(key)
     if (existing && existing.epoch === writeEpoch) {
       return existing.promise
@@ -660,7 +822,11 @@ export function createStetV8Route({
     const epochAtStart = writeEpoch
     const promise = Promise.resolve()
       .then(() => rawBaseRequest(method, params))
-      .then((res) => (scope === 'palette' ? projectPaletteFieldState(res, activeDocId) : res))
+      .then((res) => {
+        if (scope === 'palette') return projectPaletteFieldState(res, activeDocId)
+        if (scope === 'console') return projectConsoleFieldState(res, params)
+        return res
+      })
       .finally(() => {
         const cur = inFlightFieldState.get(key)
         if (cur && cur.promise === promise) inFlightFieldState.delete(key)
@@ -670,13 +836,25 @@ export function createStetV8Route({
   }
   const performRequest = async (method, params) => {
     if (method === 'composition_sync') {
+      const sessionId = typeof params?.session_id === 'string' && params.session_id.trim()
+        ? params.session_id.trim()
+        : null
       return compositionBridge
-        ? compositionBridge.syncSnapshot()
-        : { active_doc_id: null, pinned_chat_doc_id: null, agent_revision: 0 }
+        ? compositionBridge.syncSnapshot(sessionId)
+        : { active_doc_id: null, bound_doc_id: null, pinned_chat_doc_id: null, agent_revision: 0, session_bindings: {} }
     }
     if (method === 'set_active_composition') {
+      const sessionId = typeof params?.session_id === 'string' && params.session_id.trim()
+        ? params.session_id.trim()
+        : null
       const docId = typeof params?.doc_id === 'string' ? params.doc_id.trim() : ''
-      if (docId) {
+      if (sessionId) {
+        if (typeof compositionBridge?.bindSessionDoc === 'function') {
+          await compositionBridge.bindSessionDoc(sessionId, docId || null)
+        } else {
+          compositionBridge?.setActiveFromBrowser(docId || null, sessionId)
+        }
+      } else if (docId) {
         compositionBridge?.setActiveFromBrowser(docId)
         if (typeof params?.pin_chat === 'boolean') {
           compositionBridge?.setPinnedChatFromBrowser?.(docId, params.pin_chat)
@@ -693,8 +871,8 @@ export function createStetV8Route({
         compositionBridge?.setPinnedChatFromBrowser?.(null, false)
       }
       return compositionBridge
-        ? compositionBridge.syncSnapshot()
-        : { active_doc_id: docId || null, pinned_chat_doc_id: null, agent_revision: 0 }
+        ? compositionBridge.syncSnapshot(sessionId)
+        : { active_doc_id: docId || null, bound_doc_id: docId || null, pinned_chat_doc_id: null, agent_revision: 0, session_bindings: {} }
     }
 
     if (method === 'set_model_routing') {
@@ -754,6 +932,8 @@ export function createStetV8Route({
         compositionBridge.notifyBrowserWrite(result.id)
       } else if (method === 'resolve_margin_card' || method === 'update_local_meta') {
         compositionBridge.notifyBrowserWrite(params?.node_id)
+      } else if (method === 'shred_scratchpad') {
+        void compositionBridge.refreshFromVault({ force: true })
       }
     }
     if (ontologyCompiler) {

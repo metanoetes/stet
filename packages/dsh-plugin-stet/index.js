@@ -18,7 +18,8 @@
 // `config.dshImportEnabled !== false`.
 
 import { createStetRoute } from './host/route.js'
-import { resolveRoleRoute } from './host/active-llm.js'
+import { callActiveModel, resolveRoleRoute } from './host/active-llm.js'
+import { createCjkRoute } from './host/cjk-route.js'
 import { createStetArrowTools, createStetReadTools } from './host/arrow-tools.js'
 import { STALL_RECHECK_MS, createActiveOrchestrator } from './host/active-orchestrator.js'
 import { createLineageOrchestrator } from './host/lineage-orchestrator.js'
@@ -203,6 +204,26 @@ function mountWebServerRoutes(
   // It is vault-independent, so it rides along in both modes.
   const essayRoute = createEssayFileRoute({ webServer, logger })
 
+  // Local offline CJK lexicon & optional Tier 3 compile-slot fallback (`/api/stet-cjk`).
+  const cjkRoute = createCjkRoute({
+    webServer,
+    logger,
+    resolveCompileRoute: () => resolveRoleRoute({
+      llm: ctx.get?.('llm'),
+      agentDefaultModel: ctx.get?.('agentDefaultModel'),
+      config: config ?? {},
+      modelRouting: typeof getModelRouting === 'function' ? getModelRouting() : null,
+      role: 'compile',
+    }),
+    callModel: ({ route: modelRoute, prompt, maxTokens, timeoutMs }) => callActiveModel({
+      llm: ctx.get?.('llm'),
+      route: modelRoute,
+      prompt,
+      maxTokens,
+      timeoutMs,
+    }),
+  })
+
   ctx.effect(() => () => {
     if (typeof onV8Route === 'function') onV8Route(null)
     if (v8TasteLoop) {
@@ -217,7 +238,7 @@ function mountWebServerRoutes(
     ])
     return stopped
       .finally(() => Promise.allSettled(
-        [route ? route.dispose() : null, essayRoute.dispose(), v8Route ? v8Route.dispose() : null]
+        [route ? route.dispose() : null, essayRoute.dispose(), cjkRoute.dispose(), v8Route ? v8Route.dispose() : null]
           .filter((disposal) => typeof disposal?.then === 'function'),
       ).then(() => {}))
   }, 'stet: HTTP route')

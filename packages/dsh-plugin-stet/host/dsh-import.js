@@ -320,6 +320,7 @@ export function createDshImportHook({
       let drainedEngagedDocIds = []
       if (compositionBridge && typeof compositionBridge.drainTurnTouches === 'function') {
         const drained = compositionBridge.drainTurnTouches({
+          sessionId,
           startedAtMs: extracted.params.started_at_ms,
           endedAtMs: extracted.params.ended_at_ms,
         })

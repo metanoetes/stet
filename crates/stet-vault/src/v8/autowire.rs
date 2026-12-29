@@ -1528,7 +1528,7 @@ fn wire_cross_document_ontology_in_tx(tx: &Transaction<'_>, now: i64) -> Result<
     Ok(created_arrows)
 }
 
-fn is_readable_target_in_tx(tx: &Transaction<'_>, id: &str) -> Result<bool, StoreError> {
+pub(crate) fn is_readable_target_in_tx(tx: &Transaction<'_>, id: &str) -> Result<bool, StoreError> {
     let node_vis: Option<(String, String, String, i64, i64)> = tx
         .query_row(
             "SELECT ev.effective_visibility, \

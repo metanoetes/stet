@@ -11,6 +11,7 @@ import {
   createStetV8Route,
   createV8ApiHandler,
   createV8HostCaller,
+  projectConsoleFieldState,
   projectPaletteFieldState,
   STET_V8_API_PATH,
   STET_V8_METHODS,
@@ -140,6 +141,10 @@ test('STET_V8_METHODS exposes the unified v8 browser surface while keeping impor
     'resolve_margin_card',
     'export_jsonl',
     'import_jsonl',
+    'get_memome_strands',
+    'get_meme_web',
+    'get_chronology_findings',
+    'resolve_inbox_item',
   ]
   for (const method of expectedBrowserMethods) {
     assert.equal(STET_V8_METHODS.includes(method), true, `expected ${method} in STET_V8_METHODS`)
@@ -517,4 +522,63 @@ test('v8 route coalesces concurrent identical field_state calls and projects sco
   // Direct projection preserves fail-closed vault_only links
   const projected = projectPaletteFieldState(fullState, 'essay_1')
   assert.equal(projected.nodes.some((n) => n.id === 'turn_1'), false)
+})
+
+test('v8 route projects scope:console fallback cleanly, strips turns/bursts, bounds counts, and preserves proposed arrows', async () => {
+  const fullState = {
+    author_pubkey: 'aa'.repeat(32),
+    schema_version: 8,
+    nodes: [
+      { id: 'essay_1', kind: 'motif', parent_id: null, visibility: 'public', content: '# Essay', meta_json: '{}', local_meta_json: '{"essay":true}', created_at: 10 },
+      { id: 'blk_1', kind: 'block', parent_id: 'essay_1', visibility: 'public', content: 'Child claim', meta_json: '{}', local_meta_json: '{}', created_at: 20 },
+      { id: 'blk_2', kind: 'block', parent_id: null, visibility: 'public', content: 'Second root claim', meta_json: '{}', local_meta_json: '{}', created_at: 30 },
+      { id: 'turn_cli', kind: 'turn_user', parent_id: null, visibility: 'vault_only', content: 'Captured CLI prompt', meta_json: '{}', local_meta_json: '{}', created_at: 40 },
+      { id: 'burst_1', kind: 'snapshot', parent_id: 'essay_1', visibility: 'vault_only', content: 'burst', meta_json: '{"snapshot_role":"l2_burst"}', local_meta_json: '{}', created_at: 50 },
+    ],
+    arrows: [
+      { id: 'arr_prop', source_id: 'blk_2', target_id: 'essay_1', role: 'associative', type: 'supports', status: 'proposed', created_at: 60 },
+      { id: 'arr_canon', source_id: 'blk_1', target_id: 'essay_1', role: 'causal', type: 'replies_to', status: 'canon', created_at: 55 },
+      { id: 'arr_turn', source_id: 'turn_cli', target_id: 'essay_1', role: 'associative', type: 'tagged_with', status: 'canon', created_at: 65 },
+    ],
+    live_projections: [],
+    margin_cards: [],
+    delegations: [],
+    attestations: [{ id: 'att_heavy' }],
+  }
+
+  let calls = 0
+  const route = createStetV8Route({
+    ...settings(),
+    request: async (method) => {
+      if (method === 'field_state') {
+        calls += 1
+        return JSON.parse(JSON.stringify(fullState))
+      }
+      return { ok: true }
+    },
+  })
+
+  const res = await route.call('field_state', { scope: 'console', node_limit: 3, arrow_limit: 1 })
+  assert.equal(calls, 1)
+  assert.equal(res.ok, true)
+  assert.equal(res.value.scoped, 'console')
+  assert.deepEqual(res.value.attestations, [])
+  assert.equal(res.value.counts.dsh_turn_count, 1)
+  assert.equal(res.value.counts.burst_count, 1)
+  assert.equal(res.value.counts.total_matching_nodes, 3)
+  assert.equal(res.value.nodes.some((n) => n.id === 'turn_cli'), false)
+  assert.equal(res.value.nodes.some((n) => n.id === 'burst_1'), false)
+  // Proposed arrow is prioritized over canon arrows under arrow_limit: 1
+  assert.deepEqual(res.value.arrows.map((a) => a.id), ['arr_prop'])
+  assert.equal(res.value.counts.truncated_arrows, true)
+
+  // Tight node_limit truncates non-priority nodes cleanly
+  const tightNodes = projectConsoleFieldState(fullState, { node_limit: 2, arrow_limit: 10 })
+  assert.equal(tightNodes.counts.truncated_nodes, true)
+  assert.equal(tightNodes.nodes.length, 2)
+
+  // Direct helper with include_dsh_turns: true includes captured turns
+  const withTurns = projectConsoleFieldState(fullState, { include_dsh_turns: true, node_limit: 20, arrow_limit: 20 })
+  assert.equal(withTurns.nodes.some((n) => n.id === 'turn_cli'), true)
+  assert.equal(withTurns.nodes.some((n) => n.id === 'burst_1'), false)
 })

@@ -8,14 +8,14 @@
 //! validity, the macro/semantic retrieval floor (`DEFAULT_RETRIEVAL_KINDS`), and the explicit
 //! abstention floor.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::field::ppr::{ppr_with_stance, EdgeStance, PprOptions, SignedPprEdge};
+use crate::field::ppr::{ppr_with_stance_borrowed, EdgeStance, PprOptions, SignedPprEdgeRef};
 use crate::field::rrf::{fuse, FuseOptions, Route, RouteCandidate, RouteList, RouteRank};
 use crate::store::{DurableAck, StoreError};
 
@@ -797,6 +797,34 @@ pub(crate) struct CompactNodeMeta {
     pub is_l2_burst: bool,
     pub is_crawler_finding: bool,
     pub has_context_only_flag: bool,
+    pub project_slug: Option<String>,
+    pub is_project_note: bool,
+    pub thought_field_visible: bool,
+}
+
+impl CompactNodeMeta {
+    #[inline]
+    pub(crate) fn matches_slice(
+        &self,
+        scope: &super::project::SliceScope,
+        include_human_prompts: bool,
+    ) -> bool {
+        match scope {
+            super::project::SliceScope::Solo => !self.is_project_note || self.thought_field_visible,
+            super::project::SliceScope::All => true,
+            super::project::SliceScope::Project(slug) => {
+                if self.is_project_note
+                    || (include_human_prompts
+                        && self.kind == NodeKind::TurnUser
+                        && self.author_role == AuthorRole::Human)
+                {
+                    self.project_slug.as_deref() == Some(slug.as_str())
+                } else {
+                    false
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -826,6 +854,7 @@ pub(crate) struct TopologySnapshot {
     pub semantic_meta: BTreeMap<String, String>,
     pub active_embedding_space: Option<String>,
     pub has_context_only: bool,
+    pub has_hidden_project_nodes: bool,
     pub human_pref_assistant_windows: HashMap<String, Vec<(i64, Option<i64>, String)>>,
 }
 
@@ -959,9 +988,32 @@ impl TopologySnapshot {
             windows
         };
 
+        let project_node_map: HashMap<String, (String, bool)> =
+            if super::project::project_tables_exist(conn)? {
+                let mut pstmt = conn.prepare(
+                    "SELECT node_id, project_slug, thought_field_visible FROM v8_project_nodes",
+                )?;
+                let prows = pstmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? != 0,
+                    ))
+                })?;
+                let mut map = HashMap::new();
+                for row in prows {
+                    let (nid, slug, tfv) = row?;
+                    map.insert(nid, (slug, tfv));
+                }
+                map
+            } else {
+                HashMap::new()
+            };
+
         let mut nodes = Vec::new();
         let mut node_index = BTreeMap::new();
         let mut has_context_only = false;
+        let mut has_hidden_project_nodes = false;
         {
             let mut stmt = conn.prepare(
                 "SELECT n.id, n.kind, n.author_role, n.parent_id, n.created_at, \
@@ -972,7 +1024,8 @@ impl TopologySnapshot {
                         (COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 0 \
                          OR COALESCE(json_extract(n.local_meta_json, '$.shredded'), 0) <> 0), \
                         (COALESCE(json_extract(n.meta_json, '$.crawler_finding'), 0) <> 0), \
-                        CASE WHEN n.kind = 'turn_assistant' THEN n.local_meta_json ELSE '' END \
+                        CASE WHEN n.kind = 'turn_assistant' THEN n.local_meta_json ELSE '' END, \
+                        COALESCE(json_extract(n.local_meta_json, '$.project'), '') \
                  FROM nodes n \
                  JOIN node_effective_visibility ev ON ev.node_id = n.id \
                  ORDER BY n.created_at, n.id",
@@ -992,6 +1045,7 @@ impl TopologySnapshot {
                 let is_otr: bool = row.get::<_, i64>(9)? != 0;
                 let is_crawler_finding: bool = row.get::<_, i64>(10)? != 0;
                 let asst_local_meta: String = row.get(11)?;
+                let local_project_raw: String = row.get(12)?;
                 let has_context_only_flag = kind == NodeKind::TurnAssistant
                     && super::credo_prompts::is_context_only_local_meta(&asst_local_meta);
                 Ok((
@@ -1007,6 +1061,7 @@ impl TopologySnapshot {
                     is_otr,
                     is_crawler_finding,
                     has_context_only_flag,
+                    local_project_raw,
                 ))
             })?;
             for row in rows {
@@ -1023,6 +1078,7 @@ impl TopologySnapshot {
                     is_otr,
                     is_crawler_finding,
                     has_context_only_flag,
+                    local_project_raw,
                 ) = row?;
                 let readable = eff_vis != "vault_only"
                     && meta_ui != "pruned"
@@ -1031,6 +1087,24 @@ impl TopologySnapshot {
                     && !pruned_reply_sources.contains(&id);
                 let is_l2_burst = kind == NodeKind::Snapshot && snap_role == "l2_burst";
                 has_context_only |= kind == NodeKind::TurnAssistant && has_context_only_flag;
+                let (project_slug, is_project_note, thought_field_visible) =
+                    if let Some((slug, tfv)) = project_node_map.get(&id) {
+                        if !*tfv {
+                            has_hidden_project_nodes = true;
+                        }
+                        (Some(slug.clone()), true, *tfv)
+                    } else {
+                        let tagged = local_project_raw.trim().to_ascii_lowercase();
+                        (
+                            if tagged.is_empty() {
+                                None
+                            } else {
+                                Some(tagged)
+                            },
+                            false,
+                            true,
+                        )
+                    };
                 let idx = nodes.len() as u32;
                 node_index.insert(id.clone(), idx);
                 nodes.push(CompactNodeMeta {
@@ -1043,6 +1117,9 @@ impl TopologySnapshot {
                     is_l2_burst,
                     is_crawler_finding,
                     has_context_only_flag,
+                    project_slug,
+                    is_project_note,
+                    thought_field_visible,
                 });
             }
         }
@@ -1088,6 +1165,7 @@ impl TopologySnapshot {
             semantic_meta,
             active_embedding_space,
             has_context_only,
+            has_hidden_project_nodes,
             human_pref_assistant_windows,
         })
     }
@@ -1747,6 +1825,9 @@ struct Bm25SqlFilters<'a> {
     explicit_kinds: Option<&'a [&'static str]>,
     provenance_role: Option<&'a str>,
     exclude_context_only: bool,
+    exclude_hidden_projects: bool,
+    project_slug: Option<&'a str>,
+    include_human_prompts: bool,
 }
 
 impl Bm25SqlFilters<'_> {
@@ -1758,6 +1839,8 @@ impl Bm25SqlFilters<'_> {
             || self.explicit_kinds.is_some()
             || self.provenance_role.is_some()
             || self.exclude_context_only
+            || self.exclude_hidden_projects
+            || self.project_slug.is_some()
     }
 }
 
@@ -1890,6 +1973,39 @@ fn run_bm25_query_in_conn(
                     ) \
                   )"
             ));
+        }
+        if filters.exclude_hidden_projects {
+            sql.push_str(
+                " AND NOT EXISTS ( \
+                    SELECT 1 FROM v8_project_nodes pn \
+                    WHERE pn.node_id = n.id AND pn.thought_field_visible = 0 \
+                  )",
+            );
+        }
+        if let Some(slug) = filters.project_slug {
+            sql_params.push(rusqlite::types::Value::Text(slug.to_owned()));
+            let slug_idx = sql_params.len();
+            if filters.include_human_prompts {
+                sql.push_str(&format!(
+                    " AND ( \
+                        EXISTS ( \
+                          SELECT 1 FROM v8_project_nodes pn \
+                          WHERE pn.node_id = n.id AND pn.project_slug = ?{slug_idx} \
+                        ) \
+                        OR ( \
+                          n.kind = 'turn_user' AND n.author_role = 'human' \
+                          AND LOWER(COALESCE(json_extract(n.local_meta_json, '$.project'), '')) = ?{slug_idx} \
+                        ) \
+                      )"
+                ));
+            } else {
+                sql.push_str(&format!(
+                    " AND EXISTS ( \
+                        SELECT 1 FROM v8_project_nodes pn \
+                        WHERE pn.node_id = n.id AND pn.project_slug = ?{slug_idx} \
+                      )"
+                ));
+            }
         }
         sql_params.push(rusqlite::types::Value::Integer(tier_limit as i64));
         let limit_idx = sql_params.len();
@@ -3066,18 +3182,30 @@ impl Vault {
     }
 
     /// Extended three-way entry recall with optional temporal (`since`/`as_of`), `session_id`,
-    /// `exclude_session_id`, `provenance_role`, `sort`, and `dedup` filters.
+    /// `exclude_session_id`, `provenance_role`, `sort`, and `dedup` filters (default `"solo"` slice).
     pub fn search_field_with_options(
         &self,
         request: SearchFieldExtendedRequest,
     ) -> Result<SearchFieldResult, StoreError> {
-        self.search_field_inner(request, false)
+        self.search_field_inner(request, false, None, false)
+    }
+
+    /// Extended three-way entry recall scoped to `"solo"`, `"project:<slug>"`, or `"all"`.
+    pub fn search_field_in_slice(
+        &self,
+        request: SearchFieldExtendedRequest,
+        slice_id: Option<&str>,
+        include_human_prompts: bool,
+    ) -> Result<SearchFieldResult, StoreError> {
+        self.search_field_inner(request, false, slice_id, include_human_prompts)
     }
 
     fn search_field_inner(
         &self,
         request: SearchFieldExtendedRequest,
         skip_self_echo: bool,
+        slice_id: Option<&str>,
+        include_human_prompts: bool,
     ) -> Result<SearchFieldResult, StoreError> {
         if request.query.trim().is_empty() {
             return Err(StoreError::InvalidInput("query must not be blank".into()));
@@ -3145,6 +3273,7 @@ impl Vault {
             }
         }
 
+        let slice_scope = super::project::SliceScope::parse(slice_id)?;
         let since = request.since;
         let as_of = request.as_of.unwrap_or_else(super::now_ms);
         let sort = request.sort.unwrap_or_default();
@@ -3202,13 +3331,44 @@ impl Vault {
                 .into_iter()
                 .collect()
         });
+        let has_slice_filter = matches!(slice_scope, super::project::SliceScope::Project(_))
+            || (slice_scope == super::project::SliceScope::Solo
+                && snapshot.has_hidden_project_nodes);
         let has_sql_filters = since.is_some()
             || as_of_explicit.is_some()
             || session_id.is_some()
             || exclude_session_id.is_some()
             || explicit_kinds.is_some()
-            || provenance_role.is_some();
+            || provenance_role.is_some()
+            || has_slice_filter;
         let has_filters = has_sql_filters || dedup;
+
+        let slice_allowed: Option<BTreeSet<String>> = match &slice_scope {
+            super::project::SliceScope::Project(_) => Some(
+                snapshot
+                    .nodes
+                    .iter()
+                    .filter(|m| {
+                        m.readable
+                            && m.created_at <= as_of
+                            && m.matches_slice(&slice_scope, include_human_prompts)
+                    })
+                    .map(|m| m.id.clone())
+                    .collect(),
+            ),
+            super::project::SliceScope::Solo | super::project::SliceScope::All => None,
+        };
+        if slice_allowed.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Ok(SearchFieldResult {
+                abstained: true,
+                items: Vec::new(),
+                as_of,
+                min_score,
+                limit,
+                candidate_count: 0,
+                terms: terms_count,
+            });
+        }
 
         self.read_only(move |conn| {
             let session_allowed: Option<BTreeSet<String>> = match session_id.as_deref() {
@@ -3250,7 +3410,8 @@ impl Vault {
             };
 
             let passes_meta = |meta: &CompactNodeMeta| -> bool {
-                allowed_kinds.contains(meta.kind.as_str())
+                meta.matches_slice(&slice_scope, include_human_prompts)
+                    && allowed_kinds.contains(meta.kind.as_str())
                     && (explicit_trace_gloss || !meta.is_crawler_finding)
                     && (explicit_turn_assistant || !snapshot.is_context_only_at(meta, as_of))
                     && since.is_none_or(|s| meta.created_at >= s)
@@ -3261,6 +3422,9 @@ impl Vault {
             };
 
             let exclude_context_only_sql = !explicit_turn_assistant && snapshot.has_context_only;
+            let exclude_hidden_projects_sql = snapshot.has_hidden_project_nodes
+                && slice_scope == super::project::SliceScope::Solo;
+            let project_slug_sql = slice_scope.project_slug();
             let pool = if has_filters {
                 (limit_for_query * 16).max(256)
             } else {
@@ -3282,6 +3446,9 @@ impl Vault {
                 explicit_kinds: explicit_kinds.as_deref(),
                 provenance_role: provenance_role.as_deref(),
                 exclude_context_only: exclude_context_only_sql,
+                exclude_hidden_projects: exclude_hidden_projects_sql,
+                project_slug: project_slug_sql,
+                include_human_prompts,
             };
 
             let mut bm25_raw: BTreeMap<String, f64> = BTreeMap::new();
@@ -3413,7 +3580,14 @@ impl Vault {
                 .map(|(id, bm)| (id, bm25_similarity(bm)))
                 .collect();
 
-            let raw_knn = if let Some(ref allowed) = session_allowed {
+            let scoped_allowed: Option<BTreeSet<String>> = match (&session_allowed, &slice_allowed)
+            {
+                (Some(s), Some(p)) => Some(s.intersection(p).cloned().collect()),
+                (Some(s), None) => Some(s.clone()),
+                (None, Some(p)) => Some(p.clone()),
+                (None, None) => None,
+            };
+            let raw_knn = if let Some(ref allowed) = scoped_allowed {
                 let eligible_ids: Vec<&str> = allowed
                     .iter()
                     .filter(|id| {
@@ -3687,6 +3861,16 @@ impl Vault {
         &self,
         request: TimelineQueryRequest,
     ) -> Result<TimelineQueryResult, StoreError> {
+        self.query_timeline_in_slice(request, None, false)
+    }
+
+    /// Chronological arc and position-shift query scoped to `"solo"`, `"project:<slug>"`, or `"all"`.
+    pub fn query_timeline_in_slice(
+        &self,
+        request: TimelineQueryRequest,
+        slice_id: Option<&str>,
+        include_human_prompts: bool,
+    ) -> Result<TimelineQueryResult, StoreError> {
         if request.query.trim().is_empty() {
             return Err(StoreError::InvalidInput("query must not be blank".into()));
         }
@@ -3762,6 +3946,7 @@ impl Vault {
         let query_lower = request.query.trim().to_lowercase();
         let req_kinds = request.kinds.clone();
 
+        let _ = super::project::SliceScope::parse(slice_id)?;
         let search_res = self.search_field_inner(
             SearchFieldExtendedRequest {
                 query: request.query,
@@ -3779,6 +3964,8 @@ impl Vault {
                 query_embedding: None,
             },
             true,
+            slice_id,
+            include_human_prompts,
         )?;
 
         let mut primary_hits: Vec<SearchHit> = search_res
@@ -4642,6 +4829,16 @@ impl Vault {
 
     /// Bi-temporal personalized PageRank traversal over `Arc<TopologySnapshot>` with topological lenses.
     pub fn walk_arrows(&self, request: WalkArrowsRequest) -> Result<WalkArrowsResult, StoreError> {
+        self.walk_arrows_in_slice(request, None, false)
+    }
+
+    /// Bi-temporal personalized PageRank traversal scoped to `"solo"`, `"project:<slug>"`, or `"all"`.
+    pub fn walk_arrows_in_slice(
+        &self,
+        request: WalkArrowsRequest,
+        slice_id: Option<&str>,
+        include_human_prompts: bool,
+    ) -> Result<WalkArrowsResult, StoreError> {
         if request.seed_ids.is_empty() || request.seed_ids.len() > 16 {
             return Err(StoreError::InvalidInput(
                 "seed_ids must contain between 1 and 16 ids".into(),
@@ -4672,20 +4869,30 @@ impl Vault {
                 .as_ref()
                 .is_some_and(|r| r.contains(ArrowRole::Compilation.as_str()));
 
+        let slice_scope = super::project::SliceScope::parse(slice_id)?;
         let snapshot = self.topology_snapshot()?;
-        let visible_ids = snapshot.readable_id_set(as_of);
+        let visible_ids: HashSet<&str> = snapshot
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.readable
+                    && n.created_at <= as_of
+                    && n.matches_slice(&slice_scope, include_human_prompts)
+            })
+            .map(|n| n.id.as_str())
+            .collect();
 
-        let mut seen = BTreeSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut seeds = Vec::new();
-        let mut seed_set = BTreeSet::new();
+        let mut seed_set: HashSet<&str> = HashSet::new();
         let mut dropped_seeds = 0usize;
         for seed in &request.seed_ids {
-            if !seen.insert(seed.clone()) {
+            if !seen.insert(seed.as_str()) {
                 continue;
             }
-            if visible_ids.contains(seed) {
+            if visible_ids.contains(seed.as_str()) {
                 seeds.push(seed.clone());
-                seed_set.insert(seed.clone());
+                seed_set.insert(seed.as_str());
             } else {
                 dropped_seeds += 1;
             }
@@ -4717,23 +4924,19 @@ impl Vault {
             })
             .collect();
 
-        let endpoints: Vec<(String, String, String)> = time_valid_arrows
-            .iter()
-            .map(|a| (a.id.clone(), a.source_id.clone(), a.target_id.clone()))
-            .collect();
-        let visible_arrow_ids = visible_arrow_ids_set(&endpoints, &visible_ids);
+        let visible_arrow_ids = visible_arrow_ids_borrowed(&time_valid_arrows, &visible_ids);
 
         let filtered_arrows: Vec<&CompactArrowMeta> = time_valid_arrows
             .into_iter()
             .filter(|arrow| {
-                if !visible_arrow_ids.contains(&arrow.id) {
+                if !visible_arrow_ids.contains(arrow.id.as_str()) {
                     return false;
                 }
                 if super::memome::is_crawler_anchor_type(&arrow.arrow_type) {
                     return false;
                 }
                 if !include_snapshots_and_tools {
-                    for ep in [&arrow.source_id, &arrow.target_id] {
+                    for ep in [arrow.source_id.as_str(), arrow.target_id.as_str()] {
                         if !seed_set.contains(ep) {
                             if let Some(meta) = snapshot.readable_node_at(ep, as_of) {
                                 if meta.kind == NodeKind::ToolRun || meta.is_l2_burst {
@@ -4756,10 +4959,10 @@ impl Vault {
 
         // Always compute `#meme` `tagged_with` hub degree for IDF inverse-log damping so generic
         // super-hubs (e.g. `#scar`, `#note`, `#draft`) do not bleed across unrelated domains.
-        let mut meme_ghost_totals: BTreeMap<&str, i64> = BTreeMap::new();
-        let mut meme_distinct_sources: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut incoming_support_targets: BTreeSet<&str> = BTreeSet::new();
-        let mut incoming_load_targets: BTreeSet<&str> = BTreeSet::new();
+        let mut meme_ghost_totals: HashMap<&str, i64> = HashMap::new();
+        let mut meme_distinct_sources: HashMap<&str, usize> = HashMap::new();
+        let mut incoming_support_targets: HashSet<&str> = HashSet::new();
+        let mut incoming_load_targets: HashSet<&str> = HashSet::new();
         for a in &filtered_arrows {
             if a.arrow_type == ArrowType::TaggedWith {
                 *meme_distinct_sources
@@ -4782,7 +4985,7 @@ impl Vault {
             }
         }
 
-        let edges: Vec<SignedPprEdge> = filtered_arrows
+        let edges: Vec<SignedPprEdgeRef<'_>> = filtered_arrows
             .iter()
             .map(|arrow| {
                 let stance = match arrow.arrow_type {
@@ -4836,16 +5039,16 @@ impl Vault {
                 } else {
                     1.0
                 };
-                SignedPprEdge {
-                    source: arrow.source_id.clone(),
-                    target: arrow.target_id.clone(),
+                SignedPprEdgeRef {
+                    source: arrow.source_id.as_str(),
+                    target: arrow.target_id.as_str(),
                     weight: (arrow.weight * mult * idf_factor).max(1e-6),
                     stance,
                 }
             })
             .collect();
 
-        let result = ppr_with_stance(
+        let result = ppr_with_stance_borrowed(
             &seeds,
             &edges,
             &PprOptions {
@@ -4858,8 +5061,8 @@ impl Vault {
         )
         .map_err(|error| StoreError::Internal(error.to_string()))?;
 
-        let adjacency = adjacency_from_compact_arrows(&filtered_arrows);
-        let paths = shortest_paths(&seeds, &adjacency);
+        let target_ids: HashSet<&str> = result.items.iter().map(|e| e.id.as_str()).collect();
+        let paths = shortest_paths_for_targets(&seeds, &filtered_arrows, &target_ids);
 
         let mut winner_node_ids = Vec::with_capacity(result.items.len());
         let mut used_arrow_ids = BTreeSet::new();
@@ -4869,7 +5072,7 @@ impl Vault {
                 continue;
             };
             if !include_snapshots_and_tools
-                && !seed_set.contains(&entry.id)
+                && !seed_set.contains(entry.id.as_str())
                 && (meta.kind == NodeKind::ToolRun || meta.is_l2_burst)
             {
                 continue;
@@ -5061,28 +5264,64 @@ impl Vault {
 }
 
 /// Greatest fixed-point visible Arrow closure over `visible_node_ids`.
+/// Transitive arrow-visibility fixed-point over borrowed `&str` slices (zero String clones).
+fn visible_arrow_ids_borrowed<'a>(
+    arrows: &[&'a CompactArrowMeta],
+    visible_node_ids: &HashSet<&str>,
+) -> HashSet<&'a str> {
+    let mut alive: HashSet<&'a str> = HashSet::with_capacity(arrows.len());
+    let mut active: Vec<(&'a str, &'a str, &'a str)> = Vec::with_capacity(arrows.len());
+    for a in arrows {
+        let id = a.id.as_str();
+        let src = a.source_id.as_str();
+        let dst = a.target_id.as_str();
+        if id != src && id != dst && alive.insert(id) {
+            active.push((id, src, dst));
+        }
+    }
+    loop {
+        let before = active.len();
+        active.retain(|&(id, src, dst)| {
+            let keep = (visible_node_ids.contains(src) || alive.contains(src))
+                && (visible_node_ids.contains(dst) || alive.contains(dst));
+            if !keep {
+                alive.remove(id);
+            }
+            keep
+        });
+        if active.len() == before {
+            break;
+        }
+    }
+    alive
+}
+
 pub(crate) fn visible_arrow_ids_set(
     arrows: &[(String, String, String)],
     visible_node_ids: &BTreeSet<String>,
 ) -> BTreeSet<String> {
-    let mut candidates: BTreeMap<String, (String, String)> = arrows
-        .iter()
-        .map(|(id, source, target)| (id.clone(), (source.clone(), target.clone())))
-        .collect();
+    let mut alive: HashSet<&str> = HashSet::with_capacity(arrows.len());
+    let mut active: Vec<(&str, &str, &str)> = Vec::with_capacity(arrows.len());
+    for (id, src, dst) in arrows {
+        if id != src && id != dst && alive.insert(id.as_str()) {
+            active.push((id.as_str(), src.as_str(), dst.as_str()));
+        }
+    }
     loop {
-        let ids: BTreeSet<String> = candidates.keys().cloned().collect();
-        let before = candidates.len();
-        candidates.retain(|id, (source, target)| {
-            id != source
-                && id != target
-                && (visible_node_ids.contains(source) || ids.contains(source))
-                && (visible_node_ids.contains(target) || ids.contains(target))
+        let before = active.len();
+        active.retain(|&(id, src, dst)| {
+            let keep = (visible_node_ids.contains(src) || alive.contains(src))
+                && (visible_node_ids.contains(dst) || alive.contains(dst));
+            if !keep {
+                alive.remove(id);
+            }
+            keep
         });
-        if candidates.len() == before {
+        if active.len() == before {
             break;
         }
     }
-    candidates.into_keys().collect()
+    alive.into_iter().map(str::to_owned).collect()
 }
 
 fn empty_walk(
@@ -5107,56 +5346,87 @@ fn empty_walk(
     }
 }
 
-fn adjacency_from_compact_arrows(
-    arrows: &[&CompactArrowMeta],
-) -> BTreeMap<String, Vec<(String, String)>> {
-    let mut adjacency: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for arrow in arrows {
-        adjacency
-            .entry(arrow.source_id.clone())
-            .or_default()
-            .push((arrow.target_id.clone(), arrow.id.clone()));
-        adjacency
-            .entry(arrow.target_id.clone())
-            .or_default()
-            .push((arrow.source_id.clone(), arrow.id.clone()));
-    }
-    for neighbours in adjacency.values_mut() {
-        neighbours.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        neighbours.dedup();
-    }
-    adjacency
-}
-
 type PathEntry = (Vec<String>, Vec<String>);
 
-fn shortest_paths(
+/// Deterministic shortest paths from `seeds` to `target_ids` using parent-pointer BFS with early
+/// termination and zero full-path cloning over non-winning nodes.
+fn shortest_paths_for_targets(
     seeds: &[String],
-    adjacency: &BTreeMap<String, Vec<(String, String)>>,
-) -> BTreeMap<String, PathEntry> {
-    let mut queue = VecDeque::new();
-    let mut paths: BTreeMap<String, PathEntry> = BTreeMap::new();
-    for seed in seeds {
-        paths
-            .entry(seed.clone())
-            .or_insert_with(|| (vec![seed.clone()], Vec::new()));
-        queue.push_back(seed.clone());
+    arrows: &[&CompactArrowMeta],
+    target_ids: &HashSet<&str>,
+) -> HashMap<String, PathEntry> {
+    if target_ids.is_empty() {
+        return HashMap::new();
     }
-    while let Some(node) = queue.pop_front() {
-        let current = paths.get(&node).cloned().unwrap_or_default();
-        if let Some(neighbours) = adjacency.get(&node) {
-            for (next, arrow_id) in neighbours {
-                if paths.contains_key(next) {
+    let mut adjacency: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    for arrow in arrows {
+        let src = arrow.source_id.as_str();
+        let dst = arrow.target_id.as_str();
+        let aid = arrow.id.as_str();
+        adjacency.entry(src).or_default().push((dst, aid));
+        adjacency.entry(dst).or_default().push((src, aid));
+    }
+
+    let mut parent: HashMap<&str, Option<(&str, &str)>> = HashMap::new();
+    let mut queue: VecDeque<&str> = VecDeque::with_capacity(seeds.len());
+    let mut remaining = target_ids.len();
+    for seed in seeds {
+        let s = seed.as_str();
+        if parent.insert(s, None).is_none() {
+            if target_ids.contains(s) {
+                remaining = remaining.saturating_sub(1);
+            }
+            queue.push_back(s);
+        }
+    }
+
+    while remaining > 0 {
+        let Some(node) = queue.pop_front() else {
+            break;
+        };
+        if let Some(neighbours) = adjacency.get_mut(node) {
+            if neighbours.len() > 1 {
+                neighbours.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+                neighbours.dedup();
+            }
+            for &(next, arrow_id) in neighbours.iter() {
+                if parent.contains_key(next) {
                     continue;
                 }
-                let mut node_ids = current.0.clone();
-                node_ids.push(next.clone());
-                let mut arrow_ids = current.1.clone();
-                arrow_ids.push(arrow_id.clone());
-                paths.insert(next.clone(), (node_ids, arrow_ids));
-                queue.push_back(next.clone());
+                parent.insert(next, Some((node, arrow_id)));
+                if target_ids.contains(next) {
+                    remaining = remaining.saturating_sub(1);
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                queue.push_back(next);
             }
         }
+    }
+
+    let mut paths: HashMap<String, PathEntry> = HashMap::with_capacity(target_ids.len());
+    for &target in target_ids {
+        if !parent.contains_key(target) {
+            continue;
+        }
+        let mut node_rev: Vec<&str> = vec![target];
+        let mut arrow_rev: Vec<&str> = Vec::new();
+        let mut cur = target;
+        while let Some(Some((prev, aid))) = parent.get(cur).copied() {
+            arrow_rev.push(aid);
+            node_rev.push(prev);
+            cur = prev;
+        }
+        node_rev.reverse();
+        arrow_rev.reverse();
+        paths.insert(
+            target.to_owned(),
+            (
+                node_rev.into_iter().map(str::to_owned).collect(),
+                arrow_rev.into_iter().map(str::to_owned).collect(),
+            ),
+        );
     }
     paths
 }

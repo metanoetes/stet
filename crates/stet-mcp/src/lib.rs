@@ -6,8 +6,10 @@
 
 #![recursion_limit = "256"]
 
+use std::collections::BTreeSet;
 use std::env;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{IpAddr, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,16 +17,227 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+/// Tool surface advertised by `stet-mcp`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum McpSurface {
+    Thought,
+    Code,
+    #[default]
+    All,
+}
+
+impl McpSurface {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "thought" | "vault" => Some(Self::Thought),
+            "code" => Some(Self::Code),
+            "all" | "" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    fn includes_thought(self) -> bool {
+        matches!(self, Self::Thought | Self::All)
+    }
+
+    fn includes_code(self) -> bool {
+        matches!(self, Self::Code | Self::All)
+    }
+}
+
+/// Tool advertisement mode for `tools/list` (progressive disclosure).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum McpAdvertiseMode {
+    /// Advertise the full canonical tool surface upfront (default; preserves full compatibility).
+    #[default]
+    Full,
+    /// Advertise only high-leverage core tools plus `request_tools` to expand named toolsets
+    /// (`writing`, `memome`, `graph`, `code`, `peer`, `all`) on demand via
+    /// `notifications/tools/list_changed`.
+    Core,
+}
+
+impl McpAdvertiseMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full" | "all" | "" => Some(Self::Full),
+            "core" | "compact" | "progressive" => Some(Self::Core),
+            _ => None,
+        }
+    }
+}
+
+/// Runtime options for [`run_mcp_stdio_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct McpRunOptions {
+    pub vault_socket: Option<PathBuf>,
+    pub code_socket: Option<PathBuf>,
+    /// Optional remote `stet serve` HTTPS (or loopback HTTP) base URL for Planes 1–2.
+    /// Plane 3 (`code_*`) always remains strictly local on `code.sock`.
+    pub remote_url: Option<String>,
+    /// POSIX env var name holding the Bearer token for `remote_url` (default `STET_REMOTE_TOKEN`).
+    pub remote_token_env: Option<String>,
+    pub surface: McpSurface,
+    pub advertise: McpAdvertiseMode,
+}
+
+impl McpRunOptions {
+    pub fn from_env() -> Self {
+        let surface = env::var("STET_MCP_SURFACE")
+            .ok()
+            .and_then(|s| McpSurface::parse(&s))
+            .unwrap_or(McpSurface::All);
+        let advertise = env::var("STET_MCP_ADVERTISE")
+            .ok()
+            .and_then(|s| McpAdvertiseMode::parse(&s))
+            .unwrap_or(McpAdvertiseMode::Full);
+        let code_socket = env::var("STET_CODE_IPC_SOCKET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let remote_url = env::var("STET_REMOTE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let remote_token_env = env::var("STET_REMOTE_TOKEN_ENV")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        Self {
+            vault_socket: None,
+            code_socket,
+            remote_url,
+            remote_token_env,
+            surface,
+            advertise,
+        }
+    }
+}
+
+/// Per-session state tracking progressively unlocked tools in `McpAdvertiseMode::Core`.
+#[derive(Clone, Debug, Default)]
+struct McpSessionState {
+    unlocked_tools: BTreeSet<String>,
+}
+
+const CORE_THOUGHT_TOOLS: &[&str] = &[
+    "search_field",
+    "query_timeline",
+    "get_nodes",
+    "get_topic_brief",
+    "propose_node",
+    "record_project_note",
+];
+const CORE_CODE_TOOLS: &[&str] = &["code_search", "code_context"];
+const TOOLSET_NAMES: &[&str] = &["writing", "memome", "graph", "code", "peer", "all"];
+
+fn toolset_members(name: &str, surface: McpSurface) -> Option<Vec<&'static str>> {
+    let raw: &[&'static str] = match name {
+        "writing" => &[
+            "get_taste_profile",
+            "get_cognitive_profile",
+            "propose_margin_card",
+            "replay_node_lineage",
+            "get_recent_friction_events",
+        ],
+        "memome" => &[
+            "get_subconscious_inbox",
+            "get_memome_strands",
+            "list_memome_flags",
+            "set_memome_flag",
+            "get_meme_web",
+            "get_chronology_findings",
+        ],
+        "graph" => &[
+            "walk_arrows",
+            "get_node_subgraph",
+            "get_session_turns",
+            "propose_arrow",
+        ],
+        "code" => &["code_search", "code_symbol", "code_context", "code_sync"],
+        "peer" => &["compute_superposition"],
+        "all" => &[
+            "search_field",
+            "query_timeline",
+            "get_session_turns",
+            "get_nodes",
+            "walk_arrows",
+            "get_node_subgraph",
+            "get_topic_brief",
+            "propose_arrow",
+            "propose_node",
+            "replay_node_lineage",
+            "get_recent_friction_events",
+            "get_taste_profile",
+            "get_cognitive_profile",
+            "compute_superposition",
+            "propose_margin_card",
+            "get_meme_web",
+            "get_chronology_findings",
+            "get_subconscious_inbox",
+            "get_memome_strands",
+            "list_memome_flags",
+            "record_project_note",
+            "set_memome_flag",
+            "code_search",
+            "code_symbol",
+            "code_context",
+            "code_sync",
+        ],
+        _ => return None,
+    };
+    let filtered = raw
+        .iter()
+        .copied()
+        .filter(|tool| {
+            let is_code = matches!(
+                *tool,
+                "code_search" | "code_symbol" | "code_context" | "code_sync"
+            );
+            (is_code && surface.includes_code()) || (!is_code && surface.includes_thought())
+        })
+        .collect();
+    Some(filtered)
+}
+
+fn request_tools_schema() -> Value {
+    json!({
+        "name": "request_tools",
+        "description": "Progressively unlock specialized Stet MCP toolsets (`writing`, `memome`, `graph`, `code`, `peer`, `all`) or specific tool names into `tools/list` for this session (emits `notifications/tools/list_changed`).",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "toolsets": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 6,
+                    "uniqueItems": true,
+                    "items": {"enum": TOOLSET_NAMES}
+                },
+                "tools": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "uniqueItems": true,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 64}
+                }
+            }
+        },
+        "annotations": {"readOnlyHint": true, "openWorldHint": false}
+    })
+}
+
 const SERVER_NAME: &str = "stet-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_PROTOCOL: &str = "2025-11-25";
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const SERVER_INSTRUCTIONS: &str = "\
-Stet is a local, bi-temporal ontological memory vault. Prefer 1-2 targeted calls over broad sweeps:\n\
-- Topic synthesis & active canon: call `get_topic_brief` (pass `exclude_session_id` to skip the active session; use `lens: \"spar\"` for tensions, `\"lineage\"` for supersessions, `\"crossover\"` for cross-domain bridges).\n\
+Stet is a local, bi-temporal ontological memory vault with isolated project-memory and code-intelligence planes. Prefer 1-2 targeted calls over broad sweeps:\n\
+- Topic synthesis & active canon: call `get_topic_brief` (pass `exclude_session_id` to skip the active session; use `slice_id: \"project:<slug>\"` for repo engineering memory or `\"solo\"` for personal thought-field; `lens: \"spar\"` for tensions, `\"lineage\"` for supersessions, `\"crossover\"` for cross-domain bridges).\n\
 - Position shifts & chronological arcs: call `query_timeline` (deduplicated chronological matches plus adjacent ±N session neighbors in one call).\n\
 - Adjacent turns inside a known session: call `get_session_turns` (supports `around_node_id`, `window`, `dedup`, `compact`, `include_assistant`).\n\
-- Targeted lookups: call `search_field` with `compact: true` (plus optional `since`, `session_id`, `exclude_session_id`, `provenance_role`, `sort`, `dedup`).\n\
+- Targeted lookups: call `search_field` with `compact: true` (plus optional `slice_id`, `since`, `session_id`, `exclude_session_id`, `provenance_role`, `sort`, `dedup`).\n\
+- Project/engineering decisions: call `record_project_note` (keeps Plane 2 decisions/outcomes/retros isolated from Plane 1 personal thought-field, with soft `code_refs` and `supersedes`).\n\
+- Codebase search, symbol/call graphs & cross-plane context: call `code_search`, `code_symbol` (`def|refs|callers|callees|blast|summary`), `code_context` (merges local code graph with Plane 2 engineering decisions), and `code_sync` (Plane 3 runs on disposable per-worktree WAL DBs, never touching the thought-field).\n\
 - Full untruncated hydration: call `get_nodes` with specific IDs from compact search/timeline hits.\n\
 - Credo argument webs & diachronic shifts: call `get_meme_web` and `get_chronology_findings`.";
 
@@ -58,8 +271,120 @@ const PROVENANCE_ROLES: &[&str] = &[
     "proxy_sim",
 ];
 const SEARCH_SORTS: &[&str] = &["relevance", "chronological", "newest"];
+const PROJECT_NOTE_KINDS: &[&str] = &[
+    "decision",
+    "outcome",
+    "retro",
+    "invariant",
+    "session_summary",
+    "plan",
+];
 const ARROW_TYPE_PATTERN: &str = "^(replies_to|forks_from|merges|contains|span_of|member_of|compiles_from|interprets|distills|tagged_with|aliases|supports|contradicts|synthesizes|abstracts|supersedes|prefers|rejects|[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*)$";
 const PROPOSE_ARROW_TYPE_PATTERN: &str = "^(forks_from|merges|compiles_from|interprets|distills|tagged_with|aliases|supports|contradicts|synthesizes|abstracts|supersedes|prefers|rejects|[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*)$";
+
+const CODE_SYMBOL_VIEWS: &[&str] = &["def", "refs", "callers", "callees", "blast", "summary"];
+const CODE_REF_KINDS: &[&str] = &["call", "import", "type_ref", "impl", "export"];
+
+fn code_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "code_search",
+            "description": "Search symbols, signatures, doc comments, and snippets in the current worktree's Plane 3 disposable SQLite WAL code index (identifier-aware FTS5 BM25 + optional semantic code_vec RRF fusion). Never touches vault.db or the personal thought-field.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string", "minLength": 1, "maxLength": 1024},
+                    "path": {"type": "string", "minLength": 1, "maxLength": 1024},
+                    "lang": {"type": "string", "minLength": 1, "maxLength": 32},
+                    "kind": {"type": "string", "minLength": 1, "maxLength": 32},
+                    "path_prefix": {"type": "string", "minLength": 1, "maxLength": 512},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 15}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        }),
+        json!({
+            "name": "code_symbol",
+            "description": "Inspect a code symbol in the Plane 3 per-worktree code index: definitions (`def`), all references (`refs`), callers (`callers`), callees (`callees`), transitive impact & affected test files (`blast`), or compact `summary`.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["symbol"],
+                "properties": {
+                    "symbol": {"type": "string", "minLength": 1, "maxLength": 512},
+                    "view": {"enum": CODE_SYMBOL_VIEWS, "default": "def"},
+                    "path": {"type": "string", "minLength": 1, "maxLength": 1024},
+                    "path_hint": {"type": "string", "minLength": 1, "maxLength": 512},
+                    "ref_kind": {"enum": CODE_REF_KINDS},
+                    "depth": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        }),
+        json!({
+            "name": "code_context",
+            "description": "Cross-plane symbol context: joins Plane 3 code definition/callers/callees (`code.sock`) with Plane 2 live & superseded project decisions and open tensions referencing that symbol or file (`vault.sock`, fail-closed against vault_only). Zero AST rows enter vault.db.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["symbol"],
+                "properties": {
+                    "symbol": {"type": "string", "minLength": 1, "maxLength": 512},
+                    "path": {"type": "string", "minLength": 1, "maxLength": 1024},
+                    "project": {"type": "string", "minLength": 1, "maxLength": 128}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        }),
+        json!({
+            "name": "code_sync",
+            "description": "Incrementally refresh (or full-rebuild) the current worktree's Plane 3 disposable SQLite WAL code index under ~/.stet/code/. Triggers throttled automatic pruning of deleted/stale worktrees.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "path": {"type": "string", "minLength": 1, "maxLength": 1024},
+                    "full": {"type": "boolean", "default": false},
+                    "project_slug": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "embed": {"type": "boolean", "default": false}
+                }
+            },
+            "annotations": {"readOnlyHint": false, "openWorldHint": false}
+        }),
+    ]
+}
+
+fn tools_for_session(opts: &McpRunOptions, session: &McpSessionState) -> Value {
+    let mut all = Vec::new();
+    if opts.surface.includes_thought() {
+        if let Value::Array(items) = tools() {
+            all.extend(items);
+        }
+    }
+    if opts.surface.includes_code() {
+        all.extend(code_tools());
+    }
+    if opts.advertise == McpAdvertiseMode::Full {
+        return Value::Array(all);
+    }
+
+    // Core progressive disclosure: emit deterministic canonical subset + unlocked tools +
+    // `request_tools`, preserving stable tool ordering for KV prompt-cache efficiency.
+    let mut out = Vec::new();
+    for tool in all {
+        let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+        let is_core = (opts.surface.includes_thought() && CORE_THOUGHT_TOOLS.contains(&name))
+            || (opts.surface.includes_code() && CORE_CODE_TOOLS.contains(&name));
+        if is_core || session.unlocked_tools.contains(name) {
+            out.push(tool);
+        }
+    }
+    out.push(request_tools_schema());
+    Value::Array(out)
+}
 
 fn tools() -> Value {
     json!([
@@ -73,6 +398,7 @@ fn tools() -> Value {
                 "properties": {
                     "query": {"type": "string", "minLength": 1, "maxLength": 4096},
                     "slice_id": {"type": "string", "default": "solo"},
+                    "include_human_prompts": {"type": "boolean", "default": false},
                     "kinds": {"type": "array", "minItems": 1, "maxItems": 9, "uniqueItems": true,
                                "items": {"enum": NODE_KINDS}},
                     "since": {"type": "integer", "minimum": 0},
@@ -98,6 +424,8 @@ fn tools() -> Value {
                 "required": ["query"],
                 "properties": {
                     "query": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "slice_id": {"type": "string", "default": "solo"},
+                    "include_human_prompts": {"type": "boolean", "default": false},
                     "since": {"type": "integer", "minimum": 0},
                     "until": {"type": "integer", "minimum": 0},
                     "kinds": {"type": "array", "minItems": 1, "maxItems": 9, "uniqueItems": true,
@@ -161,6 +489,7 @@ fn tools() -> Value {
                               "items": {"type": "string", "maxLength": 128, "pattern": ARROW_TYPE_PATTERN}},
                     "lens": {"enum": TOPOLOGY_LENSES, "default": "default"},
                     "slice_id": {"type": "string", "default": "solo"},
+                    "include_human_prompts": {"type": "boolean", "default": false},
                     "as_of": {"type": "integer", "minimum": 0},
                     "min_score": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.01},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30}
@@ -189,6 +518,7 @@ fn tools() -> Value {
                 "properties": {
                     "query": {"type": "string", "minLength": 1, "maxLength": 4096},
                     "slice_id": {"type": "string", "default": "solo"},
+                    "include_human_prompts": {"type": "boolean", "default": false},
                     "peer_slice_id": {"type": "string", "minLength": 1, "maxLength": 256},
                     "lens": {"enum": TOPOLOGY_LENSES, "default": "default"},
                     "as_of": {"type": "integer", "minimum": 0},
@@ -423,6 +753,42 @@ fn tools() -> Value {
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
         },
         {
+            "name": "record_project_note",
+            "description": "Record a Plane 2 project/engineering note (decision, outcome, retro, invariant, session_summary, or plan) scoped to `project:<slug>`. Signed by a derived bot actor (`stet-project:<model>`), strictly isolated from Plane 1 personal thought-field (`solo`) and Author Taste, and supporting soft `code_refs` plus `supersedes`/`contradicts`/`supports` arrows.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["project", "note_kind", "content"],
+                "properties": {
+                    "project": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "note_kind": {"enum": PROJECT_NOTE_KINDS},
+                    "title": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "content": {"type": "string", "minLength": 1, "maxLength": 32768},
+                    "code_refs": {
+                        "type": "array",
+                        "maxItems": 32,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["file_path"],
+                            "properties": {
+                                "file_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                                "symbol_name": {"type": "string", "minLength": 1, "maxLength": 256},
+                                "commit_sha": {"type": "string", "minLength": 7, "maxLength": 64}
+                            }
+                        }
+                    },
+                    "supersedes": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1, "maxLength": 4096}},
+                    "contradicts": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1, "maxLength": 4096}},
+                    "supports": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1, "maxLength": 4096}},
+                    "tags": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1, "maxLength": 64}},
+                    "source_ref": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "model": {"type": "string", "minLength": 1, "maxLength": 128}
+                }
+            },
+            "annotations": {"readOnlyHint": false, "openWorldHint": false}
+        },
+        {
             "name": "set_memome_flag",
             "description": "Plant a soft crawler-sourced epigenetic binding hint (promote/inhibit) on a readable non-vault_only memome target. Never overwrites human flags and never overrides human epistasis.",
             "inputSchema": {
@@ -460,14 +826,63 @@ fn rpc_error(id: &Value, code: i64, message: impl Into<String>) -> Value {
     })
 }
 
+fn error_recovery_hint(code: &str, message: &str) -> Option<(&'static str, &'static str)> {
+    match code {
+        "slice_unavailable" => Some((
+            "Use slice_id \"solo\", \"all\", or \"project:<slug>\" (lowercase [a-z0-9._-]).",
+            "get_topic_brief",
+        )),
+        "stale_anchor" => Some((
+            "The target document or block changed since your last read. Refresh current state and retry with the latest head_hash/content.",
+            "get_node_subgraph",
+        )),
+        "over_budget" => Some((
+            "Rate or open-proposal cap reached. Review existing proposals or wait before proposing again.",
+            "get_subconscious_inbox",
+        )),
+        "peer_unavailable" => Some((
+            "The requested peer_slice_id is not imported in this vault. Omit peer_slice_id or import a verified .stet.jsonl peer slice first.",
+            "get_topic_brief",
+        )),
+        "not_found" => Some((
+            "Target not found or hidden by fail-closed vault_only/pruned visibility. Verify readable IDs via search_field or query_timeline.",
+            "search_field",
+        )),
+        "daemon_timeout" => Some((
+            "The daemon request exceeded the socket read timeout. Retry with a narrower query, compact: true, or smaller limit (or increase STET_MCP_TIMEOUT_SECS).",
+            "search_field",
+        )),
+        "vault_unavailable" => Some((
+            "Ensure stet-vaultd is running or vault.db / vault.key paths are accessible.",
+            "search_field",
+        )),
+        "authorship_forbidden" => Some((
+            "Strict authorship boundary: bots may only propose arrows, nodes, or margin cards and never mutate human prose or canon directly.",
+            "propose_node",
+        )),
+        "unknown_tool" if message.contains("code_") => Some((
+            "Code intelligence tools require Plane 3 `--surface code` or `--surface all`.",
+            "search_field",
+        )),
+        _ => None,
+    }
+}
+
 fn tool_error(id: &Value, message: impl Into<String>, code: &str) -> Value {
     let message = message.into();
+    let mut payload = json!({"code": code, "message": message});
+    if let Some((hint, suggested_tool)) = error_recovery_hint(code, &message) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("hint".into(), json!(hint));
+            obj.insert("suggested_tool".into(), json!(suggested_tool));
+        }
+    }
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "result": {
             "isError": true,
-            "content": [{"type": "text", "text": json!({"code": code, "message": message}).to_string()}]
+            "content": [{"type": "text", "text": payload.to_string()}]
         }
     })
 }
@@ -516,12 +931,46 @@ fn parse_non_neg_i64(value: &Value, name: &str) -> Result<i64, String> {
     }
 }
 
-fn validate_search(args: &Value) -> Result<(), String> {
-    let object = args.as_object().ok_or("arguments must be an object")?;
-    for key in object.keys() {
-        if ![
+fn validate_slice_id_arg(value: &Value) -> Validation {
+    let s = value
+        .as_str()
+        .ok_or_else(|| invalid("slice_id must be a string"))?;
+    let trimmed = s.trim();
+    if trimmed == "solo" || trimmed == "all" {
+        return Ok(());
+    }
+    if let Some(slug) = trimmed.strip_prefix("project:") {
+        let bytes = slug.as_bytes();
+        if !bytes.is_empty()
+            && bytes.len() <= 128
+            && bytes[0].is_ascii_alphanumeric()
+            && !slug.contains("..")
+            && bytes.iter().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+        {
+            return Ok(());
+        }
+        return Err(invalid(
+            "project slice slug must be 1..=128 lowercase ASCII chars [a-z0-9._-]",
+        ));
+    }
+    Err((
+        "slice_unavailable",
+        "slice_id must be \"solo\", \"all\", or \"project:<slug>\"".into(),
+    ))
+}
+
+fn validate_search(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(
+        object,
+        &[
             "query",
             "slice_id",
+            "include_human_prompts",
             "kinds",
             "since",
             "as_of",
@@ -533,89 +982,98 @@ fn validate_search(args: &Value) -> Result<(), String> {
             "compact",
             "min_score",
             "limit",
-        ]
-        .contains(&key.as_str())
-        {
-            return Err(format!("unknown argument: {key}"));
-        }
-    }
+        ],
+    )?;
     validate_string(
-        object.get("query").ok_or("query is required")?,
+        object
+            .get("query")
+            .ok_or_else(|| invalid("query is required"))?,
         "query",
         4096,
-    )?;
+    )
+    .map_err(invalid)?;
     if let Some(slice) = object.get("slice_id") {
-        let slice = slice.as_str().ok_or("slice_id must be a string")?;
-        if slice != "solo" {
-            return Err("slice_id is only available for \"solo\" in Stage 1".into());
+        validate_slice_id_arg(slice)?;
+    }
+    if let Some(flag) = object.get("include_human_prompts") {
+        if !flag.is_boolean() {
+            return Err(invalid("include_human_prompts must be a boolean"));
         }
     }
     if let Some(kinds) = object.get("kinds") {
-        let items = kinds.as_array().ok_or("kinds must be an array")?;
+        let items = kinds
+            .as_array()
+            .ok_or_else(|| invalid("kinds must be an array"))?;
         if items.is_empty()
             || items.len() > 9
             || items
                 .iter()
                 .any(|v| v.as_str().is_none_or(|s| !NODE_KINDS.contains(&s)))
         {
-            return Err("kinds contains an unknown node kind".into());
+            return Err(invalid("kinds contains an unknown node kind"));
         }
     }
     let since_val = match object.get("since") {
-        Some(v) => Some(parse_non_neg_i64(v, "since")?),
+        Some(v) => Some(parse_non_neg_i64(v, "since").map_err(invalid)?),
         None => None,
     };
     let as_of_val = match object.get("as_of") {
-        Some(v) => Some(parse_non_neg_i64(v, "as_of")?),
+        Some(v) => Some(parse_non_neg_i64(v, "as_of").map_err(invalid)?),
         None => None,
     };
     if let (Some(since), Some(as_of)) = (since_val, as_of_val) {
         if since > as_of {
-            return Err("since must be <= as_of".into());
+            return Err(invalid("since must be <= as_of"));
         }
     }
     if let Some(sid) = object.get("session_id") {
-        validate_string(sid, "session_id", 256)?;
+        validate_string(sid, "session_id", 256).map_err(invalid)?;
     }
     if let Some(ex) = object.get("exclude_session_id") {
-        validate_string(ex, "exclude_session_id", 256)?;
+        validate_string(ex, "exclude_session_id", 256).map_err(invalid)?;
     }
     if let Some(prov) = object.get("provenance_role") {
-        let s = prov.as_str().ok_or("provenance_role must be a string")?;
+        let s = prov
+            .as_str()
+            .ok_or_else(|| invalid("provenance_role must be a string"))?;
         if !PROVENANCE_ROLES.contains(&s) {
-            return Err(format!("unknown provenance_role `{s}`"));
+            return Err(invalid(format!("unknown provenance_role `{s}`")));
         }
     }
     if let Some(sort) = object.get("sort") {
-        let s = sort.as_str().ok_or("sort must be a string")?;
+        let s = sort
+            .as_str()
+            .ok_or_else(|| invalid("sort must be a string"))?;
         if !SEARCH_SORTS.contains(&s) {
-            return Err("sort must be one of relevance, chronological, newest".into());
+            return Err(invalid(
+                "sort must be one of relevance, chronological, newest",
+            ));
         }
     }
     if let Some(dedup) = object.get("dedup") {
         if !dedup.is_boolean() {
-            return Err("dedup must be a boolean".into());
+            return Err(invalid("dedup must be a boolean"));
         }
     }
     if let Some(compact) = object.get("compact") {
         if !compact.is_boolean() {
-            return Err("compact must be a boolean".into());
+            return Err(invalid("compact must be a boolean"));
         }
     }
     if let Some(min_score) = object.get("min_score") {
         let Some(value) = min_score.as_f64() else {
-            return Err("min_score must be a number".into());
+            return Err(invalid("min_score must be a number"));
         };
         if !(value.is_finite() && (0.0..=1.0).contains(&value)) {
-            return Err("min_score must be in [0, 1]".into());
+            return Err(invalid("min_score must be in [0, 1]"));
         }
     }
     if let Some(limit) = object.get("limit") {
         let Some(value) = limit.as_u64() else {
-            return Err("limit must be an integer".into());
+            return Err(invalid("limit must be an integer"));
         };
         if !(1..=100).contains(&value) {
-            return Err("limit must be in 1..=100".into());
+            return Err(invalid("limit must be in 1..=100"));
         }
     }
     Ok(())
@@ -629,6 +1087,8 @@ fn validate_query_timeline(args: &Value) -> Validation {
         object,
         &[
             "query",
+            "slice_id",
+            "include_human_prompts",
             "since",
             "until",
             "kinds",
@@ -648,6 +1108,14 @@ fn validate_query_timeline(args: &Value) -> Validation {
         4096,
     )
     .map_err(invalid)?;
+    if let Some(slice) = object.get("slice_id") {
+        validate_slice_id_arg(slice)?;
+    }
+    if let Some(flag) = object.get("include_human_prompts") {
+        if !flag.is_boolean() {
+            return Err(invalid("include_human_prompts must be a boolean"));
+        }
+    }
     let since_val = match object.get("since") {
         Some(v) => Some(parse_non_neg_i64(v, "since").map_err(invalid)?),
         None => None,
@@ -787,86 +1255,97 @@ fn validate_get_nodes(args: &Value) -> Validation {
     Ok(())
 }
 
-fn validate_walk(args: &Value) -> Result<(), String> {
-    let object = args.as_object().ok_or("arguments must be an object")?;
-    for key in object.keys() {
-        if ![
+fn validate_walk(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(
+        object,
+        &[
             "seed_ids",
             "roles",
             "types",
             "lens",
             "slice_id",
+            "include_human_prompts",
             "as_of",
             "min_score",
             "limit",
-        ]
-        .contains(&key.as_str())
-        {
-            return Err(format!("unknown argument: {key}"));
-        }
-    }
-    let seeds = object.get("seed_ids").ok_or("seed_ids is required")?;
+        ],
+    )?;
+    let seeds = object
+        .get("seed_ids")
+        .ok_or_else(|| invalid("seed_ids is required"))?;
     if !is_string_list(seeds) {
-        return Err("seed_ids must be an array of strings".into());
+        return Err(invalid("seed_ids must be an array of strings"));
     }
     let items = seeds.as_array().unwrap();
     if items.is_empty() || items.len() > 16 {
-        return Err("seed_ids must contain between 1 and 16 ids".into());
+        return Err(invalid("seed_ids must contain between 1 and 16 ids"));
     }
     if items
         .iter()
         .any(|v| v.as_str().map(str::trim).unwrap_or("").is_empty())
     {
-        return Err("seed_ids entries must be non-empty".into());
+        return Err(invalid("seed_ids entries must be non-empty"));
     }
     if let Some(roles) = object.get("roles") {
-        let items = roles.as_array().ok_or("roles must be an array")?;
+        let items = roles
+            .as_array()
+            .ok_or_else(|| invalid("roles must be an array"))?;
         if items.iter().any(|v| {
             v.as_str()
                 .map(|s| !ARROW_ROLES.contains(&s))
                 .unwrap_or(true)
         }) {
-            return Err("roles contains an unknown role".into());
+            return Err(invalid("roles contains an unknown role"));
         }
     }
     if let Some(types) = object.get("types") {
         if !is_string_list(types) {
-            return Err("types must be an array of strings".into());
+            return Err(invalid("types must be an array of strings"));
         }
         if types.as_array().unwrap().len() > 64 {
-            return Err("types may contain at most 64 entries".into());
+            return Err(invalid("types may contain at most 64 entries"));
         }
     }
     if let Some(lens) = object.get("lens") {
-        let s = lens.as_str().ok_or("lens must be a string")?;
+        let s = lens
+            .as_str()
+            .ok_or_else(|| invalid("lens must be a string"))?;
         if !TOPOLOGY_LENSES.contains(&s) {
-            return Err("lens must be one of default, spar, crossover, lineage".into());
+            return Err(invalid(
+                "lens must be one of default, spar, crossover, lineage",
+            ));
         }
     }
     if let Some(slice) = object.get("slice_id") {
-        if slice.as_str() != Some("solo") {
-            return Err("slice_id is only available for \"solo\" in Stage 1".into());
+        validate_slice_id_arg(slice)?;
+    }
+    if let Some(flag) = object.get("include_human_prompts") {
+        if !flag.is_boolean() {
+            return Err(invalid("include_human_prompts must be a boolean"));
         }
     }
     if let Some(as_of) = object.get("as_of") {
         if as_of.as_u64().is_none() {
-            return Err("as_of must be a non-negative integer".into());
+            return Err(invalid("as_of must be a non-negative integer"));
         }
     }
     if let Some(min_score) = object.get("min_score") {
         let Some(value) = min_score.as_f64() else {
-            return Err("min_score must be a number".into());
+            return Err(invalid("min_score must be a number"));
         };
         if !(0.0..=1.0).contains(&value) {
-            return Err("min_score must be in [0, 1]".into());
+            return Err(invalid("min_score must be in [0, 1]"));
         }
     }
     if let Some(limit) = object.get("limit") {
         let Some(value) = limit.as_u64() else {
-            return Err("limit must be an integer".into());
+            return Err(invalid("limit must be an integer"));
         };
         if !(1..=100).contains(&value) {
-            return Err("limit must be in 1..=100".into());
+            return Err(invalid("limit must be in 1..=100"));
         }
     }
     Ok(())
@@ -1136,6 +1615,7 @@ fn validate_topic_brief(args: &Value) -> Validation {
         &[
             "query",
             "slice_id",
+            "include_human_prompts",
             "peer_slice_id",
             "lens",
             "as_of",
@@ -1153,11 +1633,11 @@ fn validate_topic_brief(args: &Value) -> Validation {
     )
     .map_err(invalid)?;
     if let Some(slice) = object.get("slice_id") {
-        let s = slice
-            .as_str()
-            .ok_or_else(|| invalid("slice_id must be a string"))?;
-        if s != "solo" {
-            return Err(("slice_unavailable", "slice_id must be \"solo\"".into()));
+        validate_slice_id_arg(slice)?;
+    }
+    if let Some(flag) = object.get("include_human_prompts") {
+        if !flag.is_boolean() {
+            return Err(invalid("include_human_prompts must be a boolean"));
         }
     }
     if let Some(peer) = object.get("peer_slice_id") {
@@ -1516,6 +1996,114 @@ fn validate_list_memome_flags(args: &Value) -> Validation {
     Ok(())
 }
 
+fn validate_record_project_note(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(
+        object,
+        &[
+            "project",
+            "note_kind",
+            "title",
+            "content",
+            "code_refs",
+            "supersedes",
+            "contradicts",
+            "supports",
+            "tags",
+            "source_ref",
+            "model",
+        ],
+    )?;
+    let project = object
+        .get("project")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("project is required"))?;
+    validate_slice_id_arg(&Value::String(format!(
+        "project:{}",
+        project.trim().to_ascii_lowercase()
+    )))?;
+    let note_kind = object
+        .get("note_kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("note_kind is required"))?;
+    if !PROJECT_NOTE_KINDS.contains(&note_kind) {
+        return Err(invalid(
+            "note_kind must be decision, outcome, retro, invariant, session_summary, or plan",
+        ));
+    }
+    validate_string(
+        object
+            .get("content")
+            .ok_or_else(|| invalid("content is required"))?,
+        "content",
+        32768,
+    )
+    .map_err(invalid)?;
+    if let Some(title) = object.get("title") {
+        validate_string(title, "title", 256).map_err(invalid)?;
+    }
+    if let Some(sr) = object.get("source_ref") {
+        validate_string(sr, "source_ref", 256).map_err(invalid)?;
+    }
+    if let Some(model) = object.get("model") {
+        validate_model_arg(model).map_err(invalid)?;
+    }
+    if let Some(code_refs) = object.get("code_refs") {
+        let items = code_refs
+            .as_array()
+            .ok_or_else(|| invalid("code_refs must be an array"))?;
+        if items.len() > 32 {
+            return Err(invalid("code_refs may contain at most 32 entries"));
+        }
+        for item in items {
+            let map = item
+                .as_object()
+                .ok_or_else(|| invalid("each code_refs item must be an object"))?;
+            only_keys(map, &["file_path", "symbol_name", "commit_sha"])?;
+            validate_string(
+                map.get("file_path")
+                    .ok_or_else(|| invalid("code_refs[].file_path is required"))?,
+                "file_path",
+                512,
+            )
+            .map_err(invalid)?;
+            if let Some(sym) = map.get("symbol_name") {
+                validate_string(sym, "symbol_name", 256).map_err(invalid)?;
+            }
+            if let Some(sha) = map.get("commit_sha") {
+                validate_string(sha, "commit_sha", 64).map_err(invalid)?;
+            }
+        }
+    }
+    for key in ["supersedes", "contradicts", "supports"] {
+        if let Some(list) = object.get(key) {
+            let items = list
+                .as_array()
+                .ok_or_else(|| invalid(format!("{key} must be an array")))?;
+            if items.len() > 16 {
+                return Err(invalid(format!("{key} may contain at most 16 entries")));
+            }
+            for item in items {
+                validate_string(item, key, 4096).map_err(invalid)?;
+            }
+        }
+    }
+    if let Some(tags) = object.get("tags") {
+        let items = tags
+            .as_array()
+            .ok_or_else(|| invalid("tags must be an array"))?;
+        if items.len() > 16 {
+            return Err(invalid("tags may contain at most 16 entries"));
+        }
+        for item in items {
+            validate_string(item, "tags[]", 64).map_err(invalid)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_set_memome_flag(args: &Value) -> Validation {
     let object = args
         .as_object()
@@ -1585,6 +2173,552 @@ fn validate_set_memome_flag(args: &Value) -> Validation {
     Ok(())
 }
 
+fn validate_code_search(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(
+        object,
+        &["query", "path", "lang", "kind", "path_prefix", "limit"],
+    )?;
+    validate_string(
+        object
+            .get("query")
+            .ok_or_else(|| invalid("query is required"))?,
+        "query",
+        1024,
+    )
+    .map_err(invalid)?;
+    if let Some(v) = object.get("path") {
+        validate_string(v, "path", 1024).map_err(invalid)?;
+    }
+    if let Some(v) = object.get("lang") {
+        validate_string(v, "lang", 32).map_err(invalid)?;
+    }
+    if let Some(v) = object.get("kind") {
+        validate_string(v, "kind", 32).map_err(invalid)?;
+    }
+    if let Some(v) = object.get("path_prefix") {
+        validate_string(v, "path_prefix", 512).map_err(invalid)?;
+    }
+    if let Some(lim) = object.get("limit") {
+        match lim.as_u64() {
+            Some(n) if (1..=100).contains(&n) => {}
+            _ => return Err(invalid("limit must be an integer in 1..=100")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_code_symbol(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(
+        object,
+        &[
+            "symbol",
+            "view",
+            "path",
+            "path_hint",
+            "ref_kind",
+            "depth",
+            "limit",
+        ],
+    )?;
+    validate_string(
+        object
+            .get("symbol")
+            .ok_or_else(|| invalid("symbol is required"))?,
+        "symbol",
+        512,
+    )
+    .map_err(invalid)?;
+    if let Some(v) = object.get("view") {
+        let s = v.as_str().ok_or_else(|| invalid("view must be a string"))?;
+        if !CODE_SYMBOL_VIEWS.contains(&s) {
+            return Err(invalid(
+                "view must be one of def, refs, callers, callees, blast, summary",
+            ));
+        }
+    }
+    if let Some(v) = object.get("path") {
+        validate_string(v, "path", 1024).map_err(invalid)?;
+    }
+    if let Some(v) = object.get("path_hint") {
+        validate_string(v, "path_hint", 512).map_err(invalid)?;
+    }
+    if let Some(v) = object.get("ref_kind") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| invalid("ref_kind must be a string"))?;
+        if !CODE_REF_KINDS.contains(&s) {
+            return Err(invalid(
+                "ref_kind must be one of call, import, type_ref, impl, export",
+            ));
+        }
+    }
+    if let Some(d) = object.get("depth") {
+        match d.as_u64() {
+            Some(n) if (1..=5).contains(&n) => {}
+            _ => return Err(invalid("depth must be an integer in 1..=5")),
+        }
+    }
+    if let Some(lim) = object.get("limit") {
+        match lim.as_u64() {
+            Some(n) if (1..=200).contains(&n) => {}
+            _ => return Err(invalid("limit must be an integer in 1..=200")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_code_context(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(object, &["symbol", "path", "project"])?;
+    validate_string(
+        object
+            .get("symbol")
+            .ok_or_else(|| invalid("symbol is required"))?,
+        "symbol",
+        512,
+    )
+    .map_err(invalid)?;
+    if let Some(v) = object.get("path") {
+        validate_string(v, "path", 1024).map_err(invalid)?;
+    }
+    if let Some(v) = object.get("project") {
+        let p = v
+            .as_str()
+            .ok_or_else(|| invalid("project must be a string"))?;
+        validate_slice_id_arg(&Value::String(format!(
+            "project:{}",
+            p.trim().to_ascii_lowercase()
+        )))?;
+    }
+    Ok(())
+}
+
+fn validate_code_sync(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(object, &["path", "full", "project_slug", "embed"])?;
+    if let Some(v) = object.get("path") {
+        validate_string(v, "path", 1024).map_err(invalid)?;
+    }
+    for flag in ["full", "embed"] {
+        if let Some(v) = object.get(flag) {
+            if !v.is_boolean() {
+                return Err(invalid(format!("{flag} must be a boolean")));
+            }
+        }
+    }
+    if let Some(v) = object.get("project_slug") {
+        let p = v
+            .as_str()
+            .ok_or_else(|| invalid("project_slug must be a string"))?;
+        validate_slice_id_arg(&Value::String(format!(
+            "project:{}",
+            p.trim().to_ascii_lowercase()
+        )))?;
+    }
+    Ok(())
+}
+
+fn default_code_socket_path() -> PathBuf {
+    if let Ok(value) = env::var("STET_CODE_IPC_SOCKET") {
+        if !value.trim().is_empty() {
+            return PathBuf::from(value.trim());
+        }
+    }
+    if let Ok(dir) = env::var("STET_CODE_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir.trim()).join("code.sock");
+        }
+    }
+    if let Ok(stet_home) = env::var("STET_HOME") {
+        if !stet_home.trim().is_empty() {
+            return PathBuf::from(stet_home.trim())
+                .join("code")
+                .join("code.sock");
+        }
+    }
+    let home = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
+    home.join(".stet").join("code").join("code.sock")
+}
+
+fn code_daemon_command() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("STET_BIN") {
+        if !explicit.trim().is_empty() {
+            let p = PathBuf::from(explicit.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let exe = env::current_exe().ok()?;
+    if exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem == "stet")
+        && exe.is_file()
+    {
+        return Some(exe);
+    }
+    let sibling_stet = exe.with_file_name("stet");
+    if sibling_stet.is_file() {
+        return Some(sibling_stet);
+    }
+    None
+}
+
+fn ensure_code_daemon(socket: &Path) -> Result<UnixStream, String> {
+    if let Some(stream) = connect_once(socket) {
+        return Ok(stream);
+    }
+    let Some(stet_bin) = code_daemon_command() else {
+        return Err(
+            "stet code daemon is not running and no `stet` binary was found to spawn it".into(),
+        );
+    };
+    let mut command = Command::new(stet_bin);
+    command
+        .args(["code", "daemon", "--idle-timeout-ms", "300000", "--socket"])
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(parent) = socket.parent() {
+        if !parent.as_os_str().is_empty()
+            && env::var("STET_CODE_DIR")
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        {
+            command.args(["--code-dir"]).arg(parent);
+        }
+    }
+    let _child = command
+        .spawn()
+        .map_err(|error| format!("could not start stet code daemon: {error}"))?;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        if let Some(stream) = connect_once(socket) {
+            return Ok(stream);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err("stet code daemon did not start within 5 seconds".into())
+}
+
+fn code_daemon_call(
+    code_socket_override: Option<&Path>,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let socket = code_socket_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_code_socket_path);
+    let stream = ensure_code_daemon(&socket)?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("code daemon socket clone: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let request = json!({"id": 1, "method": method, "params": params});
+    let mut text = serde_json::to_string(&request).map_err(|e| e.to_string())?;
+    text.push('\n');
+    writer
+        .write_all(text.as_bytes())
+        .and_then(|_| writer.flush())
+        .map_err(|error| format!("code daemon write failed: {error}"))?;
+    let mut line = String::new();
+    let bytes = reader.read_line(&mut line).map_err(|error| {
+        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+            format!(
+                "daemon_timeout: stet code daemon did not respond within {}s ({error})",
+                socket_io_timeout().as_secs()
+            )
+        } else {
+            format!("code daemon read failed: {error}")
+        }
+    })?;
+    if bytes == 0 {
+        return Err("stet code daemon closed the connection".into());
+    }
+    let response: Value = serde_json::from_str(&line)
+        .map_err(|error| format!("code daemon returned invalid JSON: {error}"))?;
+    if response.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(response.get("value").cloned().unwrap_or(Value::Null))
+    } else {
+        let error = response.get("error").cloned().unwrap_or_else(|| json!({}));
+        let code = error
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("internal");
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("stet code daemon refused the request");
+        Err(format!("{code}: {message}"))
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_remote_url(raw: &str) -> Result<String, String> {
+    let base = raw.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("invalid_params: remote URL must not be empty".into());
+    }
+    if base.chars().any(char::is_control) {
+        return Err("invalid_params: remote URL must not contain control characters".into());
+    }
+    let endpoint = if base.ends_with("/mcp") {
+        base.to_owned()
+    } else {
+        format!("{base}/mcp")
+    };
+    if endpoint.starts_with("https://") {
+        return Ok(endpoint);
+    }
+    if let Some(rest) = endpoint.strip_prefix("http://") {
+        let host_port = match rest.find('/') {
+            Some(idx) => &rest[..idx],
+            None => rest,
+        };
+        let host = if let Some(end) = host_port.find(']') {
+            &host_port[1..end]
+        } else if let Some((h, p)) = host_port.rsplit_once(':') {
+            p.parse::<u16>()
+                .map_err(|_| "invalid_params: invalid remote port".to_owned())?;
+            h
+        } else {
+            host_port
+        };
+        if !is_loopback_host(host) {
+            return Err(
+                "invalid_params: refusing plaintext http:// for non-loopback remote vault (use https://)"
+                    .into(),
+            );
+        }
+        return Ok(endpoint);
+    }
+    Err("invalid_params: remote URL must use https:// (or loopback http://)".into())
+}
+
+fn remote_vault_call(
+    remote_url: &str,
+    token_env_name: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let endpoint = validate_remote_url(remote_url)?;
+    let env_name = token_env_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("STET_REMOTE_TOKEN");
+    let token = env::var(env_name)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let body = serde_json::to_vec(&json!({"method": method, "params": params}))
+        .map_err(|e| format!("encode remote RPC: {e}"))?;
+
+    let resp: Value = if endpoint.starts_with("https://") {
+        let mut cfg = format!(
+            "silent\nshow-error\nfail-with-body\nproto =https\nproto-redir =https\nmax-time = 30\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\nurl = \"{}\"\n",
+            endpoint.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        if let Some(ref tok) = token {
+            if tok.chars().any(char::is_control) {
+                return Err("invalid_params: remote token contains control chars".into());
+            }
+            cfg.push_str(&format!(
+                "header = \"Authorization: Bearer {}\"\n",
+                tok.replace('\\', "\\\\").replace('"', "\\\"")
+            ));
+        }
+        let mut tmp_path = env::temp_dir();
+        tmp_path.push(format!(
+            "stet-mcp-remote-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&tmp_path, &body)
+            .map_err(|e| format!("remote RPC tempfile write failed: {e}"))?;
+        cfg.push_str(&format!(
+            "data-binary = \"@{}\"\n",
+            tmp_path
+                .to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        ));
+        let mut child = Command::new("curl")
+            .args(["--config", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("vault_unavailable: spawn curl failed: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg.as_bytes());
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("vault_unavailable: curl wait failed: {e}"))?;
+        let _ = std::fs::remove_file(&tmp_path);
+        if !out.status.success() {
+            return Err(format!(
+                "vault_unavailable: remote HTTPS request failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        serde_json::from_slice(&out.stdout)
+            .map_err(|e| format!("internal: invalid remote JSON response: {e}"))?
+    } else if let Some(rest) = endpoint.strip_prefix("http://") {
+        let (host_port, req_path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/mcp"),
+        };
+        let (host, port) = if let Some(end) = host_port.find(']') {
+            let h = host_port[1..end].to_owned();
+            let p = host_port[end + 1..]
+                .strip_prefix(':')
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(80);
+            (h, p)
+        } else if let Some((h, p)) = host_port.rsplit_once(':') {
+            let port = p
+                .parse::<u16>()
+                .map_err(|_| "invalid_params: invalid remote port".to_owned())?;
+            (h.to_owned(), port)
+        } else {
+            (host_port.to_owned(), 80)
+        };
+        if !is_loopback_host(&host) {
+            return Err(
+                "invalid_params: refusing plaintext http:// for non-loopback remote vault (use https://)"
+                    .into(),
+            );
+        }
+        let addr = format!("{host}:{port}");
+        let mut stream = TcpStream::connect(&addr)
+            .map_err(|e| format!("vault_unavailable: connect {addr}: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let host_hdr = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let mut header = format!(
+            "POST {req_path} HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        if let Some(ref tok) = token {
+            header.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        header.push_str("\r\n");
+        let mut req_bytes = header.into_bytes();
+        req_bytes.extend_from_slice(&body);
+        stream
+            .write_all(&req_bytes)
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("vault_unavailable: remote write failed: {e}"))?;
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("vault_unavailable: remote read failed: {e}"))?;
+        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Err("internal: malformed remote HTTP response".into());
+        };
+        let status_code = String::from_utf8_lossy(&raw[..split])
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        if status_code == 401 || status_code == 403 {
+            return Err("unauthorized: remote vault rejected Bearer token".into());
+        }
+        serde_json::from_slice(&raw[split + 4..])
+            .map_err(|e| format!("internal: invalid remote JSON (HTTP {status_code}): {e}"))?
+    } else {
+        return Err(
+            "invalid_params: remote_url must start with https:// (or loopback http://)".into(),
+        );
+    };
+
+    if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(resp.get("value").cloned().unwrap_or(Value::Null))
+    } else {
+        let err = resp.get("error").cloned().unwrap_or_else(|| json!({}));
+        let code = err
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("internal");
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("remote vault refused request");
+        Err(format!("{code}: {msg}"))
+    }
+}
+
+fn vault_call(opts: &McpRunOptions, method: &str, params: Value) -> Result<Value, String> {
+    let mut ignored = Vec::new();
+    vault_call_with_progress(opts, method, params, None, &mut ignored)
+}
+
+fn discover_project_slug_from_path(raw_path: Option<&str>) -> Option<String> {
+    let start = match raw_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => env::current_dir().ok()?,
+    };
+    let mut cur = if start.is_file() {
+        start.parent()?.to_path_buf()
+    } else {
+        start
+    };
+    loop {
+        let pin = cur.join(".stet-project");
+        if pin.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&pin) {
+                if let Some(first) = text
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with('#'))
+                {
+                    return Some(first.to_ascii_lowercase());
+                }
+            }
+        }
+        if cur.join(".git").exists() {
+            return cur
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_ascii_lowercase());
+        }
+        match cur.parent() {
+            Some(p) if p != cur.as_path() => cur = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    None
+}
+
 fn default_socket_path() -> PathBuf {
     if let Ok(value) = env::var("STET_IPC_SOCKET") {
         if !value.trim().is_empty() {
@@ -1626,10 +2760,20 @@ fn default_socket_path() -> PathBuf {
     standalone_dir.join("vault.sock")
 }
 
+fn socket_io_timeout() -> Duration {
+    let secs = env::var("STET_MCP_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(5, 300))
+        .unwrap_or(60);
+    Duration::from_secs(secs)
+}
+
 fn connect_once(socket: &Path) -> Option<UnixStream> {
     let stream = UnixStream::connect(socket).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let timeout = socket_io_timeout();
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
     Some(stream)
 }
 
@@ -1706,10 +2850,12 @@ fn ensure_daemon(socket: &Path) -> Result<UnixStream, String> {
     Err("stet-vaultd did not start within 5 seconds".into())
 }
 
-fn daemon_call(
+fn daemon_call_with_progress(
     socket_override: Option<&Path>,
     method: &str,
     params: Value,
+    progress_token: Option<&Value>,
+    notifications: &mut Vec<Value>,
 ) -> Result<Value, String> {
     let socket = socket_override
         .map(Path::to_path_buf)
@@ -1719,22 +2865,52 @@ fn daemon_call(
         .try_clone()
         .map_err(|e| format!("daemon socket clone: {e}"))?;
     let mut reader = BufReader::new(stream);
-    let request = json!({"id": 1, "method": method, "params": params});
+    let request = json!({"id": 1, "method": method, "params": params, "progress": true});
     let mut text = serde_json::to_string(&request).map_err(|e| e.to_string())?;
     text.push('\n');
     writer
         .write_all(text.as_bytes())
         .and_then(|_| writer.flush())
         .map_err(|error| format!("daemon write failed: {error}"))?;
-    let mut line = String::new();
-    let bytes = reader
-        .read_line(&mut line)
-        .map_err(|error| format!("daemon read failed: {error}"))?;
-    if bytes == 0 {
-        return Err("stet-vaultd closed the connection".into());
-    }
-    let response: Value = serde_json::from_str(&line)
-        .map_err(|error| format!("daemon returned invalid JSON: {error}"))?;
+
+    let mut progress_steps = 0u64;
+    let response: Value = loop {
+        let mut line = String::new();
+        let bytes = reader.read_line(&mut line).map_err(|error| {
+            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+                format!(
+                    "daemon_timeout: stet-vaultd did not respond within {}s ({error})",
+                    socket_io_timeout().as_secs()
+                )
+            } else {
+                format!("daemon read failed: {error}")
+            }
+        })?;
+        if bytes == 0 {
+            return Err("stet-vaultd closed the connection".into());
+        }
+        let frame: Value = serde_json::from_str(&line)
+            .map_err(|error| format!("daemon returned invalid JSON: {error}"))?;
+        if frame.get("event").and_then(Value::as_str) == Some("progress") {
+            progress_steps += 1;
+            if let Some(tok) = progress_token {
+                notifications.push(json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {
+                        "progressToken": tok,
+                        "progress": progress_steps,
+                        "message": format!(
+                            "{method} working ({}ms)",
+                            frame.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0)
+                        ),
+                    }
+                }));
+            }
+            continue;
+        }
+        break frame;
+    };
     if response.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(response.get("value").cloned().unwrap_or(Value::Null))
     } else {
@@ -1751,20 +2927,157 @@ fn daemon_call(
     }
 }
 
-fn handle_call(socket_override: Option<&Path>, id: &Value, params: &Value) -> Value {
+fn vault_call_with_progress(
+    opts: &McpRunOptions,
+    method: &str,
+    params: Value,
+    progress_token: Option<&Value>,
+    notifications: &mut Vec<Value>,
+) -> Result<Value, String> {
+    if let Some(ref url) = opts.remote_url {
+        remote_vault_call(url, opts.remote_token_env.as_deref(), method, params)
+    } else {
+        daemon_call_with_progress(
+            opts.vault_socket.as_deref(),
+            method,
+            params,
+            progress_token,
+            notifications,
+        )
+    }
+}
+
+fn handle_request_tools(
+    opts: &McpRunOptions,
+    session: &mut McpSessionState,
+    id: &Value,
+    args: &Value,
+    notifications: &mut Vec<Value>,
+) -> Value {
+    let Some(obj) = args.as_object() else {
+        return tool_error(id, "arguments must be an object", "invalid_params");
+    };
+    for key in obj.keys() {
+        if key != "toolsets" && key != "tools" {
+            return tool_error(id, format!("unknown argument: {key}"), "invalid_params");
+        }
+    }
+    let mut newly_unlocked = Vec::new();
+    let mut unknown = Vec::new();
+    let mut all_valid: BTreeSet<&str> = BTreeSet::new();
+    if let Some(members) = toolset_members("all", opts.surface) {
+        for m in members {
+            all_valid.insert(m);
+        }
+    }
+
+    if let Some(sets_val) = obj.get("toolsets") {
+        let Some(sets) = sets_val.as_array() else {
+            return tool_error(id, "toolsets must be an array", "invalid_params");
+        };
+        for item in sets {
+            let Some(set_name) = item.as_str() else {
+                return tool_error(id, "toolsets entries must be strings", "invalid_params");
+            };
+            let Some(members) = toolset_members(set_name, opts.surface) else {
+                return tool_error(
+                    id,
+                    format!(
+                        "unknown toolset `{set_name}` (expected writing|memome|graph|code|peer|all)"
+                    ),
+                    "invalid_params",
+                );
+            };
+            for m in members {
+                if session.unlocked_tools.insert(m.to_owned()) {
+                    newly_unlocked.push(m.to_owned());
+                }
+            }
+        }
+    }
+
+    if let Some(tools_val) = obj.get("tools") {
+        let Some(list) = tools_val.as_array() else {
+            return tool_error(id, "tools must be an array", "invalid_params");
+        };
+        for item in list {
+            let Some(tname) = item.as_str() else {
+                return tool_error(id, "tools entries must be strings", "invalid_params");
+            };
+            if all_valid.contains(tname) {
+                if session.unlocked_tools.insert(tname.to_owned()) {
+                    newly_unlocked.push(tname.to_owned());
+                }
+            } else {
+                unknown.push(tname.to_owned());
+            }
+        }
+    }
+
+    if !newly_unlocked.is_empty() {
+        notifications.push(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/tools/list_changed"
+        }));
+    }
+
+    let advertised: Vec<String> = tools_for_session(opts, session)
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    tool_success(
+        id,
+        &json!({
+            "newly_unlocked": newly_unlocked,
+            "unknown_tools": unknown,
+            "available_toolsets": TOOLSET_NAMES,
+            "advertised_tools": advertised,
+        }),
+    )
+}
+
+fn handle_call(
+    opts: &McpRunOptions,
+    session: &mut McpSessionState,
+    id: &Value,
+    params: &Value,
+    notifications: &mut Vec<Value>,
+) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return invalid_params(id, "tools/call needs a tool name");
     };
+    let progress_token = params.get("_meta").and_then(|m| m.get("progressToken"));
     let args = params
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+
+    if name == "request_tools" {
+        return handle_request_tools(opts, session, id, &args, notifications);
+    }
+
+    let is_code_tool = matches!(
+        name,
+        "code_search" | "code_symbol" | "code_context" | "code_sync"
+    );
+    if is_code_tool && !opts.surface.includes_code() {
+        return tool_error(id, format!("unknown tool: {name}"), "unknown_tool");
+    }
+    if !is_code_tool && !opts.surface.includes_thought() {
+        return tool_error(id, format!("unknown tool: {name}"), "unknown_tool");
+    }
+
     let validation: Result<(), (&'static str, String)> = match name {
-        "search_field" => validate_search(&args).map_err(|message| ("invalid_params", message)),
+        "search_field" => validate_search(&args),
         "query_timeline" => validate_query_timeline(&args),
         "get_session_turns" => validate_session_turns(&args),
         "get_nodes" => validate_get_nodes(&args),
-        "walk_arrows" => validate_walk(&args).map_err(|message| ("invalid_params", message)),
+        "walk_arrows" => validate_walk(&args),
         "get_node_subgraph" => {
             validate_subgraph(&args).map_err(|message| ("invalid_params", message))
         }
@@ -1784,37 +3097,109 @@ fn handle_call(socket_override: Option<&Path>, id: &Value, params: &Value) -> Va
         "get_subconscious_inbox" => validate_subconscious_inbox(&args),
         "get_memome_strands" => validate_memome_strands(&args),
         "list_memome_flags" => validate_list_memome_flags(&args),
+        "record_project_note" => validate_record_project_note(&args),
         "set_memome_flag" => validate_set_memome_flag(&args),
+        "code_search" => validate_code_search(&args),
+        "code_symbol" => validate_code_symbol(&args),
+        "code_context" => validate_code_context(&args),
+        "code_sync" => validate_code_sync(&args),
         _ => return tool_error(id, format!("unknown tool: {name}"), "unknown_tool"),
     };
     if let Err((code, message)) = validation {
         return tool_error(id, message, code);
     }
+
+    // Plane 3 code tools route strictly to local `code.sock` (never touching vault.db).
+    if matches!(name, "code_search" | "code_symbol" | "code_sync") {
+        return match code_daemon_call(opts.code_socket.as_deref(), name, args) {
+            Ok(value) => tool_success(id, &value),
+            Err(message) => {
+                let code = message.split(':').next().unwrap_or("internal").to_owned();
+                tool_error(id, message, &code)
+            }
+        };
+    }
+
+    // Cross-plane `code_context`: orchestrates `code.sock` + `vault.sock` with zero shared DB/keys.
+    if name == "code_context" {
+        let symbol = args["symbol"].as_str().unwrap_or("").to_owned();
+        let path_opt = args.get("path").and_then(Value::as_str);
+        let code_summary = match code_daemon_call(
+            opts.code_socket.as_deref(),
+            "code_symbol",
+            json!({
+                "symbol": symbol,
+                "view": "summary",
+                "path": path_opt,
+            }),
+        ) {
+            Ok(val) => val,
+            Err(message) => {
+                let code = message.split(':').next().unwrap_or("internal").to_owned();
+                return tool_error(id, message, &code);
+            }
+        };
+        let primary_file = code_summary["definitions"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|d| d["file_path"].as_str())
+            .map(str::to_owned);
+        let project = args
+            .get("project")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .or_else(|| {
+                let root = code_summary["worktree_root"].as_str().or(path_opt);
+                discover_project_slug_from_path(root)
+            });
+
+        let decisions_payload = if opts.surface.includes_thought() {
+            let mut dec_params = serde_json::Map::new();
+            if let Some(ref p) = project {
+                dec_params.insert("project".into(), Value::String(p.clone()));
+            }
+            if let Some(ref fp) = primary_file {
+                dec_params.insert("file_path".into(), Value::String(fp.clone()));
+            }
+            dec_params.insert("symbol_name".into(), Value::String(symbol.clone()));
+            match vault_call(
+                opts,
+                "project_decisions_for_code",
+                Value::Object(dec_params),
+            ) {
+                Ok(val) => val,
+                Err(_) => json!({
+                    "live_decisions": [],
+                    "superseded_decisions": [],
+                    "open_tensions": [],
+                    "vault_available": false,
+                }),
+            }
+        } else {
+            json!({
+                "live_decisions": [],
+                "superseded_decisions": [],
+                "open_tensions": [],
+                "vault_surface_disabled": true,
+            })
+        };
+
+        return tool_success(
+            id,
+            &json!({
+                "symbol": symbol,
+                "project": project,
+                "code": code_summary,
+                "project_decisions": decisions_payload,
+            }),
+        );
+    }
+
     let mut forwarded = args.clone();
-    if let Some(object) = forwarded.as_object_mut() {
-        if name == "search_field" {
-            if let Some(value) = object.get("slice_id") {
-                if value.as_str() != Some("solo") {
-                    return tool_error(
-                        id,
-                        "slice_id is only available for \"solo\" in Stage 1",
-                        "slice_unavailable",
-                    );
-                }
-                object.remove("slice_id");
-            }
-        }
-        if name == "walk_arrows" {
-            if let Some(value) = object.get("slice_id") {
-                if value.as_str() != Some("solo") {
-                    return tool_error(
-                        id,
-                        "slice_id is only available for \"solo\" in Stage 1",
-                        "slice_unavailable",
-                    );
-                }
-                object.remove("slice_id");
-            }
+    if name == "record_project_note" {
+        if let Some(object) = forwarded.as_object_mut() {
+            object.insert("as_human".into(), json!(false));
+            object.insert("thought_field_visible".into(), json!(false));
         }
     }
     let daemon_method = match name {
@@ -1823,7 +3208,13 @@ fn handle_call(socket_override: Option<&Path>, id: &Value, params: &Value) -> Va
         "get_nodes" => "get_readable_nodes_by_ids",
         other => other,
     };
-    match daemon_call(socket_override, daemon_method, forwarded) {
+    match vault_call_with_progress(
+        opts,
+        daemon_method,
+        forwarded,
+        progress_token,
+        notifications,
+    ) {
         Ok(value) => tool_success(id, &value),
         Err(message) => {
             let code = message.split(':').next().unwrap_or("internal").to_owned();
@@ -1832,7 +3223,12 @@ fn handle_call(socket_override: Option<&Path>, id: &Value, params: &Value) -> Va
     }
 }
 
-fn handle_message(socket_override: Option<&Path>, message: &Value) -> Option<Value> {
+fn handle_message(
+    opts: &McpRunOptions,
+    session: &mut McpSessionState,
+    message: &Value,
+    notifications: &mut Vec<Value>,
+) -> Option<Value> {
     let id = message.get("id").cloned();
     let method = message.get("method").and_then(Value::as_str);
     let id = id?;
@@ -1845,22 +3241,32 @@ fn handle_message(socket_override: Option<&Path>, message: &Value) -> Option<Val
                 .get("params")
                 .and_then(|params| params.get("protocolVersion"))
                 .and_then(Value::as_str);
+            let tools_cap = if opts.advertise == McpAdvertiseMode::Core {
+                json!({"listChanged": true})
+            } else {
+                json!({})
+            };
             Some(ok_result(
                 &id,
                 json!({
                     "protocolVersion": protocol_version(requested),
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": tools_cap},
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                     "instructions": SERVER_INSTRUCTIONS
                 }),
             ))
         }
         "ping" => Some(ok_result(&id, json!({}))),
-        "tools/list" => Some(ok_result(&id, json!({"tools": tools()}))),
+        "tools/list" => Some(ok_result(
+            &id,
+            json!({"tools": tools_for_session(opts, session)}),
+        )),
         "tools/call" => Some(handle_call(
-            socket_override,
+            opts,
+            session,
             &id,
             message.get("params").unwrap_or(&Value::Null),
+            notifications,
         )),
         _ => Some(rpc_error(
             &id,
@@ -1872,27 +3278,56 @@ fn handle_message(socket_override: Option<&Path>, message: &Value) -> Option<Val
 
 /// Run the zero-key MCP stdio server loop using environment socket discovery.
 pub fn run_mcp_stdio() -> i32 {
-    run_mcp_stdio_with_socket(None)
+    run_mcp_stdio_with_options(McpRunOptions::from_env())
 }
 
 /// Run the zero-key MCP stdio server loop with an optional explicit daemon Unix socket override.
 pub fn run_mcp_stdio_with_socket(socket_override: Option<PathBuf>) -> i32 {
+    let mut opts = McpRunOptions::from_env();
+    opts.vault_socket = socket_override;
+    run_mcp_stdio_with_options(opts)
+}
+
+/// Run the zero-key MCP stdio server loop with full [`McpRunOptions`] (including `--surface`,
+/// `--advertise`, `--code-socket`, and split-engine `--remote`).
+pub fn run_mcp_stdio_with_options(opts: McpRunOptions) -> i32 {
+    if let Some(ref remote) = opts.remote_url {
+        if let Err(err) = validate_remote_url(remote) {
+            eprintln!("stet-mcp: {err}");
+            return 2;
+        }
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let mut session = McpSessionState::default();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
+        let mut notifications = Vec::new();
         let response = match serde_json::from_str::<Value>(&line) {
-            Ok(message) => handle_message(socket_override.as_deref(), &message),
+            Ok(message) => handle_message(&opts, &mut session, &message, &mut notifications),
             Err(error) => Some(rpc_error(
                 &Value::Null,
                 -32700,
                 format!("parse error: {error}"),
             )),
         };
+        let mut write_failed = false;
+        for note in notifications {
+            if let Ok(mut text) = serde_json::to_string(&note) {
+                text.push('\n');
+                if out.write_all(text.as_bytes()).is_err() || out.flush().is_err() {
+                    write_failed = true;
+                    break;
+                }
+            }
+        }
+        if write_failed {
+            break;
+        }
         if let Some(response) = response {
             if let Ok(mut text) = serde_json::to_string(&response) {
                 text.push('\n');

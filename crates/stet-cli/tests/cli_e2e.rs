@@ -1100,3 +1100,101 @@ fn eng_review_t2_live_daemon_cli_routing_and_t4_serve_concurrency_csrf() {
         .expect("stet serve exits cleanly after max-requests");
     assert!(status.success(), "stet serve exited non-zero: {status}");
 }
+
+#[test]
+fn hook_fast_exit_skips_vault_on_followup_invocations_and_setup_writes_portable_skills() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Antigravity follow-up PreInvocation (`invocationNum: 1`) must print `{}` and exit 0
+    //    WITHOUT opening or creating a SQLCipher vault on disk.
+    let impossible_vault = dir.path().join("must-never-be-created").join("vault.db");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_stet"))
+        .arg("--vault")
+        .arg(&impossible_vault)
+        .args([
+            "ingest",
+            "--format",
+            "turns",
+            "--prompts-only",
+            "--hook",
+            "--source-ref",
+            "antigravity",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn stet ingest --hook");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"hookEventName":"PreInvocation","invocationNum":1,"conversationId":"conv-fast","lastUserInput":"follow-up tool step"}"#,
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "follow-up PreInvocation must fast-exit 0: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+    assert!(
+        !impossible_vault.exists() && !impossible_vault.parent().unwrap().exists(),
+        "fast-exit hook must never touch or create vault directory"
+    );
+
+    // 2. `stet setup --with-hooks --with-skills --advertise core` writes compact MCP args,
+    //    Hermes hook config, and portable agentskills.io SKILL.md files with zero key leakage.
+    let vault_dir = dir.path().join("setup-skills-vault");
+    let target_dir = dir.path().join("host-skills");
+    let report = run_stet(
+        &vault_dir,
+        &[
+            "setup",
+            "--with-hooks",
+            "--with-skills",
+            "--advertise",
+            "core",
+            "--target-dir",
+            target_dir.to_str().unwrap(),
+        ],
+    );
+    let raw_key_hex = fs::read_to_string(vault_dir.join("vault.key"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_eq!(report["with_hooks"], true);
+    assert_eq!(report["with_skills"], true);
+    assert_eq!(report["advertise"], "core");
+
+    let codex_cfg: Value =
+        serde_json::from_str(&fs::read_to_string(target_dir.join(".codex/mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        codex_cfg["mcpServers"]["stet"]["args"],
+        json!(["mcp", "--advertise", "core"])
+    );
+
+    let hermes_hooks = fs::read_to_string(target_dir.join(".hermes/stet-hooks.json")).unwrap();
+    assert!(hermes_hooks.contains("pre_llm_call"));
+    assert!(!hermes_hooks.contains(&raw_key_hex));
+
+    for rel in [
+        ".gemini/skills/stet-topic-brief/SKILL.md",
+        ".codex/skills/stet-project-memory/SKILL.md",
+        ".claude/skills/stet-voice-edit/SKILL.md",
+        ".hermes/skills/stet-memome-triage/SKILL.md",
+    ] {
+        let skill_path = target_dir.join(rel);
+        assert!(skill_path.is_file(), "expected portable skill at {rel}");
+        let body = fs::read_to_string(&skill_path).unwrap();
+        assert!(body.starts_with("---\nname: stet-"), "{rel} frontmatter");
+        assert!(!body.contains(&raw_key_hex), "{rel} must never leak key");
+    }
+}

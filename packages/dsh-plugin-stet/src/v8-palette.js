@@ -15,6 +15,7 @@
 
 import { HEAD_MODE_UNKNOWN, HEAD_MODE_V8 } from './head-mode.js'
 import { createV8BurstMap } from './v8-burst-map.js'
+import { renderCjk } from './cjk/cjk-react.js'
 import {
   MARGIN_ATTACHMENT_TYPES,
   buildParagraphMarginAttachments,
@@ -39,13 +40,114 @@ export const PALETTE_ACTIVE_DOC_KEY = 'dsh.stetV8.activeDocId'
 export const PALETTE_OPEN_TABS_KEY = 'dsh.stetV8.openTabIds'
 export const PALETTE_UNPINNED_TABS_KEY = 'dsh.stetV8.unpinnedIds'
 export const PALETTE_INHIBITED_LOCI_KEY = 'dsh.stetV8.inhibitedLoci'
+export const PALETTE_BROWSE_DIR_KEY = 'dsh.stetV8.browseDir'
+export const PALETTE_SESSION_BINDINGS_KEY = 'dsh.stetV8.sessionBindings.v1'
+export const PALETTE_TAB_BINDINGS_KEY = 'dsh.stetV8.tabBindings.v1'
+export const PALETTE_AUTO_OPENED_KEY = 'dsh.stetV8.autoOpenedSessions.v1'
+export const STET_DRAFT_TAB_ID = '@stet/dsh-plugin-stet/draft'
+export const STET_DRAFT_TAB_KIND = 'stet-draft'
+
+export function makeDraftTabKey(sessionId, tabOrId) {
+  const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
+  const rawTab = typeof tabOrId === 'string'
+    ? tabOrId.trim()
+    : (typeof tabOrId?.contentId === 'string' && tabOrId.contentId.trim()
+      ? tabOrId.contentId.trim()
+      : (typeof tabOrId?.id === 'string' && tabOrId.id.trim() ? tabOrId.id.trim() : ''))
+  if (sid && rawTab) return `${sid}::${rawTab}`
+  return rawTab || sid || null
+}
 export const LAYOUT_PRESET_KEY = 'dsh.chatColumns.layoutPreset'
 export const LAYOUT_PRESET_WRITING = 'writing-focus'
 export const LAYOUT_PRESET_CLASSIC = 'classic'
 export const LAYOUT_PRESET_EVENT = 'dsh:layout-preset-changed'
 export const DEFAULT_AUTOSAVE_MS = 600
 export const DEFAULT_SYNC_POLL_MS = 900
-export const DEFAULT_BURST_SILENCE_MS = 4100
+export const DEFAULT_FILE_SYNC_POLL_MS = 1500
+export const DEFAULT_BURST_SILENCE_MS = 8200
+
+export function displayShortPath(fullPath) {
+  const raw = String(fullPath ?? '').trim()
+  if (!raw) return ''
+  return raw.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~')
+}
+
+export function fileBaseTitle(fullPath) {
+  const raw = String(fullPath ?? '').trim()
+  if (!raw) return 'Untitled note'
+  const parts = raw.split(/[\\/]/)
+  const base = parts[parts.length - 1] || raw
+  return base.replace(/\.(md|markdown|txt)$/i, '') || base
+}
+
+/**
+ * Split Markdown/plain-text note content into blocks for `save_essay_draft`, keeping fenced
+ * code blocks intact across blank lines and reusing existing `block_id` anchors by ordinal.
+ */
+export function splitMarkdownDraftBlocks(markdownText, existingBlocks = []) {
+  const normalized = String(markdownText ?? '').replace(/\r\n?/g, '\n')
+  const lines = normalized.split('\n')
+  const rawChunks = []
+  let current = []
+  let activeFence = null
+
+  const flushChunk = () => {
+    if (current.length === 0) return
+    const joined = current.join('\n').replace(/^\n+|\n+$/g, '')
+    current = []
+    if (joined.length > 0) rawChunks.push(joined)
+  }
+
+  for (const line of lines) {
+    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/)
+    if (fenceMatch) {
+      const marker = fenceMatch[1]
+      if (!activeFence) {
+        activeFence = { char: marker[0], len: marker.length }
+      } else if (marker[0] === activeFence.char && marker.length >= activeFence.len && /^\s{0,3}(`{3,}|~{3,})\s*$/.test(line)) {
+        activeFence = null
+      }
+      current.push(line)
+      continue
+    }
+    if (!activeFence && line.trim() === '') {
+      flushChunk()
+      continue
+    }
+    current.push(line)
+  }
+  flushChunk()
+
+  if (rawChunks.length === 0) {
+    const seedId = existingBlocks[0]?.block_id || 'b_0'
+    return [{ block_id: seedId, ordinal: 0, kind: 'paragraph', content: '' }]
+  }
+
+  const usedIds = new Set()
+  return rawChunks.map((chunk, index) => {
+    const candidate = existingBlocks[index]?.block_id
+    let blockId = typeof candidate === 'string' && candidate && !usedIds.has(candidate)
+      ? candidate
+      : `b_${index}`
+    let suffix = index
+    while (usedIds.has(blockId)) {
+      suffix += 1
+      blockId = `b_${suffix}`
+    }
+    usedIds.add(blockId)
+    const kind = /^\s{0,3}(`{3,}|~{3,})/.test(chunk)
+      ? 'code'
+      : /^\s{0,3}#{1,6}(?:\s+|$)/.test(chunk)
+        ? 'heading'
+        : 'paragraph'
+    return {
+      block_id: blockId,
+      ordinal: index,
+      kind,
+      content: chunk,
+    }
+  })
+}
 
 export const HEAD_PROMPTER_GUARDRAIL =
   'Stet essay context (reply in chat, write/export files when asked, or call propose_margin_card on doc_id/target_block_id/anchor_tx_id for inline feedback):'
@@ -304,19 +406,47 @@ export function createPaletteStore({ storage } = {}) {
     (readJsonStorage(backingStorage, PALETTE_UNPINNED_TABS_KEY, []) || [])
       .filter((id) => typeof id === 'string' && id),
   )
+  let sessionBindings = (() => {
+    const saved = readJsonStorage(backingStorage, PALETTE_SESSION_BINDINGS_KEY, {})
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {}
+    const out = {}
+    for (const [sid, docId] of Object.entries(saved)) {
+      if (typeof sid === 'string' && sid.trim() && (typeof docId === 'string' && docId.trim())) {
+        out[sid.trim()] = docId.trim()
+      }
+    }
+    return out
+  })()
+  let tabBindings = (() => {
+    const saved = readJsonStorage(backingStorage, PALETTE_TAB_BINDINGS_KEY, {})
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {}
+    const out = {}
+    for (const [key, docId] of Object.entries(saved)) {
+      if (typeof key === 'string' && key.trim() && (typeof docId === 'string' && docId.trim())) {
+        out[key.trim()] = docId.trim()
+      }
+    }
+    return out
+  })()
+  const detachedSessions = new Set()
+  const liveDraftMetaBySession = new Map()
   const extraEssayIds = new Set(openTabIds)
   let inlineDockOpen = true
   let fieldState = null
   let fieldFetchInFlight = null
   let fieldFetchSeq = 0
+  let loadedDetailDocId = null
   let essays = []
   let portalOwner = null
+  let lastActiveSessionId = null
   const listeners = new Set()
 
   const persist = () => {
     writeJsonStorage(backingStorage, PALETTE_ACTIVE_DOC_KEY, activeDocId)
     writeJsonStorage(backingStorage, PALETTE_OPEN_TABS_KEY, openTabIds)
     writeJsonStorage(backingStorage, PALETTE_UNPINNED_TABS_KEY, [...unpinnedIds])
+    writeJsonStorage(backingStorage, PALETTE_SESSION_BINDINGS_KEY, sessionBindings)
+    writeJsonStorage(backingStorage, PALETTE_TAB_BINDINGS_KEY, tabBindings)
   }
 
   const notify = () => {
@@ -337,6 +467,56 @@ export function createPaletteStore({ storage } = {}) {
         || String(a.id).localeCompare(String(b.id)))
     essays = list
     const knownIds = new Set(list.map((node) => node.id))
+
+    // Hydrate per-session Draft bindings from `local_meta.bound_sessions`, taking highest timestamp.
+    const bestBySession = new Map()
+    for (const node of list) {
+      const local = parseLocalMeta(node)
+      const bs = local.bound_sessions
+      if (!bs || typeof bs !== 'object' || Array.isArray(bs)) continue
+      for (const [rawSid, rawTs] of Object.entries(bs)) {
+        const sid = typeof rawSid === 'string' ? rawSid.trim() : ''
+        if (!sid) continue
+        const ts = Number(rawTs)
+        const score = Number.isFinite(ts) && ts > 0 ? ts : (rawTs === true ? 1 : 0)
+        if (score <= 0) continue
+        const prev = bestBySession.get(sid)
+        if (!prev || score > prev.ts || (score === prev.ts && node.id.localeCompare(prev.docId) > 0)) {
+          bestBySession.set(sid, { docId: node.id, ts: score })
+        }
+      }
+    }
+    let bindingsChanged = false
+    const nextBindings = { ...sessionBindings }
+    for (const [sid, docId] of Object.entries(nextBindings)) {
+      if (docId && !knownIds.has(docId)) {
+        delete nextBindings[sid]
+        bindingsChanged = true
+      }
+    }
+    for (const [sid, entry] of bestBySession.entries()) {
+      if (detachedSessions.has(sid)) continue
+      if (nextBindings[sid] !== entry.docId) {
+        nextBindings[sid] = entry.docId
+        bindingsChanged = true
+      }
+    }
+    if (bindingsChanged) {
+      sessionBindings = nextBindings
+    }
+
+    // Prune tab bindings pointing to shredded/deleted docs without ever auto-populating fresh tabs.
+    let tabBindingsChanged = false
+    const nextTabBindings = { ...tabBindings }
+    for (const [tKey, docId] of Object.entries(nextTabBindings)) {
+      if (docId && !knownIds.has(docId)) {
+        delete nextTabBindings[tKey]
+        tabBindingsChanged = true
+      }
+    }
+    if (tabBindingsChanged) {
+      tabBindings = nextTabBindings
+    }
 
     // Auto-add pinned vault essays that weren't explicitly unpinned from the tab bar
     let tabsChanged = false
@@ -360,7 +540,7 @@ export function createPaletteStore({ storage } = {}) {
       activeDocId = openTabIds[0] || list[list.length - 1]?.id || null
       tabsChanged = true
     }
-    if (tabsChanged) persist()
+    if (tabsChanged || bindingsChanged || tabBindingsChanged) persist()
   }
 
   return {
@@ -373,11 +553,199 @@ export function createPaletteStore({ storage } = {}) {
         inlineDockOpen,
         fieldState,
         portalOwner,
+        sessionBindings,
+        tabBindings,
+        lastActiveSessionId,
       }
     },
     subscribe(listener) {
       listeners.add(listener)
       return () => listeners.delete(listener)
+    },
+    setLastActiveSessionId(sessionId) {
+      const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
+      if (!sid || lastActiveSessionId === sid) return
+      lastActiveSessionId = sid
+    },
+    getLastActiveSessionId() {
+      return lastActiveSessionId
+    },
+    getSessionDocId(sessionId) {
+      const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
+      if (!sid) return null
+      return sessionBindings[sid] || null
+    },
+    getTabDocId(tabKey) {
+      const key = typeof tabKey === 'string' && tabKey.trim() ? tabKey.trim() : ''
+      if (!key) return null
+      return tabBindings[key] || null
+    },
+    bindTab(tabKey, docId, { sessionId = null } = {}) {
+      const key = typeof tabKey === 'string' && tabKey.trim() ? tabKey.trim() : ''
+      if (!key) return
+      const normalized = typeof docId === 'string' && docId.trim() ? docId.trim() : null
+      const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
+      if (normalized) {
+        extraEssayIds.add(normalized)
+        unpinnedIds.delete(normalized)
+        if (!openTabIds.includes(normalized)) {
+          openTabIds = [...openTabIds, normalized]
+        }
+        tabBindings = { ...tabBindings, [key]: normalized }
+        activeDocId = normalized
+        if (sid) {
+          detachedSessions.delete(sid)
+          sessionBindings = { ...sessionBindings, [sid]: normalized }
+        }
+      } else {
+        if (Object.prototype.hasOwnProperty.call(tabBindings, key)) {
+          const next = { ...tabBindings }
+          delete next[key]
+          tabBindings = next
+        }
+        liveDraftMetaBySession.delete(key)
+        if (sid) {
+          detachedSessions.add(sid)
+          if (Object.prototype.hasOwnProperty.call(sessionBindings, sid)) {
+            const nextSess = { ...sessionBindings }
+            delete nextSess[sid]
+            sessionBindings = nextSess
+          }
+        }
+      }
+      persist()
+      notify()
+    },
+    unbindTab(tabKey) {
+      const key = typeof tabKey === 'string' && tabKey.trim() ? tabKey.trim() : ''
+      if (!key) return
+      let changed = false
+      if (Object.prototype.hasOwnProperty.call(tabBindings, key)) {
+        const next = { ...tabBindings }
+        delete next[key]
+        tabBindings = next
+        changed = true
+      }
+      if (liveDraftMetaBySession.delete(key)) changed = true
+      if (changed) {
+        persist()
+        notify()
+      }
+    },
+    getTabCountForDoc(docId) {
+      if (typeof docId !== 'string' || !docId) return 0
+      let count = 0
+      for (const bound of Object.values(tabBindings)) {
+        if (bound === docId) count += 1
+      }
+      return count
+    },
+    evictDoc(docId) {
+      if (typeof docId !== 'string' || !docId) return
+      extraEssayIds.delete(docId)
+      unpinnedIds.add(docId)
+      openTabIds = openTabIds.filter((id) => id !== docId)
+      if (activeDocId === docId) activeDocId = openTabIds[0] || null
+      const nextSess = { ...sessionBindings }
+      for (const [sid, bound] of Object.entries(nextSess)) {
+        if (bound === docId) {
+          delete nextSess[sid]
+          detachedSessions.add(sid)
+        }
+      }
+      sessionBindings = nextSess
+      const nextTabs = { ...tabBindings }
+      for (const [tKey, bound] of Object.entries(nextTabs)) {
+        if (bound === docId) {
+          delete nextTabs[tKey]
+          liveDraftMetaBySession.delete(tKey)
+        }
+      }
+      tabBindings = nextTabs
+      if (fieldState && Array.isArray(fieldState.nodes)) {
+        fieldState = {
+          ...fieldState,
+          nodes: fieldState.nodes.filter((n) => n && n.id !== docId && n.parent_id !== docId),
+          live_projections: Array.isArray(fieldState.live_projections)
+            ? fieldState.live_projections.filter((p) => p && p.doc_id !== docId)
+            : [],
+        }
+        recomputeEssays(fieldState)
+      }
+      persist()
+      notify()
+    },
+    bindSession(sessionId, docId) {
+      const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
+      if (!sid) return
+      const normalized = typeof docId === 'string' && docId.trim() ? docId.trim() : null
+      if (normalized) {
+        detachedSessions.delete(sid)
+        extraEssayIds.add(normalized)
+        unpinnedIds.delete(normalized)
+        if (!openTabIds.includes(normalized)) {
+          openTabIds = [...openTabIds, normalized]
+        }
+        sessionBindings = { ...sessionBindings, [sid]: normalized }
+        activeDocId = normalized
+      } else {
+        detachedSessions.add(sid)
+        if (Object.prototype.hasOwnProperty.call(sessionBindings, sid)) {
+          const next = { ...sessionBindings }
+          delete next[sid]
+          sessionBindings = next
+        }
+      }
+      persist()
+      notify()
+    },
+    getBoundSessionCount(docId) {
+      if (typeof docId !== 'string' || !docId) return 0
+      const holders = new Set()
+      let hasTabHolders = false
+      for (const [tKey, bound] of Object.entries(tabBindings)) {
+        if (bound === docId) {
+          holders.add(`tab:${tKey}`)
+          hasTabHolders = true
+        }
+      }
+      if (!hasTabHolders) {
+        for (const [sid, bound] of Object.entries(sessionBindings)) {
+          if (bound === docId) holders.add(`sess:${sid}`)
+        }
+        const docNode = essays.find((n) => n && n.id === docId)
+        if (docNode) {
+          const bs = parseLocalMeta(docNode).bound_sessions
+          if (bs && typeof bs === 'object' && !Array.isArray(bs)) {
+            for (const [sid, val] of Object.entries(bs)) {
+              if (sid && val && !detachedSessions.has(sid)) {
+                const override = sessionBindings[sid]
+                if (!override || override === docId) holders.add(`sess:${sid}`)
+              }
+            }
+          }
+        }
+      }
+      return holders.size
+    },
+    setLiveDraftMeta(sessionId, meta) {
+      const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
+      if (!sid) return
+      const prev = liveDraftMetaBySession.get(sid)
+      const next = {
+        title: typeof meta?.title === 'string' ? meta.title : '',
+        dirty: Boolean(meta?.dirty),
+        mirrorPath: typeof meta?.mirrorPath === 'string' ? meta.mirrorPath : '',
+      }
+      if (prev && prev.title === next.title && prev.dirty === next.dirty && prev.mirrorPath === next.mirrorPath) {
+        return
+      }
+      liveDraftMetaBySession.set(sid, next)
+      notify()
+    },
+    getLiveDraftMeta(sessionId) {
+      const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
+      return sid ? (liveDraftMetaBySession.get(sid) || null) : null
     },
     setFieldState(rawState) {
       fieldFetchSeq += 1
@@ -456,6 +824,12 @@ export function createPaletteStore({ storage } = {}) {
         notify()
       }
     },
+    getLoadedDetailDocId() {
+      return loadedDetailDocId
+    },
+    setLoadedDetailDocId(docId) {
+      loadedDetailDocId = typeof docId === 'string' && docId ? docId : null
+    },
   }
 }
 
@@ -481,6 +855,31 @@ const PALETTE_CSS = `
   font-size: 12.5px;
 }
 .stet-wb--inlineDock { margin: 8px 0; max-height: 62vh; }
+.stet-wb--sidebarTab { height: 100%; min-height: 0; border-radius: 0; box-shadow: none; background: var(--dsw-alias-bg-base, transparent); color-scheme: inherit; }
+.stet-wb--sidebarTab .stet-wb-header { background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.06)); }
+.stet-wb-header--tab { padding: 5px 10px; }
+.stet-wb-tabMeta { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; }
+.stet-wb-blankStage { position: relative; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
+.stet-wb-blankMoreBtn { position: absolute; top: 8px; right: 10px; z-index: 4; opacity: 0.48; transition: opacity 120ms ease, background 120ms ease, color 120ms ease; }
+.stet-wb-blankMoreBtn:hover, .stet-wb-blankMoreBtn[aria-expanded="true"] { opacity: 1; }
+.stet-wb--sidebarTab .stet-wb-formatBar { background: transparent; }
+.stet-wb--sidebarTab .stet-wb-footer { background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.06)); }
+.stet-wb--sidebarTab .stet-wb-cmHost .cm-editor { font-size: 14px; line-height: 1.7; color: var(--dsw-alias-label-primary, inherit); }
+.stet-wb--sidebarTab .stet-wb-cmHost .cm-scroller { padding: 16px clamp(14px, 2.6vw, 28px); }
+.stet-wb--sidebarTab .stet-wb-cmHost .cm-content { max-width: 68ch; width: 100%; margin: 0 auto; caret-color: var(--dsw-alias-label-primary, currentColor); }
+.stet-wb-lazySheet { flex: 1 1 auto; width: 100%; height: 100%; min-height: 200px; box-sizing: border-box; border: 0; outline: none; resize: none; background: transparent; color: var(--dsw-alias-label-primary, inherit); font: inherit; font-size: 14px; line-height: 1.7; padding: 18px 40px 18px clamp(14px, 2.6vw, 28px); max-width: 68ch; margin: 0 auto; }
+.stet-wb-lazySheet::placeholder { color: var(--dsw-alias-label-caption, rgb(129, 133, 140)); }
+.stet-wb-subtoggle { display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 7px; border: 0; border-radius: var(--dsw-radius-sm, 4px); background: transparent; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2)); color: var(--dsw-alias-label-secondary, inherit); font: inherit; font-size: 11px; line-height: 1; cursor: pointer; flex: none; transition: background 120ms ease, color 120ms ease; }
+.stet-wb-subtoggle:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12)); color: var(--dsw-alias-label-primary, inherit); }
+.stet-wb-subtoggle[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-active, rgba(128, 128, 128, 0.2)); color: var(--dsw-alias-label-primary, inherit); font-weight: 600; }
+.stet-wb-subtoggle:disabled { opacity: 0.4; cursor: not-allowed; }
+.stet-wb-sharedPill { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 500; flex: none; background: rgba(122, 170, 255, 0.14); color: var(--dsw-alias-state-business-primary, rgb(147, 197, 253)); }
+.stet-wb-tabTitleWrap { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; }
+.stet-wb-tabTitleText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.stet-wb-tabDirtyDot { width: 5px; height: 5px; border-radius: 999px; flex: none; background: rgba(251, 191, 36, 0.85); }
+.stet-wb-headerDraftBtn { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; border: 0; border-radius: var(--dsw-radius-md, 6px); background: transparent; color: var(--dsw-alias-label-secondary, inherit); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; transition: background 120ms ease, color 120ms ease; }
+.stet-wb-headerDraftBtn:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12)); color: var(--dsw-alias-label-primary, inherit); }
+.stet-wb-headerDraftBtn[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12)); color: var(--dsw-alias-label-primary, inherit); }
 .stet-wb-layoutToggle { display: inline-flex; align-items: center; border-radius: var(--dsw-radius-sm, 4px); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.14)); background: rgba(0, 0, 0, 0.18); overflow: hidden; flex: none; }
 .stet-wb-layoutBtn { border: 0; background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 11px; line-height: 16px; padding: 2px 8px; cursor: pointer; white-space: nowrap; transition: background 120ms ease, color 120ms ease; }
 .stet-wb-layoutBtn:hover { color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
@@ -588,6 +987,20 @@ const PALETTE_CSS = `
 .stet-wb-citeDrawer { border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); }
 .stet-wb-citeRow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .stet-wb-citeInput { flex: 1 1 130px; height: 23px; padding: 0 7px; border-radius: var(--dsw-radius-sm, 4px); border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.14)); background: var(--dsw-alias-bg-base, rgb(21, 21, 23)); color: inherit; font: inherit; font-size: 11.5px; outline: none; }
+.stet-wb-fileBar { display: flex; align-items: center; gap: 6px; padding: 4px 10px; border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.06)); background: rgba(24, 24, 27, 0.48); font-size: 11px; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); min-width: 0; flex: none; }
+.stet-wb-filePath { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 0%; min-width: 0; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); }
+.stet-wb-syncPill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 500; flex: none; background: rgba(148, 163, 184, 0.14); color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); }
+.stet-wb-syncPill[data-stet-sync-state="synced"] { background: rgba(52, 211, 153, 0.14); color: rgb(110, 231, 183); }
+.stet-wb-syncPill[data-stet-sync-state="saving"], .stet-wb-syncPill[data-stet-sync-state="pulling"] { background: rgba(251, 191, 36, 0.15); color: rgb(253, 224, 71); }
+.stet-wb-syncPill[data-stet-sync-state="conflict"], .stet-wb-syncPill[data-stet-sync-state="missing"], .stet-wb-syncPill[data-stet-sync-state="error"] { background: rgba(244, 63, 94, 0.18); color: rgb(253, 164, 175); }
+.stet-wb-filePicker { padding: 8px 10px; background: var(--dsw-alias-bg-layer-1, rgb(35, 35, 36)); border-bottom: .5px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.08)); display: flex; flex-direction: column; gap: 7px; flex: none; }
+.stet-wb-filePickerRow { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.stet-wb-fileBrowserHead { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--dsw-alias-label-tertiary, rgb(173, 178, 184)); }
+.stet-wb-fileBrowserDir { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 0%; min-width: 0; }
+.stet-wb-fileBrowserList { max-height: 170px; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 2px; padding: 3px; border-radius: var(--dsw-radius-sm, 4px); background: var(--dsw-alias-bg-base, rgb(21, 21, 23)); box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.08)); }
+.stet-wb-fileBrowserItem { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 7px; border: 0; border-radius: var(--dsw-radius-xs, 3px); background: transparent; color: var(--dsw-alias-label-secondary, rgb(207, 211, 214)); font: inherit; font-size: 11.5px; text-align: left; cursor: pointer; }
+.stet-wb-fileBrowserItem:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08)); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); }
+.stet-wb-conflict { padding: 6px 10px; border-bottom: .5px solid rgba(251, 191, 36, 0.35); background: rgba(245, 158, 11, 0.14); color: var(--dsw-alias-label-primary, rgb(249, 250, 251)); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 11.5px; flex: none; }
 `
 
 /**
@@ -704,9 +1117,23 @@ export function buildEssayGhostModel({
     }
   }
 
+  const docOwnedNodeIds = new Set()
+  if (docId) docOwnedNodeIds.add(docId)
+  for (const n of allNodes) {
+    if (n && typeof n.id === 'string' && docId && n.parent_id === docId) {
+      docOwnedNodeIds.add(n.id)
+    }
+  }
+  const scopedStateDpoPairs = (Array.isArray(state?.dpo_pairs) ? state.dpo_pairs : []).filter((pair) => {
+    if (!pair || typeof pair.rejected_text !== 'string') return false
+    if (!docId) return true
+    if (typeof pair.meme_or_node_id === 'string' && docOwnedNodeIds.has(pair.meme_or_node_id)) return true
+    if (typeof pair.prompt_context === 'string' && pair.prompt_context.includes(docId)) return true
+    return false
+  })
   const dpoPairs = [
     ...(Array.isArray(burstGraphData?.dpo_pairs) ? burstGraphData.dpo_pairs : []),
-    ...(Array.isArray(state?.dpo_pairs) ? state.dpo_pairs : []),
+    ...scopedStateDpoPairs,
   ]
   for (const pair of dpoPairs) {
     if (!pair || typeof pair.rejected_text !== 'string') continue
@@ -770,6 +1197,9 @@ function findWorkbenchHostElement(doc = globalThis.document, win = globalThis.wi
 export function createV8Palette(React, options = {}) {
   const h = React.createElement
   const { useCallback, useEffect, useMemo, useRef, useState } = React
+  const useIsoLayoutEffect = typeof window !== 'undefined' && typeof React.useLayoutEffect === 'function'
+    ? React.useLayoutEffect
+    : useEffect
   const BurstSemanticMap = createV8BurstMap(React)
   const paletteStore = options.paletteStore || createPaletteStore({ storage: options.storage })
   const mountEditor = options.mountEditor
@@ -785,6 +1215,11 @@ export function createV8Palette(React, options = {}) {
     : (typeof globalThis.window !== 'undefined' && Number.isFinite(globalThis.window.__DSH_STET_SYNC_MS__)
       ? globalThis.window.__DSH_STET_SYNC_MS__
       : DEFAULT_SYNC_POLL_MS)
+  const fileSyncPollMs = Number.isFinite(options.fileSyncPollMs) && options.fileSyncPollMs >= 0
+    ? options.fileSyncPollMs
+    : (typeof globalThis.window !== 'undefined' && Number.isFinite(globalThis.window.__DSH_STET_FILE_SYNC_MS__)
+      ? globalThis.window.__DSH_STET_FILE_SYNC_MS__
+      : DEFAULT_FILE_SYNC_POLL_MS)
   const resolvePortal = () => {
     if (typeof options.createPortal === 'function') return options.createPortal
     if (typeof options.resolveReactDom === 'function') {
@@ -794,8 +1229,169 @@ export function createV8Palette(React, options = {}) {
     return null
   }
 
+  // Persistent live editor parking slot across DSH thread switches: when switching threads
+  // unmounts and remounts `<EssayWorkbench />` in the same frame, we detach & reparent the live
+  // CodeMirror 6 + Automerge DOM node synchronously before paint (zero flash, zero network lag).
+  const PARKED_EDITOR_TTL_MS = 60_000
+  let parkedEditor = null
+  const disposeParkedEditor = () => {
+    if (!parkedEditor) return
+    if (parkedEditor.timer !== null) clearTimeout(parkedEditor.timer)
+    const old = parkedEditor
+    parkedEditor = null
+    try { old.instance.dispose() } catch { /* ignore */ }
+  }
+  const parkEditor = ({ docId, instance, text, pulseStats, dirty = false }) => {
+    disposeParkedEditor()
+    if (!instance || typeof instance.detach !== 'function' || typeof instance.attachTo !== 'function') {
+      try { instance?.dispose?.() } catch { /* ignore */ }
+      return false
+    }
+    try { instance.detach() } catch { /* ignore */ }
+    const timer = setTimeout(() => {
+      disposeParkedEditor()
+    }, PARKED_EDITOR_TTL_MS)
+    if (timer && typeof timer.unref === 'function') timer.unref()
+    parkedEditor = { docId, instance, text: String(text ?? ''), pulseStats: pulseStats || null, dirty: Boolean(dirty), timer }
+    return true
+  }
+  const claimParkedEditor = (docId) => {
+    if (!parkedEditor) return null
+    if (parkedEditor.docId !== docId) {
+      disposeParkedEditor()
+      return null
+    }
+    if (parkedEditor.timer !== null) clearTimeout(parkedEditor.timer)
+    const claimed = parkedEditor
+    parkedEditor = null
+    return claimed
+  }
+
+  // Persistent per-doc disk sync metadata cache (`docId -> { path, sha256, mtimeMs }`) so
+  // switching threads preserves the last-synced hash without redundant disk reads.
+  const mirrorSyncCache = new Map()
+
   const callV8 = (method, params = {}) =>
     callFieldHost(method, params, fetchImpl === undefined ? globalThis.fetch : fetchImpl)
+
+  const callEssayFile = async (method, params = {}) => {
+    const f = fetchImpl === undefined ? globalThis.fetch : fetchImpl
+    if (typeof f !== 'function') {
+      return { ok: false, error: { code: 'unavailable', message: 'Fetch API is unavailable.' } }
+    }
+    try {
+      const resp = await f('/api/stet-essay', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ method, params }),
+      })
+      const body = await resp.json()
+      if (body && typeof body === 'object' && typeof body.ok === 'boolean') {
+        return body
+      }
+      return { ok: false, error: { code: 'invalid_response', message: 'Unexpected response from file bridge.' } }
+    } catch (err) {
+      return { ok: false, error: { code: 'network', message: err?.message || String(err) } }
+    }
+  }
+
+  // Shared across EssayWorkbench (when a Draft tab is visible), DraftSessionCoordinator
+  // (when all Draft tabs are hidden/closed), and handleDraftTabClosed (on tab `×` close).
+  const visibleDraftTabsBySession = new Map()
+  const lastSeenAgentRevBySession = new Map()
+  const shreddingDocIds = new Set()
+
+  const addVisibleDraftTab = (sid, key) => {
+    if (!sid || !key) return
+    let set = visibleDraftTabsBySession.get(sid)
+    if (!set) {
+      set = new Set()
+      visibleDraftTabsBySession.set(sid, set)
+    }
+    set.add(key)
+  }
+  const removeVisibleDraftTab = (sid, key) => {
+    if (!sid || !key) return
+    const set = visibleDraftTabsBySession.get(sid)
+    if (!set) return
+    set.delete(key)
+    if (set.size === 0) visibleDraftTabsBySession.delete(sid)
+  }
+  const hasVisibleDraftTab = (sid) => Boolean(sid && visibleDraftTabsBySession.get(sid)?.size > 0)
+
+  const isDocProtectedFromCloseDelete = (docId, fieldState) => {
+    if (!docId || !fieldState || !Array.isArray(fieldState.nodes)) return false
+    const docNode = fieldState.nodes.find((n) => n && n.id === docId)
+    if (!docNode) return false
+    const local = parseLocalMeta(docNode)
+    if (typeof local.mirror_path === 'string' && local.mirror_path.trim().length > 0) return true
+    const meta = parseNodeMeta(docNode)
+    if (typeof meta.edition === 'number' && meta.edition > 0) return true
+    for (const child of fieldState.nodes) {
+      if (!child || child.parent_id !== docId) continue
+      if (child.kind === 'block') return true
+      if (child.kind === 'snapshot') {
+        const cMeta = parseNodeMeta(child)
+        if (typeof cMeta.edition === 'number' && cMeta.edition > 0) return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * Native `sidebarRight.registerCloseHandler` callback:
+   * Closing a Draft tab (`×`) deletes uncommitted scratchpad drafts cleanly (so they never linger
+   * or leak ghosts into future drafts), while preserving committed Editions and file-backed docs.
+   */
+  function handleDraftTabClosed({ sessionId, tab, sidebarRight } = {}) {
+    const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
+    const tabIdentity = tab?.contentId || tab?.id || null
+    const tabKey = makeDraftTabKey(sid, tabIdentity)
+    const snapBefore = paletteStore.getSnapshot()
+    const docId = tabKey ? paletteStore.getTabDocId(tabKey) : (sid ? paletteStore.getSessionDocId(sid) : null)
+
+    if (tabKey) {
+      removeVisibleDraftTab(sid, tabKey)
+      paletteStore.unbindTab(tabKey)
+    }
+
+    const stillOpenInOtherTab = docId ? paletteStore.getTabCountForDoc(docId) > 0 : false
+    const shouldDelete = Boolean(
+      docId
+      && !stillOpenInOtherTab
+      && !isDocProtectedFromCloseDelete(docId, snapBefore.fieldState),
+    )
+
+    if (shouldDelete) {
+      shreddingDocIds.add(docId)
+      paletteStore.evictDoc(docId)
+      void callV8('shred_scratchpad', { doc_id: docId })
+        .catch(() => {})
+        .finally(() => {
+          setTimeout(() => { shreddingDocIds.delete(docId) }, 1500)
+          void paletteStore.fetchFieldState(
+            () => callV8('field_state', { scope: 'palette' }),
+            { force: true },
+          ).catch(() => {})
+        })
+    }
+
+    if (sid) {
+      const remainingTabs = (typeof sidebarRight?.tabsIn === 'function' ? (sidebarRight.tabsIn(sid) || []) : [])
+        .filter((t) => t && t.kind === STET_DRAFT_TAB_KIND && t.id !== tab?.id)
+      const fallbackTab = remainingTabs[remainingTabs.length - 1] || null
+      const fallbackKey = fallbackTab ? makeDraftTabKey(sid, fallbackTab) : null
+      const nextSessionDocId = fallbackKey ? paletteStore.getTabDocId(fallbackKey) : null
+      paletteStore.bindSession(sid, nextSessionDocId)
+      void callV8('set_active_composition', {
+        session_id: sid,
+        doc_id: nextSessionDocId,
+      }).catch(() => {})
+    }
+
+    return { closedDocId: docId, deleted: shouldDelete }
+  }
 
   function usePaletteSnapshot() {
     const [, bump] = useState(0)
@@ -805,7 +1401,7 @@ export function createV8Palette(React, options = {}) {
 
   function useWorkbenchHost() {
     const [hostEl, setHostEl] = useState(() => findWorkbenchHostElement())
-    useEffect(() => {
+    useIsoLayoutEffect(() => {
       if (typeof window === 'undefined' || typeof document === 'undefined') return undefined
       const sync = () => {
         const found = findWorkbenchHostElement(document, window)
@@ -843,15 +1439,15 @@ export function createV8Palette(React, options = {}) {
       card.kind ? h('span', null, String(card.kind).replace(/_/g, ' ')) : null,
       card.target_block_id ? h('code', null, `block ${card.target_block_id}`) : null,
     ),
-    card.rationale ? h('div', { style: { fontSize: '11.5px', opacity: 0.85 } }, card.rationale) : null,
+    card.rationale ? h('div', { style: { fontSize: '11.5px', opacity: 0.85 } }, renderCjk(React, card.rationale)) : null,
     isInlineEdit && !editing
       ? h('div', { className: 'stet-wb-diff' },
         currentBlockText
           ? h(React.Fragment, null,
-            h('span', { style: { opacity: 0.72 } }, `Current: “${currentBlockText}” → `),
-            h('strong', null, `“${card.body || ''}”`))
-          : h('strong', null, card.body || ''))
-      : (!editing ? h('div', { style: { fontSize: '12px' } }, card.body || '') : null),
+            h('span', { style: { opacity: 0.72 } }, renderCjk(React, `Current: “${currentBlockText}” → `)),
+            h('strong', null, renderCjk(React, `“${card.body || ''}”`)))
+          : h('strong', null, renderCjk(React, card.body || '')))
+      : (!editing ? h('div', { style: { fontSize: '12px' } }, renderCjk(React, card.body || '')) : null),
     editing
       ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
         h('textarea', {
@@ -991,21 +1587,92 @@ export function createV8Palette(React, options = {}) {
     ))
   }
 
-  function EssayWorkbench({ inlineDock = false } = {}) {
+  function DraftTabIcon({ className, size = 15 } = {}) {
+    return h('svg', {
+      className,
+      width: size,
+      height: size,
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: '1.35',
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+    },
+    h('path', { d: 'M3.5 2.5h6.75L13 5.25v8.25a.75.75 0 0 1-.75.75h-8.75a.75.75 0 0 1-.75-.75V3.25a.75.75 0 0 1 .75-.75Z' }),
+    h('path', { d: 'M10 2.5v3h3' }),
+    h('path', { d: 'M5.25 8h5.5M5.25 10.75h3.75' }))
+  }
+
+  function EssayWorkbench({
+    inlineDock = false,
+    sessionId = null,
+    tabId = null,
+    initialDocId = null,
+    mode = null,
+    tabVisible = true,
+  } = {}) {
+    const isSidebarTab = mode === 'sidebar-tab'
+    const normalizedSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
+    const isSessionScoped = Boolean(normalizedSessionId)
+    const effectiveTabKey = isSidebarTab ? makeDraftTabKey(normalizedSessionId, tabId) : null
+    const isTabScoped = Boolean(isSidebarTab && effectiveTabKey && tabId)
     const snap = usePaletteSnapshot()
+    const effectiveDocId = isTabScoped
+      ? (snap.tabBindings?.[effectiveTabKey] || null)
+      : (isSessionScoped
+        ? (snap.sessionBindings?.[normalizedSessionId] || null)
+        : snap.activeDocId)
+
+    // Honor explicit initial docId (e.g., opened via Stet Console or agent-created tab params) once on mount.
+    const appliedInitialDocRef = useRef(null)
+    useEffect(() => {
+      if (!isTabScoped || !initialDocId) return
+      if (appliedInitialDocRef.current === initialDocId) return
+      appliedInitialDocRef.current = initialDocId
+      if (!paletteStore.getTabDocId(effectiveTabKey)) {
+        paletteStore.bindTab(effectiveTabKey, initialDocId, { sessionId: normalizedSessionId })
+      }
+    }, [isTabScoped, effectiveTabKey, initialDocId, normalizedSessionId])
     const [layoutPreset, setLayoutPreset] = useState(() => readStoredLayoutPreset(options.storage))
     const [loading, setLoading] = useState(!snap.fieldState)
     const [busyAction, setBusyAction] = useState(null)
     const [saving, setSaving] = useState(false)
     const [dirty, setDirty] = useState(false)
-    const [liveText, setLiveText] = useState('')
+    const [lazyText, setLazyText] = useState('')
+    const lazyTextRef = useRef('')
+    lazyTextRef.current = lazyText
+    const lazyMaterializeTimerRef = useRef(null)
+    const lazyMaterializingRef = useRef(null)
+    const pendingLazySelectionRef = useRef(null)
+    const pendingLazyTextRef = useRef(null)
+    const [liveText, setLiveText] = useState(() => (
+      !isSidebarTab && parkedEditor && effectiveDocId && parkedEditor.docId === effectiveDocId
+        ? parkedEditor.text
+        : ''
+    ))
     const [editionBadge, setEditionBadge] = useState(null)
     const [notice, setNotice] = useState(null)
     const [error, setError] = useState(null)
     const [allDrawerOpen, setAllDrawerOpen] = useState(false)
     const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+    const [filePickerOpen, setFilePickerOpen] = useState(false)
+    const [filePathInput, setFilePathInput] = useState('')
+    const [browseDir, setBrowseDir] = useState(() => readJsonStorage(
+      options.storage || (typeof window !== 'undefined' ? window.localStorage : null),
+      PALETTE_BROWSE_DIR_KEY,
+      '',
+    ) || '')
+    const [browseParentDir, setBrowseParentDir] = useState(null)
+    const [browseEntries, setBrowseEntries] = useState([])
+    const [browseLoading, setBrowseLoading] = useState(false)
+    const [browseError, setBrowseError] = useState(null)
+    const [fileSyncStatus, setFileSyncStatus] = useState('idle')
+    const [fileConflict, setFileConflict] = useState(null)
     const [burstMapOpen, setBurstMapOpen] = useState(false)
     const [ghostOpen, setGhostOpen] = useState(false)
+    const [hasEditorSelection, setHasEditorSelection] = useState(false)
     const [ghostIdx, setGhostIdx] = useState(-1)
     const [ghostBurstGraph, setGhostBurstGraph] = useState(null)
     const [crdtGhost, setCrdtGhost] = useState({ frames: [], deletedPassages: [] })
@@ -1042,8 +1709,16 @@ export function createV8Palette(React, options = {}) {
     const projectionsMapRef = useRef(new Map())
     const lastAgentRevRef = useRef(null)
     const syncInFlightRef = useRef(false)
-
-    const loadedDetailDocIdRef = useRef(null)
+    const fileSyncInFlightRef = useRef(false)
+    const suppressDiskWriteRef = useRef(false)
+    const fileConflictRef = useRef(fileConflict)
+    fileConflictRef.current = fileConflict
+    const updateFileConflict = useCallback((next) => {
+      fileConflictRef.current = next
+      setFileConflict(next)
+    }, [])
+    const pulseStatsRef = useRef(pulseStats)
+    pulseStatsRef.current = pulseStats
 
     useEffect(() => {
       if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
@@ -1087,14 +1762,40 @@ export function createV8Palette(React, options = {}) {
 
     useEffect(() => () => clearBurstSilenceTimer(), [clearBurstSilenceTimer])
 
+    const selectDocForScope = useCallback((docId) => {
+      const normalized = typeof docId === 'string' && docId.trim() ? docId.trim() : null
+      if (isTabScoped) {
+        paletteStore.bindTab(effectiveTabKey, normalized, { sessionId: normalizedSessionId })
+        if (normalizedSessionId) {
+          void callV8('set_active_composition', {
+            session_id: normalizedSessionId,
+            doc_id: normalized,
+          }).catch(() => {})
+        }
+      } else if (isSessionScoped) {
+        paletteStore.bindSession(normalizedSessionId, normalized)
+        void callV8('set_active_composition', {
+          session_id: normalizedSessionId,
+          doc_id: normalized,
+        }).catch(() => {})
+      } else if (normalized) {
+        paletteStore.openEssay(normalized)
+        void callV8('set_active_composition', { doc_id: normalized }).catch(() => {})
+      }
+    }, [isTabScoped, effectiveTabKey, isSessionScoped, normalizedSessionId])
+
     const refreshField = useCallback(async ({ force = false, docIdOverride } = {}) => {
-      const targetDocId = docIdOverride !== undefined
-        ? docIdOverride
-        : paletteStore.getSnapshot().activeDocId
+      const currentSnap = paletteStore.getSnapshot()
+      const currentBoundId = isTabScoped
+        ? (currentSnap.tabBindings?.[effectiveTabKey] || null)
+        : (isSessionScoped ? currentSnap.sessionBindings?.[normalizedSessionId] || null : currentSnap.activeDocId)
+      const targetDocId = docIdOverride !== undefined ? docIdOverride : currentBoundId
       try {
         const nextState = await paletteStore.fetchFieldState(
           (currentActiveId) => {
-            const scopedDocId = docIdOverride !== undefined ? docIdOverride : (currentActiveId || targetDocId)
+            const scopedDocId = docIdOverride !== undefined
+              ? docIdOverride
+              : (isSessionScoped ? targetDocId : (currentActiveId || targetDocId))
             return callV8('field_state', {
               scope: 'palette',
               ...(scopedDocId ? { active_doc_id: scopedDocId } : {}),
@@ -1102,9 +1803,14 @@ export function createV8Palette(React, options = {}) {
           },
           { force },
         )
-        const resolvedId = paletteStore.getSnapshot().activeDocId
-        if (resolvedId && targetDocId && resolvedId === targetDocId) {
-          loadedDetailDocIdRef.current = resolvedId
+        const updatedSnap = paletteStore.getSnapshot()
+        const resolvedId = isTabScoped
+          ? (updatedSnap.tabBindings?.[effectiveTabKey] || null)
+          : (isSessionScoped
+            ? (updatedSnap.sessionBindings?.[normalizedSessionId] || null)
+            : updatedSnap.activeDocId)
+        if (resolvedId && (!targetDocId || resolvedId === targetDocId)) {
+          paletteStore.setLoadedDetailDocId(resolvedId)
         }
         setError(null)
         return nextState
@@ -1114,27 +1820,40 @@ export function createV8Palette(React, options = {}) {
       } finally {
         setLoading(false)
       }
-    }, [])
+    }, [isTabScoped, effectiveTabKey, isSessionScoped, normalizedSessionId])
 
     useEffect(() => {
+      const currentSnap = paletteStore.getSnapshot()
+      if (
+        currentSnap.fieldState
+        && (!effectiveDocId || paletteStore.getLoadedDetailDocId() === effectiveDocId)
+      ) {
+        setLoading(false)
+        return
+      }
       void refreshField()
-    }, [refreshField])
+    }, [refreshField, effectiveDocId])
 
-    // When switching to a different essay under palette-scoped `field_state`, fetch its child
-    // blocks/snapshots/memes once so Ghost Replay and #meme chips reflect the active essay.
+    // When switching to a different note under palette-scoped `field_state`, fetch its child
+    // blocks/snapshots/memes once so Ghost Replay and #meme chips reflect the active note.
     useEffect(() => {
-      const currentId = snap.activeDocId
+      const currentId = effectiveDocId
       if (!currentId || !snap.fieldState) return
-      if (loadedDetailDocIdRef.current === currentId) return
-      loadedDetailDocIdRef.current = currentId
+      if (paletteStore.getLoadedDetailDocId() === currentId) return
+      paletteStore.setLoadedDetailDocId(currentId)
       void refreshField({ force: true, docIdOverride: currentId })
-    }, [snap.activeDocId, Boolean(snap.fieldState), refreshField])
+    }, [effectiveDocId, Boolean(snap.fieldState), refreshField])
 
     const state = snap.fieldState
     const activeDoc = useMemo(() => {
-      if (!state || !snap.activeDocId) return null
-      return state.nodes.find((node) => node.id === snap.activeDocId) || null
-    }, [state, snap.activeDocId])
+      if (!state || !effectiveDocId) return null
+      return state.nodes.find((node) => node.id === effectiveDocId) || null
+    }, [state, effectiveDocId])
+
+    const boundSessionCount = useMemo(
+      () => (activeDoc ? paletteStore.getBoundSessionCount(activeDoc.id) : 0),
+      [activeDoc, snap.tabBindings, snap.sessionBindings, snap.essays],
+    )
 
     const activeProjections = useMemo(
       () => (state && activeDoc ? orderedDocProjections(state, activeDoc.id) : []),
@@ -1148,6 +1867,11 @@ export function createV8Palette(React, options = {}) {
     }, [activeProjections])
 
     const activeLocalMeta = useMemo(() => (activeDoc ? parseLocalMeta(activeDoc) : {}), [activeDoc])
+    const activeMirrorPath = typeof activeLocalMeta.mirror_path === 'string' && activeLocalMeta.mirror_path.trim()
+      ? activeLocalMeta.mirror_path.trim()
+      : ''
+    const activeMirrorPathRef = useRef(activeMirrorPath)
+    activeMirrorPathRef.current = activeMirrorPath
     const activeCards = useMemo(
       () => (state && activeDoc ? proposedMarginCardsForDoc(state, activeDoc.id) : []),
       [state, activeDoc],
@@ -1193,12 +1917,16 @@ export function createV8Palette(React, options = {}) {
       }
     }
 
-    const saveDraftForActive = useCallback(async () => {
+    const saveDraftForActive = useCallback(async ({
+      skipDiskWrite = false,
+      overrideMirrorPath,
+      overrideMirrorSha256,
+    } = {}) => {
       clearAutosaveTimer()
       const handle = mountedEditorRef.current
       if (!handle || !activeDoc) return null
       const docId = activeDoc.id
-      if (shreddingDocIdRef.current === docId) return null
+      if (shreddingDocIdRef.current === docId || shreddingDocIds.has(docId)) return null
 
       const startEpoch = editEpochRef.current
       const blocks = handle.getBlocks()
@@ -1209,11 +1937,25 @@ export function createV8Palette(React, options = {}) {
       const blockMoves = typeof handle.getBlockMoves === 'function'
         ? handle.getBlockMoves()
         : null
-      const title = deriveEssayTitle(fullText, activeLocalMeta.title || 'Untitled essay')
+      const mirrorPath = overrideMirrorPath !== undefined
+        ? overrideMirrorPath
+        : (typeof activeLocalMeta.mirror_path === 'string' && activeLocalMeta.mirror_path.trim()
+          ? activeLocalMeta.mirror_path.trim()
+          : '')
+      const cachedMirror = mirrorSyncCache.get(docId)
+      const knownMirrorSha = overrideMirrorSha256 !== undefined
+        ? overrideMirrorSha256
+        : (cachedMirror && cachedMirror.path === mirrorPath
+          ? cachedMirror.sha256
+          : (typeof activeLocalMeta.mirror_sha256 === 'string' ? activeLocalMeta.mirror_sha256 : null))
+      const fallbackTitle = mirrorPath ? fileBaseTitle(mirrorPath) : (activeLocalMeta.title || 'Untitled note')
+      const title = deriveEssayTitle(fullText, fallbackTitle)
       const localMetaPatch = {
         essay: true,
         pinned: true,
         title,
+        ...(mirrorPath ? { mirror_path: mirrorPath } : {}),
+        ...(mirrorPath && knownMirrorSha ? { mirror_sha256: knownMirrorSha } : {}),
         ...(blockMoves && Object.keys(blockMoves).length > 0 ? { block_moves: blockMoves } : {}),
       }
 
@@ -1239,6 +1981,81 @@ export function createV8Palette(React, options = {}) {
             setDirty(false)
           }
 
+          // Automatically write through to the linked `.md`/`.txt` file on disk using SHA-256
+          // optimistic concurrency so external edits are never silently overwritten.
+          if (
+            mirrorPath
+            && !skipDiskWrite
+            && !suppressDiskWriteRef.current
+            && !fileConflictRef.current
+          ) {
+            setFileSyncStatus('saving')
+            let expectedHash = knownMirrorSha
+            if (!expectedHash) {
+              const probe = await callEssayFile('read', { path: mirrorPath })
+              if (probe.ok && probe.value) {
+                expectedHash = probe.value.sha256
+                mirrorSyncCache.set(docId, {
+                  path: mirrorPath,
+                  sha256: probe.value.sha256,
+                  mtimeMs: probe.value.mtimeMs,
+                })
+                const baselineText = composeEssayMarkdown(activeDoc, activeProjections)
+                if (probe.value.text !== baselineText && probe.value.text !== fullText) {
+                  updateFileConflict({
+                    path: mirrorPath,
+                    diskText: probe.value.text,
+                    diskSha256: probe.value.sha256,
+                  })
+                  dirtyRef.current = true
+                  setDirty(true)
+                  setFileSyncStatus('conflict')
+                  expectedHash = null
+                }
+              } else if (probe.error?.code === 'file_not_found') {
+                setFileSyncStatus('missing')
+                expectedHash = null
+              }
+            }
+            if (expectedHash) {
+              const written = await callEssayFile('write', {
+                path: mirrorPath,
+                text: fullText,
+                expectedHash,
+              })
+              if (written.ok && written.value) {
+                mirrorSyncCache.set(docId, {
+                  path: mirrorPath,
+                  sha256: written.value.sha256,
+                  mtimeMs: written.value.mtimeMs,
+                })
+                setFileSyncStatus('synced')
+                void callV8('update_local_meta', {
+                  node_id: docId,
+                  patch: { mirror_path: mirrorPath, mirror_sha256: written.value.sha256 },
+                }).catch(() => {})
+              } else if (written.error?.code === 'file_changed') {
+                const latest = await callEssayFile('read', { path: mirrorPath })
+                if (latest.ok && latest.value) {
+                  updateFileConflict({
+                    path: mirrorPath,
+                    diskText: latest.value.text,
+                    diskSha256: latest.value.sha256,
+                  })
+                }
+                dirtyRef.current = true
+                setDirty(true)
+                setFileSyncStatus('conflict')
+              } else if (written.error?.code === 'file_not_found') {
+                setFileSyncStatus('missing')
+                setError(`Linked file not found on disk: ${displayShortPath(mirrorPath)}`)
+              } else {
+                setFileSyncStatus('error')
+                setError(written.error?.message || `Could not auto-sync to ${displayShortPath(mirrorPath)}.`)
+              }
+            }
+          }
+
           await refreshField({ force: true })
           return res
         } catch (err) {
@@ -1257,21 +2074,152 @@ export function createV8Palette(React, options = {}) {
         }
       })
       return savePromise
-    }, [activeDoc, activeLocalMeta, refreshField])
+    }, [activeDoc, activeLocalMeta, activeProjections, refreshField])
 
     saveNowRef.current = saveDraftForActive
 
-    // Keep the host bridge informed of whichever composition tab is currently active in the GUI.
+    const clearLazyMaterializeTimer = () => {
+      if (lazyMaterializeTimerRef.current !== null) {
+        clearTimeout(lazyMaterializeTimerRef.current)
+        lazyMaterializeTimerRef.current = null
+      }
+    }
+
+    const materializeLazyDraft = useCallback(async (seedTextOverride) => {
+      clearLazyMaterializeTimer()
+      if (!isSessionScoped) return null
+      if (lazyMaterializingRef.current) return lazyMaterializingRef.current
+      const currentBound = isTabScoped
+        ? paletteStore.getTabDocId(effectiveTabKey)
+        : paletteStore.getSessionDocId(normalizedSessionId)
+      if (currentBound) return currentBound
+      const rawText = typeof seedTextOverride === 'string' ? seedTextOverride : lazyTextRef.current
+      if (!rawText || rawText.trim().length === 0) return null
+
+      const promise = (async () => {
+        setSaving(true)
+        setError(null)
+        try {
+          const latestText = lazyTextRef.current.length >= rawText.length ? lazyTextRef.current : rawText
+          const title = deriveEssayTitle(latestText, 'Untitled draft')
+          const nowMs = Date.now()
+          const initialMeta = {
+            essay: true,
+            pinned: true,
+            title,
+            last_active_at: nowMs,
+            bound_sessions: { [normalizedSessionId]: nowMs },
+          }
+          const created = await callV8('create_document', {
+            text: latestText,
+            kind: 'motif',
+            visibility: 'public',
+            local_meta: initialMeta,
+          })
+          if (!created || typeof created.id !== 'string') {
+            throw new Error('stet-vaultd did not return a created draft node.')
+          }
+          const finalText = lazyTextRef.current.length >= latestText.length ? lazyTextRef.current : latestText
+          const blocks = splitMarkdownDraftBlocks(finalText, [])
+          await callV8('save_essay_draft', {
+            doc_id: created.id,
+            blocks,
+            local_meta: { ...initialMeta, title: deriveEssayTitle(finalText, 'Untitled draft') },
+          })
+          await callV8('set_active_composition', {
+            session_id: normalizedSessionId,
+            doc_id: created.id,
+          }).catch(() => {})
+          await refreshField({ force: true, docIdOverride: created.id })
+          // Preserve exact text (including trailing newlines or keystrokes typed while async create/save ran)
+          // across the lazy-textarea -> CodeMirror 6 handoff.
+          pendingLazyTextRef.current = lazyTextRef.current
+          if (isTabScoped) {
+            paletteStore.bindTab(effectiveTabKey, created.id, { sessionId: normalizedSessionId })
+          } else {
+            paletteStore.bindSession(normalizedSessionId, created.id)
+          }
+          setLazyText('')
+          lazyTextRef.current = ''
+          return created.id
+        } catch (err) {
+          setError(err && err.message ? err.message : String(err))
+          return null
+        } finally {
+          setSaving(false)
+        }
+      })()
+      lazyMaterializingRef.current = promise
+      promise.finally(() => {
+        if (lazyMaterializingRef.current === promise) {
+          lazyMaterializingRef.current = null
+        }
+      })
+      return promise
+    }, [isTabScoped, effectiveTabKey, isSessionScoped, normalizedSessionId, refreshField])
+
+    useEffect(() => () => clearLazyMaterializeTimer(), [])
+
+    const materializeLazyRef = useRef(null)
+    materializeLazyRef.current = materializeLazyDraft
+
+    // Keep the host bridge informed of whichever Draft tab is currently visible in this thread
+    // (including `null` when the user focuses a fresh blank Draft tab alongside an older tab).
     useEffect(() => {
+      if (isSessionScoped) {
+        if (!tabVisible || loading) return
+        paletteStore.setLastActiveSessionId(normalizedSessionId)
+        const activeIdForTab = activeDoc?.id || null
+        if (activeIdForTab && shreddingDocIds.has(activeIdForTab)) return
+        void callV8('set_active_composition', {
+          session_id: normalizedSessionId,
+          doc_id: activeIdForTab,
+        }).catch(() => {})
+        return
+      }
       if (!activeDoc?.id) return
       void callV8('set_active_composition', { doc_id: activeDoc.id }).catch(() => {})
-    }, [activeDoc?.id])
+    }, [activeDoc?.id, isSessionScoped, normalizedSessionId, tabVisible, loading])
+
+    // Flush unsaved edits when a keepMounted sidebar tab is hidden, and sync latest shared state when revealed.
+    const prevTabVisibleRef = useRef(tabVisible)
+    useEffect(() => {
+      const wasVisible = prevTabVisibleRef.current
+      prevTabVisibleRef.current = tabVisible
+      if (!isSessionScoped) return
+      if (tabVisible) {
+        paletteStore.setLastActiveSessionId(normalizedSessionId)
+      }
+      if (wasVisible && !tabVisible) {
+        if (activeDoc && shreddingDocIds.has(activeDoc.id)) return
+        if (dirtyRef.current) {
+          void saveNowRef.current?.()
+        } else if (!activeDoc && lazyTextRef.current.trim()) {
+          void materializeLazyRef.current?.()
+        }
+      } else if (!wasVisible && tabVisible && activeDoc && !dirtyRef.current) {
+        void (async () => {
+          const nextState = await refreshField({ force: true, docIdOverride: activeDoc.id })
+          if (!nextState || dirtyRef.current) return
+          const docNode = nextState.nodes.find((n) => n.id === activeDoc.id)
+          if (!docNode) return
+          const nextProjs = orderedDocProjections(nextState, activeDoc.id)
+          const nextText = composeEssayMarkdown(docNode, nextProjs)
+          const handle = mountedEditorRef.current
+          if (handle && typeof handle.getText === 'function' && handle.getText() !== nextText) {
+            handle.applyExternalText?.(nextText, nextProjs)
+            setLiveText(nextText)
+          }
+        })()
+      }
+    }, [tabVisible, isSessionScoped, normalizedSessionId, activeDoc, refreshField])
 
     // Flush any in-flight typing immediately before the user focuses or submits the DSH prompt box
     // so `<stet_composition>` injection and `stet_composition` tool calls never see stale prose,
     // AND attach lightweight Prompt-Grade `@stet/trace` (`dsh-slot`) to `[data-composer-input]` (`WP-B`).
     useEffect(() => {
       if (typeof document === 'undefined') return undefined
+      if (isSessionScoped && !tabVisible) return undefined
       const resolvePrompterEl = (target) =>
         (target && typeof target.closest === 'function' ? target.closest('[data-composer-input]') : null)
       const isInsidePrompter = (target) => Boolean(resolvePrompterEl(target))
@@ -1383,6 +2331,8 @@ export function createV8Palette(React, options = {}) {
           bindPromptSensor(prompterEl)
           if (dirtyRef.current) {
             void saveNowRef.current?.()
+          } else if (isSessionScoped && !activeDoc && lazyTextRef.current.trim()) {
+            void materializeLazyRef.current?.()
           }
         }
       }
@@ -1396,6 +2346,8 @@ export function createV8Palette(React, options = {}) {
         ) {
           if (dirtyRef.current) {
             void saveNowRef.current?.()
+          } else if (isSessionScoped && !activeDoc && lazyTextRef.current.trim()) {
+            void materializeLazyRef.current?.()
           }
           flushPromptSensor(prompterEl)
         }
@@ -1407,48 +2359,109 @@ export function createV8Palette(React, options = {}) {
         document.removeEventListener('focusin', onFocusIn, true)
         document.removeEventListener('keydown', onKeyDown, true)
       }
-    }, [])
+    }, [isSessionScoped, tabVisible, activeDoc])
 
     // Poll lightweight `composition_sync` revision state so edits made by the DSH agent via
-    // `stet_composition` (`replace`, `write`, `replace_block`, `create`) appear live in CM6.
+    // `stet_composition` (`replace`, `write`, `replace_block`, `create`, `open_file`, `mount`, `clear`)
+    // appear live in the currently visible Draft tab.
     useEffect(() => {
       if (syncPollMs <= 0) return undefined
+      if (isSessionScoped && !tabVisible) return undefined
       let cancelled = false
+      const visibilityKey = effectiveTabKey || normalizedSessionId
+      if (isSessionScoped) addVisibleDraftTab(normalizedSessionId, visibilityKey)
 
       const checkSync = async () => {
         if (cancelled || syncInFlightRef.current) return
         syncInFlightRef.current = true
         try {
-          const res = await callV8('composition_sync', {})
+          const res = await callV8(
+            'composition_sync',
+            isSessionScoped ? { session_id: normalizedSessionId } : {},
+          )
           if (cancelled || !res || typeof res.agent_revision !== 'number') return
-          if (typeof res.pinned_chat_doc_id === 'string' || res.pinned_chat_doc_id === null) {
+          if (!isSessionScoped && (typeof res.pinned_chat_doc_id === 'string' || res.pinned_chat_doc_id === null)) {
             const snapNow = paletteStore.getSnapshot()
             setChatPinned(Boolean(res.pinned_chat_doc_id && res.pinned_chat_doc_id === snapNow.activeDocId))
           }
-          if (lastAgentRevRef.current === null) {
+          const resolvedSyncDocId = isSessionScoped
+            ? (typeof res.bound_doc_id === 'string' && res.bound_doc_id ? res.bound_doc_id : null)
+            : (typeof res.active_doc_id === 'string' && res.active_doc_id ? res.active_doc_id : null)
+
+          const prevSeenRev = isSessionScoped
+            ? (lastSeenAgentRevBySession.has(normalizedSessionId) ? lastSeenAgentRevBySession.get(normalizedSessionId) : null)
+            : lastAgentRevRef.current
+          if (prevSeenRev === null) {
             lastAgentRevRef.current = res.agent_revision
+            if (isSessionScoped) lastSeenAgentRevBySession.set(normalizedSessionId, res.agent_revision)
+            // For multi-tab Drafts (`isTabScoped`), NEVER pull a prior tab's doc into a brand-new blank tab on first poll!
+            if (isSessionScoped && !isTabScoped && resolvedSyncDocId && !paletteStore.getSessionDocId(normalizedSessionId)) {
+              const nextState = await refreshField({ force: true, docIdOverride: resolvedSyncDocId })
+              if (!cancelled && nextState) {
+                paletteStore.bindSession(normalizedSessionId, resolvedSyncDocId)
+              }
+            }
             return
           }
-          if (res.agent_revision <= lastAgentRevRef.current) return
+          if (res.agent_revision <= prevSeenRev) return
           lastAgentRevRef.current = res.agent_revision
+          if (isSessionScoped) lastSeenAgentRevBySession.set(normalizedSessionId, res.agent_revision)
 
-          const nextState = await refreshField({ force: true })
+          const nextState = await refreshField({ force: true, ...(resolvedSyncDocId ? { docIdOverride: resolvedSyncDocId } : {}) })
           if (cancelled || !nextState) return
 
           const currentSnap = paletteStore.getSnapshot()
-          const targetDocId = (typeof res.active_doc_id === 'string' && res.active_doc_id)
-            ? res.active_doc_id
-            : currentSnap.activeDocId
+          const currentScopedDocId = isTabScoped
+            ? (currentSnap.tabBindings?.[effectiveTabKey] || null)
+            : (isSessionScoped
+              ? (currentSnap.sessionBindings?.[normalizedSessionId] || null)
+              : currentSnap.activeDocId)
+          if (isSessionScoped && !resolvedSyncDocId) {
+            // Thread agent explicitly cleared/detached this thread's Draft back to a blank scratchpad.
+            if (currentScopedDocId) {
+              clearAutosaveTimer()
+              dirtyRef.current = false
+              setDirty(false)
+              setLazyText('')
+              lazyTextRef.current = ''
+              pendingLazyTextRef.current = null
+              pendingLazySelectionRef.current = null
+              setGhostOpen(false)
+              setBurstMapOpen(false)
+              setHasEditorSelection(false)
+              if (isTabScoped) {
+                paletteStore.bindTab(effectiveTabKey, null, { sessionId: normalizedSessionId })
+              } else {
+                paletteStore.bindSession(normalizedSessionId, null)
+              }
+            }
+            return
+          }
+          const targetDocId = resolvedSyncDocId || currentScopedDocId
           if (!targetDocId) return
 
-          if (currentSnap.activeDocId !== targetDocId) {
-            paletteStore.openEssay(targetDocId)
+          if (currentScopedDocId !== targetDocId) {
+            if (isTabScoped) {
+              paletteStore.bindTab(effectiveTabKey, targetDocId, { sessionId: normalizedSessionId })
+            } else if (isSessionScoped) {
+              paletteStore.bindSession(normalizedSessionId, targetDocId)
+            } else {
+              paletteStore.openEssay(targetDocId)
+            }
             return
           }
 
           if (!dirtyRef.current) {
             const docNode = nextState.nodes.find((node) => node.id === targetDocId)
             if (!docNode) return
+            const refreshedLocal = parseLocalMeta(docNode)
+            if (typeof refreshedLocal.mirror_path === 'string' && refreshedLocal.mirror_path && typeof refreshedLocal.mirror_sha256 === 'string' && refreshedLocal.mirror_sha256) {
+              mirrorSyncCache.set(targetDocId, {
+                path: refreshedLocal.mirror_path,
+                sha256: refreshedLocal.mirror_sha256,
+                mtimeMs: Date.now(),
+              })
+            }
             const nextProjs = orderedDocProjections(nextState, targetDocId)
             const nextMap = new Map()
             for (const proj of nextProjs) nextMap.set(proj.block_id, proj)
@@ -1472,12 +2485,168 @@ export function createV8Palette(React, options = {}) {
       }
       return () => {
         cancelled = true
+        if (isSessionScoped) removeVisibleDraftTab(normalizedSessionId, visibilityKey)
         clearInterval(timer)
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
           window.removeEventListener('focus', onWinFocus)
         }
       }
-    }, [refreshField])
+    }, [refreshField, isTabScoped, effectiveTabKey, isSessionScoped, normalizedSessionId, tabVisible])
+
+    // Two-way disk auto-sync: poll `stat` (falling back to `read` on older mocks) and pull
+    // external edits into CodeMirror + Stet vault whenever the file changes on disk.
+    const syncLinkedFileFromDisk = useCallback(async ({ manual = false } = {}) => {
+      if (!activeDoc || !activeMirrorPath) return false
+      if (fileSyncInFlightRef.current || saveInFlightRef.current) return false
+      if (!manual && fileConflictRef.current) return false
+
+      const docId = activeDoc.id
+      const mirrorPath = activeMirrorPath
+      fileSyncInFlightRef.current = true
+      try {
+        let probe = await callEssayFile('stat', { path: mirrorPath })
+        if (!probe.ok && (probe.error?.code === 'unknown_method' || probe.error?.code === 'invalid_response')) {
+          probe = await callEssayFile('read', { path: mirrorPath })
+        }
+        if (!probe.ok) {
+          if (probe.error?.code === 'file_not_found') {
+            setFileSyncStatus('missing')
+            if (manual) setError(`Linked file not found on disk: ${displayShortPath(mirrorPath)}`)
+          } else if (manual) {
+            setFileSyncStatus('error')
+            setError(probe.error?.message || `Could not check ${displayShortPath(mirrorPath)}.`)
+          }
+          return false
+        }
+
+        const cached = mirrorSyncCache.get(docId)
+        const knownSha = (cached && cached.path === mirrorPath ? cached.sha256 : null)
+          || (typeof activeLocalMeta.mirror_sha256 === 'string' ? activeLocalMeta.mirror_sha256 : null)
+        const diskSha = probe.value?.sha256
+
+        if (diskSha && knownSha && diskSha.toLowerCase() === knownSha.toLowerCase() && !manual) {
+          mirrorSyncCache.set(docId, { path: mirrorPath, sha256: diskSha, mtimeMs: probe.value.mtimeMs })
+          setFileSyncStatus((prev) => (prev === 'idle' || prev === 'pulling' || prev === 'missing' ? 'synced' : prev))
+          return false
+        }
+
+        const readRes = typeof probe.value?.text === 'string'
+          ? probe
+          : await callEssayFile('read', { path: mirrorPath })
+        if (!readRes.ok || typeof readRes.value?.text !== 'string') {
+          if (readRes.error?.code === 'file_not_found') setFileSyncStatus('missing')
+          else if (manual) setError(readRes.error?.message || `Could not read ${displayShortPath(mirrorPath)}.`)
+          return false
+        }
+
+        const diskText = readRes.value.text
+        const latestSha = readRes.value.sha256
+        const handle = mountedEditorRef.current
+        const currentText = handle && typeof handle.getText === 'function'
+          ? handle.getText()
+          : composeEssayMarkdown(activeDoc, activeProjections)
+
+        if (diskText === currentText) {
+          mirrorSyncCache.set(docId, { path: mirrorPath, sha256: latestSha, mtimeMs: readRes.value.mtimeMs })
+          updateFileConflict(null)
+          setFileSyncStatus('synced')
+          if (latestSha && latestSha !== activeLocalMeta.mirror_sha256) {
+            void callV8('update_local_meta', {
+              node_id: docId,
+              patch: { mirror_path: mirrorPath, mirror_sha256: latestSha },
+            }).catch(() => {})
+          }
+          if (manual) setNotice(`${displayShortPath(mirrorPath)} is already in sync.`)
+          return false
+        }
+
+        if (dirtyRef.current) {
+          updateFileConflict({ path: mirrorPath, diskText, diskSha256: latestSha })
+          setFileSyncStatus('conflict')
+          return false
+        }
+
+        setFileSyncStatus('pulling')
+        mirrorSyncCache.set(docId, { path: mirrorPath, sha256: latestSha, mtimeMs: readRes.value.mtimeMs })
+        updateFileConflict(null)
+        suppressDiskWriteRef.current = true
+        try {
+          if (handle && typeof handle.applyExternalFileDiff === 'function') {
+            handle.applyExternalFileDiff(diskText)
+          } else {
+            setLiveText(diskText)
+          }
+          if (mountedEditorRef.current) {
+            await saveNowRef.current?.({
+              skipDiskWrite: true,
+              overrideMirrorPath: mirrorPath,
+              overrideMirrorSha256: latestSha,
+            })
+          } else {
+            const blocks = splitMarkdownDraftBlocks(diskText, activeProjections)
+            const title = deriveEssayTitle(diskText, fileBaseTitle(mirrorPath))
+            await callV8('save_essay_draft', {
+              doc_id: docId,
+              blocks,
+              local_meta: {
+                essay: true,
+                pinned: true,
+                title,
+                mirror_path: mirrorPath,
+                mirror_sha256: latestSha,
+              },
+            })
+            await refreshField({ force: true })
+          }
+        } finally {
+          suppressDiskWriteRef.current = false
+        }
+        setFileSyncStatus('synced')
+        if (manual) setNotice(`Synced external changes from ${displayShortPath(mirrorPath)}.`)
+        return true
+      } finally {
+        fileSyncInFlightRef.current = false
+      }
+    }, [activeDoc, activeMirrorPath, activeLocalMeta.mirror_sha256, activeProjections, refreshField])
+
+    const syncLinkedFileRef = useRef(null)
+    syncLinkedFileRef.current = syncLinkedFileFromDisk
+
+    useEffect(() => {
+      if (!activeDoc?.id || !activeMirrorPath) {
+        setFileSyncStatus('idle')
+        updateFileConflict(null)
+        return undefined
+      }
+      updateFileConflict(null)
+      const cached = mirrorSyncCache.get(activeDoc.id)
+      setFileSyncStatus(cached && cached.path === activeMirrorPath ? 'synced' : 'idle')
+      void syncLinkedFileRef.current?.({ manual: false })
+      if (fileSyncPollMs <= 0) return undefined
+
+      const timer = setInterval(() => { void syncLinkedFileRef.current?.({ manual: false }) }, fileSyncPollMs)
+      const onFocus = () => { void syncLinkedFileRef.current?.({ manual: false }) }
+      const onVisibility = () => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+          void syncLinkedFileRef.current?.({ manual: false })
+        }
+      }
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('focus', onFocus)
+      }
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', onVisibility)
+      }
+      return () => {
+        clearInterval(timer)
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('focus', onFocus)
+        }
+        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('visibilitychange', onVisibility)
+        }
+      }
+    }, [activeDoc?.id, activeMirrorPath, fileSyncPollMs])
 
     // Refresh field_state shortly after pulse batches land so compiled burst nodes & #meme chips update live.
     useEffect(() => {
@@ -1635,8 +2804,10 @@ export function createV8Palette(React, options = {}) {
       }
     }, [isTypingBurst, computedMarginModel])
 
-    // Mount ONE live CM6 + Automerge + @stet/trace instance for `activeDoc.id`.
-    useEffect(() => {
+    // Mount or synchronously reparent ONE live CM6 + Automerge + @stet/trace instance for `activeDoc.id`.
+    // When switching threads remounts `<EssayWorkbench />` for the same `activeDoc.id`, we reattach
+    // the parked DOM node before browser paint — zero blank flash and zero network lag.
+    useIsoLayoutEffect(() => {
       if (!activeDoc || !cmHostRef.current) return undefined
       let cancelled = false
       clearAutosaveTimer()
@@ -1645,12 +2816,102 @@ export function createV8Palette(React, options = {}) {
       setEditionBadge(null)
       setGhostIdx(-1)
       setGhostBurstGraph(null)
+
+      const makeEditorCallbacks = () => ({
+        onPulseStats: (stats) => { if (!cancelled) setPulseStats(stats) },
+        onBurstActivityChange: (active) => { if (!cancelled) markTypingBurstActivity(active) },
+        onSelectionChange: (hasSel) => { if (!cancelled) setHasEditorSelection(Boolean(hasSel)) },
+        onSaveShortcut: () => { void saveNowRef.current?.() },
+        onDocChange: (nextText) => {
+          if (cancelled) return
+          editEpochRef.current += 1
+          markTypingBurstActivity(true)
+          setLiveText(nextText)
+          dirtyRef.current = true
+          setDirty(true)
+          clearAutosaveTimer()
+          autosaveTimerRef.current = setTimeout(() => {
+            autosaveTimerRef.current = null
+            void saveNowRef.current?.()
+          }, autosaveMs)
+        },
+      })
+
+      const cleanupEditor = () => {
+        cancelled = true
+        clearAutosaveTimer()
+        setHasEditorSelection(false)
+        const handle = mountedEditorRef.current
+        if (!handle) return
+        const currentSnap = paletteStore.getSnapshot()
+        const stillSameDoc = !isSidebarTab && currentSnap.activeDocId === activeDoc.id
+        const isShredding = shreddingDocIdRef.current === activeDoc.id || shreddingDocIds.has(activeDoc.id)
+        const wasDirty = dirtyRef.current
+        if (
+          stillSameDoc
+          && !isShredding
+          && typeof handle.detach === 'function'
+          && typeof handle.attachTo === 'function'
+        ) {
+          if (wasDirty) {
+            void saveNowRef.current?.()
+          }
+          mountedEditorRef.current = null
+          parkEditor({
+            docId: activeDoc.id,
+            instance: handle,
+            text: typeof handle.getText === 'function' ? handle.getText() : '',
+            pulseStats: pulseStatsRef.current,
+            dirty: wasDirty,
+          })
+          return
+        }
+        mountedEditorRef.current = null
+        handle.dispose()
+      }
+
+      const reused = !isSidebarTab ? claimParkedEditor(activeDoc.id) : null
+      if (reused && reused.instance.attachTo(cmHostRef.current)) {
+        const liveCallbacks = makeEditorCallbacks()
+        reused.instance.setCallbacks?.(liveCallbacks)
+        mountedEditorRef.current = reused.instance
+        const currentText = typeof reused.instance.getText === 'function'
+          ? reused.instance.getText()
+          : reused.text
+        setLiveText(currentText)
+        if (reused.dirty) {
+          dirtyRef.current = true
+          setDirty(true)
+          autosaveTimerRef.current = setTimeout(() => {
+            autosaveTimerRef.current = null
+            void saveNowRef.current?.()
+          }, autosaveMs)
+        }
+        if (reused.pulseStats) setPulseStats(reused.pulseStats)
+        if (typeof reused.instance.getGhostHistory === 'function') {
+          setCrdtGhost(reused.instance.getGhostHistory())
+        }
+        return cleanupEditor
+      }
+
       setCrdtGhost({ frames: [], deletedPassages: [] })
       setPulseStats({ batches: 0, events: 0, sent: 0, pending: 0, error: null })
 
-      const initialText = composeEssayMarkdown(activeDoc, activeProjections)
+      const rawInitialText = composeEssayMarkdown(activeDoc, activeProjections)
+      const handoffText = pendingLazyTextRef.current
+      pendingLazyTextRef.current = null
+      const hasHandoffDelta = typeof handoffText === 'string' && handoffText.length > 0 && handoffText !== rawInitialText
+      const initialText = hasHandoffDelta ? handoffText : rawInitialText
       const anchorIds = activeProjections.map((proj) => proj.block_id)
       setLiveText(initialText)
+      if (hasHandoffDelta) {
+        dirtyRef.current = true
+        setDirty(true)
+        autosaveTimerRef.current = setTimeout(() => {
+          autosaveTimerRef.current = null
+          void saveNowRef.current?.()
+        }, autosaveMs)
+      }
 
       if (typeof mountEditor !== 'function') return undefined
 
@@ -1666,6 +2927,7 @@ export function createV8Palette(React, options = {}) {
         }
         if (cancelled) return
 
+        const liveCallbacks = makeEditorCallbacks()
         const instance = await mountEditor({
           parent: cmHostRef.current,
           docId: activeDoc.id,
@@ -1674,28 +2936,24 @@ export function createV8Palette(React, options = {}) {
           initialBlocks: activeProjections,
           initialAutomergeBase64,
           callFieldHost: callV8,
-          onPulseStats: (stats) => { if (!cancelled) setPulseStats(stats) },
-          onBurstActivityChange: (active) => { if (!cancelled) markTypingBurstActivity(active) },
-          onSaveShortcut: () => { void saveNowRef.current?.() },
-          onDocChange: (nextText) => {
-            if (cancelled) return
-            editEpochRef.current += 1
-            markTypingBurstActivity(true)
-            setLiveText(nextText)
-            dirtyRef.current = true
-            setDirty(true)
-            clearAutosaveTimer()
-            autosaveTimerRef.current = setTimeout(() => {
-              autosaveTimerRef.current = null
-              void saveNowRef.current?.()
-            }, autosaveMs)
-          },
+          ...liveCallbacks,
         })
         if (cancelled) {
           instance.dispose()
           return
         }
         mountedEditorRef.current = instance
+        if (pendingLazySelectionRef.current !== null && instance.editor?.view) {
+          const offset = Math.min(
+            pendingLazySelectionRef.current,
+            instance.editor.view.state.doc.length,
+          )
+          pendingLazySelectionRef.current = null
+          try {
+            instance.editor.view.dispatch({ selection: { anchor: offset } })
+            instance.focus?.()
+          } catch { /* ignore focus errors in headless DOM */ }
+        }
         if (typeof instance.getGhostHistory === 'function') {
           setCrdtGhost(instance.getGhostHistory())
         }
@@ -1703,15 +2961,273 @@ export function createV8Palette(React, options = {}) {
         if (!cancelled) setError(`Live editor failed to start: ${err?.message || String(err)}`)
       })
 
-      return () => {
-        cancelled = true
-        clearAutosaveTimer()
-        const handle = mountedEditorRef.current
-        mountedEditorRef.current = null
-        if (handle) handle.dispose()
-      }
+      return cleanupEditor
       // Intentionally keyed ONLY on `activeDoc?.id` so autosave refreshes never re-create the live CM6 editor.
     }, [activeDoc?.id])
+
+    const loadBrowseDirectory = useCallback(async (dir) => {
+      setBrowseLoading(true)
+      setBrowseError(null)
+      try {
+        const res = await callEssayFile('list', dir ? { dir } : {})
+        if (!res.ok || !res.value) {
+          setBrowseError(res.error?.message || 'Could not browse directory.')
+          return
+        }
+        setBrowseDir(res.value.dir || '')
+        setBrowseParentDir(res.value.parentDir || null)
+        setBrowseEntries(Array.isArray(res.value.entries) ? res.value.entries : [])
+        writeJsonStorage(
+          options.storage || (typeof window !== 'undefined' ? window.localStorage : null),
+          PALETTE_BROWSE_DIR_KEY,
+          res.value.dir || '',
+        )
+      } finally {
+        setBrowseLoading(false)
+      }
+    }, [])
+
+    const toggleFilePicker = () => {
+      setAllDrawerOpen(false)
+      setMoreMenuOpen(false)
+      setFilePickerOpen((wasOpen) => {
+        const nextOpen = !wasOpen
+        if (nextOpen) {
+          setFilePathInput(activeMirrorPath || '')
+          setBrowseError(null)
+          void loadBrowseDirectory(browseDir || undefined)
+        }
+        return nextOpen
+      })
+    }
+
+    const openFileIntoSketchpad = async (rawPath) => {
+      const targetPath = String(rawPath ?? '').trim()
+      if (!targetPath || busyAction) return
+      setBusyAction('open-file')
+      setError(null)
+      setBrowseError(null)
+      setNotice(null)
+      try {
+        if (dirtyRef.current) await saveNowRef.current?.()
+        const readRes = await callEssayFile('read', { path: targetPath })
+        if (!readRes.ok || !readRes.value) {
+          setBrowseError(readRes.error?.message || 'Could not read file.')
+          return
+        }
+        const { path: normPath, text: diskText, sha256: diskSha, mtimeMs } = readRes.value
+        const existingDoc = (paletteStore.getSnapshot().essays || []).find(
+          (doc) => parseLocalMeta(doc).mirror_path === normPath,
+        )
+        const title = deriveEssayTitle(diskText, fileBaseTitle(normPath))
+
+        if (existingDoc) {
+          const prevLocal = parseLocalMeta(existingDoc)
+          const existingProjs = state ? orderedDocProjections(state, existingDoc.id) : []
+          const blocks = splitMarkdownDraftBlocks(diskText, existingProjs)
+          const nextMeta = {
+            ...prevLocal,
+            essay: true,
+            pinned: true,
+            title,
+            mirror_path: normPath,
+            mirror_sha256: diskSha,
+          }
+          mirrorSyncCache.set(existingDoc.id, { path: normPath, sha256: diskSha, mtimeMs })
+          await callV8('save_essay_draft', {
+            doc_id: existingDoc.id,
+            blocks,
+            local_meta: nextMeta,
+          })
+          await refreshField({ force: true, docIdOverride: existingDoc.id })
+          if (activeDoc && activeDoc.id === existingDoc.id && mountedEditorRef.current) {
+            suppressDiskWriteRef.current = true
+            try {
+              mountedEditorRef.current.applyExternalFileDiff?.(diskText)
+            } finally {
+              suppressDiskWriteRef.current = false
+            }
+            clearAutosaveTimer()
+            dirtyRef.current = false
+            setDirty(false)
+            setLiveText(diskText)
+            if (isSessionScoped) selectDocForScope(existingDoc.id)
+          } else {
+            selectDocForScope(existingDoc.id)
+          }
+        } else {
+          const nowMs = Date.now()
+          const initialMeta = {
+            essay: true,
+            pinned: true,
+            title,
+            mirror_path: normPath,
+            mirror_sha256: diskSha,
+            ...(isSessionScoped ? { bound_sessions: { [normalizedSessionId]: nowMs } } : {}),
+          }
+          const created = await callV8('create_document', {
+            text: diskText || `# ${title}`,
+            kind: 'motif',
+            visibility: 'public',
+            local_meta: initialMeta,
+          })
+          if (!created || typeof created.id !== 'string') {
+            throw new Error('stet-vaultd did not return a created note.')
+          }
+          const blocks = splitMarkdownDraftBlocks(diskText, [])
+          await callV8('save_essay_draft', {
+            doc_id: created.id,
+            blocks,
+            local_meta: initialMeta,
+          })
+          mirrorSyncCache.set(created.id, { path: normPath, sha256: diskSha, mtimeMs })
+          await refreshField({ force: true, docIdOverride: created.id })
+          selectDocForScope(created.id)
+        }
+        updateFileConflict(null)
+        setFileSyncStatus('synced')
+        setFilePickerOpen(false)
+        setNotice(`Opened & auto-syncing ${displayShortPath(normPath)}.`)
+      } catch (err) {
+        setBrowseError(err?.message || String(err))
+      } finally {
+        setBusyAction(null)
+      }
+    }
+
+    const linkActiveToNewFile = async (rawPath) => {
+      const targetPath = String(rawPath ?? '').trim()
+      if (!activeDoc || !targetPath || busyAction) return
+      setBusyAction('link-file')
+      setError(null)
+      setBrowseError(null)
+      setNotice(null)
+      try {
+        const currentText = mountedEditorRef.current?.getText?.()
+          ?? composeEssayMarkdown(activeDoc, activeProjections)
+        const createRes = await callEssayFile('create', { path: targetPath, text: currentText })
+        if (!createRes.ok || !createRes.value) {
+          setBrowseError(createRes.error?.message || 'Could not create and link file.')
+          return
+        }
+        const { path: normPath, sha256: diskSha, mtimeMs } = createRes.value
+        mirrorSyncCache.set(activeDoc.id, { path: normPath, sha256: diskSha, mtimeMs })
+        await callV8('update_local_meta', {
+          node_id: activeDoc.id,
+          patch: { mirror_path: normPath, mirror_sha256: diskSha },
+        })
+        if (dirtyRef.current && mountedEditorRef.current) {
+          await saveNowRef.current?.({
+            skipDiskWrite: true,
+            overrideMirrorPath: normPath,
+            overrideMirrorSha256: diskSha,
+          })
+        } else {
+          await refreshField({ force: true })
+        }
+        updateFileConflict(null)
+        setFileSyncStatus('synced')
+        setFilePickerOpen(false)
+        setNotice(`Saved & auto-syncing to ${displayShortPath(normPath)}.`)
+      } catch (err) {
+        setBrowseError(err?.message || String(err))
+      } finally {
+        setBusyAction(null)
+      }
+    }
+
+    const unlinkActiveFile = async () => {
+      if (!activeDoc || !activeMirrorPath || busyAction) return
+      setBusyAction('unlink-file')
+      setError(null)
+      try {
+        const prevPath = activeMirrorPath
+        mirrorSyncCache.delete(activeDoc.id)
+        await callV8('update_local_meta', {
+          node_id: activeDoc.id,
+          patch: { mirror_path: null, mirror_sha256: null },
+        })
+        updateFileConflict(null)
+        setFileSyncStatus('idle')
+        await refreshField({ force: true })
+        setNotice(`Unlinked ${displayShortPath(prevPath)} — note stays in your Stet vault.`)
+      } catch (err) {
+        setError(err?.message || String(err))
+      } finally {
+        setBusyAction(null)
+      }
+    }
+
+    const resolveConflictReload = async () => {
+      if (!activeDoc || !fileConflict || busyAction) return
+      setBusyAction('conflict-reload')
+      setError(null)
+      try {
+        const { path: mirrorPath, diskText, diskSha256 } = fileConflict
+        mirrorSyncCache.set(activeDoc.id, { path: mirrorPath, sha256: diskSha256, mtimeMs: Date.now() })
+        updateFileConflict(null)
+        suppressDiskWriteRef.current = true
+        try {
+          mountedEditorRef.current?.applyExternalFileDiff?.(diskText)
+          setLiveText(diskText)
+          await saveNowRef.current?.({
+            skipDiskWrite: true,
+            overrideMirrorPath: mirrorPath,
+            overrideMirrorSha256: diskSha256,
+          })
+        } finally {
+          suppressDiskWriteRef.current = false
+        }
+        setFileSyncStatus('synced')
+        setNotice(`Reloaded ${displayShortPath(mirrorPath)} from disk.`)
+      } catch (err) {
+        setError(err?.message || String(err))
+      } finally {
+        setBusyAction(null)
+      }
+    }
+
+    const resolveConflictOverwrite = async () => {
+      if (!activeDoc || !fileConflict || busyAction) return
+      setBusyAction('conflict-overwrite')
+      setError(null)
+      try {
+        const { path: mirrorPath, diskSha256 } = fileConflict
+        const currentText = mountedEditorRef.current?.getText?.() ?? liveText
+        const written = await callEssayFile('write', {
+          path: mirrorPath,
+          text: currentText,
+          expectedHash: diskSha256,
+        })
+        if (!written.ok || !written.value) {
+          if (written.error?.code === 'file_changed') {
+            const latest = await callEssayFile('read', { path: mirrorPath })
+            if (latest.ok && latest.value) {
+              updateFileConflict({ path: mirrorPath, diskText: latest.value.text, diskSha256: latest.value.sha256 })
+            }
+          }
+          setError(written.error?.message || 'Could not overwrite file on disk.')
+          return
+        }
+        mirrorSyncCache.set(activeDoc.id, {
+          path: mirrorPath,
+          sha256: written.value.sha256,
+          mtimeMs: written.value.mtimeMs,
+        })
+        updateFileConflict(null)
+        await saveNowRef.current?.({
+          skipDiskWrite: true,
+          overrideMirrorPath: mirrorPath,
+          overrideMirrorSha256: written.value.sha256,
+        })
+        setFileSyncStatus('synced')
+        setNotice(`Overwrote ${displayShortPath(mirrorPath)} with sketchpad content.`)
+      } catch (err) {
+        setError(err?.message || String(err))
+      } finally {
+        setBusyAction(null)
+      }
+    }
 
     const createNewEssay = async () => {
       if (busyAction) return
@@ -1720,32 +3236,56 @@ export function createV8Palette(React, options = {}) {
       setNotice(null)
       try {
         if (dirtyRef.current) await saveNowRef.current?.()
-        const initialMeta = { essay: true, pinned: true, title: 'Untitled essay' }
+        const nowMs = Date.now()
+        const initialMeta = {
+          essay: true,
+          pinned: true,
+          title: 'Untitled draft',
+          ...(isSessionScoped ? { bound_sessions: { [normalizedSessionId]: nowMs } } : {}),
+        }
         const created = await callV8('create_document', {
-          text: '# Untitled essay',
+          text: '# Untitled draft',
           kind: 'motif',
           visibility: 'public',
           local_meta: initialMeta,
         })
         if (!created || typeof created.id !== 'string') {
-          throw new Error('stet-vaultd did not return a created essay node.')
+          throw new Error('stet-vaultd did not return a created draft node.')
         }
         await callV8('save_essay_draft', {
           doc_id: created.id,
           blocks: [
-            { block_id: 'b_0', ordinal: 0, kind: 'heading', content: '# Untitled essay' },
+            { block_id: 'b_0', ordinal: 0, kind: 'heading', content: '# Untitled draft' },
             { block_id: 'b_1', ordinal: 1, kind: 'paragraph', content: '' },
           ],
           local_meta: initialMeta,
         })
         await refreshField({ force: true, docIdOverride: created.id })
-        paletteStore.openEssay(created.id)
+        selectDocForScope(created.id)
         setAllDrawerOpen(false)
+        setFilePickerOpen(false)
       } catch (err) {
         setError(err && err.message ? err.message : String(err))
       } finally {
         setBusyAction(null)
       }
+    }
+
+    const detachToBlankDraft = async () => {
+      if (!isSessionScoped || busyAction) return
+      clearLazyMaterializeTimer()
+      if (dirtyRef.current) await saveNowRef.current?.()
+      setLazyText('')
+      lazyTextRef.current = ''
+      pendingLazyTextRef.current = null
+      pendingLazySelectionRef.current = null
+      setGhostOpen(false)
+      setBurstMapOpen(false)
+      setHasEditorSelection(false)
+      setAllDrawerOpen(false)
+      setMoreMenuOpen(false)
+      setFilePickerOpen(false)
+      selectDocForScope(null)
     }
 
     const settleEditionNow = async () => {
@@ -2012,7 +3552,7 @@ export function createV8Palette(React, options = {}) {
           }).catch(() => {})
         }
         await refreshField({ force: true, docIdOverride: created.id })
-        paletteStore.openEssay(created.id)
+        selectDocForScope(created.id)
         setNotice(`Opened counter-branch fork referencing ${isPeer ? attachment.provenance_badge : '[your canon]'}.`)
       } catch (err) {
         setError(err?.message || String(err))
@@ -2064,9 +3604,23 @@ export function createV8Palette(React, options = {}) {
     }
 
     const derivedTitle = activeDoc
-      ? deriveEssayTitle(liveText || activeDoc.content, activeLocalMeta.title || 'Untitled essay')
-      : null
-    const headerTitle = derivedTitle || (loading ? 'Loading…' : 'No essay selected')
+      ? deriveEssayTitle(
+        liveText || activeDoc.content,
+        activeMirrorPath ? fileBaseTitle(activeMirrorPath) : (activeLocalMeta.title || 'Untitled draft'),
+      )
+      : (isSessionScoped && lazyText.trim() ? deriveEssayTitle(lazyText, 'Draft') : null)
+    const headerTitle = derivedTitle || (loading ? 'Loading…' : (isSessionScoped ? 'Draft' : 'No note selected'))
+
+    useEffect(() => {
+      const metaKey = effectiveTabKey || normalizedSessionId
+      if (!metaKey) return
+      paletteStore.setLiveDraftMeta(metaKey, {
+        title: derivedTitle || '',
+        dirty: dirty || Boolean(!activeDoc && lazyText.trim()),
+        mirrorPath: activeMirrorPath,
+      })
+    }, [effectiveTabKey, normalizedSessionId, derivedTitle, dirty, activeDoc, lazyText, activeMirrorPath])
+
     const activeMeta = activeDoc ? parseNodeMeta(activeDoc) : {}
     const isOffTheRecord = Boolean(activeLocalMeta.off_the_record)
     const editionNum = editionBadge ?? activeMeta.edition ?? null
@@ -2077,123 +3631,447 @@ export function createV8Palette(React, options = {}) {
     return h('section', {
       className: 'stet-wb'
         + (inlineDock ? ' stet-wb--inlineDock' : '')
-        + (layoutPreset === LAYOUT_PRESET_WRITING ? ' stet-wb--writingFocus' : ' stet-wb--classic'),
-      'aria-label': 'Stet Essay Palette',
+        + (isSidebarTab ? ' stet-wb--sidebarTab' : (layoutPreset === LAYOUT_PRESET_WRITING ? ' stet-wb--writingFocus' : ' stet-wb--classic')),
+      'aria-label': isSidebarTab ? 'Stet Draft' : 'Stet Essay Palette',
       'data-stet-v8-workbench': '',
-      'data-stet-layout-preset': layoutPreset,
+      'data-stet-workbench-mode': isSidebarTab ? 'sidebar-tab' : 'portal',
+      ...(normalizedSessionId ? { 'data-stet-session-id': normalizedSessionId } : {}),
+      'data-stet-layout-preset': isSidebarTab ? LAYOUT_PRESET_WRITING : layoutPreset,
       'data-stet-burst-active': isTypingBurst ? 'true' : 'false',
       'data-stet-active-doc': activeDoc ? activeDoc.id : '',
     },
     h('style', null, PALETTE_CSS),
 
-    // Minimal Writing-First Header: Title + switcher, status dot, +, Commit, and ⋯ overflow menu.
-    h('div', { className: 'stet-wb-header' },
-      h('div', { className: 'stet-wb-titleGroup' },
-        h('h3', { className: 'stet-wb-title', title: headerTitle }, headerTitle),
+    // Header:
+    // - In native `sidebar-tab` mode, the DSH tab chip already owns the title (`Draft` or live
+    //   document/file title): blank scratchpads render chromeless (with only a quiet floating `⋯`),
+    //   and populated drafts show a single slim utility bar with no redundant title or `📂` chrome.
+    // - In legacy portal mode, preserve the full title + switcher + `+` + `📂` header bar.
+    isSidebarTab
+      ? (activeDoc ? h('div', { className: 'stet-wb-header stet-wb-header--tab' },
+        h('div', { className: 'stet-wb-tabMeta' },
+          h('span', {
+            className: 'stet-wb-statusDot',
+            'data-stet-palette-status': '',
+            'data-stet-state': statusState,
+            'data-stet-provenance': isTraced ? 'traced' : 'signed',
+            title: statusTooltip,
+            'aria-label': statusTooltip,
+          }),
+          boundSessionCount > 1 ? h('span', {
+            className: 'stet-wb-sharedPill',
+            'data-stet-draft-shared-count': String(boundSessionCount),
+            title: `Shared across ${boundSessionCount} threads — edits sync live`,
+          }, `shared · ${boundSessionCount}`) : null,
+          isOffTheRecord ? h('span', {
+            className: 'stet-wb-sharedPill',
+            style: { background: 'rgba(251, 113, 133, 0.14)', color: 'rgb(251, 113, 133)' },
+            title: 'Off-the-Record Scratch Mode — traces & commits paused',
+          }, 'Off-the-record') : null,
+        ),
         h('button', {
           type: 'button',
-          className: 'stet-wb-switchBtn',
-          'aria-label': 'Change essay',
-          'aria-expanded': allDrawerOpen ? 'true' : 'false',
-          'aria-haspopup': 'menu',
-          'data-stet-palette-all-toggle': '',
-          title: snap.essayCount > 0 ? `Change essay (${snap.essayCount})` : 'Change essay',
+          className: 'stet-wb-subtoggle',
+          'aria-pressed': ghostOpen ? 'true' : 'false',
+          'data-stet-palette-ghost-toggle': '',
+          title: 'Toggle Ghost Replay & Negative-Space Cuts for this draft',
           onClick: () => {
+            setGhostOpen((open) => {
+              const next = !open
+              if (next) setGhostIdx(-1)
+              return next
+            })
             setMoreMenuOpen(false)
-            setAllDrawerOpen((open) => !open)
           },
-        }, allDrawerOpen ? '▴' : '▾'),
-      ),
-      activeDoc ? h('span', {
-        className: 'stet-wb-statusDot',
-        'data-stet-palette-status': '',
-        'data-stet-state': statusState,
-        'data-stet-provenance': isTraced ? 'traced' : 'signed',
-        title: statusTooltip,
-        'aria-label': statusTooltip,
-      }) : null,
-      h('button', {
-        type: 'button',
-        className: 'stet-wb-iconBtn',
-        'aria-label': 'New essay',
-        title: 'New essay',
-        'data-stet-palette-new': '',
-        disabled: Boolean(busyAction),
-        onClick: () => { void createNewEssay() },
-      }, '+'),
-      activeDoc && isOffTheRecord ? h('button', {
-        type: 'button',
-        className: 'stet-wb-btn',
-        style: { color: 'rgb(251, 113, 133)' },
-        'data-stet-palette-scratch-shred': '',
-        disabled: Boolean(busyAction),
-        title: 'Permanently wipe and shred this Off-the-Record scratchpad and its Automerge buffer',
-        onClick: async () => {
-          if (!activeDoc || busyAction) return
-          const shreddedId = activeDoc.id
-          shreddingDocIdRef.current = shreddedId
-          clearAutosaveTimer()
-          dirtyRef.current = false
-          setDirty(false)
-          setBusyAction('shred')
-          setError(null)
-          try {
-            while (saveInFlightRef.current) {
-              const inflight = saveInFlightRef.current
-              try { await inflight } catch { /* ignore */ }
-              if (saveInFlightRef.current === inflight) break
-            }
-            await callV8('shred_scratchpad', { doc_id: shreddedId })
-            paletteStore.unpinTab(shreddedId)
+        }, `👻${ghostModel.cuts.length > 0 ? ` ${ghostModel.cuts.length}` : ' Ghost'}`),
+        h('button', {
+          type: 'button',
+          className: 'stet-wb-subtoggle',
+          'aria-pressed': burstMapOpen ? 'true' : 'false',
+          'data-stet-palette-burst-map-toggle': '',
+          title: 'Toggle 2D Burst Trajectory & Semantic Meme Map for this draft',
+          onClick: () => {
+            setBurstMapOpen((open) => !open)
             setMoreMenuOpen(false)
-            setNotice('Shredded Off-the-Record scratchpad and wiped local buffers.')
-            await refreshField({ force: true })
-          } catch (err) {
-            if (shreddingDocIdRef.current === shreddedId) {
-              shreddingDocIdRef.current = null
+          },
+        }, `◈${activeBurstCount > 0 ? ` ${activeBurstCount}` : ' Map'}`),
+        isOffTheRecord ? h('button', {
+          type: 'button',
+          className: 'stet-wb-btn',
+          style: { color: 'rgb(251, 113, 133)' },
+          'data-stet-palette-scratch-shred': '',
+          disabled: Boolean(busyAction),
+          title: 'Permanently wipe and shred this Off-the-Record scratchpad and its Automerge buffer',
+          onClick: async () => {
+            if (!activeDoc || busyAction) return
+            const shreddedId = activeDoc.id
+            shreddingDocIdRef.current = shreddedId
+            clearAutosaveTimer()
+            dirtyRef.current = false
+            setDirty(false)
+            setBusyAction('shred')
+            setError(null)
+            try {
+              while (saveInFlightRef.current) {
+                const inflight = saveInFlightRef.current
+                try { await inflight } catch { /* ignore */ }
+                if (saveInFlightRef.current === inflight) break
+              }
+              await callV8('shred_scratchpad', { doc_id: shreddedId })
+              if (isTabScoped) {
+                paletteStore.bindTab(effectiveTabKey, null, { sessionId: normalizedSessionId })
+              } else {
+                paletteStore.bindSession(normalizedSessionId, null)
+              }
+              paletteStore.evictDoc(shreddedId)
+              setMoreMenuOpen(false)
+              setNotice('Shredded Off-the-Record scratchpad and wiped local buffers.')
+              await refreshField({ force: true })
+            } catch (err) {
+              if (shreddingDocIdRef.current === shreddedId) {
+                shreddingDocIdRef.current = null
+              }
+              setError(err?.message || String(err))
+            } finally {
+              setBusyAction(null)
             }
-            setError(err?.message || String(err))
-          } finally {
-            setBusyAction(null)
-          }
-        },
-      }, '🔥 Shred') : null,
-      activeDoc ? h('button', {
+          },
+        }, '🔥 Shred') : null,
+        h('button', {
+          type: 'button',
+          className: 'stet-wb-btn stet-wb-btnPrimary',
+          'data-stet-palette-settle': '',
+          disabled: Boolean(busyAction) || isOffTheRecord,
+          title: isOffTheRecord
+            ? 'Turn off 🕶 Scratch Mode first to commit an immutable Edition to your Field'
+            : 'Commit a signed, immutable Edition snapshot to your Stet Field without closing the editor',
+          onClick: () => { void settleEditionNow() },
+        }, busyAction === 'settle' ? 'Committing…' : 'Commit'),
+        h('button', {
+          type: 'button',
+          className: 'stet-wb-iconBtn',
+          'aria-label': 'More draft options',
+          'aria-expanded': moreMenuOpen ? 'true' : 'false',
+          'aria-haspopup': 'menu',
+          'data-stet-palette-more-toggle': '',
+          title: 'Clear draft, load/save file, mount vault note, or Off-the-Record Scratch',
+          onClick: () => {
+            setAllDrawerOpen(false)
+            setFilePickerOpen(false)
+            setMoreMenuOpen((open) => !open)
+          },
+        }, '⋯'),
+      ) : null)
+      : h('div', { className: 'stet-wb-header' },
+        h('div', { className: 'stet-wb-titleGroup' },
+          h('h3', { className: 'stet-wb-title', title: headerTitle }, headerTitle),
+          h('button', {
+            type: 'button',
+            className: 'stet-wb-switchBtn',
+            'aria-label': 'Change essay',
+            'aria-expanded': allDrawerOpen ? 'true' : 'false',
+            'aria-haspopup': 'menu',
+            'data-stet-palette-all-toggle': '',
+            title: snap.essayCount > 0 ? `Switch essay (${snap.essayCount})` : 'Switch essay',
+            onClick: () => {
+              setMoreMenuOpen(false)
+              setAllDrawerOpen((open) => !open)
+            },
+          }, allDrawerOpen ? '▴' : '▾'),
+        ),
+        activeDoc ? h('span', {
+          className: 'stet-wb-statusDot',
+          'data-stet-palette-status': '',
+          'data-stet-state': statusState,
+          'data-stet-provenance': isTraced ? 'traced' : 'signed',
+          title: statusTooltip,
+          'aria-label': statusTooltip,
+        }) : null,
+        h('button', {
+          type: 'button',
+          className: 'stet-wb-iconBtn',
+          'aria-label': 'New note',
+          title: 'New note',
+          'data-stet-palette-new': '',
+          disabled: Boolean(busyAction),
+          onClick: () => { void createNewEssay() },
+        }, '+'),
+        h('button', {
+          type: 'button',
+          className: 'stet-wb-iconBtn',
+          'aria-label': 'Open or link file',
+          'aria-expanded': filePickerOpen ? 'true' : 'false',
+          'aria-haspopup': 'dialog',
+          title: activeMirrorPath
+            ? `Linked to ${displayShortPath(activeMirrorPath)} — open or link another .md / .txt file`
+            : 'Open or link a .md or .txt file from disk (auto-synced)',
+          'data-stet-palette-file-toggle': '',
+          disabled: Boolean(busyAction),
+          onClick: toggleFilePicker,
+        }, '📂'),
+        activeDoc && isOffTheRecord ? h('button', {
+          type: 'button',
+          className: 'stet-wb-btn',
+          style: { color: 'rgb(251, 113, 133)' },
+          'data-stet-palette-scratch-shred': '',
+          disabled: Boolean(busyAction),
+          title: 'Permanently wipe and shred this Off-the-Record scratchpad and its Automerge buffer',
+          onClick: async () => {
+            if (!activeDoc || busyAction) return
+            const shreddedId = activeDoc.id
+            shreddingDocIdRef.current = shreddedId
+            clearAutosaveTimer()
+            dirtyRef.current = false
+            setDirty(false)
+            setBusyAction('shred')
+            setError(null)
+            try {
+              while (saveInFlightRef.current) {
+                const inflight = saveInFlightRef.current
+                try { await inflight } catch { /* ignore */ }
+                if (saveInFlightRef.current === inflight) break
+              }
+              await callV8('shred_scratchpad', { doc_id: shreddedId })
+              paletteStore.unpinTab(shreddedId)
+              setMoreMenuOpen(false)
+              setNotice('Shredded Off-the-Record scratchpad and wiped local buffers.')
+              await refreshField({ force: true })
+            } catch (err) {
+              if (shreddingDocIdRef.current === shreddedId) {
+                shreddingDocIdRef.current = null
+              }
+              setError(err?.message || String(err))
+            } finally {
+              setBusyAction(null)
+            }
+          },
+        }, '🔥 Shred') : null,
+        activeDoc ? h('button', {
+          type: 'button',
+          className: 'stet-wb-btn stet-wb-btnPrimary',
+          'data-stet-palette-settle': '',
+          disabled: Boolean(busyAction) || isOffTheRecord,
+          title: isOffTheRecord
+            ? 'Turn off 🕶 Scratch Mode first to commit an immutable Edition to your Field'
+            : 'Commit a signed, immutable Edition snapshot to your Stet Field without closing the editor',
+          onClick: () => { void settleEditionNow() },
+        }, busyAction === 'settle' ? 'Committing…' : 'Commit') : null,
+        h('button', {
+          type: 'button',
+          className: 'stet-wb-iconBtn',
+          'aria-label': 'More essay tools',
+          'aria-expanded': moreMenuOpen ? 'true' : 'false',
+          'aria-haspopup': 'menu',
+          'data-stet-palette-more-toggle': '',
+          title: 'Layout, Ghost Replay, Burst Map & Off-the-Record Scratch',
+          onClick: () => {
+            setAllDrawerOpen(false)
+            setMoreMenuOpen((open) => !open)
+          },
+        }, '⋯'),
+      ),
+
+    // Linked File Auto-Sync Bar (visible whenever active note is bound to a .md / .txt file)
+    activeDoc && activeMirrorPath ? h('div', {
+      className: 'stet-wb-fileBar',
+      'data-stet-file-sync-bar': '',
+      'data-stet-sync-state': fileSyncStatus,
+    },
+    h('span', {
+      className: 'stet-wb-filePath',
+      title: activeMirrorPath,
+      'data-stet-file-sync-path': activeMirrorPath,
+    }, `📄 ${displayShortPath(activeMirrorPath)}`),
+    h('span', {
+      className: 'stet-wb-syncPill',
+      'data-stet-sync-state': fileSyncStatus,
+      title: 'Two-way auto-sync with file on disk (all content ingested into Stet)',
+    }, fileSyncStatus === 'saving'
+      ? 'Saving…'
+      : fileSyncStatus === 'pulling'
+        ? 'Syncing…'
+        : fileSyncStatus === 'conflict'
+          ? 'Conflict'
+          : fileSyncStatus === 'missing'
+            ? 'Missing'
+            : fileSyncStatus === 'error'
+              ? 'Sync error'
+              : 'Auto-synced'),
+    h('button', {
+      type: 'button',
+      className: 'stet-wb-btn stet-wb-btnQuiet',
+      'data-stet-palette-md-sync': '',
+      title: `Sync now with ${activeMirrorPath}`,
+      disabled: Boolean(busyAction),
+      onClick: () => { void syncLinkedFileFromDisk({ manual: true }) },
+    }, '↻'),
+    h('button', {
+      type: 'button',
+      className: 'stet-wb-btn stet-wb-btnQuiet',
+      'data-stet-file-unlink': '',
+      title: 'Stop syncing with this file on disk (note remains in your Stet vault)',
+      disabled: Boolean(busyAction),
+      onClick: () => { void unlinkActiveFile() },
+    }, 'Unlink')) : null,
+
+    // Non-destructive Disk Sync Conflict Bar
+    fileConflict ? h('div', {
+      className: 'stet-wb-conflict',
+      role: 'alert',
+      'data-stet-file-conflict': '',
+    },
+    h('span', null, `${displayShortPath(fileConflict.path)} changed on disk while you had unsaved edits.`),
+    h('div', { style: { display: 'flex', gap: '5px', flex: 'none' } },
+      h('button', {
         type: 'button',
         className: 'stet-wb-btn stet-wb-btnPrimary',
-        'data-stet-palette-settle': '',
-        disabled: Boolean(busyAction) || isOffTheRecord,
-        title: isOffTheRecord
-          ? 'Turn off 🕶 Scratch Mode first to commit an immutable Edition to your Field'
-          : 'Commit a signed, immutable Edition snapshot to your Stet Field without closing the editor',
-        onClick: () => { void settleEditionNow() },
-      }, busyAction === 'settle' ? 'Committing…' : 'Commit') : null,
+        'data-stet-conflict-reload': '',
+        disabled: Boolean(busyAction),
+        onClick: () => { void resolveConflictReload() },
+      }, 'Reload from disk'),
       h('button', {
         type: 'button',
-        className: 'stet-wb-iconBtn',
-        'aria-label': 'More essay tools',
-        'aria-expanded': moreMenuOpen ? 'true' : 'false',
-        'aria-haspopup': 'menu',
-        'data-stet-palette-more-toggle': '',
-        title: 'Layout, Ghost Replay, Burst Map & Off-the-Record Scratch',
-        onClick: () => {
-          setAllDrawerOpen(false)
-          setMoreMenuOpen((open) => !open)
-        },
-      }, '⋯'),
-    ),
+        className: 'stet-wb-btn',
+        'data-stet-conflict-overwrite': '',
+        disabled: Boolean(busyAction),
+        onClick: () => { void resolveConflictOverwrite() },
+      }, 'Overwrite disk'))) : null,
 
-    // Overflow Tools Menu (`⋯`): Layout preset, Ghost Replay, Burst Map, and Off-the-Record Scratch
+    // Open / Link `.md` or `.txt` File Picker Drawer
+    filePickerOpen ? h('div', {
+      className: 'stet-wb-filePicker',
+      role: 'dialog',
+      'aria-label': 'Open or link Markdown or text file',
+      'data-stet-file-picker': '',
+      onKeyDown: (ev) => {
+        if (ev.key === 'Escape') setFilePickerOpen(false)
+      },
+    },
+    h('form', {
+      className: 'stet-wb-filePickerRow',
+      onSubmit: (ev) => {
+        ev.preventDefault()
+        void openFileIntoSketchpad(filePathInput)
+      },
+    },
+    h('input', {
+      type: 'text',
+      className: 'stet-wb-citeInput',
+      'aria-label': 'Markdown or text file path',
+      'data-stet-file-path-input': '',
+      placeholder: '~/path/to/notes.md or .txt',
+      value: filePathInput,
+      onChange: (ev) => setFilePathInput(ev.target.value),
+    }),
+    h('button', {
+      type: 'submit',
+      className: 'stet-wb-btn stet-wb-btnPrimary',
+      'data-stet-file-open-btn': '',
+      disabled: Boolean(busyAction) || !filePathInput.trim(),
+    }, busyAction === 'open-file' ? 'Opening…' : 'Open'),
+    activeDoc ? h('button', {
+      type: 'button',
+      className: 'stet-wb-btn',
+      'data-stet-file-link-btn': '',
+      title: 'Create this new .md / .txt file on disk from the current note and auto-sync it',
+      disabled: Boolean(busyAction) || !filePathInput.trim(),
+      onClick: () => { void linkActiveToNewFile(filePathInput) },
+    }, busyAction === 'link-file' ? 'Linking…' : 'Save & Link') : null,
+    h('button', {
+      type: 'button',
+      className: 'stet-wb-btn stet-wb-btnQuiet',
+      'aria-label': 'Close file picker',
+      onClick: () => setFilePickerOpen(false),
+    }, '×')),
+    browseError ? h('div', { style: { fontSize: '11px', color: 'rgb(253, 164, 175)' }, role: 'alert' }, browseError) : null,
+    h('div', { className: 'stet-wb-fileBrowserHead' },
+      h('span', { className: 'stet-wb-fileBrowserDir', title: browseDir }, displayShortPath(browseDir) || 'Workspace'),
+      browseParentDir ? h('button', {
+        type: 'button',
+        className: 'stet-wb-btn stet-wb-btnQuiet',
+        'data-stet-file-browser-up': '',
+        disabled: browseLoading,
+        onClick: () => { void loadBrowseDirectory(browseParentDir) },
+      }, '↑ Up') : null),
+    h('div', { className: 'stet-wb-fileBrowserList', 'data-stet-file-browser': '' },
+      browseLoading
+        ? h('div', { style: { padding: '6px 8px', fontSize: '11px', opacity: 0.7 } }, 'Listing .md and .txt files…')
+        : browseEntries.length === 0
+          ? h('div', { style: { padding: '6px 8px', fontSize: '11px', opacity: 0.65 } }, 'No folders or .md / .txt files here.')
+          : browseEntries.map((entry) => h('button', {
+            key: entry.path,
+            type: 'button',
+            className: 'stet-wb-fileBrowserItem',
+            'data-stet-file-entry-kind': entry.kind,
+            'data-stet-file-entry-path': entry.path,
+            onClick: () => {
+              if (entry.kind === 'dir') {
+                void loadBrowseDirectory(entry.path)
+              } else {
+                setFilePathInput(entry.path)
+                void openFileIntoSketchpad(entry.path)
+              }
+            },
+          },
+          h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+            `${entry.kind === 'dir' ? '📁 ' : '📄 '}${entry.name}`),
+          entry.kind === 'file'
+            ? h('span', { style: { opacity: 0.55, fontSize: '10.5px', flex: 'none' } },
+              entry.size >= 1024 ? `${Math.round(entry.size / 1024)} KB` : `${entry.size} B`)
+            : h('span', { style: { opacity: 0.5, fontSize: '10.5px', flex: 'none' } }, '→'))))) : null,
+
+    // Overflow Tools Menu (`⋯`)
     moreMenuOpen ? h('div', {
       className: 'stet-wb-moreMenu',
       role: 'menu',
-      'aria-label': 'Essay tools',
+      'aria-label': isSidebarTab ? 'Draft options' : 'Essay tools',
       'data-stet-palette-more-menu': '',
       onKeyDown: (ev) => {
         if (ev.key === 'Escape') setMoreMenuOpen(false)
       },
     },
-    h('div', { className: 'stet-wb-moreRow' },
+    isSidebarTab && activeDoc ? h('button', {
+      type: 'button',
+      role: 'menuitem',
+      className: 'stet-wb-drawerItem',
+      'data-stet-draft-clear': '',
+      disabled: Boolean(busyAction),
+      title: 'Reset this thread to a fresh blank scratchpad (current draft stays safely in your Stet vault)',
+      onClick: () => { void detachToBlankDraft() },
+    },
+    h('span', null, '✕ Clear draft'),
+    h('span', { style: { opacity: 0.55, fontSize: '11px' } }, 'keeps in vault')) : null,
+    isSidebarTab ? h('button', {
+      type: 'button',
+      role: 'menuitem',
+      className: 'stet-wb-drawerItem',
+      'data-stet-palette-file-toggle': '',
+      disabled: Boolean(busyAction),
+      title: activeMirrorPath
+        ? `Linked to ${displayShortPath(activeMirrorPath)} — open or save another .md / .txt file`
+        : 'Load or save a .md / .txt file on disk (auto-synced)',
+      onClick: toggleFilePicker,
+    },
+    h('span', null, activeDoc ? '📂 Load or save file…' : '📂 Load file…'),
+    activeMirrorPath
+      ? h('span', { style: { opacity: 0.6, fontSize: '11px' } }, displayShortPath(activeMirrorPath).split('/').pop())
+      : null) : null,
+    isSidebarTab ? h('button', {
+      type: 'button',
+      role: 'menuitem',
+      className: 'stet-wb-drawerItem',
+      'data-stet-palette-all-toggle': '',
+      disabled: Boolean(busyAction),
+      title: 'Mount an existing note from your Stet vault into this thread',
+      onClick: () => {
+        setMoreMenuOpen(false)
+        setFilePickerOpen(false)
+        setAllDrawerOpen((open) => !open)
+      },
+    },
+    h('span', null, '📚 Mount vault note…'),
+    snap.essayCount > 0 ? h('span', { style: { opacity: 0.6, fontSize: '11px' } }, String(snap.essayCount)) : null) : null,
+    !isSidebarTab ? h('div', { className: 'stet-wb-moreRow' },
       h('span', null, 'Layout'),
       h('div', {
         className: 'stet-wb-layoutToggle',
@@ -2216,8 +4094,8 @@ export function createV8Palette(React, options = {}) {
         'data-stet-layout-mode': LAYOUT_PRESET_CLASSIC,
         title: 'Classic Split: stacked Essay + Prompter on left beside full-width Thread readout',
         onClick: () => switchLayoutPreset(LAYOUT_PRESET_CLASSIC),
-      }, '◫ Classic Split'))),
-    activeDoc ? h('button', {
+      }, '◫ Classic Split'))) : null,
+    !isSidebarTab && activeDoc ? h('button', {
       type: 'button',
       role: 'menuitem',
       className: 'stet-wb-drawerItem',
@@ -2236,7 +4114,7 @@ export function createV8Palette(React, options = {}) {
     },
     h('span', null, `👻 Ghost Replay${ghostModel.cuts.length > 0 ? ` (${ghostModel.cuts.length})` : ''}`),
     h('span', { style: { opacity: 0.6, fontSize: '11px' } }, ghostOpen ? 'On' : 'Off')) : null,
-    activeDoc ? h('button', {
+    !isSidebarTab && activeDoc ? h('button', {
       type: 'button',
       role: 'menuitem',
       className: 'stet-wb-drawerItem',
@@ -2284,11 +4162,11 @@ export function createV8Palette(React, options = {}) {
     h('span', null, isOffTheRecord ? '🕶 Off-the-Record Scratch (ON)' : '🕶 Off-the-Record Scratch'),
     h('span', { style: { opacity: 0.6, fontSize: '11px' } }, isOffTheRecord ? 'On' : 'Off')) : null) : null,
 
-    // Essay Switcher Dropdown (opened by clicking the button next to the title)
+    // Draft Switcher Dropdown (mount existing vault draft, detach to fresh blank draft, or open file)
     allDrawerOpen ? h('div', {
       className: 'stet-wb-drawer',
       role: 'menu',
-      'aria-label': 'Essays',
+      'aria-label': isSidebarTab ? 'Drafts' : 'Essays',
       'data-stet-palette-drawer': '',
       onKeyDown: (ev) => {
         if (ev.key === 'Escape') setAllDrawerOpen(false)
@@ -2299,7 +4177,7 @@ export function createV8Palette(React, options = {}) {
       const local = parseLocalMeta(doc)
       const label = isCurrent && derivedTitle
         ? derivedTitle
-        : deriveEssayTitle(doc.content, local.title || 'Untitled essay')
+        : deriveEssayTitle(doc.content, local.mirror_path ? fileBaseTitle(local.mirror_path) : (local.title || 'Untitled draft'))
       return h('button', {
         key: doc.id,
         type: 'button',
@@ -2311,21 +4189,39 @@ export function createV8Palette(React, options = {}) {
           if (activeDoc && activeDoc.id !== doc.id && dirtyRef.current) {
             await saveNowRef.current?.()
           }
-          paletteStore.openEssay(doc.id)
+          selectDocForScope(doc.id)
           setAllDrawerOpen(false)
         },
       },
-      h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `${isCurrent ? '✓ ' : ''}${label}`),
-      h('span', { style: { opacity: 0.6, fontSize: '11px', flex: 'none' } }, nodeProvenance(doc)))
+      h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+        `${isCurrent ? '✓ ' : ''}${local.mirror_path ? '📄 ' : ''}${label}`),
+      h('span', { style: { opacity: 0.6, fontSize: '11px', flex: 'none' } },
+        local.mirror_path ? displayShortPath(local.mirror_path).split('/').pop() : nodeProvenance(doc)))
     }),
-    h('button', {
+    isSessionScoped && activeDoc ? h('button', {
+      type: 'button',
+      role: 'menuitem',
+      className: 'stet-wb-drawerItem stet-wb-drawerNew',
+      'data-stet-palette-detach': '',
+      disabled: Boolean(busyAction),
+      onClick: () => { void detachToBlankDraft() },
+    }, '+ Blank draft for this thread') : null,
+    !isSessionScoped ? h('button', {
       type: 'button',
       role: 'menuitem',
       className: 'stet-wb-drawerItem stet-wb-drawerNew',
       'data-stet-palette-drawer-new': '',
       disabled: Boolean(busyAction),
       onClick: () => { void createNewEssay() },
-    }, busyAction === 'new' ? 'Creating…' : '+ New essay')) : null,
+    }, busyAction === 'new' ? 'Creating…' : '+ New note') : null,
+    h('button', {
+      type: 'button',
+      role: 'menuitem',
+      className: 'stet-wb-drawerItem',
+      'data-stet-palette-drawer-open-file': '',
+      disabled: Boolean(busyAction),
+      onClick: toggleFilePicker,
+    }, '📂 Open .md / .txt file…')) : null,
 
     error ? h('div', { className: 'stet-wb-error', role: 'alert' },
       h('span', null, error),
@@ -2335,28 +4231,75 @@ export function createV8Palette(React, options = {}) {
       h('span', null, notice),
       h('button', { type: 'button', className: 'stet-wb-btn stet-wb-btnQuiet', onClick: () => setNotice(null) }, '×')) : null,
 
-    // Active Essay Body or Empty Prompt
+    // Active Draft Body, Lazy Thread-Bound Blank Sheet, or Legacy Empty Prompt
     !activeDoc
-      ? h('div', { className: 'stet-wb-empty' },
-        h('div', null, loading
-          ? 'Loading vault essays…'
-          : (error ? 'Could not load vault essays.' : 'Vault-global Essay Palette — stays with you across chat sessions.')),
-        !loading ? h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
-          error ? h('button', {
+      ? (isSessionScoped && !loading && !error
+        ? h('div', { className: 'stet-wb-blankStage', 'data-stet-draft-lazy-sheet': '' },
+          isSidebarTab ? h('button', {
             type: 'button',
-            className: 'stet-wb-btn',
-            'data-stet-palette-retry': '',
+            className: 'stet-wb-iconBtn stet-wb-blankMoreBtn',
+            'aria-label': 'More draft options',
+            'aria-expanded': moreMenuOpen ? 'true' : 'false',
+            'aria-haspopup': 'menu',
+            'data-stet-palette-more-toggle': '',
+            title: 'Load a file or mount a vault note',
             onClick: () => {
-              setLoading(true)
-              setError(null)
-              void refreshField({ force: true })
+              setAllDrawerOpen(false)
+              setFilePickerOpen(false)
+              setMoreMenuOpen((open) => !open)
             },
-          }, 'Retry') : null,
-          h('button', {
-            type: 'button',
-            className: 'stet-wb-btn stet-wb-btnPrimary',
-            onClick: () => { void createNewEssay() },
-          }, '+ New Essay')) : null)
+          }, '⋯') : null,
+          h('textarea', {
+            className: 'stet-wb-lazySheet',
+            'aria-label': 'Thread draft',
+            'data-stet-draft-lazy-input': '',
+            placeholder: 'Start writing, or ask the thread to draft, edit, or load a file here…',
+            value: lazyText,
+            onChange: (ev) => {
+              const nextVal = ev.target.value
+              setLazyText(nextVal)
+              lazyTextRef.current = nextVal
+              pendingLazySelectionRef.current = ev.target.selectionStart ?? nextVal.length
+              clearLazyMaterializeTimer()
+              if (nextVal.trim().length > 0) {
+                lazyMaterializeTimerRef.current = setTimeout(() => {
+                  lazyMaterializeTimerRef.current = null
+                  void materializeLazyRef.current?.()
+                }, 750)
+              }
+            },
+            onBlur: () => {
+              if (lazyTextRef.current.trim().length > 0) {
+                void materializeLazyRef.current?.()
+              }
+            },
+          }))
+        : h('div', { className: 'stet-wb-empty' },
+          h('div', null, loading
+            ? 'Loading draft…'
+            : (error ? 'Could not load drafts.' : 'Cross-thread sketchpad — write notes or open a .md / .txt file to auto-sync.')),
+          !loading ? h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'center' } },
+            error ? h('button', {
+              type: 'button',
+              className: 'stet-wb-btn',
+              'data-stet-palette-retry': '',
+              onClick: () => {
+                setLoading(true)
+                setError(null)
+                void refreshField({ force: true })
+              },
+            }, 'Retry') : null,
+            h('button', {
+              type: 'button',
+              className: 'stet-wb-btn stet-wb-btnPrimary',
+              onClick: () => { void createNewEssay() },
+            }, isSessionScoped ? '+ Start draft' : '+ New note'),
+            h('button', {
+              type: 'button',
+              className: 'stet-wb-btn',
+              'data-stet-empty-open-file': '',
+              onClick: toggleFilePicker,
+            }, '📂 Open file…')) : null))
       : h(React.Fragment, null,
         // Markdown Formatting Toolbar (attached directly to the Composition editor)
         h('div', {
@@ -2396,34 +4339,7 @@ export function createV8Palette(React, options = {}) {
           'data-stet-palette-cite-toggle': '',
           title: 'Cite an external quote/source without inflating paste_ratio or Author Taste metrics',
           onClick: () => setCiteOpen((open) => !open),
-        }, '+ Cite'),
-        activeLocalMeta.mirror_path ? h('button', {
-          type: 'button',
-          className: 'stet-wb-btn',
-          'data-stet-palette-md-sync': '',
-          title: `Sync external edits from ${activeLocalMeta.mirror_path}`,
-          onClick: async () => {
-            try {
-              const f = fetchImpl === undefined ? globalThis.fetch : fetchImpl
-              if (typeof f !== 'function') return
-              const resp = await f('/api/stet-essay', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-                credentials: 'same-origin',
-                body: JSON.stringify({ method: 'read', params: { path: activeLocalMeta.mirror_path } }),
-              })
-              const body = await resp.json()
-              if (body?.ok && typeof body.value?.text === 'string') {
-                const changed = mountedEditorRef.current?.applyExternalFileDiff?.(body.value.text)
-                setNotice(changed
-                  ? `Synced external .md diff from ${activeLocalMeta.mirror_path}.`
-                  : `${activeLocalMeta.mirror_path} is already in sync.`)
-              }
-            } catch (err) {
-              setError(err?.message || String(err))
-            }
-          },
-        }, '⇄ .md') : null),
+        }, '+ Cite')),
 
         citeOpen ? h('form', {
           className: 'stet-wb-citeDrawer',
@@ -2526,7 +4442,7 @@ export function createV8Palette(React, options = {}) {
                 'data-stet-v8-editor-host': activeDoc.id,
                 onBlur: () => {
                   markTypingBurstActivity(false)
-                  if (shreddingDocIdRef.current === activeDoc?.id) return
+                  if (shreddingDocIdRef.current === activeDoc?.id || (activeDoc?.id && shreddingDocIds.has(activeDoc.id))) return
                   if (dirtyRef.current) void saveNowRef.current?.()
                 },
               }))),
@@ -2664,10 +4580,10 @@ export function createV8Palette(React, options = {}) {
             'data-stet-ghost-preview': '',
           },
           diffSegs.map((seg, i) => seg.kind === 'removed_in_live'
-            ? h('div', { key: i }, h('span', { className: 'stet-wb-ghostDel' }, `− ${seg.text}`))
+            ? h('div', { key: i }, h('span', { className: 'stet-wb-ghostDel' }, renderCjk(React, `− ${seg.text}`)))
             : seg.kind === 'added_in_live'
-              ? h('div', { key: i }, h('span', { className: 'stet-wb-ghostIns' }, `+ ${seg.text}`))
-              : (seg.text === '\n' ? null : h('div', { key: i, style: { opacity: 0.78 } }, seg.text)))) : null,
+              ? h('div', { key: i }, h('span', { className: 'stet-wb-ghostIns' }, renderCjk(React, `+ ${seg.text}`)))
+              : (seg.text === '\n' ? null : h('div', { key: i, style: { opacity: 0.78 } }, renderCjk(React, seg.text))))) : null,
           ghostModel.cuts.length > 0
             ? h('div', { className: 'stet-wb-ghostCuts', 'data-stet-ghost-cuts': ghostModel.cuts.length },
               h('div', { style: { fontSize: '11px', opacity: 0.75, fontWeight: 600 } },
@@ -2678,7 +4594,7 @@ export function createV8Palette(React, options = {}) {
                 'data-stet-ghost-cut-item': idx,
               },
               h('div', { style: { minWidth: 0, flex: '1 1 auto' } },
-                h('div', { className: 'stet-wb-ghostDel', style: { textDecoration: 'none', display: 'inline-block' } }, `“${cut.text}”`),
+                h('div', { className: 'stet-wb-ghostDel', style: { textDecoration: 'none', display: 'inline-block' } }, renderCjk(React, `“${cut.text}”`)),
                 cut.detail ? h('span', { style: { marginLeft: '6px', fontSize: '10.5px', opacity: 0.65 } }, `(${cut.detail})`) : null),
               h('button', {
                 type: 'button',
@@ -2720,8 +4636,10 @@ export function createV8Palette(React, options = {}) {
           onGraphMutated: () => refreshField({ force: true }),
         })) : null,
 
-        // Explicit Seam Bridge + Stet Ontological Meme Hubs Footer
-        h('footer', { className: 'stet-wb-footer' },
+        // Explicit Seam Bridge Footer:
+        // - In `sidebar-tab` mode, the thread already sees this Draft live via `<stet_composition>`,
+        //   so `Attach draft` is omitted and `Quote selection` appears only when text is selected.
+        (!isSidebarTab || hasEditorSelection) ? h('footer', { className: 'stet-wb-footer' },
           h('div', { className: 'stet-wb-seamBtns' },
             h('button', {
               type: 'button',
@@ -2730,14 +4648,14 @@ export function createV8Palette(React, options = {}) {
               title: 'Insert selected passage (or current block) with anchor_tx_id into Head Prompter',
               onClick: () => { void sendToHeadPrompter('quote') },
             }, '↑ Quote selection to prompt'),
-            h('button', {
+            !isSidebarTab ? h('button', {
               type: 'button',
               className: 'stet-wb-btn',
               'data-stet-palette-attach': '',
               title: 'Insert read-only essay snapshot with anchor_tx_id into Head Prompter',
               onClick: () => { void sendToHeadPrompter('essay') },
-            }, '📎 Attach essay to prompt'),
-            h('button', {
+            }, '📎 Attach essay to prompt') : null,
+            !isSessionScoped ? h('button', {
               type: 'button',
               className: 'stet-wb-btn' + (chatPinned ? ' stet-wb-btnPrimary' : ''),
               'aria-pressed': chatPinned ? 'true' : 'false',
@@ -2754,9 +4672,255 @@ export function createV8Palette(React, options = {}) {
                     : 'Unpinned automatic chat-turn linking for this essay.')
                 } catch { /* ignore */ }
               },
-            }, chatPinned ? '🔗 Chat pinned' : '🔗 Pin chat'))),
+            }, chatPinned ? '🔗 Chat pinned' : '🔗 Pin chat') : null)) : null,
       ),
     )
+  }
+
+  /**
+   * Native DSH right-sidebar (`sidebar.right.pane.tab`) Draft tab body.
+   */
+  function DraftTabBody(props = {}) {
+    const { sessionId, useTabInfo } = props
+    const info = typeof useTabInfo === 'function' ? useTabInfo() : null
+    const tabVisible = info?.tab?.visible !== false
+    const tabIdentity = info?.tab?.contentId || info?.tab?.id || null
+    const rawParamDocId = info?.tab?.navigation?.params?.docId
+    const initialDocId = typeof rawParamDocId === 'string' && rawParamDocId.trim()
+      ? rawParamDocId.trim()
+      : null
+    return h(EssayWorkbench, {
+      sessionId: typeof sessionId === 'string' && sessionId ? sessionId : null,
+      tabId: tabIdentity,
+      initialDocId,
+      mode: 'sidebar-tab',
+      tabVisible,
+    })
+  }
+
+  /**
+   * Native DSH right-sidebar (`sidebar.right.pane.tab.title`) Draft tab chip title.
+   */
+  function DraftTabTitle(props = {}) {
+    const { sessionId, useTabInfo } = props
+    const info = typeof useTabInfo === 'function' ? useTabInfo() : null
+    const snap = usePaletteSnapshot()
+    const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
+    const tabIdentity = info?.tab?.contentId || info?.tab?.id || null
+    const tabKey = makeDraftTabKey(sid, tabIdentity)
+    const liveMeta = tabKey ? paletteStore.getLiveDraftMeta(tabKey) : null
+    const docId = tabIdentity && tabKey
+      ? (snap.tabBindings?.[tabKey] || null)
+      : (sid ? (snap.sessionBindings?.[sid] || null) : null)
+    const docNode = docId && snap.fieldState
+      ? snap.fieldState.nodes.find((n) => n && n.id === docId) || null
+      : null
+    const local = docNode ? parseLocalMeta(docNode) : {}
+    const mirrorPath = liveMeta?.mirrorPath || (typeof local.mirror_path === 'string' ? local.mirror_path : '')
+    const rawLabel = liveMeta?.title
+      || (docNode ? deriveEssayTitle(docNode.content, mirrorPath ? fileBaseTitle(mirrorPath) : (local.title || 'Draft')) : '')
+      || 'Draft'
+    const shortLabel = rawLabel.length > 26 ? `${rawLabel.slice(0, 25)}\u2026` : rawLabel
+
+    return h('span', { className: 'stet-wb-tabTitleWrap', 'data-stet-draft-tab-title': '' },
+      h(DraftTabIcon, { size: 14 }),
+      h('span', { className: 'stet-wb-tabTitleText', title: rawLabel }, shortLabel),
+      liveMeta?.dirty ? h('span', { className: 'stet-wb-tabDirtyDot', 'aria-label': 'Unsaved changes' }) : null)
+  }
+
+  /**
+   * Lightweight `conversation.session.header.actions` coordinator for native `sidebarRight`:
+   * 1. Auto-opens the `Draft` tab once per thread (respecting manual close/collapse afterwards).
+   * 2. Reveals `Draft` automatically if the agent writes via `stet_composition` while closed.
+   * 3. Offers a quiet 1-click `Draft` header button to reopen or focus the Draft tab anytime.
+   */
+  function createDraftSessionCoordinator({ sidebarRight, headMode, storage } = {}) {
+    const store = storage || options.storage || (typeof window !== 'undefined' ? window.localStorage : null)
+    const readAutoOpened = () => {
+      const list = readJsonStorage(store, PALETTE_AUTO_OPENED_KEY, [])
+      return new Set(Array.isArray(list) ? list.filter((s) => typeof s === 'string' && s) : [])
+    }
+    const markAutoOpened = (sid) => {
+      const set = readAutoOpened()
+      if (set.has(sid)) return
+      set.add(sid)
+      const trimmed = [...set].slice(-500)
+      writeJsonStorage(store, PALETTE_AUTO_OPENED_KEY, trimmed)
+    }
+
+    return function DraftSessionCoordinator(props = {}) {
+      const sid = typeof props.sessionId === 'string' && props.sessionId.trim() ? props.sessionId.trim() : null
+      const [mode, setMode] = useState(headMode ? headMode.mode : HEAD_MODE_V8)
+      const agentRevRef = useRef(null)
+
+      useEffect(() => {
+        if (!headMode) return undefined
+        const unsub = headMode.subscribe(setMode)
+        void headMode.decide(typeof fetch === 'function' ? fetch : undefined)
+        return unsub
+      }, [])
+
+      // Record active session and respectfully auto-open Draft on first visit to a session.
+      useEffect(() => {
+        if (mode !== HEAD_MODE_V8 || !sid || !sidebarRight) return undefined
+        paletteStore.setLastActiveSessionId(sid)
+        if (readAutoOpened().has(sid)) return undefined
+
+        let cancelled = false
+        let attempts = 0
+        let retryTimer = null
+
+        const tryAutoOpen = () => {
+          if (cancelled) return
+          let existingTabs = []
+          try {
+            existingTabs = typeof sidebarRight.tabsIn === 'function'
+              ? (sidebarRight.tabsIn(sid) || [])
+              : []
+          } catch {
+            existingTabs = []
+          }
+
+          if (existingTabs.some((t) => t && t.kind === STET_DRAFT_TAB_KIND)) {
+            markAutoOpened(sid)
+            return
+          }
+
+          try {
+            const soleGuide = existingTabs.length === 1 && existingTabs[0]?.kind === 'guide'
+              ? existingTabs[0]
+              : null
+            if (typeof sidebarRight.openTabIn === 'function') {
+              sidebarRight.openTabIn(
+                sid,
+                STET_DRAFT_TAB_KIND,
+                soleGuide ? { replaceTab: soleGuide.id } : {},
+              )
+            } else if (typeof sidebarRight.openTab === 'function') {
+              sidebarRight.openTab(
+                STET_DRAFT_TAB_KIND,
+                soleGuide ? { replaceTab: soleGuide.id } : {},
+              )
+            }
+            const afterTabs = typeof sidebarRight.tabsIn === 'function'
+              ? (sidebarRight.tabsIn(sid) || [])
+              : []
+            if (afterTabs.some((t) => t && t.kind === STET_DRAFT_TAB_KIND)) {
+              markAutoOpened(sid)
+              return
+            }
+          } catch {
+            // Session's rightbar store may not be adopted yet; retry briefly.
+          }
+          if (attempts < 10) {
+            attempts += 1
+            retryTimer = setTimeout(tryAutoOpen, 120)
+          }
+        }
+
+        tryAutoOpen()
+        return () => {
+          cancelled = true
+          if (retryTimer !== null) clearTimeout(retryTimer)
+        }
+      }, [mode, sid])
+
+      // If Draft tab is closed/hidden and the agent writes via `stet_composition`, auto-reveal Draft!
+      // Skips polling while Draft tab is already visible (EssayWorkbench owns polling then).
+      useEffect(() => {
+        if (mode !== HEAD_MODE_V8 || !sid || !sidebarRight || syncPollMs <= 0) return undefined
+        let cancelled = false
+        const poll = async () => {
+          if (cancelled || hasVisibleDraftTab(sid)) return
+          try {
+            const res = await callV8('composition_sync', { session_id: sid })
+            if (cancelled || !res || typeof res.agent_revision !== 'number') return
+            const prevRev = lastSeenAgentRevBySession.has(sid)
+              ? lastSeenAgentRevBySession.get(sid)
+              : agentRevRef.current
+            if (prevRev === null) {
+              agentRevRef.current = res.agent_revision
+              lastSeenAgentRevBySession.set(sid, res.agent_revision)
+              return
+            }
+            if (res.agent_revision <= prevRev) return
+            agentRevRef.current = res.agent_revision
+            lastSeenAgentRevBySession.set(sid, res.agent_revision)
+            if (typeof res.bound_doc_id === 'string' && res.bound_doc_id) {
+              const targetDocId = res.bound_doc_id
+              paletteStore.bindSession(sid, targetDocId)
+              const tabs = typeof sidebarRight.tabsIn === 'function' ? (sidebarRight.tabsIn(sid) || []) : []
+              const draftTabs = tabs.filter((t) => t && t.kind === STET_DRAFT_TAB_KIND)
+              const matchingTab = draftTabs.find((t) => paletteStore.getTabDocId(makeDraftTabKey(sid, t)) === targetDocId)
+              const blankTab = !matchingTab
+                ? draftTabs.find((t) => !paletteStore.getTabDocId(makeDraftTabKey(sid, t)))
+                : null
+              const targetTab = matchingTab || blankTab || null
+              if (targetTab) {
+                if (!matchingTab) {
+                  paletteStore.bindTab(makeDraftTabKey(sid, targetTab), targetDocId, { sessionId: sid })
+                }
+                if (typeof sidebarRight.isExpanded === 'function' && !sidebarRight.isExpanded()) {
+                  sidebarRight.toggleExpanded?.()
+                }
+                sidebarRight.focus?.(targetTab.id)
+              } else {
+                sidebarRight.openTabIn?.(sid, STET_DRAFT_TAB_KIND, { params: { docId: targetDocId } })
+              }
+            } else {
+              // Agent cleared/detached the draft while closed — sync binding quietly without popping the tab open.
+              paletteStore.bindSession(sid, null)
+            }
+          } catch {
+            // Ignore transient sync errors.
+          }
+        }
+        const timer = setInterval(() => { void poll() }, Math.max(syncPollMs, 2400))
+        return () => {
+          cancelled = true
+          clearInterval(timer)
+        }
+      }, [mode, sid])
+
+      if (mode !== HEAD_MODE_V8 || !sid || !sidebarRight) return null
+
+      const openDraftTab = () => {
+        const tabs = typeof sidebarRight.tabsIn === 'function' ? (sidebarRight.tabsIn(sid) || []) : []
+        const soleGuide = tabs.length === 1 && tabs[0]?.kind === 'guide' ? tabs[0] : null
+        const draftTabs = tabs.filter((t) => t && t.kind === STET_DRAFT_TAB_KIND)
+        if (draftTabs.length > 0) {
+          const expanded = typeof sidebarRight.isExpanded === 'function' ? sidebarRight.isExpanded() : true
+          const activeTab = typeof sidebarRight.active === 'function' ? sidebarRight.active() : null
+          if (!expanded) {
+            sidebarRight.toggleExpanded?.()
+            sidebarRight.focus?.(draftTabs[draftTabs.length - 1].id)
+            return
+          }
+          if (activeTab && activeTab.kind !== STET_DRAFT_TAB_KIND) {
+            sidebarRight.focus?.(draftTabs[draftTabs.length - 1].id)
+            return
+          }
+        }
+        // No Draft tab open yet, OR already viewing a Draft tab: open a brand-new blank Draft tab alongside existing ones!
+        if (typeof sidebarRight.openTabIn === 'function') {
+          sidebarRight.openTabIn(sid, STET_DRAFT_TAB_KIND, soleGuide ? { replaceTab: soleGuide.id } : {})
+        } else {
+          sidebarRight.openTab?.(STET_DRAFT_TAB_KIND, soleGuide ? { replaceTab: soleGuide.id } : {})
+        }
+      }
+
+      return h(React.Fragment, null,
+        h('style', null, PALETTE_CSS),
+        h('button', {
+          type: 'button',
+          className: 'stet-wb-headerDraftBtn',
+          'data-stet-header-draft-btn': '',
+          title: 'Open or focus this thread\'s Draft tab in the right panel',
+          onClick: openDraftTab,
+        },
+        h(DraftTabIcon, { size: 14 }),
+        h('span', null, 'Draft')))
+    }
   }
 
   /**
@@ -2765,10 +4929,11 @@ export function createV8Palette(React, options = {}) {
    */
   function WorkbenchPortalAnchor() {
     const ownerIdRef = useRef(`wb-aside-${Math.random().toString(36).slice(2)}`)
+    const snap = usePaletteSnapshot()
     const hostEl = useWorkbenchHost()
     const [claimed, setClaimed] = useState(false)
 
-    useEffect(() => {
+    useIsoLayoutEffect(() => {
       const id = ownerIdRef.current
       if (hostEl && paletteStore.claimPortal(id)) {
         setClaimed(true)
@@ -2779,7 +4944,7 @@ export function createV8Palette(React, options = {}) {
       }
       setClaimed(false)
       return undefined
-    }, [hostEl])
+    }, [hostEl, snap.portalOwner])
 
     const portal = hostEl && claimed ? resolvePortal() : null
     return h(React.Fragment, null,
@@ -2833,7 +4998,7 @@ export function createV8Palette(React, options = {}) {
         }
       }, [mode, snap.fieldState])
 
-      useEffect(() => {
+      useIsoLayoutEffect(() => {
         const id = ownerIdRef.current
         if (mode === HEAD_MODE_V8 && hostEl && paletteStore.claimPortal(id)) {
           setClaimed(true)
@@ -2868,5 +5033,10 @@ export function createV8Palette(React, options = {}) {
     EssayWorkbench,
     WorkbenchPortalAnchor,
     createInputLeftSlot,
+    DraftTabIcon,
+    DraftTabTitle,
+    DraftTabBody,
+    createDraftSessionCoordinator,
+    handleDraftTabClosed,
   }
 }

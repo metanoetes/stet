@@ -139,7 +139,7 @@ test('v8 mode: apply registers only the v8 vault route, no v7 tools, and never s
   const { ctx, effects, toolDefs } = fakeCtx(webServer, directory)
   plugin.apply(ctx, { v8Field: true })
 
-  assert.deepEqual(webServer.registrations.map((row) => row.path), ['/api/stet-v8', '/api/stet-essay'])
+  assert.deepEqual(webServer.registrations.map((row) => row.path), ['/api/stet-v8', '/api/stet-essay', '/api/stet-cjk'])
   assert.ok(webServer.registrations.every((row) => row.kind === 'exact' && row.auth === 'required'))
   assert.equal(webServer.registrations.some((row) => row.path === '/api/stet'), false,
     'the legacy v7 route is not registered against the v8 vault file')
@@ -164,7 +164,7 @@ test('v7 mode: apply keeps the legacy route and registers no v8 route', async (t
   const { ctx, effects, toolDefs } = fakeCtx(webServer, directory)
   plugin.apply(ctx, { v8Field: false })
 
-  assert.deepEqual(webServer.registrations.map((row) => row.path), ['/api/stet', '/api/stet-essay'])
+  assert.deepEqual(webServer.registrations.map((row) => row.path), ['/api/stet', '/api/stet-essay', '/api/stet-cjk'])
   assert.equal(webServer.registrations.some((row) => row.path === '/api/stet-v8'), false)
   assert.deepEqual(toolDefs.map((tool) => tool.name), [
     'stet_link', 'stet_posts', 'stet_arrows', 'stet_search', 'stet_walk', 'stet_context',
@@ -297,7 +297,7 @@ test('real daemon: document → draft → settle → read through the v8 route',
 
   // FTS was written in the settle transaction; the floor is lowered because RRF over a
   // two-node corpus scores every single-route hit under the default 0.20.
-  const found = await invokeHttp(route.handler, { method: 'search_field', params: { query: 'drafted', limit: 10, min_score: 0.01 } })
+  const found = await invokeHttp(route.handler, { method: 'search_field', params: { query: 'paragraph', limit: 10, min_score: 0.01 } })
   assert.equal(found.body.ok, true, JSON.stringify(found.body))
   assert.deepEqual(found.body.value.items.map((hit) => hit.node.id), [minted.id],
     'the settled node is readable through search')

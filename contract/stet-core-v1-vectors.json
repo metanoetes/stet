@@ -3,34 +3,34 @@
     "domain": "stet.attestation.v1",
     "envelope": {
       "author_pubkey": "d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86",
-      "created_at": 1798248485831,
-      "id": "d06c9d8a54adc8d03b2b86a8c18f00ddd50d7ac667f485bffe8a5fee3b297c50",
+      "created_at": 1798565712611,
+      "id": "86583a774cdcb9110d3b3471f70649bbb15b22f0ab6d2a7dfcac45b05a16022f",
       "record": "attestation",
-      "sig": "02edb1493e3dcb8e60dcaa59b6cafe8681cf44c7c40fdee9fa63beea7870b82b361d35a2e72686755052f015d6a9be57a5e20e288cffc2ffc095f3f583460639",
+      "sig": "ae539919d2b261d2a4744eabdeb270e3be99c63503d562d2ef61bc482b48c3408afc9661eb0c3c19de1fe528d25baa9194ed855740d1c4b43722500f45e77ff9",
       "standing": "canon",
-      "target_id": "69193b7374daf8cd085a3ade13a999c1e0873774f0b16fb8217bc858a7f769f1",
+      "target_id": "8d1f067f45ca01f3dfe12cb4e03016c6da67486edcaeaf9137d23a44b7e70a82",
       "v": 1,
       "valid_until": null
     },
-    "expected_id": "d06c9d8a54adc8d03b2b86a8c18f00ddd50d7ac667f485bffe8a5fee3b297c50",
-    "expected_unsigned_jcs": "{\"author_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"created_at\":1798248485831,\"record\":\"attestation\",\"standing\":\"canon\",\"target_id\":\"69193b7374daf8cd085a3ade13a999c1e0873774f0b16fb8217bc858a7f769f1\",\"v\":1,\"valid_until\":null}"
+    "expected_id": "86583a774cdcb9110d3b3471f70649bbb15b22f0ab6d2a7dfcac45b05a16022f",
+    "expected_unsigned_jcs": "{\"author_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"created_at\":1798565712611,\"record\":\"attestation\",\"standing\":\"canon\",\"target_id\":\"8d1f067f45ca01f3dfe12cb4e03016c6da67486edcaeaf9137d23a44b7e70a82\",\"v\":1,\"valid_until\":null}"
   },
   "delegation": {
     "domain": "stet.delegation.v1",
     "envelope": {
       "author_role": "bot",
       "child_pubkey": "a0796fd68baeac4cbc5b3e17fdde1f3fd744caaece3c5dae9310b0c520cc23b7",
-      "created_at": 1798248485828,
+      "created_at": 1798565712592,
       "expires_at": null,
-      "id": "5714fdf4f83e50177dbba1c0dda149293496f5604767a34cb9a6da7f54ad7fc1",
+      "id": "2f4e7fd0c64a20eb097b3d93aff600ab2858ec3975c9438c96cb058cca5db233",
       "label": "stet-mcp",
       "operator_pubkey": "d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86",
       "record": "delegation",
-      "sig": "28241333e2f1e3157d32196fb9a0b70f8a709afe9f38ca6f4b563bdca638ce6f28ea572e1d24e247fcd719cec897ded6388353ab8104333e46dfe95813b2d5e2",
+      "sig": "b72d3feb5f4b5bf437449dfa1fabbd22810e08716f2eb4dbd56806af0c83cdb59674cc8826bc720023f7a7e57edc91a052c80d8255fefdd18325a88ea425cc7f",
       "v": 1
     },
-    "expected_id": "5714fdf4f83e50177dbba1c0dda149293496f5604767a34cb9a6da7f54ad7fc1",
-    "expected_unsigned_jcs": "{\"author_role\":\"bot\",\"child_pubkey\":\"a0796fd68baeac4cbc5b3e17fdde1f3fd744caaece3c5dae9310b0c520cc23b7\",\"created_at\":1798248485828,\"expires_at\":null,\"label\":\"stet-mcp\",\"operator_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"record\":\"delegation\",\"v\":1}"
+    "expected_id": "2f4e7fd0c64a20eb097b3d93aff600ab2858ec3975c9438c96cb058cca5db233",
+    "expected_unsigned_jcs": "{\"author_role\":\"bot\",\"child_pubkey\":\"a0796fd68baeac4cbc5b3e17fdde1f3fd744caaece3c5dae9310b0c520cc23b7\",\"created_at\":1798565712592,\"expires_at\":null,\"label\":\"stet-mcp\",\"operator_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"record\":\"delegation\",\"v\":1}"
   },
   "genesis_census_v1": {
     "census_id": "genesis-census-v1",
@@ -2469,21 +2469,21 @@
   "nostr_event": {
     "event": {
       "content": "A protocol stays adoptable only when its wire surface is small and storage-agnostic.",
-      "created_at": 1798248485,
-      "id": "95b604913416fdb5ad19707a4a04eb587546e7e4115637c2b53189a748161ae3",
+      "created_at": 1798565712,
+      "id": "b36be8c4fdef4004ca71e4629d4ba01d2526065ca6443f12b4fc374e5ff1a501",
       "kind": 4881,
       "pubkey": "d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86",
-      "sig": "047ef7f040c47af99f5cafc56180290ae6ebe7ae86dda09571fcbfe31959a96fae81e5a731041e33db0dac8185873e6e4ddaa30443472ec628a7afc8e1e1aa4d",
+      "sig": "af93f650bcd5bfb1dcf7980c64cf3488ba77da437255722e3f357b8dd6d2b5867cf1602c5786c47d8951901370c4660ed6fb50fb14ba31628acee618413cea64",
       "tags": [
         [
           "stet",
           "v1",
           "node",
-          "f73a3f6c7bbe1e8396e10fbdec96ef18edabe241f7178038fdafa99330665ece"
+          "84435a62c25bd5eda148b64eeb90dd176df4aa2b834e7f1d965179204a728586"
         ],
         [
           "d",
-          "f73a3f6c7bbe1e8396e10fbdec96ef18edabe241f7178038fdafa99330665ece"
+          "84435a62c25bd5eda148b64eeb90dd176df4aa2b834e7f1d965179204a728586"
         ],
         [
           "k",
@@ -2491,32 +2491,32 @@
         ],
         [
           "stet_envelope",
-          "{\"author_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"author_role\":\"human\",\"content\":\"A protocol stays adoptable only when its wire surface is small and storage-agnostic.\",\"created_at\":1798248485821,\"id\":\"f73a3f6c7bbe1e8396e10fbdec96ef18edabe241f7178038fdafa99330665ece\",\"kind\":\"block\",\"meta\":{\"head_hash\":\"\",\"heads\":[],\"topic\":\"protocol-minimalism\"},\"parent_id\":null,\"record\":\"node\",\"sig\":\"a51b0788835def4062860338cf710891a48758887fe88dbbdeecb301692377e165defedec46819e146a451d15f565989e28875ad6889537aa962383d231684b1\",\"span\":null,\"v\":1}"
+          "{\"author_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"author_role\":\"human\",\"content\":\"A protocol stays adoptable only when its wire surface is small and storage-agnostic.\",\"created_at\":1798565712557,\"id\":\"84435a62c25bd5eda148b64eeb90dd176df4aa2b834e7f1d965179204a728586\",\"kind\":\"block\",\"meta\":{\"head_hash\":\"\",\"heads\":[],\"topic\":\"protocol-minimalism\"},\"parent_id\":null,\"record\":\"node\",\"sig\":\"165154c723c24209d46ee19c895b81942099c553aee5880e04440264650397d6e40ab11a11fa8eec5fa2c2d86be2722e3282f89dc5154c581a8efbfd7603b48b\",\"span\":null,\"v\":1}"
         ]
       ]
     },
-    "expected_recovered_node_id": "f73a3f6c7bbe1e8396e10fbdec96ef18edabe241f7178038fdafa99330665ece"
+    "expected_recovered_node_id": "84435a62c25bd5eda148b64eeb90dd176df4aa2b834e7f1d965179204a728586"
   },
   "signed_arrow": {
     "domain": "stet.arrow.v1",
     "envelope": {
       "author_pubkey": "a0796fd68baeac4cbc5b3e17fdde1f3fd744caaece3c5dae9310b0c520cc23b7",
-      "created_at": 1798248485830,
-      "id": "69193b7374daf8cd085a3ade13a999c1e0873774f0b16fb8217bc858a7f769f1",
+      "created_at": 1798565712603,
+      "id": "8d1f067f45ca01f3dfe12cb4e03016c6da67486edcaeaf9137d23a44b7e70a82",
       "meta": {
         "rationale": "Traced provenance operationalizes small-wire verification."
       },
       "record": "arrow",
       "role": "associative",
-      "sig": "1a5efb5b08f45575d924fc4174c6e428381ed938ca4e9237cfbd1c1c8acc3d5acb679437c7b8e885a7817560f833a71ae1848d5a058614fc6e6dd28347ed67af",
-      "source_id": "d3c4dbe8fa3ba7fa51e604641d50914f757c213f6d323d0dd04a60600887884c",
-      "target_id": "f73a3f6c7bbe1e8396e10fbdec96ef18edabe241f7178038fdafa99330665ece",
+      "sig": "728a3eb457766bb51f5bfb4624afdae27e424bc231a697337122fa572c193a9a96b95c7d84e5ab664324af8d43098b23345bbad6b53b95991b20c8ccab00ea40",
+      "source_id": "07b6c22a22a7d32bd302cd267db5d60666db32c9022d68657795c6784fcbf9ee",
+      "target_id": "84435a62c25bd5eda148b64eeb90dd176df4aa2b834e7f1d965179204a728586",
       "type": "supports",
       "v": 1,
-      "valid_from": 1798248485830
+      "valid_from": 1798565712603
     },
-    "expected_digest": "69193b7374daf8cd085a3ade13a999c1e0873774f0b16fb8217bc858a7f769f1",
-    "expected_unsigned_jcs": "{\"author_pubkey\":\"a0796fd68baeac4cbc5b3e17fdde1f3fd744caaece3c5dae9310b0c520cc23b7\",\"created_at\":1798248485830,\"meta\":{\"rationale\":\"Traced provenance operationalizes small-wire verification.\"},\"record\":\"arrow\",\"role\":\"associative\",\"source_id\":\"d3c4dbe8fa3ba7fa51e604641d50914f757c213f6d323d0dd04a60600887884c\",\"target_id\":\"f73a3f6c7bbe1e8396e10fbdec96ef18edabe241f7178038fdafa99330665ece\",\"type\":\"supports\",\"v\":1,\"valid_from\":1798248485830}"
+    "expected_digest": "8d1f067f45ca01f3dfe12cb4e03016c6da67486edcaeaf9137d23a44b7e70a82",
+    "expected_unsigned_jcs": "{\"author_pubkey\":\"a0796fd68baeac4cbc5b3e17fdde1f3fd744caaece3c5dae9310b0c520cc23b7\",\"created_at\":1798565712603,\"meta\":{\"rationale\":\"Traced provenance operationalizes small-wire verification.\"},\"record\":\"arrow\",\"role\":\"associative\",\"source_id\":\"07b6c22a22a7d32bd302cd267db5d60666db32c9022d68657795c6784fcbf9ee\",\"target_id\":\"84435a62c25bd5eda148b64eeb90dd176df4aa2b834e7f1d965179204a728586\",\"type\":\"supports\",\"v\":1,\"valid_from\":1798565712603}"
   },
   "signed_node": {
     "domain": "stet.node.v1",
@@ -2524,8 +2524,8 @@
       "author_pubkey": "d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86",
       "author_role": "human",
       "content": "A protocol stays adoptable only when its wire surface is small and storage-agnostic.",
-      "created_at": 1798248485821,
-      "id": "f73a3f6c7bbe1e8396e10fbdec96ef18edabe241f7178038fdafa99330665ece",
+      "created_at": 1798565712557,
+      "id": "84435a62c25bd5eda148b64eeb90dd176df4aa2b834e7f1d965179204a728586",
       "kind": "block",
       "meta": {
         "head_hash": "",
@@ -2534,12 +2534,12 @@
       },
       "parent_id": null,
       "record": "node",
-      "sig": "a51b0788835def4062860338cf710891a48758887fe88dbbdeecb301692377e165defedec46819e146a451d15f565989e28875ad6889537aa962383d231684b1",
+      "sig": "165154c723c24209d46ee19c895b81942099c553aee5880e04440264650397d6e40ab11a11fa8eec5fa2c2d86be2722e3282f89dc5154c581a8efbfd7603b48b",
       "span": null,
       "v": 1
     },
-    "expected_digest": "f73a3f6c7bbe1e8396e10fbdec96ef18edabe241f7178038fdafa99330665ece",
-    "expected_unsigned_jcs": "{\"author_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"author_role\":\"human\",\"content\":\"A protocol stays adoptable only when its wire surface is small and storage-agnostic.\",\"created_at\":1798248485821,\"kind\":\"block\",\"meta\":{\"head_hash\":\"\",\"heads\":[],\"topic\":\"protocol-minimalism\"},\"parent_id\":null,\"record\":\"node\",\"span\":null,\"v\":1}"
+    "expected_digest": "84435a62c25bd5eda148b64eeb90dd176df4aa2b834e7f1d965179204a728586",
+    "expected_unsigned_jcs": "{\"author_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"author_role\":\"human\",\"content\":\"A protocol stays adoptable only when its wire surface is small and storage-agnostic.\",\"created_at\":1798565712557,\"kind\":\"block\",\"meta\":{\"head_hash\":\"\",\"heads\":[],\"topic\":\"protocol-minimalism\"},\"parent_id\":null,\"record\":\"node\",\"span\":null,\"v\":1}"
   },
   "spec": "stet-core/v1",
   "traced_node": {
@@ -2548,8 +2548,8 @@
       "author_pubkey": "d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86",
       "author_role": "human",
       "content": "The draft is lossy; the trace commits to lived composition without leaking raw keystrokes.",
-      "created_at": 1798248485824,
-      "id": "d3c4dbe8fa3ba7fa51e604641d50914f757c213f6d323d0dd04a60600887884c",
+      "created_at": 1798565712570,
+      "id": "07b6c22a22a7d32bd302cd267db5d60666db32c9022d68657795c6784fcbf9ee",
       "kind": "block",
       "meta": {
         "head_hash": "",
@@ -2565,12 +2565,12 @@
       },
       "parent_id": null,
       "record": "node",
-      "sig": "cdfc8ad059003029c7cf6936cdc66125bfbf00e7748f036b5f51a7437a1fed5eb5c3960e21cfee8e0a6356d172ce33a08d2893951c09415cd4b35a6471dc40f3",
+      "sig": "8ec68d602e6553fb6300965afbd89e3ba628ff702b960cf45b7ed4920bceaf0ee52f876748cb7b57d6145d1f84e3c1f462922aa4fb0237b4451020e80010b471",
       "span": null,
       "v": 1
     },
-    "expected_digest": "d3c4dbe8fa3ba7fa51e604641d50914f757c213f6d323d0dd04a60600887884c",
-    "expected_unsigned_jcs": "{\"author_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"author_role\":\"human\",\"content\":\"The draft is lossy; the trace commits to lived composition without leaking raw keystrokes.\",\"created_at\":1798248485824,\"kind\":\"block\",\"meta\":{\"head_hash\":\"\",\"heads\":[],\"trace\":{\"burst_count\":3,\"edit_span_ms\":240000,\"paste_ratio\":0.18,\"revision_count\":2,\"schema\":\"stet.trace.v1\",\"trace_root_hash\":\"c1ea6b3a37e306024f2f1aa69966fedfdf102606f2b6da5c03d997cfb79c9b03\"}},\"parent_id\":null,\"record\":\"node\",\"span\":null,\"v\":1}",
+    "expected_digest": "07b6c22a22a7d32bd302cd267db5d60666db32c9022d68657795c6784fcbf9ee",
+    "expected_unsigned_jcs": "{\"author_pubkey\":\"d11bf9c23d7d94b91d5369ff9569b5d7926acae1849946b87a45c94279941b86\",\"author_role\":\"human\",\"content\":\"The draft is lossy; the trace commits to lived composition without leaking raw keystrokes.\",\"created_at\":1798565712570,\"kind\":\"block\",\"meta\":{\"head_hash\":\"\",\"heads\":[],\"trace\":{\"burst_count\":3,\"edit_span_ms\":240000,\"paste_ratio\":0.18,\"revision_count\":2,\"schema\":\"stet.trace.v1\",\"trace_root_hash\":\"c1ea6b3a37e306024f2f1aa69966fedfdf102606f2b6da5c03d997cfb79c9b03\"}},\"parent_id\":null,\"record\":\"node\",\"span\":null,\"v\":1}",
     "inclusion_proof": {
       "leaf": {
         "chars_deleted": 12,

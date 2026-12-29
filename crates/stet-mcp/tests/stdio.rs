@@ -174,7 +174,7 @@ fn seed_vault(path: &Path) {
     vault.close().unwrap();
 }
 
-const TOOL_NAMES: [&str; 21] = [
+const TOOL_NAMES: [&str; 26] = [
     "search_field",
     "query_timeline",
     "get_session_turns",
@@ -195,7 +195,12 @@ const TOOL_NAMES: [&str; 21] = [
     "get_subconscious_inbox",
     "get_memome_strands",
     "list_memome_flags",
+    "record_project_note",
     "set_memome_flag",
+    "code_search",
+    "code_symbol",
+    "code_context",
+    "code_sync",
 ];
 
 struct Harness {
@@ -305,7 +310,14 @@ fn mcp_lists_the_full_tool_surface_and_filters_private_nodes() {
     for tool in tools {
         let expected = !matches!(
             tool["name"].as_str(),
-            Some("propose_arrow" | "propose_margin_card" | "propose_node" | "set_memome_flag")
+            Some(
+                "propose_arrow"
+                    | "propose_margin_card"
+                    | "propose_node"
+                    | "record_project_note"
+                    | "set_memome_flag"
+                    | "code_sync"
+            )
         );
         assert_eq!(tool["annotations"]["readOnlyHint"], expected, "{tool}");
         if tool["name"].as_str() == Some("propose_arrow") {
@@ -1728,4 +1740,131 @@ fn mcp_pass2_query_timeline_future_since_abstains_cleanly() {
     assert_eq!(payload["primary_count"], 0, "{payload}");
     assert_eq!(payload["neighbor_count"], 0, "{payload}");
     assert_eq!(payload["since"], future_since, "{payload}");
+}
+
+#[test]
+fn mcp_core_progressive_disclosure_request_tools_and_recovery_hints() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault_path = temp.path().join("vault.db");
+    let socket = temp.path().join("vault.sock");
+    seed_vault(&vault_path);
+
+    let mut daemon = Command::new(daemon_binary())
+        .env("STET_VAULT_DB", &vault_path)
+        .env(
+            "STET_VAULT_KEY_HEX",
+            "6161616161616161616161616161616161616161616161616161616161616161",
+        )
+        .env("STET_IPC_SOCKET", &socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn stet-vaultd");
+    wait_for_socket(&socket);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_stet-mcp"))
+        .args(["--advertise", "core"])
+        .env("STET_IPC_SOCKET", &socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn stet-mcp --advertise core");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut write_msg = |msg: &Value| {
+        stdin
+            .write_all((serde_json::to_string(msg).unwrap() + "\n").as_bytes())
+            .unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut read_msg = || -> Value {
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "expected JSON-RPC line from stet-mcp");
+        serde_json::from_str(&line).unwrap()
+    };
+
+    // 1. Initialize reports `listChanged: true` in core progressive mode.
+    write_msg(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+    }));
+    let init = read_msg();
+    assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true);
+
+    // 2. Initial `tools/list` advertises compact core tools + `request_tools` (9 tools, not 26).
+    write_msg(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
+    let list1 = read_msg();
+    let names1: Vec<&str> = list1["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        names1.len(),
+        9,
+        "expected 8 core + request_tools: {names1:?}"
+    );
+    assert!(names1.contains(&"get_topic_brief"));
+    assert!(names1.contains(&"request_tools"));
+    assert!(!names1.contains(&"get_taste_profile"));
+    assert!(!names1.contains(&"get_subconscious_inbox"));
+
+    // 3. `request_tools` unlocks named toolsets and emits `notifications/tools/list_changed`.
+    write_msg(&json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "request_tools", "arguments": {"toolsets": ["writing", "memome"]}}
+    }));
+    let notif = read_msg();
+    assert_eq!(notif["method"], "notifications/tools/list_changed");
+    let unlock_resp = read_msg();
+    assert_eq!(unlock_resp["id"], 3);
+    assert_eq!(unlock_resp["result"]["isError"], false);
+
+    write_msg(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}));
+    let list2 = read_msg();
+    let names2: Vec<&str> = list2["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names2.contains(&"get_taste_profile"));
+    assert!(names2.contains(&"get_subconscious_inbox"));
+    assert!(names2.len() > names1.len());
+
+    // 4. Structured Error-as-Input includes `hint` and `suggested_tool` alongside `code` & `message`.
+    write_msg(&json!({
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "get_topic_brief", "arguments": {"query": "alpha", "slice_id": "invalid_slice"}}
+    }));
+    let err_resp = read_msg();
+    assert_eq!(err_resp["result"]["isError"], true);
+    let err_body: Value =
+        serde_json::from_str(err_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(err_body["code"], "slice_unavailable");
+    assert!(err_body["hint"].as_str().is_some_and(|h| !h.is_empty()));
+    assert_eq!(err_body["suggested_tool"], "get_topic_brief");
+
+    // 5. Progress-capable daemon call succeeds with `_meta.progressToken`.
+    write_msg(&json!({
+        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+        "params": {
+            "name": "get_topic_brief",
+            "arguments": {"query": "alpha"},
+            "_meta": {"progressToken": "pt-1"}
+        }
+    }));
+    let brief_resp = read_msg();
+    assert_eq!(brief_resp["id"], 6);
+    assert_eq!(brief_resp["result"]["isError"], false);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = daemon.kill();
+    let _ = daemon.wait();
 }

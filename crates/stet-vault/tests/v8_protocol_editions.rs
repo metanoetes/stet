@@ -297,7 +297,7 @@ fn essay_editions_reuse_unchanged_blocks_attach_trace_and_supersede_edited_block
                     {
                         "seq": 6,
                         "node_id": "b_body",
-                        "hw_ts_us": 8_500_000,
+                        "hw_ts_us": 10_500_000,
                         "kind": "paste",
                         "payload": {"byte_length": 4, "line_count": 1}
                     }
@@ -308,7 +308,7 @@ fn essay_editions_reuse_unchanged_blocks_attach_trace_and_supersede_edited_block
     assert_eq!(pulse_out.accepted_events, 6);
     assert_eq!(pulse_out.burst_count, 2);
     assert_eq!(pulse_out.trace_summary.schema, "stet.trace.v1");
-    assert_eq!(pulse_out.trace_summary.edit_span_ms, 7_500);
+    assert_eq!(pulse_out.trace_summary.edit_span_ms, 9_500);
     assert_eq!(pulse_out.trace_summary.revision_count, 1);
     assert!(pulse_out.trace_summary.paste_ratio > 0.0 && pulse_out.trace_summary.paste_ratio < 1.0);
     assert_eq!(pulse_out.trace_summary.trace_root_hash.len(), 64);
@@ -1464,7 +1464,7 @@ fn every_burst_compiles_into_dag_nodes_with_canon_and_ghost_memes_dpo_pairs_and_
         .unwrap();
 
     // Burst 1 (fluent, zero friction): writes "Centralized cloud platforms mediate memory."
-    // Burst 2 (after 5s pause, revision/big_delete): deletes "Centralized cloud platforms" and writes
+    // Burst 2 (after >8s pause, revision/big_delete): deletes "Centralized cloud platforms" and writes
     //         "Local encrypted vaults preserve epistemic sovereignty."
     let pulse = vault
         .ingest_v8_pulse(json!({
@@ -1488,7 +1488,7 @@ fn every_burst_compiles_into_dag_nodes_with_canon_and_ghost_memes_dpo_pairs_and_
                     {
                         "seq": 2,
                         "node_id": "b_1",
-                        "hw_ts_us": 6_500_000,
+                        "hw_ts_us": 10_000_000,
                         "edit": {
                             "inserted": "Local encrypted vaults preserve epistemic sovereignty.",
                             "deleted": "Centralized cloud platforms mediate memory."

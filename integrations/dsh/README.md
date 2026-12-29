@@ -1,5 +1,11 @@
 # dsh-stet — Stet as a DeepSeek Harness module
 
+> **Legacy / Superseded (2026-12-29).** This directory is the retired pre-v7 trace-only DSH
+> integration (`engines.dsh: ">=0.2.0 <0.3.0"`), retained only as historical reference. The active
+> Stet v8 DSH GUI & agent plugin lives at [`packages/dsh-plugin-stet`](../../packages/dsh-plugin-stet)
+> (`@stet/dsh-plugin-stet`). See [`docs/DSH_COMPATIBILITY.md`](../../docs/DSH_COMPATIBILITY.md) for
+> the active DSH compatibility policy.
+
 Stet is a local-first writing instrument: every edit, deletion, split and AI rejection is recorded as a
 paragraph-anchored trace. This module exposes that trace to a DeepSeek Harness (`dsh`) agent as six read-only
 tools, so the agent can read the *negative space* of the draft — what was deleted, where the author stalled,

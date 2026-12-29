@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 /// The `schema` value stamped on every [`DiffSnapshot`].
 pub const SNAPSHOT_SCHEMA: &str = "stet.burst.v1";
 
-/// Default pause threshold: a gap **strictly greater** than this closes a burst.
-pub const DEFAULT_PAUSE_US: u64 = 4_000_000;
+/// Default pause threshold (8.0 seconds): a gap **strictly greater** than this closes a burst.
+pub const DEFAULT_PAUSE_US: u64 = 8_000_000;
 /// Default deleted-scalar count at which one delete closes a burst (strict `>`).
 pub const DEFAULT_BIG_DELETE_CHARS: u64 = 20;
 /// Default trailing window for same-node rewrite and undo/redo history, in µs.
@@ -36,14 +36,14 @@ pub const DEFAULT_HIGH_FRICTION_STALL_GAPS: u64 = 2;
 /// Lowest `pause_us` accepted by the contract's configurable range.
 pub const PAUSE_US_MIN: u64 = 3_000_000;
 /// Highest `pause_us` accepted by the contract's configurable range.
-pub const PAUSE_US_MAX: u64 = 5_000_000;
+pub const PAUSE_US_MAX: u64 = 15_000_000;
 
 /// The thresholds stored with each snapshot.
 ///
 /// Field names and units are exactly those of the committed `stet.burst.v1`
 /// JSON. The defaults are the §5 defaults; history keeps the values passed to
 /// the analyzer, so changing these defaults never rewrites a past snapshot.
-/// `pause_us` is configurable only in `3_000_000..=5_000_000`; use
+/// `pause_us` is configurable only in `3_000_000..=15_000_000`; use
 /// [`BurstThresholds::validate`] at the settings boundary. The analyzer itself
 /// is pure and simply applies the thresholds it is handed.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -110,8 +110,8 @@ impl BurstThresholds {
 /// Error returned by [`BurstThresholds::validate`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BurstThresholdError {
-    /// `pause_us` was outside the permitted 3–5 second configuration range.
-    #[error("pause_us must be in 3000000..=5000000, got {0}")]
+    /// `pause_us` was outside the permitted 3–15 second configuration range.
+    #[error("pause_us must be in 3000000..=15000000, got {0}")]
     PauseOutOfRange(u64),
 }
 

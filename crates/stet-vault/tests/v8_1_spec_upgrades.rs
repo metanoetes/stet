@@ -2859,10 +2859,10 @@ fn milestone_1b_portable_sensor_trace_staging_binds_prompt_hooks_and_blocks_past
             app: "Antigravity".into(),
         });
     }
-    // >4.1s pause starts a second burst
+    // >8.2s pause starts a second burst
     for i in 0..20u64 {
         events.push(SensorKeyEvent {
-            t_us: 17_500_000 + i * 85_000,
+            t_us: 21_500_000 + i * 85_000,
             kind: SensorKeyKind::Insert,
             chars: 1,
             app: "Antigravity".into(),
@@ -3001,11 +3001,11 @@ fn milestone_1b_portable_sensor_trace_staging_binds_prompt_hooks_and_blocks_past
     assert_eq!(cp_out.burst_count, 1);
     assert_eq!(vault.staged_sensor_trace_count().unwrap(), 1);
 
-    // Burst 2 after 5s pause replaces the checkpoint in-place under the same `session_id`.
+    // Burst 2 after >8.2s pause replaces the checkpoint in-place under the same `session_id`.
     let final_out = vault
         .stage_sensor_burst(StageSensorBurstRequest {
             host_app: "Antigravity".into(),
-            submitted_at_ms: Some(now + 6_000),
+            submitted_at_ms: Some(now + 10_000),
             events: vec![
                 SensorKeyEvent {
                     t_us: 1_000_000,
@@ -3020,13 +3020,13 @@ fn milestone_1b_portable_sensor_trace_staging_binds_prompt_hooks_and_blocks_past
                     app: "Antigravity".into(),
                 },
                 SensorKeyEvent {
-                    t_us: 6_200_000,
+                    t_us: 10_200_000,
                     kind: SensorKeyKind::Delete,
                     chars: 1,
                     app: "Antigravity".into(),
                 },
                 SensorKeyEvent {
-                    t_us: 6_300_000,
+                    t_us: 10_300_000,
                     kind: SensorKeyKind::Insert,
                     chars: 1,
                     app: "Antigravity".into(),
@@ -3630,7 +3630,7 @@ fn eng_review_t7_t8_t9_and_brief_distinct_arrow_hit_rollup() {
                     {
                         "seq": 2,
                         "node_id": "b_0",
-                        "hw_ts_us": 7_000_000,
+                        "hw_ts_us": 10_000_000,
                         "edit": {
                             "inserted": "Second burst deepening #local_custody architecture.",
                             "deleted": ""

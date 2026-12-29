@@ -312,7 +312,7 @@ fn sidecar_ingest_pulse_derives_closed_bursts_with_live_anchor_and_latest_tx() {
                 session,
                 Some(&node_id),
                 3,
-                7_000_000,
+                10_000_000,
                 "keydown",
                 key_event_payload("keydown"),
             ),
@@ -349,7 +349,7 @@ fn sidecar_ingest_pulse_derives_closed_bursts_with_live_anchor_and_latest_tx() {
     assert_eq!(snapshot["dwell"]["n"], json!(1));
     assert_eq!(snapshot["dwell"]["p50_us"], json!(50_000));
     assert_eq!(snapshot["high_friction"], json!(false));
-    assert_eq!(snapshot["thresholds"]["pause_us"], json!(4_000_000));
+    assert_eq!(snapshot["thresholds"]["pause_us"], json!(8_000_000));
 
     // A stored batch cannot be replayed; the store fails closed and writes no partial burst.
     let duplicate = sidecar.request("ingestPulse", json!({"post_id": post_id, "batch": batch1}));
@@ -369,13 +369,13 @@ fn sidecar_ingest_pulse_derives_closed_bursts_with_live_anchor_and_latest_tx() {
         &post_id,
         session,
         2,
-        8_000_000,
+        11_000_000,
         vec![pulse_event(
             &post_id,
             session,
             Some(&node_id),
             4,
-            7_100_000,
+            10_100_000,
             "paste",
             json!({
                 "clock_source": "event_timeStamp",
@@ -398,8 +398,8 @@ fn sidecar_ingest_pulse_derives_closed_bursts_with_live_anchor_and_latest_tx() {
         .find(|burst| burst["burst_id"] == new_ids[0])
         .expect("paste burst present");
     assert_eq!(paste["close_reason"], json!("paste"));
-    assert_eq!(paste["t_start_hw_us"], json!(7_000_000));
-    assert_eq!(paste["t_end_hw_us"], json!(7_100_000));
+    assert_eq!(paste["t_start_hw_us"], json!(10_000_000));
+    assert_eq!(paste["t_end_hw_us"], json!(10_100_000));
 
     // A missing anchor is not fabricated: an empty post has no live node, so no burst is stored.
     let empty = sidecar.value("createPost", json!({"parent_post_id": null, "text": ""}));
@@ -1253,7 +1253,7 @@ fn sidecar_ingest_pulse_closes_a_trailing_burst_at_the_idle_batch_flush() {
         &post_id,
         session,
         1,
-        5_000_001,
+        9_000_001,
         vec![pulse_event(
             &post_id,
             session,

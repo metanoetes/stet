@@ -255,5 +255,44 @@ mod tests {
         );
         assert!(palette["attestations"].as_array().unwrap().is_empty());
         assert_eq!(palette["margin_cards"].as_array().unwrap().len(), 1);
+
+        // Scoped console field_state excludes bulk turns/bursts by default, reports exact hidden
+        // counts, omits attestations, and enforces node/arrow limits cleanly.
+        let console = dispatch(
+            &vault,
+            "field_state",
+            json!({"scope": "console", "include_dsh_turns": false, "node_limit": 20, "arrow_limit": 20}),
+        )
+        .unwrap();
+        assert_eq!(console["scoped"], "console");
+        assert!(console["attestations"].as_array().unwrap().is_empty());
+        let console_nodes = console["nodes"].as_array().unwrap();
+        assert!(
+            console_nodes
+                .iter()
+                .any(|n| n["id"].as_str() == Some(doc_id.as_str())),
+            "active doc must be included in console scope"
+        );
+        assert!(
+            !console_nodes.iter().any(|n| {
+                matches!(
+                    n["kind"].as_str(),
+                    Some("turn_user") | Some("turn_assistant")
+                )
+            }),
+            "turns must be excluded from console scope unless include_dsh_turns=true"
+        );
+        assert!(console["counts"]["total_matching_nodes"].as_u64().unwrap() >= 1);
+        assert_eq!(console["counts"]["truncated_nodes"], false);
+
+        // Tight cap truncates cleanly and flags `truncated_nodes: true`.
+        let tight = dispatch(
+            &vault,
+            "field_state",
+            json!({"scope": "console", "node_limit": 1, "arrow_limit": 1}),
+        )
+        .unwrap();
+        assert_eq!(tight["scoped"], "console");
+        assert_eq!(tight["counts"]["truncated_nodes"], true);
     }
 }

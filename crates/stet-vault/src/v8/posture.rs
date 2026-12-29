@@ -791,6 +791,220 @@ pub(crate) fn compute_ai_posture_by_model_in(
     Ok(out)
 }
 
+/// Aggregate witness-cited `ai_posture` counts across all derived non-human child actors of
+/// `operator_pubkey` (including unlabeled actors such as `stet-mcp` or `active`, not just
+/// model-attributed ones). Mirrors [`compute_ai_posture_by_model_in`] so aggregate `ai_posture`
+/// never counts human `turn_user` prompts as AI overrides, never lets unreviewed proposals dilute
+/// skepticism, and never leaks `vault_only` rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AggregateAiPostureCounts {
+    pub cards_accepted: usize,
+    pub cards_modified: usize,
+    pub cards_dismissed: usize,
+    pub arrows_canon: usize,
+    pub arrows_pruned: usize,
+    pub unlinked_dpo_overrides: usize,
+    pub turns_or_blocks: usize,
+    pub cited_nodes: Vec<String>,
+    pub cited_arrows: Vec<String>,
+}
+
+pub(crate) fn compute_aggregate_ai_posture_in(
+    conn: &Connection,
+    operator_pubkey: &str,
+    operator_is_human: bool,
+    visible: &BTreeMap<String, Node>,
+    all_node_ids: &BTreeSet<String>,
+) -> Result<AggregateAiPostureCounts, StoreError> {
+    let owned_non_human_actors: BTreeSet<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT pubkey FROM actors \
+             WHERE (operator_key = ?1 OR pubkey = ?1) AND author_role <> 'human'",
+        )?;
+        let rows = stmt.query_map(params![operator_pubkey], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+
+    let mut out = AggregateAiPostureCounts::default();
+
+    // 1. Visible AI turns/blocks authored by owned non-human actors (excluding unreviewed
+    //    `stet-mcp` staged proposals and system ontology nodes like `Motif`/`Meme`).
+    for node in visible.values() {
+        if !owned_non_human_actors.contains(&node.author_pubkey) {
+            continue;
+        }
+        if !matches!(node.kind, NodeKind::TurnAssistant | NodeKind::Block) {
+            continue;
+        }
+        if node.author_role == AuthorRole::Bot {
+            let parsed_meta = serde_json::from_str::<Value>(&node.meta_json).ok();
+            let is_mcp_origin = parsed_meta
+                .as_ref()
+                .and_then(|v| v.get("origin").and_then(Value::as_str))
+                == Some("stet-mcp");
+            let is_turn_assistant = node.kind == NodeKind::TurnAssistant && !is_mcp_origin;
+            if is_mcp_origin || (node.visibility == Visibility::Staged && !is_turn_assistant) {
+                continue;
+            }
+        }
+        out.turns_or_blocks += 1;
+        out.cited_nodes.push(node.id.clone());
+    }
+
+    // 2. Track modified cards and card-linked DPO pairs so accepted-with-edits and DPO overrides
+    //    are never double-counted.
+    let mut modified_card_ids: BTreeSet<String> = BTreeSet::new();
+    let mut card_linked_dpo_ids: BTreeSet<String> = BTreeSet::new();
+    if table_exists(conn, "taste_evidence")? {
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(detail_json, '$.card_id') FROM taste_evidence \
+             WHERE kind = 'revision' AND json_extract(detail_json, '$.card_id') IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            modified_card_ids.insert(row?);
+        }
+    }
+    if table_exists(conn, "dpo_pairs")? {
+        let cols = table_columns(conn, "dpo_pairs")?;
+        let has_card_id = cols.contains("card_id");
+        let has_proposer = cols.contains("proposer_pubkey");
+        let card_expr = if has_card_id { "card_id" } else { "NULL" };
+        let prop_expr = if has_proposer {
+            "proposer_pubkey"
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "SELECT id, meme_or_node_id, signal_source, {card_expr}, {prop_expr} \
+             FROM dpo_pairs ORDER BY created_at, id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (dpo_id, node_id, signal_source, card_id, proposer_pk) = row?;
+            if let Some(ref cid) = card_id {
+                if signal_source == "human_edit_of_ai" {
+                    modified_card_ids.insert(cid.clone());
+                }
+                card_linked_dpo_ids.insert(dpo_id.clone());
+            }
+            let Some(node) = visible.get(&node_id) else {
+                continue;
+            };
+            if signal_source != "ai_rejection" && signal_source != "human_edit_of_ai" {
+                continue;
+            }
+            let belongs = match proposer_pk.as_deref() {
+                Some(pk) => owned_non_human_actors.contains(pk),
+                None => operator_is_human && node.author_pubkey == operator_pubkey,
+            };
+            if !belongs {
+                continue;
+            }
+            if !card_linked_dpo_ids.contains(&dpo_id) {
+                out.unlinked_dpo_overrides += 1;
+                out.cited_nodes.push(node_id);
+            }
+        }
+    }
+
+    // 3. `margin_card_proposals` authored by owned non-human actors on visible documents.
+    if table_exists(conn, "margin_card_proposals")? {
+        let mut stmt = conn.prepare(
+            "SELECT card_id, node_id, author_pubkey, status \
+             FROM margin_card_proposals ORDER BY created_at, card_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (card_id, node_id, author_pk, status) = row?;
+            if !visible.contains_key(&node_id) || !owned_non_human_actors.contains(&author_pk) {
+                continue;
+            }
+            match status.as_str() {
+                "accepted" => {
+                    if modified_card_ids.contains(&card_id) {
+                        out.cards_modified += 1;
+                    } else {
+                        out.cards_accepted += 1;
+                    }
+                    out.cited_nodes.push(node_id);
+                }
+                "modified" => {
+                    out.cards_modified += 1;
+                    out.cited_nodes.push(node_id);
+                }
+                "dismissed" => {
+                    out.cards_dismissed += 1;
+                    out.cited_nodes.push(node_id);
+                }
+                _ => {
+                    // Open/unreviewed cards do not count as either acceptance or rejection.
+                }
+            }
+        }
+    }
+
+    // 4. Reviewed (`canon` or `pruned`) arrows authored by owned non-human actors with visible
+    //    endpoints. Unreviewed `proposed` arrows are excluded to prevent self-dilution.
+    if !owned_non_human_actors.is_empty() {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ARROW_COLUMNS} FROM arrows ORDER BY created_at, id"
+        ))?;
+        let rows = stmt.query_map([], super::row_to_arrow)?;
+        let all_arrows: Vec<Arrow> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let arrow_endpoints: BTreeMap<String, (String, String)> = all_arrows
+            .iter()
+            .map(|a| (a.id.clone(), (a.source_id.clone(), a.target_id.clone())))
+            .collect();
+        let mut arrow_vis_memo: BTreeMap<&str, bool> = BTreeMap::new();
+        for arrow in all_arrows {
+            if !owned_non_human_actors.contains(&arrow.author_pubkey) {
+                continue;
+            }
+            if !matches!(arrow.status, ArrowStatus::Canon | ArrowStatus::Pruned) {
+                continue;
+            }
+            if !super::mcp_tools::arrow_endpoints_visible(
+                &arrow.id,
+                &arrow.source_id,
+                &arrow.target_id,
+                visible,
+                all_node_ids,
+                &arrow_endpoints,
+                &mut arrow_vis_memo,
+            ) {
+                continue;
+            }
+            match arrow.status {
+                ArrowStatus::Canon => out.arrows_canon += 1,
+                ArrowStatus::Pruned => out.arrows_pruned += 1,
+                ArrowStatus::Proposed => {}
+            }
+            out.cited_arrows.push(arrow.id);
+        }
+    }
+
+    out.cited_nodes = cite(out.cited_nodes.into_iter());
+    out.cited_arrows = cite(out.cited_arrows.into_iter());
+    Ok(out)
+}
+
 /// Load all persisted `ModelPosturePolicy` rows keyed by normalized `model`.
 pub(crate) fn load_model_policies_in(
     conn: &Connection,

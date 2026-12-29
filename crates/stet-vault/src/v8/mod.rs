@@ -45,6 +45,7 @@ pub mod model;
 pub mod nostr;
 pub mod posture;
 pub mod privacy;
+pub mod project;
 pub mod prompt_essay;
 pub mod protocol;
 pub mod retrieval;
@@ -137,6 +138,14 @@ pub use privacy::{
     BackupVaultOutcome, BackupVaultRequest, KeychainStatus, RestoreVaultOutcome,
     SetOffTheRecordOutcome, SetOffTheRecordRequest, ShredScratchpadOutcome, ShredScratchpadRequest,
     KEYCHAIN_SENTINEL_PREFIX, KEYCHAIN_SERVICE,
+};
+pub use project::{
+    discover_project_slug_from_dir, normalize_project_slug, sanitize_slug_candidate,
+    ListProjectsResponse, ProjectCodeDecisionsRequest, ProjectCodeDecisionsResponse,
+    ProjectCodeRefInput, ProjectDecisionView, ProjectNoteKind, ProjectSummaryItem,
+    ProjectTensionView, RecordProjectNoteOutcome, RecordProjectNoteRequest,
+    RenderProjectMarkdownRequest, RenderProjectMarkdownResponse,
+    SetProjectThoughtFieldVisibilityRequest, SliceScope,
 };
 pub use prompt_essay::{
     parse_stet_refs_from_prompt, EngagedEssayRef, ImportDshTurnEngagement, ImportedToolEvent,
@@ -339,6 +348,17 @@ pub struct SettleOutcome {
 /// An open v8 encrypted vault. Dropping it closes pooled read-only WAL handles first, then drains
 /// queued writes, checkpoints/stops the writer thread, and closes the writer SQLCipher connection;
 /// [`Vault::close`] does the same with an explicit error.
+/// Exact hidden/total counts returned alongside `field_state({ scope: "console" })`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleFieldCounts {
+    pub dsh_turn_count: usize,
+    pub burst_count: usize,
+    pub total_matching_nodes: usize,
+    pub total_matching_arrows: usize,
+    pub truncated_nodes: bool,
+    pub truncated_arrows: bool,
+}
+
 pub struct Vault {
     pub(crate) readers: ReaderPool,
     writer: Writer,
@@ -952,6 +972,268 @@ impl Vault {
             arrows.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
 
             Ok((nodes, arrows))
+        })
+    }
+
+    /// Bounded `ReaderPool` graph read for the DSH Stet Console (`Field & Arrows`, `Genesis Census`,
+    /// and `Credo & Wire`).
+    ///
+    /// Prevents full-vault `field_state({})` dumps from freezing or crashing the WebView when a
+    /// vault holds tens of thousands of captured prompts, bursts, blocks, and arrows. Excludes
+    /// conversation turns (`turn_user`/`turn_assistant`/`board=dsh`) and `l2_burst` snapshots
+    /// unless explicitly requested, prioritizes essays, Census nodes, live drafts, and `proposed`
+    /// arrows, and enforces strict node/arrow caps while returning exact hidden/total counts.
+    pub fn list_console_graph(
+        &self,
+        include_dsh_turns: bool,
+        include_bursts: bool,
+        node_limit: usize,
+        arrow_limit: usize,
+    ) -> Result<(Vec<Node>, Vec<Arrow>, ConsoleFieldCounts), StoreError> {
+        let node_cap = node_limit.clamp(1, 2000);
+        let arrow_cap = arrow_limit.clamp(1, 2000);
+
+        self.read_only(move |conn| {
+            const TURN_PRED: &str = "(kind IN ('turn_user', 'turn_assistant') \
+                OR COALESCE(json_extract(local_meta_json, '$.board'), '') = 'dsh' \
+                OR COALESCE(json_extract(meta_json, '$.board'), '') = 'dsh')";
+            const BURST_PRED: &str = "(kind = 'snapshot' AND ( \
+                COALESCE(json_extract(meta_json, '$.snapshot_role'), '') = 'l2_burst' \
+                OR json_extract(meta_json, '$.burst') IS NOT NULL \
+                OR COALESCE(json_extract(local_meta_json, '$.board'), '') = 'burst' \
+            ))";
+
+            let (dsh_turn_count, burst_count, total_matching_nodes): (usize, usize, usize) = conn
+                .query_row(
+                    &format!(
+                        "SELECT \
+                           COALESCE(SUM(CASE WHEN {TURN_PRED} THEN 1 ELSE 0 END), 0), \
+                           COALESCE(SUM(CASE WHEN NOT {TURN_PRED} AND {BURST_PRED} THEN 1 ELSE 0 END), 0), \
+                           COALESCE(SUM(CASE WHEN (?1 = 1 OR NOT {TURN_PRED}) \
+                             AND (?2 = 1 OR NOT {BURST_PRED}) THEN 1 ELSE 0 END), 0) \
+                         FROM nodes"
+                    ),
+                    params![i64::from(include_dsh_turns), i64::from(include_bursts)],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?.max(0) as usize,
+                            row.get::<_, i64>(1)?.max(0) as usize,
+                            row.get::<_, i64>(2)?.max(0) as usize,
+                        ))
+                    },
+                )?;
+
+            let mut nodes: Vec<Node> = Vec::new();
+            let mut seen_ids = std::collections::HashSet::<String>::new();
+
+            let is_node_allowed = |node: &Node| -> bool {
+                let is_turn = matches!(node.kind, NodeKind::TurnUser | NodeKind::TurnAssistant)
+                    || serde_json::from_str::<Value>(&node.local_meta_json)
+                        .ok()
+                        .and_then(|v| v.get("board").and_then(Value::as_str).map(|s| s == "dsh"))
+                        .unwrap_or(false)
+                    || serde_json::from_str::<Value>(&node.meta_json)
+                        .ok()
+                        .and_then(|v| v.get("board").and_then(Value::as_str).map(|s| s == "dsh"))
+                        .unwrap_or(false);
+                if !include_dsh_turns && is_turn {
+                    return false;
+                }
+                if !include_bursts && node.kind == NodeKind::Snapshot {
+                    let meta = serde_json::from_str::<Value>(&node.meta_json).ok();
+                    let local = serde_json::from_str::<Value>(&node.local_meta_json).ok();
+                    let is_burst = meta
+                        .as_ref()
+                        .is_some_and(|v| {
+                            v.get("snapshot_role").and_then(Value::as_str) == Some("l2_burst")
+                                || v.get("burst").is_some_and(|b| !b.is_null() && b != &Value::Bool(false))
+                        })
+                        || local
+                            .as_ref()
+                            .is_some_and(|v| v.get("board").and_then(Value::as_str) == Some("burst"));
+                    if is_burst {
+                        return false;
+                    }
+                }
+                true
+            };
+
+            // Priority-ordered bounded node query: live drafts & margin-card targets, Census nodes,
+            // essay roots, other non-meme roots, direct child blocks, `#meme`s, then remaining rows.
+            {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes \
+                     WHERE (?1 = 1 OR NOT {TURN_PRED}) \
+                       AND (?2 = 1 OR NOT {BURST_PRED}) \
+                     ORDER BY \
+                       CASE \
+                         WHEN id IN (SELECT DISTINCT doc_id FROM live_projections) \
+                           OR id IN (SELECT DISTINCT node_id FROM margin_card_proposals WHERE status = 'proposed') THEN 0 \
+                         WHEN json_extract(local_meta_json, '$.census_code') IS NOT NULL \
+                           OR json_extract(meta_json, '$.census_code') IS NOT NULL THEN 1 \
+                         WHEN parent_id IS NULL AND ( \
+                           kind = 'motif' \
+                           OR COALESCE(json_extract(local_meta_json, '$.essay'), json_extract(meta_json, '$.essay'), 0) = 1 \
+                         ) THEN 2 \
+                         WHEN parent_id IS NULL AND kind NOT IN ('meme', 'trace_gloss', 'tool_run') THEN 3 \
+                         WHEN parent_id IS NOT NULL AND kind = 'block' THEN 4 \
+                         WHEN kind = 'meme' THEN 5 \
+                         ELSE 6 \
+                       END ASC, \
+                       created_at DESC, id DESC \
+                     LIMIT ?3"
+                ))?;
+                let rows = stmt.query_map(
+                    params![
+                        i64::from(include_dsh_turns),
+                        i64::from(include_bursts),
+                        node_cap as i64
+                    ],
+                    row_to_node,
+                )?;
+                for row in rows {
+                    let node = row?;
+                    if seen_ids.insert(node.id.clone()) {
+                        nodes.push(node);
+                    }
+                }
+            }
+
+            // Hydrate missing direct parents of kept children (capped) so threads stay attached.
+            let mut node_stmt = conn.prepare(NODE_SELECT)?;
+            let mut parent_queue: Vec<String> = nodes
+                .iter()
+                .filter_map(|n| n.parent_id.clone())
+                .filter(|pid| !seen_ids.contains(pid))
+                .collect();
+            let mut extra_parents = 0usize;
+            while let Some(pid) = parent_queue.pop() {
+                if extra_parents >= 128 || seen_ids.contains(&pid) {
+                    continue;
+                }
+                if let Some(parent) = node_stmt.query_row(params![&pid], row_to_node).optional()? {
+                    if is_node_allowed(&parent) && seen_ids.insert(parent.id.clone()) {
+                        if let Some(gp) = parent.parent_id.clone() {
+                            if !seen_ids.contains(&gp) {
+                                parent_queue.push(gp);
+                            }
+                        }
+                        nodes.push(parent);
+                        extra_parents += 1;
+                    }
+                }
+            }
+
+            // Hydrate endpoints of top pending `proposed` arrows so bot proposals are always curable.
+            let mut arrows: Vec<Arrow> = Vec::new();
+            let mut seen_arrows = std::collections::HashSet::<String>::new();
+            {
+                let mut prop_stmt = conn.prepare(&format!(
+                    "SELECT {ARROW_COLUMNS} FROM arrows \
+                     WHERE status = 'proposed' AND valid_until IS NULL \
+                     ORDER BY created_at DESC, id DESC LIMIT ?1"
+                ))?;
+                let prop_cap = arrow_cap.min(128) as i64;
+                let prop_rows = prop_stmt.query_map(params![prop_cap], row_to_arrow)?;
+                let mut extra_endpoints = 0usize;
+                for row in prop_rows {
+                    let arrow = row?;
+                    let mut src_ok = seen_ids.contains(&arrow.source_id);
+                    let mut dst_ok = seen_ids.contains(&arrow.target_id);
+                    let mut fetched_src: Option<Node> = None;
+                    let mut fetched_dst: Option<Node> = None;
+                    if !src_ok && extra_endpoints < 128 {
+                        if let Some(n) = node_stmt
+                            .query_row(params![&arrow.source_id], row_to_node)
+                            .optional()?
+                        {
+                            if is_node_allowed(&n) {
+                                src_ok = true;
+                                fetched_src = Some(n);
+                            }
+                        }
+                    }
+                    if !dst_ok && extra_endpoints < 128 {
+                        if let Some(n) = node_stmt
+                            .query_row(params![&arrow.target_id], row_to_node)
+                            .optional()?
+                        {
+                            if is_node_allowed(&n) {
+                                dst_ok = true;
+                                fetched_dst = Some(n);
+                            }
+                        }
+                    }
+                    if src_ok && dst_ok {
+                        if let Some(n) = fetched_src {
+                            if seen_ids.insert(n.id.clone()) {
+                                nodes.push(n);
+                                extra_endpoints += 1;
+                            }
+                        }
+                        if let Some(n) = fetched_dst {
+                            if seen_ids.insert(n.id.clone()) {
+                                nodes.push(n);
+                                extra_endpoints += 1;
+                            }
+                        }
+                        if seen_arrows.insert(arrow.id.clone()) {
+                            arrows.push(arrow);
+                        }
+                    }
+                }
+            }
+
+            // Fetch arrows connecting kept nodes using `idx_arrows_source` in 200-ID chunks.
+            let kept_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+            for chunk in kept_ids.chunks(200) {
+                let placeholders = (0..chunk.len())
+                    .map(|idx| format!("?{}", idx + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql_src = format!(
+                    "SELECT {ARROW_COLUMNS} FROM arrows WHERE source_id IN ({placeholders})"
+                );
+                let mut stmt_src = conn.prepare(&sql_src)?;
+                let rows_src =
+                    stmt_src.query_map(rusqlite::params_from_iter(chunk.iter()), row_to_arrow)?;
+                for row in rows_src {
+                    let arrow = row?;
+                    if seen_ids.contains(&arrow.target_id)
+                        && seen_arrows.insert(arrow.id.clone())
+                    {
+                        arrows.push(arrow);
+                    }
+                }
+            }
+
+            let total_matching_arrows = arrows.len();
+            // Keep proposed arrows first, then newest arrows, before applying `arrow_cap`.
+            arrows.sort_by(|a, b| {
+                let a_prop = a.status == model::ArrowStatus::Proposed;
+                let b_prop = b.status == model::ArrowStatus::Proposed;
+                b_prop
+                    .cmp(&a_prop)
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            let truncated_arrows = total_matching_arrows > arrow_cap;
+            if truncated_arrows {
+                arrows.truncate(arrow_cap);
+            }
+            arrows.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            nodes.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+
+            let counts = ConsoleFieldCounts {
+                dsh_turn_count,
+                burst_count,
+                total_matching_nodes,
+                total_matching_arrows,
+                truncated_nodes: total_matching_nodes > nodes.len(),
+                truncated_arrows,
+            };
+
+            Ok((nodes, arrows, counts))
         })
     }
 

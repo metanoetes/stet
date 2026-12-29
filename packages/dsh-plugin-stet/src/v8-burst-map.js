@@ -16,6 +16,7 @@ import {
   parseLocalMeta,
   parseNodeMeta,
 } from './v8-field.js'
+import { renderCjk } from './cjk/cjk-react.js'
 
 export const POSTURE_PALETTE = Object.freeze({
   rollover: Object.freeze({
@@ -1043,10 +1044,10 @@ export function createV8BurstMap(React) {
           b.undoCount > 0 ? h('span', { className: 'stet-bmap-chip' }, `undos: ${b.undoCount}`) : null),
 
         b.insertedText
-          ? h('div', { className: 'stet-bmap-diffIns' }, `+ ${b.insertedText}`)
-          : (!b.deletedText ? h('div', { className: 'stet-bmap-diffIns' }, b.content) : null),
+          ? h('div', { className: 'stet-bmap-diffIns' }, renderCjk(React, `+ ${b.insertedText}`))
+          : (!b.deletedText ? h('div', { className: 'stet-bmap-diffIns' }, renderCjk(React, b.content)) : null),
         b.deletedText
-          ? h('div', { className: 'stet-bmap-diffDel' }, `− ${b.deletedText}  (negative-space cut)`)
+          ? h('div', { className: 'stet-bmap-diffDel' }, renderCjk(React, `− ${b.deletedText}  (negative-space cut)`))
           : null,
 
         burstMemes.length > 0 ? h('div', { className: 'stet-bmap-metrics' },
@@ -1099,8 +1100,8 @@ export function createV8BurstMap(React) {
               }, '✓') : null)
           })))
     })() : h(React.Fragment, null,
-      h('strong', null, selectedEntry.title),
-      h('div', { style: { whiteSpace: 'pre-wrap', opacity: 0.9 } }, selectedEntry.data?.content || '')),
+      h('strong', null, renderCjk(React, selectedEntry.title)),
+      h('div', { style: { whiteSpace: 'pre-wrap', opacity: 0.9 } }, renderCjk(React, selectedEntry.data?.content || ''))),
     ) : null,
     )
   }

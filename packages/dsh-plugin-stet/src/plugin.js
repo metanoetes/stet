@@ -1,8 +1,14 @@
 import { attachPromptTrace, createComposer, mountV8EssayEditor } from './composer.js'
+import { installCjkDomObserver } from './cjk/cjk-dom.js'
 import { createEssayController, selectEssayComposer } from './essay-model.js'
 import { createEssayUi } from './essay-ui.js'
 import { createHeadModeStore, HEAD_MODE_V8, HEAD_MODE_V7 } from './head-mode.js'
-import { createV8Palette } from './v8-palette.js'
+import {
+  STET_DRAFT_TAB_ID,
+  STET_DRAFT_TAB_KIND,
+  createV8Palette,
+  makeDraftTabKey,
+} from './v8-palette.js'
 import { createV8FieldPanel } from './v8-panel.js'
 
 // The Stet UI plugin factory. The build wraps this in the DSH browser module-loader envelope;
@@ -20,8 +26,12 @@ export function createPlugin(React, runtimeOptions = {}) {
     resolveReactDom: runtimeOptions.resolveReactDom,
     createPortal: runtimeOptions.createPortal,
   })
+  let openDraftFromConsole = null
   const V8FieldPage = createV8FieldPanel(React, {
     paletteStore: v8Palette.paletteStore,
+    onOpenInPalette: (docId) => {
+      if (typeof openDraftFromConsole === 'function') openDraftFromConsole(docId)
+    },
   })
 
     const PANEL_ID = 'stet'
@@ -2080,6 +2090,12 @@ export function createPlugin(React, runtimeOptions = {}) {
       apply(ctx, config) {
         // The synced Config, when DSH delivers it, decides the head without any network.
         headMode.configure(config)
+        if (typeof document !== 'undefined' && document.body) {
+          const cjkDom = installCjkDomObserver({ root: document.body })
+          if (typeof ctx?.effect === 'function') {
+            ctx.effect(() => () => cjkDom.dispose(), 'stet: cjk dom observer')
+          }
+        }
         ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main',
           key: PANEL_ID,
@@ -2095,45 +2111,161 @@ export function createPlugin(React, runtimeOptions = {}) {
     }
 
     /**
-     * Register Essay mode's entry button, v8 Workbench portal, and v7 composer takeover.
-     * In v8 mode (`config.v8Field === true`), `[data-stet-workbench-host]` receives the portalled
-     * `<EssayWorkbench />` below the Head Prompter with zero `conversation.composer` takeover!
+     * Register Draft tab inside DSH's native per-session `sidebarRight` right panel, or fall back
+     * to the legacy `[data-stet-workbench-host]` portal / v7 composer takeover when `sidebarRight`
+     * is absent (e.g. headless legacy tests or v7 mode).
      */
     function registerEssayMode(ctx, config) {
       const has = (name) => ctx && typeof ctx.get === 'function' && ctx.get(name) !== undefined && ctx.get(name) !== null
       const uiSession = has('uiSession') ? ctx.get('uiSession') : ctx.uiSession
       const sessions = has('sessions') ? ctx.get('sessions') : ctx.sessions
       const slots = has('slots') ? ctx.get('slots') : ctx.slots
+      const layout = has('layout') ? ctx.get('layout') : ctx.layout
+      const sidebarRight = has('sidebarRight') ? ctx.get('sidebarRight') : ctx.sidebarRight
+      const sidebarRightTabs = has('sidebarRightTabs') ? ctx.get('sidebarRightTabs') : ctx.sidebarRightTabs
       if (!slots || typeof slots.inject !== 'function') return null
 
       const explicitV8 = Boolean(config && config.v8Field === true)
-      if (explicitV8) {
-        slots.inject('conversation.chat.aside', () => slots.register({
+      const explicitV7 = Boolean(config && config.v8Field === false)
+      const legacyDisposers = []
+      let nativeRegistered = false
+
+      const disposeLegacyPortals = () => {
+        while (legacyDisposers.length > 0) {
+          const fn = legacyDisposers.pop()
+          try { if (typeof fn === 'function') fn() } catch { /* ignore */ }
+        }
+      }
+
+      const mountNativeSidebarRight = (srCtx, sr, srTabs) => {
+        if (nativeRegistered || !sr || !srTabs || typeof srTabs.register !== 'function') return false
+        nativeRegistered = true
+        disposeLegacyPortals()
+        const srLayout = (srCtx && typeof srCtx.get === 'function' ? srCtx.get('layout') : srCtx?.layout) || layout
+        const srSlots = (srCtx && typeof srCtx.get === 'function' ? srCtx.get('slots') : srCtx?.slots) || slots
+
+        const registerDraftType = () => srTabs.register({
+          id: STET_DRAFT_TAB_ID,
+          kind: STET_DRAFT_TAB_KIND,
+          multiple: true,
+          priority: 'extension',
+          keepMounted: true,
+          title: () => 'Draft',
+          guide: [{
+            id: 'draft',
+            order: 5,
+            title: () => 'New draft',
+            description: () => 'Fresh traced Markdown scratchpad for this thread',
+            icon: v8Palette.DraftTabIcon,
+          }],
+        })
+        if (typeof srCtx?.effect === 'function') {
+          srCtx.effect(registerDraftType, 'stet: sidebarRight draft tab type')
+        } else if (typeof ctx.effect === 'function') {
+          ctx.effect(registerDraftType, 'stet: sidebarRight draft tab type')
+        } else {
+          registerDraftType()
+        }
+
+        if (typeof sr.registerCloseHandler === 'function') {
+          const registerClose = () => sr.registerCloseHandler(STET_DRAFT_TAB_KIND, (sessionId, tab) => {
+            v8Palette.handleDraftTabClosed({ sessionId, tab, sidebarRight: sr })
+          })
+          if (typeof srCtx?.effect === 'function') {
+            srCtx.effect(registerClose, 'stet: sidebarRight draft close handler')
+          } else if (typeof ctx.effect === 'function') {
+            ctx.effect(registerClose, 'stet: sidebarRight draft close handler')
+          } else {
+            registerClose()
+          }
+        }
+
+        srSlots.inject('sidebar.right.pane.tab', () => srSlots.register({
+          name: 'sidebar.right.pane.tab',
+          key: STET_DRAFT_TAB_ID,
+        }, v8Palette.DraftTabBody))
+
+        srSlots.inject('sidebar.right.pane.tab.title', () => srSlots.register({
+          name: 'sidebar.right.pane.tab.title',
+          key: STET_DRAFT_TAB_ID,
+        }, v8Palette.DraftTabTitle))
+
+        const DraftCoordinator = v8Palette.createDraftSessionCoordinator({
+          sidebarRight: sr,
+          headMode,
+        })
+        srSlots.inject('conversation.session.header.actions', () => srSlots.register({
+          name: 'conversation.session.header.actions',
+          id: 'stet-draft-coordinator',
+        }, DraftCoordinator))
+
+        openDraftFromConsole = (docId) => {
+          if (typeof docId !== 'string' || !docId) return
+          const targetSessionId = sr.mounted?.getSnapshot?.()
+            || v8Palette.paletteStore.getLastActiveSessionId?.()
+            || null
+          if (targetSessionId) {
+            if (srLayout && typeof srLayout.selectPanel === 'function') {
+              try { srLayout.selectPanel(null) } catch { /* ignore */ }
+            }
+            const existingTabs = typeof sr.tabsIn === 'function' ? (sr.tabsIn(targetSessionId) || []) : []
+            const matchingTab = existingTabs.find(
+              (t) => t && t.kind === STET_DRAFT_TAB_KIND
+                && v8Palette.paletteStore.getTabDocId(makeDraftTabKey(targetSessionId, t)) === docId,
+            )
+            if (matchingTab) {
+              try {
+                if (typeof sr.isExpanded === 'function' && !sr.isExpanded()) sr.toggleExpanded?.()
+                sr.focus?.(matchingTab.id)
+              } catch { /* ignore */ }
+              return
+            }
+            try {
+              sr.openTabIn?.(targetSessionId, STET_DRAFT_TAB_KIND, { params: { docId } })
+            } catch { /* ignore */ }
+          }
+        }
+        return true
+      }
+
+      if (!explicitV7 && sidebarRight && sidebarRightTabs && typeof sidebarRightTabs.register === 'function') {
+        mountNativeSidebarRight(ctx, sidebarRight, sidebarRightTabs)
+        return { mode: 'sidebar-right' }
+      }
+
+      if (!explicitV7 && typeof ctx.inject === 'function') {
+        ctx.inject(['sidebarRight', 'sidebarRightTabs'], (srCtx) => {
+          const sr = typeof srCtx.get === 'function' ? srCtx.get('sidebarRight') : srCtx.sidebarRight
+          const srTabs = typeof srCtx.get === 'function' ? srCtx.get('sidebarRightTabs') : srCtx.sidebarRightTabs
+          mountNativeSidebarRight(srCtx, sr, srTabs)
+        })
+      }
+
+      if (explicitV8 && !nativeRegistered) {
+        legacyDisposers.push(slots.inject('conversation.chat.aside', () => slots.register({
           name: 'conversation.chat.aside',
           priority: 95,
-        }, v8Palette.WorkbenchPortalAnchor))
-        slots.inject('conversation.input.overlay', () => slots.register({
+        }, v8Palette.WorkbenchPortalAnchor)))
+        legacyDisposers.push(slots.inject('conversation.input.overlay', () => slots.register({
           name: 'conversation.input.overlay',
           id: 'stet-v8-workbench-overlay',
           order: 3,
-        }, v8Palette.WorkbenchPortalAnchor))
+        }, v8Palette.WorkbenchPortalAnchor)))
       }
 
       // Without `uiSession`, v7 Essay takeover cannot elect; in explicit v8 mode we still mount the
-      // `conversation.input.left` Palette pill fallback even if `uiSession` is absent, and in real
-      // Cordis (`ctx.inject`) we wait for `uiSession` to settle when config is silent so the v8
-      // Workbench portal mounts reliably on both blank New Chat sessions and active threads.
+      // `conversation.input.left` fallback unless native `sidebarRight` already owns the workbench.
       if (!uiSession || typeof uiSession.registerPendingInteraction !== 'function') {
-        if (explicitV8) {
+        if (explicitV8 && !nativeRegistered) {
           const V8OnlyLeft = v8Palette.createInputLeftSlot({ headMode, LegacyEssayButton: null })
-          slots.inject('conversation.input.left', () => slots.register({
+          legacyDisposers.push(slots.inject('conversation.input.left', () => slots.register({
             name: 'conversation.input.left',
             id: 'stet-essay',
             order: 90,
-          }, V8OnlyLeft))
-        } else if (typeof ctx.inject === 'function') {
+          }, V8OnlyLeft)))
+        } else if (!nativeRegistered && typeof ctx.inject === 'function') {
           ctx.inject(['uiSession'], (sessionCtx) => {
-            registerEssayMode(sessionCtx, config)
+            if (!nativeRegistered) registerEssayMode(sessionCtx, config)
           })
         }
         return null
@@ -2156,18 +2288,20 @@ export function createPlugin(React, runtimeOptions = {}) {
         LegacyEssayButton: ui.EssayButton,
       })
 
-      slots.inject('conversation.input.left', () => slots.register({
-        name: 'conversation.input.left',
-        id: 'stet-essay',
-        order: 90,
-      }, InputLeftSlot))
+      if (!nativeRegistered) {
+        legacyDisposers.push(slots.inject('conversation.input.left', () => slots.register({
+          name: 'conversation.input.left',
+          id: 'stet-essay',
+          order: 90,
+        }, InputLeftSlot)))
+      }
 
-      if (!explicitV8) {
-        slots.inject('conversation.composer', () => slots.register({
+      if (!explicitV8 && !nativeRegistered) {
+        legacyDisposers.push(slots.inject('conversation.composer', () => slots.register({
           name: 'conversation.composer',
           priority: ESSAY_CHAIN_PRIORITY,
           select: selectEssayComposer,
-        }, ui.EssayPanel))
+        }, ui.EssayPanel)))
       }
 
       if (typeof ctx.effect === 'function') {

@@ -115,6 +115,18 @@ It is a composer *takeover*, not a chat draft.
 The file bridge's Host half is `host/essay-file.js` (`read` → `{path, text, sha256, size, mtimeMs}`); the
 browser-side model is `src/essay-model.js` and the UI `src/essay-ui.js`.
 
+## DSH Compatibility
+
+`engines.dsh` is minor-locked (`^0.3.0-rc.4`) so same-minor RC/patch fixes apply automatically while
+cross-minor breaking releases (e.g. `0.4.0`) require an explicit smoke test and lockstep bump across
+`@stet/dsh-plugin-stet` and sibling `/Users/peterwei/wokshop/dsh/*` companion bundles. See
+[`docs/DSH_COMPATIBILITY.md`](../../docs/DSH_COMPATIBILITY.md) for the full policy, seam checklist,
+and upgrade ritual.
+
+```sh
+pnpm --filter @stet/dsh-plugin-stet check:dsh-compat
+```
+
 ## Tests
 
 ```sh

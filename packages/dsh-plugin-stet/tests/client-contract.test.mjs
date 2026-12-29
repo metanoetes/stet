@@ -171,8 +171,8 @@ test('the one Stet panel switches between the v8 Field and the legacy page by he
   plugin.__test.headMode.set('v8')
   const v8 = renderToStaticMarkup(React.createElement(Root))
   assert.match(v8, /data-stet-v8-field/)
-  assert.match(v8, /Loading the v8 Field/)
-  assert.doesNotMatch(v8, /data-stet-head="unknown"|Reader mode/)
+  assert.match(v8, /data-stet-v8-memome-map/)
+  assert.doesNotMatch(v8, /data-stet-head="unknown"|Reader mode|Burst &amp; Semantic Map/)
 
   plugin.__test.headMode.set('v7')
   const v7 = renderToStaticMarkup(React.createElement(Root))
@@ -181,8 +181,9 @@ test('the one Stet panel switches between the v8 Field and the legacy page by he
   assert.match(v7, /Reader mode/)
   assert.doesNotMatch(v7, /data-stet-v8-field/)
 
-  // The v8 Field itself: SSR shows its own shell and the composer controls only with state.
-  assert.match(renderToStaticMarkup(React.createElement(plugin.__test.V8FieldPage)), /Loading the v8 Field/)
+  // The v8 Field itself: SSR defaults to the streamlined Memome Radial Hasse tab, and Field tab shows its loading shell.
+  assert.match(renderToStaticMarkup(React.createElement(plugin.__test.V8FieldPage)), /data-stet-v8-memome-map/)
+  assert.match(renderToStaticMarkup(React.createElement(plugin.__test.V8FieldPage, { initialTab: 'field' })), /Loading the v8 Field/)
 })
 
 test('a synced Config that names the head decides it without a probe', () => {

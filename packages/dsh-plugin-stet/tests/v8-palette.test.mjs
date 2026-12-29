@@ -25,11 +25,18 @@ import vm from 'node:vm'
 
 import {
   HEAD_PROMPTER_GUARDRAIL,
+  PALETTE_AUTO_OPENED_KEY,
+  STET_DRAFT_TAB_ID,
+  STET_DRAFT_TAB_KIND,
+  buildEssayGhostModel,
   createPaletteStore,
   createV8Palette,
   formatHeadPrompterRef,
   insertIntoHeadPrompter,
+  makeDraftTabKey,
 } from '../src/v8-palette.js'
+import { buildParagraphMarginAttachments } from '../src/v8-field.js'
+import { createHeadModeStore, HEAD_MODE_V8 } from '../src/head-mode.js'
 
 const require = createRequire(import.meta.url)
 const { JSDOM } = require('jsdom')
@@ -312,7 +319,48 @@ function createMockV8Vault() {
         const text = files.get(req.params.path)
         return {
           ok: true, status: 200,
-          json: async () => ({ ok: true, value: { path: req.params.path, text, sha256: sha256(text) } }),
+          json: async () => ({ ok: true, value: { path: req.params.path, text, sha256: sha256(text), size: text.length, mtimeMs: Date.now() } }),
+        }
+      }
+      if (req.method === 'stat') {
+        if (!files.has(req.params.path)) {
+          return {
+            ok: true, status: 200,
+            json: async () => ({ ok: false, error: { code: 'file_not_found', message: 'not found' } }),
+          }
+        }
+        const text = files.get(req.params.path)
+        return {
+          ok: true, status: 200,
+          json: async () => ({ ok: true, value: { path: req.params.path, sha256: sha256(text), size: text.length, mtimeMs: Date.now() } }),
+        }
+      }
+      if (req.method === 'create') {
+        if (files.has(req.params.path)) {
+          return {
+            ok: true, status: 200,
+            json: async () => ({ ok: false, error: { code: 'file_exists', message: 'already exists' } }),
+          }
+        }
+        const text = String(req.params.text ?? '')
+        files.set(req.params.path, text)
+        return {
+          ok: true, status: 200,
+          json: async () => ({ ok: true, value: { path: req.params.path, text, sha256: sha256(text), size: text.length, mtimeMs: Date.now() } }),
+        }
+      }
+      if (req.method === 'list') {
+        const dir = req.params?.dir || '/workspace'
+        const entries = [...files.keys()].map((p) => ({
+          name: p.split('/').pop(),
+          path: p,
+          kind: 'file',
+          size: files.get(p).length,
+          mtimeMs: Date.now(),
+        }))
+        return {
+          ok: true, status: 200,
+          json: async () => ({ ok: true, value: { dir, parentDir: '/', entries } }),
         }
       }
       if (req.method === 'write') {
@@ -326,7 +374,7 @@ function createMockV8Vault() {
         files.set(req.params.path, req.params.text)
         return {
           ok: true, status: 200,
-          json: async () => ({ ok: true, value: { path: req.params.path, sha256: sha256(req.params.text) } }),
+          json: async () => ({ ok: true, value: { path: req.params.path, sha256: sha256(req.params.text), size: req.params.text.length, mtimeMs: Date.now() } }),
         }
       }
     }
@@ -1257,4 +1305,665 @@ test('v8-palette source guards: editEpochRef preserves dirty on concurrent edit,
     await sleep(30)
   })
   assert.equal(rpcLog.some((c) => c.method === 'settle_edition'), false, 'settle_edition must NOT fire when save fails')
+})
+
+test('thread-switch reparents the live editor without tearing down CM6 or refetching automerge', async (t) => {
+  const { createRoot } = require('react-dom/client')
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://127.0.0.1:3080/' })
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+
+  const hostMock = createMockV8Vault()
+  const seeded = hostMock.methods.create_document({
+    text: '# Persistent Sketchpad\n\nKeep me alive across threads.',
+    kind: 'motif',
+    visibility: 'public',
+    local_meta: { essay: true, pinned: true, title: 'Persistent Sketchpad' },
+  })
+  hostMock.methods.save_essay_draft({
+    doc_id: seeded.id,
+    blocks: [
+      { block_id: 'b_0', ordinal: 0, kind: 'heading', content: '# Persistent Sketchpad' },
+      { block_id: 'b_1', ordinal: 1, kind: 'paragraph', content: 'Keep me alive across threads.' },
+    ],
+    local_meta: { essay: true, pinned: true, title: 'Persistent Sketchpad' },
+  })
+  const store = createPaletteStore({ storage: dom.window.localStorage })
+  let mountCount = 0
+  let attachCount = 0
+  let detachCount = 0
+  let disposeCount = 0
+
+  const mockMountEditor = async ({ parent, initialText, onDocChange }) => {
+    mountCount += 1
+    let text = initialText
+    let cbOnDocChange = onDocChange
+    const editorEl = dom.window.document.createElement('div')
+    editorEl.setAttribute('data-fake-cm-dom', `cm-${mountCount}`)
+    editorEl.textContent = text
+    parent.appendChild(editorEl)
+    return {
+      getText: () => text,
+      getBlocks: () => [{ block_id: 'b_0', ordinal: 0, kind: 'paragraph', content: text }],
+      setCallbacks: ({ onDocChange: nextCb }) => { cbOnDocChange = nextCb },
+      attachTo: (nextParent) => {
+        attachCount += 1
+        nextParent.appendChild(editorEl)
+        return true
+      },
+      detach: () => {
+        detachCount += 1
+        editorEl.remove()
+        return true
+      },
+      triggerEdit: (next) => {
+        text = next
+        editorEl.textContent = next
+        cbOnDocChange?.(next)
+      },
+      dispose: () => {
+        disposeCount += 1
+        editorEl.remove()
+      },
+    }
+  }
+
+  const { EssayWorkbench } = createV8Palette(React, {
+    paletteStore: store,
+    fetchImpl: hostMock.fetchImpl,
+    mountEditor: mockMountEditor,
+    autosaveMs: 5000,
+    syncPollMs: 0,
+    fileSyncPollMs: 0,
+  })
+
+  const hostA = dom.window.document.createElement('div')
+  const hostB = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(hostA)
+  dom.window.document.body.appendChild(hostB)
+  const rootA = createRoot(hostA)
+  const rootB = createRoot(hostB)
+  t.after(async () => {
+    await act(async () => {
+      rootA.unmount()
+      rootB.unmount()
+    })
+    dom.window.close()
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+  })
+
+  // Mount in Thread A
+  await act(async () => {
+    rootA.render(React.createElement(EssayWorkbench))
+    await sleep(30)
+  })
+  assert.equal(mountCount, 1)
+  assert.ok(hostA.querySelector('[data-fake-cm-dom="cm-1"]'), 'CM6 DOM mounted in Thread A')
+  const automergeLoadsBefore = hostMock.calls.filter((c) => c.method === 'load_essay_automerge').length
+
+  // Simulate switching threads: Thread A unmounts and Thread B mounts immediately
+  await act(async () => {
+    rootA.unmount()
+    rootB.render(React.createElement(EssayWorkbench))
+  })
+
+  // Synchronously reparented with ZERO second mountEditor, ZERO dispose, ZERO extra automerge fetch!
+  assert.equal(mountCount, 1, 'editor was reparented, not rebuilt')
+  assert.equal(detachCount, 1, 'editor detached on Thread A unmount')
+  assert.equal(attachCount, 1, 'editor attached synchronously into Thread B')
+  assert.equal(disposeCount, 0, 'editor was NOT disposed across thread switch')
+  assert.ok(hostB.querySelector('[data-fake-cm-dom="cm-1"]'), 'same live CM6 DOM node is immediately visible in Thread B')
+  assert.equal(
+    hostMock.calls.filter((c) => c.method === 'load_essay_automerge').length,
+    automergeLoadsBefore,
+    'no redundant load_essay_automerge round-trip on thread switch',
+  )
+})
+
+test('file-backed sketchpad opens .txt/.md files, ingests into Stet, auto-syncs two-way, and resolves conflicts cleanly', async (t) => {
+  const { createRoot } = require('react-dom/client')
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://127.0.0.1:3080/' })
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+
+  const hostMock = createMockV8Vault()
+  const notePath = '/workspace/scratch-notes.txt'
+  hostMock.files.set(notePath, '# Scratchpad\n\n- point one\n- point two')
+
+  const store = createPaletteStore({ storage: dom.window.localStorage })
+  let activeHandle = null
+  const mockMountEditor = async ({ initialText, onDocChange }) => {
+    let text = initialText
+    let cb = onDocChange
+    const handle = {
+      getText: () => text,
+      getBlocks: () => text.split(/\n\n+/).map((c, i) => ({ block_id: `b_${i}`, ordinal: i, kind: 'paragraph', content: c })),
+      setCallbacks: ({ onDocChange: nextCb }) => { cb = nextCb },
+      applyExternalFileDiff: (next) => {
+        if (next === text) return false
+        text = next
+        cb?.(next)
+        return true
+      },
+      simulateTyping: (next) => {
+        text = next
+        cb?.(next)
+      },
+      dispose: () => {},
+    }
+    activeHandle = handle
+    return handle
+  }
+
+  const { EssayWorkbench } = createV8Palette(React, {
+    paletteStore: store,
+    fetchImpl: hostMock.fetchImpl,
+    mountEditor: mockMountEditor,
+    autosaveMs: 25,
+    syncPollMs: 0,
+    fileSyncPollMs: 40,
+  })
+
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    dom.window.close()
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+  })
+
+  await act(async () => {
+    root.render(React.createElement(EssayWorkbench))
+    await sleep(30)
+  })
+
+  // 1. Open file picker and click scratch-notes.txt from the workspace file browser
+  await act(async () => {
+    container.querySelector('[data-stet-palette-file-toggle]').click()
+    await sleep(25)
+  })
+  const entryBtn = container.querySelector(`[data-stet-file-entry-path="${notePath}"]`)
+  assert.ok(entryBtn, 'file browser lists .txt note file')
+  await act(async () => {
+    entryBtn.click()
+    await sleep(40)
+  })
+
+  // File content is ingested as a public Stet note and file sync bar appears
+  const syncBar = container.querySelector('[data-stet-file-sync-bar]')
+  assert.ok(syncBar, 'linked file sync bar is shown')
+  assert.equal(syncBar.getAttribute('data-stet-sync-state'), 'synced')
+  const createdDoc = hostMock.state.nodes.find((n) => JSON.parse(n.local_meta_json || '{}').mirror_path === notePath)
+  assert.ok(createdDoc, 'file ingested into Stet vault node with mirror_path')
+  assert.equal(createdDoc.visibility, 'public')
+  assert.equal(activeHandle.getText(), '# Scratchpad\n\n- point one\n- point two')
+
+  // 2. Sketchpad -> Disk auto-sync on debounced autosave
+  await act(async () => {
+    activeHandle.simulateTyping('# Scratchpad\n\n- point one\n- point two\n- point three')
+    await sleep(80)
+  })
+  assert.equal(hostMock.files.get(notePath), '# Scratchpad\n\n- point one\n- point two\n- point three')
+
+  // 3. Disk -> Sketchpad auto-sync when external editor modifies file on disk
+  hostMock.files.set(notePath, '# Scratchpad\n\n- external edit from vim')
+  await act(async () => {
+    await sleep(100)
+  })
+  assert.equal(activeHandle.getText(), '# Scratchpad\n\n- external edit from vim')
+
+  // 4. Conflict detection when disk changes while sketchpad has unsaved edits, resolved cleanly via Reload
+  await act(async () => {
+    activeHandle.simulateTyping('# Scratchpad\n\n- local unsaved edit')
+    hostMock.files.set(notePath, '# Scratchpad\n\n- competing disk edit')
+    await sleep(90)
+  })
+  assert.ok(container.querySelector('[data-stet-file-conflict]'), 'conflict banner shown without clobbering disk')
+  assert.equal(hostMock.files.get(notePath), '# Scratchpad\n\n- competing disk edit')
+
+  await act(async () => {
+    container.querySelector('[data-stet-conflict-reload]').click()
+    await sleep(60)
+  })
+  assert.equal(container.querySelector('[data-stet-file-conflict]'), null)
+  assert.equal(activeHandle.getText(), '# Scratchpad\n\n- competing disk edit')
+
+  // 5. Unlink keeps note in Stet vault and hides file sync bar
+  await act(async () => {
+    container.querySelector('[data-stet-file-unlink]').click()
+    await sleep(40)
+  })
+  assert.equal(container.querySelector('[data-stet-file-sync-bar]'), null)
+  assert.equal(JSON.parse(createdDoc.local_meta_json).mirror_path, null)
+})
+
+test('native sidebarRight Draft tab: registers keepMounted tab without legacy portals, auto-opens once per thread, supports lazy blank-sheet drafting, Ghost/Map sub-toggles, and shared-doc detach', async (t) => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://127.0.0.1:3080/',
+  })
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  t.after(() => {
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+    dom.window.close()
+  })
+
+  // 1. Plugin registers native `Draft` tab in sidebarRightTabs and skips legacy portals
+  const registeredTabTypes = []
+  const registeredSlots = []
+  const fakeSidebarRightTabs = {
+    register(def) {
+      registeredTabTypes.push(def)
+      return () => {}
+    },
+  }
+  const tabsBySession = new Map([['sess_1', [{ id: 'tab_guide', kind: 'guide' }]]])
+  const openTabCalls = []
+  const closeHandlers = new Map()
+  const fakeSidebarRight = {
+    mounted: { getSnapshot: () => 'sess_1' },
+    tabsIn(sid) { return tabsBySession.get(sid) || [] },
+    registerCloseHandler(kind, handler) {
+      closeHandlers.set(kind, handler)
+      return () => { closeHandlers.delete(kind) }
+    },
+    openTabIn(sid, kind, opts = {}) {
+      openTabCalls.push({ sid, kind, opts })
+      const next = (tabsBySession.get(sid) || []).filter((tab) => tab.id !== opts.replaceTab)
+      const seq = openTabCalls.length
+      next.push({ id: `tab_${kind}_${seq}`, contentId: `sidebar://${kind}/${seq}`, kind })
+      tabsBySession.set(sid, next)
+    },
+  }
+  const fakeSlots = {
+    inject(name, factory) {
+      const entry = factory()
+      registeredSlots.push({ name, entry })
+      return () => {}
+    },
+    register(spec, component) { return { spec, component } },
+  }
+  let bundleEntry = null
+  const bundleSandbox = {
+    window: dom.window,
+    document: dom.window.document,
+    performance: globalThis.performance,
+    crypto: globalThis.crypto,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Promise,
+    URL,
+    navigator: dom.window.navigator,
+    TextEncoder,
+    TextDecoder,
+    atob,
+    btoa,
+    queueMicrotask,
+    fetch: () => Promise.reject(new Error('unexpected fetch')),
+  }
+  bundleSandbox.globalThis = bundleSandbox
+  dom.window.__ModuleLoader__ = { load(e) { bundleEntry = e } }
+  vm.runInNewContext(bundleSource, bundleSandbox, { filename: clientPath })
+  const plugin = bundleEntry.factory((mod) => {
+    if (mod === 'react') return React
+    if (mod === 'react-dom') return ReactDOM
+    throw new Error(`unexpected require(${mod})`)
+  })
+  plugin.apply({
+    slots: fakeSlots,
+    sidebarRight: fakeSidebarRight,
+    sidebarRightTabs: fakeSidebarRightTabs,
+    effect(fn) { return fn() },
+    get(k) {
+      return ({ slots: fakeSlots, sidebarRight: fakeSidebarRight, sidebarRightTabs: fakeSidebarRightTabs })[k]
+    },
+  }, { v8Field: true })
+
+  assert.equal(registeredTabTypes.length, 1)
+  assert.equal(registeredTabTypes[0].id, STET_DRAFT_TAB_ID)
+  assert.equal(registeredTabTypes[0].kind, STET_DRAFT_TAB_KIND)
+  assert.equal(registeredTabTypes[0].multiple, true)
+  assert.equal(registeredTabTypes[0].keepMounted, true)
+  assert.equal(registeredTabTypes[0].title('sidebar://stet-draft'), 'Draft')
+  assert.equal(registeredTabTypes[0].guide?.[0]?.order, 5)
+  assert.equal(typeof closeHandlers.get(STET_DRAFT_TAB_KIND), 'function')
+  assert.ok(registeredSlots.some((s) => s.name === 'sidebar.right.pane.tab' && s.entry.spec.key === STET_DRAFT_TAB_ID))
+  assert.ok(registeredSlots.some((s) => s.name === 'sidebar.right.pane.tab.title' && s.entry.spec.key === STET_DRAFT_TAB_ID))
+  assert.ok(registeredSlots.some((s) => s.name === 'conversation.session.header.actions' && s.entry.spec.id === 'stet-draft-coordinator'))
+  assert.equal(registeredSlots.some((s) => s.name === 'conversation.chat.aside'), false)
+  assert.equal(registeredSlots.some((s) => s.name === 'conversation.input.left'), false)
+
+  // 2. DraftSessionCoordinator auto-opens Draft once (replacing sole guide tab) and respects manual close
+  const hostMock = createMockV8Vault()
+  const storageMap = new Map()
+  const fakeStorage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)) },
+  }
+  const mountedHandles = new Map()
+  const palette = createV8Palette(React, {
+    storage: fakeStorage,
+    fetchImpl: hostMock.fetchImpl,
+    autosaveMs: 25,
+    syncPollMs: 0,
+    fileSyncPollMs: 0,
+    mountEditor: async ({ docId, initialText, onDocChange, onSelectionChange }) => {
+      let text = initialText
+      let selectionCb = onSelectionChange
+      const handle = {
+        getText: () => text,
+        getBlocks: () => [{ block_id: 'b_0', ordinal: 0, kind: 'paragraph', content: text }],
+        getSelectionContext: () => ({ hasSelection: false, selectedText: text, fullText: text, blockId: 'b_0', blockContent: text }),
+        applyExternalText(next) { text = next },
+        setCallbacks(next = {}) {
+          if ('onSelectionChange' in next) selectionCb = next.onSelectionChange
+        },
+        flushPulse: async () => true,
+        dispose() {},
+        simulateTyping(next) { text = next; onDocChange?.(next) },
+        simulateSelection(hasSel) { selectionCb?.(hasSel) },
+      }
+      mountedHandles.set(docId, handle)
+      return handle
+    },
+  })
+  const headMode = createHeadModeStore({ config: { v8Field: true } })
+  assert.equal(headMode.mode, HEAD_MODE_V8)
+  const Coordinator = palette.createDraftSessionCoordinator({
+    sidebarRight: fakeSidebarRight,
+    headMode,
+    storage: fakeStorage,
+  })
+
+  const { createRoot } = require('react-dom/client')
+  const coordContainer = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(coordContainer)
+  const coordRoot = createRoot(coordContainer)
+  t.after(() => act(() => coordRoot.unmount()))
+
+  await act(async () => {
+    coordRoot.render(React.createElement(Coordinator, { sessionId: 'sess_1' }))
+  })
+  await act(async () => { await sleep(40) })
+  assert.equal(openTabCalls.length, 1)
+  assert.deepEqual(openTabCalls[0], {
+    sid: 'sess_1',
+    kind: STET_DRAFT_TAB_KIND,
+    opts: { replaceTab: 'tab_guide' },
+  })
+  assert.ok(JSON.parse(storageMap.get(PALETTE_AUTO_OPENED_KEY)).includes('sess_1'))
+
+  // Simulate user closing the Draft tab and returning to sess_1 — coordinator must NOT fight them
+  tabsBySession.set('sess_1', [{ id: 'tab_guide_2', kind: 'guide' }])
+  await act(async () => {
+    coordRoot.render(React.createElement(Coordinator, { sessionId: 'sess_2' }))
+  })
+  await act(async () => { await sleep(20) })
+  await act(async () => {
+    coordRoot.render(React.createElement(Coordinator, { sessionId: 'sess_1' }))
+  })
+  await act(async () => { await sleep(30) })
+  assert.equal(openTabCalls.filter((c) => c.sid === 'sess_1').length, 1)
+
+  // 3. Blank DraftTabBody is chromeless (no redundant "Draft" title bar, no disabled Ghost/Map, only quiet `⋯`)
+  const bodyContainer = dom.window.document.createElement('div')
+  const titleContainer = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(bodyContainer)
+  dom.window.document.body.appendChild(titleContainer)
+  const bodyRoot = createRoot(bodyContainer)
+  const titleRoot = createRoot(titleContainer)
+  t.after(() => act(() => { bodyRoot.unmount(); titleRoot.unmount() }))
+
+  const useTabInfo1 = () => ({
+    tab: { visible: true, id: 'tab_draft_1', contentId: 'sidebar://stet-draft/t1', kind: STET_DRAFT_TAB_KIND },
+  })
+  const useTabInfo2 = () => ({
+    tab: { visible: true, id: 'tab_draft_2', contentId: 'sidebar://stet-draft/t2', kind: STET_DRAFT_TAB_KIND },
+  })
+  await act(async () => {
+    bodyRoot.render(React.createElement(palette.DraftTabBody, { sessionId: 'sess_1', useTabInfo: useTabInfo1 }))
+    titleRoot.render(React.createElement(palette.DraftTabTitle, { sessionId: 'sess_1', useTabInfo: useTabInfo1 }))
+  })
+  await act(async () => { await sleep(40) })
+
+  assert.equal(hostMock.state.nodes.length, 0, 'opening an empty thread draft mints zero vault nodes')
+  const lazyInput = bodyContainer.querySelector('[data-stet-draft-lazy-input]')
+  assert.ok(lazyInput, 'lazy blank textarea renders immediately for unbound thread')
+  assert.equal(bodyContainer.querySelector('.stet-wb-header'), null, 'blank scratchpad omits redundant header chrome')
+  assert.equal(bodyContainer.querySelector('.stet-wb-title'), null, 'sidebar-tab mode never duplicates the tab title inside the body')
+  assert.equal(bodyContainer.querySelector('[data-stet-palette-ghost-toggle]'), null, 'no disabled Ghost button on blank scratchpad')
+  assert.equal(bodyContainer.querySelector('[data-stet-palette-burst-map-toggle]'), null, 'no disabled Map button on blank scratchpad')
+  assert.ok(bodyContainer.querySelector('[data-stet-palette-more-toggle]'), 'quiet overflow menu button is available on blank scratchpad')
+  assert.equal(bodyContainer.querySelector('[data-stet-palette-pin-chat]'), null, 'Pin chat is removed in thread-subordinate mode')
+  assert.match(titleContainer.textContent, /Draft/)
+
+  // 4. Typing in the lazy blank sheet + focusout materializes a Stet draft: slim header (still NO redundant title),
+  //    enabled Ghost/Map sub-toggles, NO Attach button, and selection-gated Quote selection footer.
+  const nativeSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set
+  await act(async () => {
+    nativeSetter.call(lazyInput, '# Induction Notes\n\nFirst insight.\n\n')
+    lazyInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    lazyInput.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
+    await sleep(100)
+  })
+  assert.equal(hostMock.state.nodes.length, 1)
+  const mintedDocId = hostMock.state.nodes[0].id
+  assert.equal(mountedHandles.get(mintedDocId).getText(), '# Induction Notes\n\nFirst insight.\n\n', 'lazy-textarea -> CM6 handoff preserves trailing newlines')
+  assert.equal(palette.paletteStore.getSessionDocId('sess_1'), mintedDocId)
+  assert.ok(hostMock.calls.some((c) => c.method === 'set_active_composition' && c.params?.session_id === 'sess_1' && c.params?.doc_id === mintedDocId))
+  assert.match(titleContainer.textContent, /Induction Notes/)
+  assert.equal(bodyContainer.querySelector('.stet-wb-title'), null, 'populated Draft tab keeps title exclusively in the tab chip')
+  assert.ok(bodyContainer.querySelector('[data-stet-palette-ghost-toggle]'), 'Ghost sub-toggle appears once populated')
+  assert.ok(bodyContainer.querySelector('[data-stet-palette-burst-map-toggle]'), 'Map sub-toggle appears once populated')
+  assert.equal(bodyContainer.querySelector('[data-stet-palette-attach]'), null, 'Attach draft button is removed (thread reads Draft live)')
+  assert.equal(bodyContainer.querySelector('[data-stet-palette-quote]'), null, 'Quote selection footer stays hidden with no selection')
+
+  // Selecting text reveals Quote selection; collapsing selection hides footer again
+  const mountedHandle = mountedHandles.get(mintedDocId)
+  assert.ok(mountedHandle)
+  await act(async () => {
+    mountedHandle.simulateSelection(true)
+    await sleep(15)
+  })
+  assert.ok(bodyContainer.querySelector('[data-stet-palette-quote]'), 'Quote selection appears when text is selected')
+  await act(async () => {
+    mountedHandle.simulateSelection(false)
+    await sleep(15)
+  })
+  assert.equal(bodyContainer.querySelector('[data-stet-palette-quote]'), null, 'Quote selection hides once selection clears')
+
+  // 5. Opening a second Draft tab in the SAME thread keeps Tab 1's draft intact and gives Tab 2 a fresh blank sheet
+  await act(async () => {
+    bodyRoot.render(React.createElement(palette.DraftTabBody, { sessionId: 'sess_1', useTabInfo: useTabInfo2 }))
+    titleRoot.render(React.createElement(palette.DraftTabTitle, { sessionId: 'sess_1', useTabInfo: useTabInfo2 }))
+    await sleep(40)
+  })
+  assert.equal(palette.paletteStore.getTabDocId(makeDraftTabKey('sess_1', 'sidebar://stet-draft/t1')), mintedDocId, 'Tab 1 preserves its draft')
+  assert.equal(palette.paletteStore.getTabDocId(makeDraftTabKey('sess_1', 'sidebar://stet-draft/t2')), null, 'Tab 2 starts completely blank')
+  assert.ok(bodyContainer.querySelector('[data-stet-draft-lazy-input]'), 'Tab 2 renders chromeless blank scratchpad')
+  assert.match(titleContainer.textContent, /Draft/)
+
+  // 6. Sharing the same doc in sess_2 displays `shared · 2`, and `⋯ -> Clear draft` detaches sess_2's tab back to blank
+  const tabKeySess2 = makeDraftTabKey('sess_2', 'sidebar://stet-draft/t2')
+  await act(async () => {
+    palette.paletteStore.bindTab(tabKeySess2, mintedDocId, { sessionId: 'sess_2' })
+    bodyRoot.render(React.createElement(palette.DraftTabBody, { sessionId: 'sess_2', useTabInfo: useTabInfo2 }))
+    await sleep(40)
+  })
+  const sharedPill = bodyContainer.querySelector('[data-stet-draft-shared-count="2"]')
+  assert.ok(sharedPill, 'shared count pill appears when 2 tabs mount the same draft')
+
+  await act(async () => {
+    bodyContainer.querySelector('[data-stet-palette-more-toggle]').click()
+    await sleep(15)
+  })
+  assert.ok(bodyContainer.querySelector('[data-stet-palette-file-toggle]'), 'Load or save file lives quietly inside ⋯ menu')
+  assert.ok(bodyContainer.querySelector('[data-stet-palette-all-toggle]'), 'Mount vault note lives quietly inside ⋯ menu')
+  const clearBtn = bodyContainer.querySelector('[data-stet-draft-clear]')
+  assert.ok(clearBtn, 'Clear draft option appears inside ⋯ menu')
+  await act(async () => {
+    clearBtn.click()
+    await sleep(30)
+  })
+  assert.equal(palette.paletteStore.getTabDocId(tabKeySess2), null)
+  assert.equal(palette.paletteStore.getTabDocId(makeDraftTabKey('sess_1', 'sidebar://stet-draft/t1')), mintedDocId, 'clearing sess_2 tab leaves sess_1 tab bound')
+  assert.ok(bodyContainer.querySelector('[data-stet-draft-lazy-input]'), 'cleared tab returns to clean chromeless blank scratchpad')
+  assert.equal(bodyContainer.querySelector('.stet-wb-header'), null)
+
+  // 7. Closing Tab 1 (`×`) deletes the uncommitted draft via `shred_scratchpad` and clears host session binding
+  const closeOutcome = palette.handleDraftTabClosed({
+    sessionId: 'sess_1',
+    tab: { id: 'tab_draft_1', contentId: 'sidebar://stet-draft/t1', kind: STET_DRAFT_TAB_KIND },
+    sidebarRight: { tabsIn: () => [] },
+  })
+  await act(async () => { await sleep(40) })
+  assert.equal(closeOutcome.closedDocId, mintedDocId)
+  assert.equal(closeOutcome.deleted, true, 'closing an uncommitted Draft tab deletes/shreds the draft')
+  assert.ok(hostMock.calls.some((c) => c.method === 'shred_scratchpad' && c.params?.doc_id === mintedDocId))
+  assert.ok(hostMock.calls.some((c) => c.method === 'set_active_composition' && c.params?.session_id === 'sess_1' && c.params?.doc_id === null))
+  assert.equal(palette.paletteStore.getTabDocId(makeDraftTabKey('sess_1', 'sidebar://stet-draft/t1')), null)
+
+  // Reopening Draft in a fresh tab (t3) after close gives a clean blank scratchpad
+  const useTabInfo3 = () => ({
+    tab: { visible: true, id: 'tab_draft_3', contentId: 'sidebar://stet-draft/t3', kind: STET_DRAFT_TAB_KIND },
+  })
+  await act(async () => {
+    bodyRoot.render(React.createElement(palette.DraftTabBody, { sessionId: 'sess_1', useTabInfo: useTabInfo3 }))
+    titleRoot.render(React.createElement(palette.DraftTabTitle, { sessionId: 'sess_1', useTabInfo: useTabInfo3 }))
+    await sleep(40)
+  })
+  assert.ok(bodyContainer.querySelector('[data-stet-draft-lazy-input]'), 'reopened Draft tab starts fresh & blank')
+  assert.match(titleContainer.textContent, /Draft/)
+
+  // 8. Closing a committed Edition draft detaches cleanly WITHOUT shredding it
+  const committedDoc = {
+    id: 'doc_committed',
+    parent_id: null,
+    kind: 'motif',
+    visibility: 'public',
+    content: '# Committed Essay\n\nSettled prose.',
+    meta_json: JSON.stringify({ edition: 1 }),
+    local_meta_json: JSON.stringify({ essay: true, pinned: true, title: 'Committed Essay' }),
+    created_at: Date.now(),
+  }
+  hostMock.state.nodes.push(committedDoc)
+  palette.paletteStore.setFieldState(hostMock.state)
+  const committedTabKey = makeDraftTabKey('sess_1', 'sidebar://stet-draft/t4')
+  palette.paletteStore.bindTab(committedTabKey, committedDoc.id, { sessionId: 'sess_1' })
+  const shredCountBefore = hostMock.calls.filter((c) => c.method === 'shred_scratchpad').length
+  const committedClose = palette.handleDraftTabClosed({
+    sessionId: 'sess_1',
+    tab: { id: 'tab_draft_4', contentId: 'sidebar://stet-draft/t4', kind: STET_DRAFT_TAB_KIND },
+    sidebarRight: { tabsIn: () => [] },
+  })
+  await act(async () => { await sleep(20) })
+  assert.equal(committedClose.deleted, false, 'committed Edition is preserved on tab close')
+  assert.equal(hostMock.calls.filter((c) => c.method === 'shred_scratchpad').length, shredCountBefore)
+  assert.equal(palette.paletteStore.getTabDocId(committedTabKey), null)
+})
+
+test('Ghost Replay and Margin Rail strictly scope cuts and echoes to the active draft (zero cross-draft ghost leaks)', () => {
+  const state = {
+    nodes: [
+      {
+        id: 'doc_old',
+        parent_id: null,
+        kind: 'motif',
+        visibility: 'public',
+        content: '# Old Draft\n\nOld text about local vaults and memory.',
+        meta_json: '{}',
+        local_meta_json: JSON.stringify({ essay: true, title: 'Old Draft' }),
+        created_at: 1000,
+      },
+      {
+        id: 'burst_old_1',
+        parent_id: 'doc_old',
+        kind: 'snapshot',
+        visibility: 'public',
+        content: '[cut] − Discarded paragraph about local vaults and memory.',
+        meta_json: JSON.stringify({ burst: { burst_ord: 0, deleted_text: 'Discarded paragraph about local vaults and memory.' } }),
+        local_meta_json: '{}',
+        created_at: 1100,
+      },
+      {
+        id: 'doc_shredded',
+        parent_id: null,
+        kind: 'motif',
+        visibility: 'vault_only',
+        content: 'Shredded note about local vaults and memory.',
+        meta_json: '{}',
+        local_meta_json: JSON.stringify({ ui_state: 'pruned', shredded: true }),
+        created_at: 1200,
+      },
+      {
+        id: 'doc_fresh',
+        parent_id: null,
+        kind: 'motif',
+        visibility: 'public',
+        content: '# Fresh Draft\n\nNew draft discussing local vaults and memory cleanly.',
+        meta_json: '{}',
+        local_meta_json: JSON.stringify({ essay: true, title: 'Fresh Draft' }),
+        created_at: 2000,
+      },
+    ],
+    arrows: [
+      {
+        id: 'arr_sup',
+        source_id: 'doc_old',
+        target_id: 'doc_shredded',
+        role: 'associative',
+        type: 'supersedes',
+        status: 'canon',
+      },
+    ],
+    dpo_pairs: [
+      {
+        id: 'dpo_from_old',
+        meme_or_node_id: 'burst_old_1',
+        prompt_context: 'block:b_0 burst:1',
+        preferred_text: 'Local vaults preserve memory.',
+        rejected_text: 'Cloud servers destroy local vaults and memory.',
+        signal_source: 'burst_rewrite',
+      },
+    ],
+    live_projections: [],
+  }
+
+  const freshDoc = state.nodes.find((n) => n.id === 'doc_fresh')
+  const oldDoc = state.nodes.find((n) => n.id === 'doc_old')
+
+  const freshGhost = buildEssayGhostModel({
+    activeDoc: freshDoc,
+    liveText: freshDoc.content,
+    state,
+  })
+  assert.equal(freshGhost.cuts.length, 0, 'brand-new draft inherits ZERO ghost cuts from older drafts')
+
+  const oldGhost = buildEssayGhostModel({
+    activeDoc: oldDoc,
+    liveText: oldDoc.content,
+    state,
+  })
+  assert.equal(oldGhost.cuts.length, 2, 'older draft still sees its own burst & DPO cuts')
+
+  const freshMargin = buildParagraphMarginAttachments({
+    docId: freshDoc.id,
+    blocks: [{ block_id: 'b_0', ordinal: 0, kind: 'paragraph', content: freshDoc.content }],
+    state,
+    ghostModel: freshGhost,
+  })
+  assert.equal(freshMargin.all.length, 0, 'brand-new draft Margin Rail shows ZERO ghosts from old or shredded drafts')
 })

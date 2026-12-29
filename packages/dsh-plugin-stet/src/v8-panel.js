@@ -1,17 +1,15 @@
-// The v8 Curation & Protocol Console (`src/v8-panel.js`) — Sidebar `Stet` page over `/api/stet-v8`.
+// The v8 Memome & Protocol Console (`src/v8-panel.js`) — Sidebar `Stet` page over `/api/stet-v8`.
 //
-// Three tabs (Surface 2 of the v8 two-surface user journey):
-// 1. **Field & Arrows** — Collapse-safe DAG thread tree (with DSH turn filter toggle, `traced` /
-//    `signed` / `migrated` provenance badges, Visibility selector -> `set_visibility`, "Open in
-//    Palette" -> `paletteStore.openEssay`, Prune/Restore -> `update_local_meta`, scratchpad draft
-//    settle/discard) + Associative & Proposed Bot Arrows (one-click Canonize/Prune -> `attest_arrow`,
-//    Upvote/Downvote -> `vote_arrow`, and Create Arrow bar across 5 roles / 18 core types + `prefix:name`).
-// 2. **Genesis Census v1** — 30 deterministic RFC 8785 JCS content-addressed Tier 1–3 prompts with
-//    1-click Vote (`prefers`/`rejects`), State (`block` + `replies_to`/`supersedes`), Fork (`forks_from`),
-//    and "Craft as Essay in Palette".
-// 3. **Credo & `.stet.jsonl` Wire** — Live `export_jsonl` Living Credo preview (`traced` vs `signed`
-//    counts, Copy/Download `.stet.jsonl`, Copy `Credo.md`) + Verify & Diff Peer `.stet.jsonl`
-//    (`import_jsonl` under explicit `untrusted_peer` trust boundary).
+// Four streamlined tabs (Surface 2 of the v8 two-surface user journey):
+// 1. **Memome · Radial Hasse** (default) — Concentric Radial Hasse Astrolabe over the vault's
+//    pure `#meme` argument web (`get_meme_web`) and empirical memosome strands (`get_memome_strands`),
+//    with reconvergence diamonds, Focus Cone lineage isolation, live epigenetic flag controls
+//    (`promote` / `inhibit` / `insulator`), Subconscious Crawler Inbox triage, and Chronology Shifts.
+// 2. **Field & Arrows** — Collapse-safe DAG thread tree (lazy-loaded on tab activation) +
+//    Associative & Proposed Bot Arrows curation and creation.
+// 3. **Genesis Census v1** — 30 deterministic RFC 8785 JCS content-addressed Tier 1–3 prompts.
+// 4. **Credo & `.stet.jsonl` Wire** — Live `export_jsonl` Living Credo preview, role-based Model
+//    Routing & AI Posture rules, and Verify & Diff Peer `.stet.jsonl`.
 
 import {
   CENSUS_TIERS,
@@ -22,7 +20,8 @@ import {
   diffPeerImport,
   indexCensusResponses,
 } from './v8-census.js'
-import { createV8BurstMap } from './v8-burst-map.js'
+import { createV8MemomeMap } from './v8-memome-map.js'
+import { renderCjk } from './cjk/cjk-react.js'
 import {
   ACTIVE_MODE_PROFILES,
   ARROW_ROLES,
@@ -87,7 +86,7 @@ const FIELD_CSS = `
    flex: 1 1 auto;
    min-height: 0;
    width: 100%;
-   max-width: 1020px;
+   max-width: 1180px;
    margin: 0 auto;
    padding: 28px clamp(18px, 4vw, 32px) 72px;
    overflow-y: auto;
@@ -344,9 +343,19 @@ const FIELD_CSS = `
  }
 `
 
+const FIELD_ROOT_PAGE_SIZE = 30
+const FIELD_CHILD_PAGE_SIZE = 16
+const FIELD_MAX_RENDER_DEPTH = 12
+const FIELD_BODY_PREVIEW_CHARS = 1400
+const ARROW_PAGE_SIZE = 40
+const ARROW_PICKER_OPTION_CAP = 80
+const CONSOLE_DEFAULT_NODE_LIMIT = 400
+const CONSOLE_DEFAULT_ARROW_LIMIT = 600
+const CONSOLE_MAX_LIMIT = 2000
+
 export function createV8FieldPanel(React, panelOptions = {}) {
   const h = React.createElement
-  const BurstSemanticMap = createV8BurstMap(React)
+  const RadialHasseMemome = createV8MemomeMap(React)
   const { useCallback, useEffect, useMemo, useRef, useState } = React
   const paletteStore = panelOptions.paletteStore || null
 
@@ -382,9 +391,40 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     }
   }
 
-  function FieldNode({ node, view, state, depth, collapsed, toggleCollapse, readerMode, composer, actions, pending }) {
+  function FieldNode({
+    node,
+    parentId = null,
+    view,
+    state,
+    depth,
+    ancestors,
+    collapsed,
+    toggleCollapse,
+    expandedBodies,
+    toggleBodyExpand,
+    expandedKids,
+    toggleKidsExpand,
+    readerMode,
+    composer,
+    actions,
+    pending,
+  }) {
+    if (ancestors && ancestors.has(node.id)) {
+      return h('div', { className: 'stet-v8-card', 'data-node-cycle-stub': node.id },
+        h('div', { className: 'stet-v8-meta' },
+          h('span', { className: 'stet-v8-kicker' }, '↺ cycle ref'),
+          h('strong', null, nodeTitle(node, 64))))
+    }
     const children = view.childrenByParent.get(node.id) || []
     const merges = view.mergeParentsByNode.get(node.id) || []
+    const isSecondaryMergeRef = Boolean(parentId && merges.length > 1 && merges[0] !== parentId)
+    if (isSecondaryMergeRef) {
+      return h('div', { className: 'stet-v8-card', 'data-node-merge-ref': node.id },
+        h('div', { className: 'stet-v8-meta' },
+          h('span', { className: 'stet-v8-kicker' }, `↳ merge of ${merges.length}`),
+          h('strong', null, nodeTitle(node, 72)),
+          h('span', { style: { opacity: 0.7 } }, '(expanded under primary parent)')))
+    }
     const backlinks = view.backlinksByNode.get(node.id) || []
     const drafts = view.draftsByDoc.get(node.id) || []
     const isPruned = view.prunedIds.has(node.id)
@@ -392,10 +432,21 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     const meta = parseNodeMeta(node)
     const localMeta = parseLocalMeta(node)
     const prov = nodeProvenance(node)
-    const visibleBody = readerMode ? readerNodeBody(node, state, view.prunedIds) : node.content
+    const rawVisibleBody = readerMode ? readerNodeBody(node, state, view.prunedIds) : node.content
+    const bodyStr = typeof rawVisibleBody === 'string' ? rawVisibleBody : ''
+    const isLongBody = bodyStr.length > FIELD_BODY_PREVIEW_CHARS
+    const bodyExpanded = Boolean(expandedBodies && expandedBodies.has(node.id))
+    const visibleBody = isLongBody && !bodyExpanded
+      ? `${bodyStr.slice(0, FIELD_BODY_PREVIEW_CHARS).trimEnd()}…`
+      : bodyStr
     const openHere = composer.target === node.id
     const busy = pending !== null
     const uiState = localMeta.ui_state || meta.ui_state || null
+    const kidsExpanded = Boolean(expandedKids && expandedKids.has(node.id))
+    const visibleChildren = kidsExpanded ? children : children.slice(0, FIELD_CHILD_PAGE_SIZE)
+    const remainingChildren = Math.max(0, children.length - visibleChildren.length)
+    const nextAncestors = new Set(ancestors || [])
+    nextAncestors.add(node.id)
 
     return h('div', { className: 'stet-v8-card' + (isPruned ? ' stet-v8-pruned' : ''), 'data-node-id': node.id },
       h('div', { className: 'stet-v8-meta' },
@@ -424,7 +475,14 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         }, `${link.direction === 'out' ? '↗' : '↙'} ${link.type}`)),
       ),
       isCollapsed ? null : [
-        h('div', { className: 'stet-v8-body', key: 'body' }, visibleBody),
+        h('div', { className: 'stet-v8-body', key: 'body' },
+          renderCjk(React, visibleBody),
+          isLongBody ? h('div', { style: { marginTop: '4px' } },
+            h('button', {
+              type: 'button',
+              className: 'stet-v8-btn stet-v8-btnSm',
+              onClick: () => toggleBodyExpand(node.id),
+            }, bodyExpanded ? 'Collapse text' : `Show full text (${bodyStr.length.toLocaleString()} chars)`)) : null),
         readerMode ? null : h('div', { className: 'stet-v8-actions', key: 'actions' },
           !node.parent_id ? h('button', {
             type: 'button',
@@ -432,7 +490,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
             'data-stet-v8-open-palette': node.id,
             disabled: busy,
             onClick: () => actions.openInPalette(node.id),
-          }, 'Open in Palette') : null,
+          }, 'Open in Draft') : null,
           h('button', {
             type: 'button',
             className: 'stet-v8-btn stet-v8-btnSm',
@@ -483,7 +541,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
               h('span', null, draft.block_id),
               h('span', { className: 'stet-v8-kicker' }, draft.kind || 'paragraph'),
               h('span', { title: draft.head_hash }, `head ${(draft.head_hash || '').slice(0, 10) || '—'}`)),
-            h('div', { className: 'stet-v8-draftText' }, draft.content),
+            h('div', { className: 'stet-v8-draftText' }, renderCjk(React, draft.content)),
             readerMode ? null : h('div', { className: 'stet-v8-actions' },
               h('button', {
                 type: 'button', className: 'stet-v8-btn stet-v8-btnPrimary', disabled: busy,
@@ -497,20 +555,46 @@ export function createV8FieldPanel(React, panelOptions = {}) {
           )),
         ) : null,
         children.length > 0 ? h('div', { className: 'stet-v8-kids', key: 'kids' },
-          children.map((childId) => {
-            const child = view.nodesById.get(childId)
-            return child
-              ? h(FieldNode, {
-                key: child.id, node: child, view, state, depth: depth + 1,
-                collapsed, toggleCollapse, readerMode, composer, actions, pending,
-              })
-              : null
-          })) : null,
+          depth >= FIELD_MAX_RENDER_DEPTH
+            ? h('div', { className: 'stet-v8-meta', style: { opacity: 0.72 } },
+              `${children.length} deeper nested node(s) omitted at depth ${depth}.`)
+            : [
+              ...visibleChildren.map((childId) => {
+                const child = view.nodesById.get(childId)
+                return child
+                  ? h(FieldNode, {
+                    key: child.id,
+                    node: child,
+                    parentId: node.id,
+                    view,
+                    state,
+                    depth: depth + 1,
+                    ancestors: nextAncestors,
+                    collapsed,
+                    toggleCollapse,
+                    expandedBodies,
+                    toggleBodyExpand,
+                    expandedKids,
+                    toggleKidsExpand,
+                    readerMode,
+                    composer,
+                    actions,
+                    pending,
+                  })
+                  : null
+              }),
+              remainingChildren > 0 ? h('div', { key: 'more-kids', style: { marginTop: '4px' } },
+                h('button', {
+                  type: 'button',
+                  className: 'stet-v8-btn stet-v8-btnSm',
+                  onClick: () => toggleKidsExpand(node.id),
+                }, `Show ${remainingChildren} more child node${remainingChildren === 1 ? '' : 's'}`)) : null,
+            ]) : null,
       ],
     )
   }
 
-  function ArrowsSection({ state, readerMode, busy, actions }) {
+  function ArrowsSection({ state, readerMode, busy, actions, counts, onLoadMoreVaultArrows, loading }) {
     const nodes = state?.nodes || []
     const arrows = state?.arrows || []
     const nodesById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
@@ -521,25 +605,75 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     const [type, setType] = useState('supports')
     const [customType, setCustomType] = useState('')
     const [rationale, setRationale] = useState('')
+    const [pickerQuery, setPickerQuery] = useState('')
+    const [statusFilter, setStatusFilter] = useState('all')
+    const [arrowQuery, setArrowQuery] = useState('')
+    const [visibleCount, setVisibleCount] = useState(ARROW_PAGE_SIZE)
 
     const roleTypes = CORE_ARROW_TYPES_BY_ROLE[role] || []
     const effectiveType = role === 'associative' && type === '__custom__' ? customType.trim() : type
     const canSubmit = Boolean(sourceId && targetId && isValidArrowType(role, effectiveType) && !busy)
 
-    const proposedArrows = arrows.filter((a) => a.status === 'proposed')
-    const otherArrows = arrows.filter((a) => a.status !== 'proposed')
-    const orderedArrows = [...proposedArrows, ...otherArrows]
+    const proposedCount = useMemo(() => arrows.filter((a) => a.status === 'proposed').length, [arrows])
+    const canonCount = useMemo(() => arrows.filter((a) => (a.status || 'canon') === 'canon').length, [arrows])
+    const prunedCount = useMemo(() => arrows.filter((a) => a.status === 'pruned').length, [arrows])
 
-    const labelFor = (id) => {
+    const labelFor = useCallback((id) => {
       const n = nodesById.get(id)
       return n ? nodeTitle(n, 38) : `${String(id).slice(0, 12)}…`
-    }
+    }, [nodesById])
+
+    // Cap node-picker <option> lists to prevent WebView layout freezes when hundreds/thousands of
+    // nodes are loaded, while always keeping currently selected source/target IDs selectable.
+    const pickerNodes = useMemo(() => {
+      const needle = pickerQuery.trim().toLowerCase()
+      const matched = needle
+        ? nodes.filter((n) =>
+          String(n.content || '').toLowerCase().includes(needle)
+          || String(n.id || '').toLowerCase().includes(needle)
+          || String(n.kind || '').toLowerCase().includes(needle))
+        : nodes
+      const capped = matched.slice(0, ARROW_PICKER_OPTION_CAP)
+      const capIds = new Set(capped.map((n) => n.id))
+      for (const pinnedId of [sourceId, targetId]) {
+        if (pinnedId && !capIds.has(pinnedId) && nodesById.has(pinnedId)) {
+          capped.unshift(nodesById.get(pinnedId))
+          capIds.add(pinnedId)
+        }
+      }
+      return { items: capped, totalMatching: matched.length }
+    }, [nodes, nodesById, pickerQuery, sourceId, targetId])
+
+    const filteredArrows = useMemo(() => {
+      const needle = arrowQuery.trim().toLowerCase()
+      const matching = arrows.filter((a) => {
+        const st = a.status || 'canon'
+        if (statusFilter !== 'all' && st !== statusFilter) return false
+        if (!needle) return true
+        const meta = parseArrowMeta(a)
+        const rat = a.rationale || meta.rationale || ''
+        const hay = `${a.role}.${a.type} ${st} ${labelFor(a.source_id)} ${labelFor(a.target_id)} ${rat}`.toLowerCase()
+        return hay.includes(needle)
+      })
+      const proposed = matching.filter((a) => a.status === 'proposed')
+      const others = matching.filter((a) => a.status !== 'proposed')
+      return [...proposed, ...others]
+    }, [arrows, statusFilter, arrowQuery, labelFor])
+
+    useEffect(() => {
+      setVisibleCount(ARROW_PAGE_SIZE)
+    }, [statusFilter, arrowQuery])
+
+    const visibleArrows = filteredArrows.slice(0, visibleCount)
+    const remainingArrows = Math.max(0, filteredArrows.length - visibleArrows.length)
 
     return h('section', { className: 'stet-v8-section', 'data-stet-v8-arrows-section': '' },
       h('h2', { className: 'stet-v8-sectionTitle' },
-        `Field Arrows (${arrows.length})`,
-        proposedArrows.length > 0
-          ? h('span', { className: 'stet-v8-kicker stet-v8-kicker--signed' }, `${proposedArrows.length} proposed`)
+        counts?.truncated_arrows
+          ? `Field Arrows (${arrows.length} loaded of ${counts.total_matching_arrows})`
+          : `Field Arrows (${arrows.length})`,
+        proposedCount > 0
+          ? h('span', { className: 'stet-v8-kicker stet-v8-kicker--signed' }, `${proposedCount} proposed`)
           : null),
 
       !readerMode && nodes.length > 0 ? h('form', {
@@ -561,6 +695,15 @@ export function createV8FieldPanel(React, panelOptions = {}) {
           }
         },
       },
+      nodes.length > ARROW_PICKER_OPTION_CAP ? h('input', {
+        type: 'search',
+        className: 'stet-v8-select',
+        'aria-label': 'Filter source and target node pickers',
+        'data-stet-v8-arrow-picker-filter': '',
+        placeholder: `Filter ${nodes.length} nodes (showing ${pickerNodes.items.length})…`,
+        value: pickerQuery,
+        onChange: (event) => setPickerQuery(event.target.value),
+      }) : null,
       h('select', {
         className: 'stet-v8-select',
         'aria-label': 'Arrow source node',
@@ -569,7 +712,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         onChange: (event) => setSourceId(event.target.value),
       },
       h('option', { value: '' }, 'Source node…'),
-      nodes.map((n) => h('option', { key: n.id, value: n.id }, nodeTitle(n, 40)))),
+      pickerNodes.items.map((n) => h('option', { key: n.id, value: n.id }, nodeTitle(n, 40)))),
       h('select', {
         className: 'stet-v8-select',
         'aria-label': 'Arrow role',
@@ -608,7 +751,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         onChange: (event) => setTargetId(event.target.value),
       },
       h('option', { value: '' }, 'Target node…'),
-      nodes.map((n) => h('option', { key: n.id, value: n.id }, nodeTitle(n, 40)))),
+      pickerNodes.items.map((n) => h('option', { key: n.id, value: n.id }, nodeTitle(n, 40)))),
       h('input', {
         type: 'text',
         className: 'stet-v8-select',
@@ -625,60 +768,103 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         disabled: !canSubmit,
       }, 'Create arrow')) : null,
 
-      orderedArrows.length === 0
-        ? h('p', { style: { fontSize: '12.5px', opacity: 0.72 } }, 'No arrows yet.')
-        : h('div', { className: 'stet-v8-arrowList' },
-          orderedArrows.map((arrow) => {
-            const meta = parseArrowMeta(arrow)
-            const rat = arrow.rationale || meta.rationale || ''
-            const status = arrow.status || 'canon'
-            const votes = Number(arrow.votes) || 0
-            return h('div', {
-              key: arrow.id,
-              className: 'stet-v8-arrowRow' + (status === 'proposed' ? ' stet-v8-arrowRow--proposed' : ''),
-              'data-stet-v8-arrow': arrow.id,
-              'data-stet-v8-arrow-status': status,
-            },
-            h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px' } },
-              h('span', { className: 'stet-v8-kicker' }, `${arrow.role}.${arrow.type}`),
-              h('strong', null, labelFor(arrow.source_id)),
-              h('span', null, '→'),
-              h('strong', null, labelFor(arrow.target_id)),
-              h('span', { className: 'stet-v8-kicker' }, status),
-              h('span', { className: 'stet-v8-kicker', 'data-stet-v8-arrow-votes': arrow.id }, `votes ${votes >= 0 ? `+${votes}` : votes}`),
-              rat ? h('span', { style: { opacity: 0.75 } }, `— ${rat}`) : null,
-            ),
-            readerMode ? null : h('div', { className: 'stet-v8-actions', style: { margin: 0 } },
-              status !== 'canon' ? h('button', {
-                type: 'button',
-                className: 'stet-v8-btn stet-v8-btnPrimary stet-v8-btnSm',
-                'data-stet-v8-arrow-canon': arrow.id,
-                disabled: busy,
-                onClick: () => { void actions.attestArrow(arrow.id, 'canon') },
-              }, 'Canonize') : null,
-              status !== 'pruned' ? h('button', {
+      arrows.length > 0 ? h('div', { className: 'stet-v8-toolbar', style: { marginBottom: '10px' } },
+        [
+          ['all', `All (${arrows.length})`],
+          ['proposed', `Proposed (${proposedCount})`],
+          ['canon', `Canon (${canonCount})`],
+          ['pruned', `Pruned (${prunedCount})`],
+        ].map(([st, lbl]) => h('button', {
+          key: st,
+          type: 'button',
+          className: 'stet-v8-btn stet-v8-btnSm' + (statusFilter === st ? ' stet-v8-btnPrimary' : ''),
+          'data-stet-v8-arrow-filter': st,
+          onClick: () => setStatusFilter(st),
+        }, lbl)),
+        h('input', {
+          type: 'search',
+          className: 'stet-v8-select',
+          style: { minWidth: '170px' },
+          'aria-label': 'Filter arrows',
+          'data-stet-v8-arrow-search': '',
+          placeholder: 'Filter arrows by type or label…',
+          value: arrowQuery,
+          onChange: (ev) => setArrowQuery(ev.target.value),
+        }),
+      ) : null,
+
+      visibleArrows.length === 0
+        ? h('p', { style: { fontSize: '12.5px', opacity: 0.72 } },
+          arrows.length === 0 ? 'No arrows yet.' : 'No arrows match the current filter.')
+        : h(React.Fragment, null,
+          h('div', { className: 'stet-v8-arrowList' },
+            visibleArrows.map((arrow) => {
+              const meta = parseArrowMeta(arrow)
+              const rat = arrow.rationale || meta.rationale || ''
+              const status = arrow.status || 'canon'
+              const votes = Number(arrow.votes) || 0
+              return h('div', {
+                key: arrow.id,
+                className: 'stet-v8-arrowRow' + (status === 'proposed' ? ' stet-v8-arrowRow--proposed' : ''),
+                'data-stet-v8-arrow': arrow.id,
+                'data-stet-v8-arrow-status': status,
+              },
+              h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px' } },
+                h('span', { className: 'stet-v8-kicker' }, `${arrow.role}.${arrow.type}`),
+                h('strong', null, labelFor(arrow.source_id)),
+                h('span', null, '→'),
+                h('strong', null, labelFor(arrow.target_id)),
+                h('span', { className: 'stet-v8-kicker' }, status),
+                h('span', { className: 'stet-v8-kicker', 'data-stet-v8-arrow-votes': arrow.id }, `votes ${votes >= 0 ? `+${votes}` : votes}`),
+                rat ? h('span', { style: { opacity: 0.75 } }, `— ${rat}`) : null,
+              ),
+              readerMode ? null : h('div', { className: 'stet-v8-actions', style: { margin: 0 } },
+                status !== 'canon' ? h('button', {
+                  type: 'button',
+                  className: 'stet-v8-btn stet-v8-btnPrimary stet-v8-btnSm',
+                  'data-stet-v8-arrow-canon': arrow.id,
+                  disabled: busy,
+                  onClick: () => { void actions.attestArrow(arrow.id, 'canon') },
+                }, 'Canonize') : null,
+                status !== 'pruned' ? h('button', {
+                  type: 'button',
+                  className: 'stet-v8-btn stet-v8-btnSm',
+                  'data-stet-v8-arrow-prune': arrow.id,
+                  disabled: busy,
+                  onClick: () => { void actions.attestArrow(arrow.id, 'pruned') },
+                }, 'Prune') : null,
+                h('button', {
+                  type: 'button',
+                  className: 'stet-v8-btn stet-v8-btnSm',
+                  'data-stet-v8-arrow-up': arrow.id,
+                  disabled: busy,
+                  onClick: () => { void actions.voteArrow(arrow.id, 1) },
+                }, '▲'),
+                h('button', {
+                  type: 'button',
+                  className: 'stet-v8-btn stet-v8-btnSm',
+                  'data-stet-v8-arrow-down': arrow.id,
+                  disabled: busy,
+                  onClick: () => { void actions.voteArrow(arrow.id, -1) },
+                }, '▼'),
+              ))
+            })),
+          (remainingArrows > 0 || (counts?.truncated_arrows && typeof onLoadMoreVaultArrows === 'function'))
+            ? h('div', { className: 'stet-v8-actions', style: { marginTop: '10px' } },
+              remainingArrows > 0 ? h('button', {
                 type: 'button',
                 className: 'stet-v8-btn stet-v8-btnSm',
-                'data-stet-v8-arrow-prune': arrow.id,
-                disabled: busy,
-                onClick: () => { void actions.attestArrow(arrow.id, 'pruned') },
-              }, 'Prune') : null,
-              h('button', {
+                'data-stet-v8-arrows-show-more': '',
+                onClick: () => setVisibleCount((c) => c + ARROW_PAGE_SIZE),
+              }, `Show more arrows (${remainingArrows} remaining)`) : null,
+              counts?.truncated_arrows && typeof onLoadMoreVaultArrows === 'function' ? h('button', {
                 type: 'button',
                 className: 'stet-v8-btn stet-v8-btnSm',
-                'data-stet-v8-arrow-up': arrow.id,
-                disabled: busy,
-                onClick: () => { void actions.voteArrow(arrow.id, 1) },
-              }, '▲'),
-              h('button', {
-                type: 'button',
-                className: 'stet-v8-btn stet-v8-btnSm',
-                'data-stet-v8-arrow-down': arrow.id,
-                disabled: busy,
-                onClick: () => { void actions.voteArrow(arrow.id, -1) },
-              }, '▼'),
-            ))
-          })),
+                'data-stet-v8-arrows-load-more-vault': '',
+                disabled: loading || busy,
+                onClick: () => { void onLoadMoreVaultArrows() },
+              }, loading ? 'Loading…' : `Load more from vault (${counts.total_matching_arrows - arrows.length} unloaded)`) : null)
+            : null),
     )
   }
 
@@ -1116,7 +1302,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
       ),
 
       h('h3', { className: 'stet-v8-sectionTitle' }, 'Living Credo Preview (Credo.md)'),
-      h('pre', { className: 'stet-v8-pre', 'data-stet-v8-credo-preview': '' }, credo.markdown),
+      h('pre', { className: 'stet-v8-pre', 'data-stet-v8-credo-preview': '' }, renderCjk(React, credo.markdown)),
 
       h('div', { className: 'stet-v8-section', 'data-stet-v8-model-routing': '' },
         h('h3', { className: 'stet-v8-sectionTitle' },
@@ -1429,12 +1615,25 @@ export function createV8FieldPanel(React, panelOptions = {}) {
 
   return function V8FieldPage(props = {}) {
     const [rawState, setRawState] = useState(null)
-    const [activeTab, setActiveTab] = useState(() => props.initialTab || 'field') // 'field' | 'graph' | 'census' | 'credo'
+    const [activeProfile, setActiveProfileState] = useState('summoned')
+    const [activeTab, setActiveTab] = useState(() => (
+      props.initialTab && ['memome', 'field', 'census', 'credo'].includes(props.initialTab)
+        ? props.initialTab
+        : 'memome'
+    ))
+    const [memomeRefreshNonce, setMemomeRefreshNonce] = useState(0)
     const [showDshTurns, setShowDshTurns] = useState(false)
     const [showBursts, setShowBursts] = useState(false)
+    const [consoleNodeLimit, setConsoleNodeLimit] = useState(CONSOLE_DEFAULT_NODE_LIMIT)
+    const [consoleArrowLimit, setConsoleArrowLimit] = useState(CONSOLE_DEFAULT_ARROW_LIMIT)
+    const [fieldQuery, setFieldQuery] = useState('')
+    const [fieldKindFilter, setFieldKindFilter] = useState('all')
+    const [visibleRootCount, setVisibleRootCount] = useState(FIELD_ROOT_PAGE_SIZE)
+    const [expandedBodies, setExpandedBodies] = useState(() => new Set())
+    const [expandedKids, setExpandedKids] = useState(() => new Set())
     const [error, setError] = useState(null)
     const [notice, setNotice] = useState(null)
-    const [loading, setLoading] = useState(true)
+    const [loading, setLoading] = useState(() => (props.initialTab ? props.initialTab !== 'memome' : false))
     const [readerMode, setReaderMode] = useState(false)
     const [collapsed, setCollapsed] = useState(() => new Set())
     const [pending, setPending] = useState(null)
@@ -1443,7 +1642,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     const [draftText, setDraftText] = useState('')
 
     useEffect(() => {
-      if (props.initialTab && ['field', 'graph', 'census', 'credo'].includes(props.initialTab)) {
+      if (props.initialTab && ['memome', 'field', 'census', 'credo'].includes(props.initialTab)) {
         setActiveTab(props.initialTab)
       }
     }, [props.initialTab])
@@ -1451,6 +1650,18 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     const mountedRef = useRef(true)
     const requestSeqRef = useRef(0)
     const actionLockRef = useRef(false)
+    const consoleFetchOptsRef = useRef({
+      includeDshTurns: false,
+      includeBursts: false,
+      nodeLimit: CONSOLE_DEFAULT_NODE_LIMIT,
+      arrowLimit: CONSOLE_DEFAULT_ARROW_LIMIT,
+    })
+    consoleFetchOptsRef.current = {
+      includeDshTurns: showDshTurns,
+      includeBursts: showBursts,
+      nodeLimit: consoleNodeLimit,
+      arrowLimit: consoleArrowLimit,
+    }
 
     useEffect(() => {
       mountedRef.current = true
@@ -1463,14 +1674,35 @@ export function createV8FieldPanel(React, panelOptions = {}) {
       [fetchImpl],
     )
 
-    const refresh = useCallback(async () => {
+    const refresh = useCallback(async (override = {}) => {
       const reqSeq = ++requestSeqRef.current
       if (mountedRef.current) setLoading(true)
+      const opts = {
+        ...consoleFetchOptsRef.current,
+        ...(override && typeof override === 'object' ? override : {}),
+      }
       try {
-        const raw = await callV8('field_state', {})
+        const raw = await callV8('field_state', {
+          scope: 'console',
+          include_dsh_turns: Boolean(opts.includeDshTurns),
+          include_bursts: Boolean(opts.includeBursts),
+          node_limit: opts.nodeLimit,
+          arrow_limit: opts.arrowLimit,
+        })
         if (!mountedRef.current || reqSeq !== requestSeqRef.current) return
         setRawState(raw)
-        paletteStore?.setFieldState(raw)
+        if (typeof raw?.active_profile === 'string') setActiveProfileState(raw.active_profile)
+        // Avoid overwriting a palette-scoped Palette store or flooding it with bulk turns/bursts.
+        const currentPaletteScope = paletteStore?.getSnapshot?.()?.fieldState?.scoped
+        if (
+          paletteStore
+          && !opts.includeDshTurns
+          && !opts.includeBursts
+          && currentPaletteScope !== 'palette'
+          && (!Array.isArray(raw?.nodes) || raw.nodes.length <= 1000)
+        ) {
+          paletteStore.setFieldState(raw)
+        }
         setError(null)
       } catch (err) {
         if (!mountedRef.current || reqSeq !== requestSeqRef.current) return
@@ -1482,7 +1714,27 @@ export function createV8FieldPanel(React, panelOptions = {}) {
       }
     }, [callV8])
 
-    useEffect(() => { void refresh() }, [refresh])
+    // Load lightweight Active Mode profile on mount for the header when starting on Memome,
+    // and lazy-load full `field_state` only when visiting Field / Census / Credo (or on fallback).
+    useEffect(() => {
+      if (activeTab !== 'memome' || rawState) return undefined
+      let cancelled = false
+      void (async () => {
+        try {
+          const res = await callV8('active_profile', {})
+          if (!cancelled && mountedRef.current && typeof res?.active_profile === 'string') {
+            setActiveProfileState(res.active_profile)
+          }
+        } catch { /* ignore when mock host does not implement active_profile */ }
+      })()
+      return () => { cancelled = true }
+    }, [activeTab, rawState, callV8])
+
+    useEffect(() => {
+      if (activeTab !== 'memome' && !rawState) {
+        void refresh()
+      }
+    }, [activeTab, rawState, refresh])
 
     const normalizedState = useMemo(() => (rawState ? normalizeFieldState(rawState) : null), [rawState])
     const { state: filteredState, dshTurnCount, burstCount } = useMemo(
@@ -1504,6 +1756,83 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         return next
       })
     }, [])
+
+    const toggleBodyExpand = useCallback((id) => {
+      setExpandedBodies((previous) => {
+        const next = new Set(previous)
+        if (next.has(id)) next.delete(id)
+        else next.add(id)
+        return next
+      })
+    }, [])
+
+    const toggleKidsExpand = useCallback((id) => {
+      setExpandedKids((previous) => {
+        const next = new Set(previous)
+        if (next.has(id)) next.delete(id)
+        else next.add(id)
+        return next
+      })
+    }, [])
+
+    const filteredRoots = useMemo(() => {
+      if (!fieldView) return []
+      const needle = fieldQuery.trim().toLowerCase()
+      return fieldView.roots.filter((root) => {
+        if (fieldKindFilter === 'essay') {
+          const local = parseLocalMeta(root)
+          if (local.essay !== true && root.kind !== 'motif') return false
+        } else if (fieldKindFilter === 'block') {
+          if (root.kind !== 'block') return false
+        } else if (fieldKindFilter === 'meme') {
+          if (root.kind !== 'meme') return false
+        }
+        if (!needle) return true
+        const hay = `${root.content || ''} ${root.kind || ''} ${root.id || ''}`.toLowerCase()
+        if (hay.includes(needle)) return true
+        for (const cid of fieldView.childrenByParent.get(root.id) || []) {
+          const child = fieldView.nodesById.get(cid)
+          if (child && String(child.content || '').toLowerCase().includes(needle)) return true
+        }
+        return false
+      })
+    }, [fieldView, fieldQuery, fieldKindFilter])
+
+    useEffect(() => {
+      setVisibleRootCount(FIELD_ROOT_PAGE_SIZE)
+    }, [fieldQuery, fieldKindFilter, showDshTurns, showBursts])
+
+    const visibleRoots = filteredRoots.slice(0, visibleRootCount)
+    const remainingRoots = Math.max(0, filteredRoots.length - visibleRoots.length)
+    const consoleCounts = normalizedState?.counts || null
+
+    const handleToggleDshTurns = useCallback(() => {
+      const next = !showDshTurns
+      setShowDshTurns(next)
+      if (rawState?.scoped === 'console') {
+        void refresh({ includeDshTurns: next })
+      }
+    }, [showDshTurns, rawState, refresh])
+
+    const handleToggleBursts = useCallback(() => {
+      const next = !showBursts
+      setShowBursts(next)
+      if (rawState?.scoped === 'console') {
+        void refresh({ includeBursts: next })
+      }
+    }, [showBursts, rawState, refresh])
+
+    const handleLoadMoreVaultNodes = useCallback(() => {
+      const nextLimit = Math.min(CONSOLE_MAX_LIMIT, consoleNodeLimit + 400)
+      setConsoleNodeLimit(nextLimit)
+      void refresh({ nodeLimit: nextLimit })
+    }, [consoleNodeLimit, refresh])
+
+    const handleLoadMoreVaultArrows = useCallback(() => {
+      const nextLimit = Math.min(CONSOLE_MAX_LIMIT, consoleArrowLimit + 600)
+      setConsoleArrowLimit(nextLimit)
+      void refresh({ arrowLimit: nextLimit })
+    }, [consoleArrowLimit, refresh])
 
     /** Run one host mutation, then refresh; failures surface in the error box, never throw. */
     const run = useCallback(async (label, work) => {
@@ -1586,7 +1915,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
       openInPalette(nodeId) {
         paletteStore?.openEssay(nodeId)
         if (typeof panelOptions.onOpenInPalette === 'function') panelOptions.onOpenInPalette(nodeId)
-        setNotice(`Opened ${nodeId.slice(0, 14)}… in the Bottom-Left Essay Palette.`)
+        setNotice(`Opened ${nodeId.slice(0, 14)}… in Draft.`)
       },
       async createArrow(params) {
         const arrow = await run('create_arrow', () => callV8('create_arrow', params))
@@ -1607,23 +1936,57 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         return true
       },
       async setActiveProfile(profile) {
-        const res = await run('set_active_profile', () => callV8('set_active_profile', { profile }))
-        if (!res) return false
-        setNotice(`Switched Active Mode profile to ${res.active_profile || profile}.`)
-        return true
+        if (actionLockRef.current) return false
+        actionLockRef.current = true
+        if (mountedRef.current) {
+          setPending('set_active_profile')
+          setNotice(null)
+        }
+        try {
+          const res = await callV8('set_active_profile', { profile })
+          const next = res?.active_profile || profile
+          if (mountedRef.current) {
+            setActiveProfileState(next)
+            setNotice(`Switched Active Mode profile to ${next}.`)
+          }
+          if (rawState) await refresh()
+          return true
+        } catch (err) {
+          if (mountedRef.current) setError(errorMessage(err))
+          return false
+        } finally {
+          actionLockRef.current = false
+          if (mountedRef.current) setPending(null)
+        }
       },
       async reanalyzeVoice() {
-        const res = await run('reanalyze_taste', () => callV8('reanalyze_taste', { manual: true }))
-        if (!res) return false
-        const words = res?.snapshot?.profile?.corpus?.word_count
-        const docs = res?.snapshot?.profile?.corpus?.document_count
-        const detail = Number.isFinite(words)
-          ? ` (${docs || 0} doc(s), ${words} words)`
-          : ''
-        setNotice(res.analyzed
-          ? `Updated Author Taste Profile snapshot${detail}.`
-          : `Author Taste Profile is already up to date${detail}.`)
-        return true
+        if (actionLockRef.current) return false
+        actionLockRef.current = true
+        if (mountedRef.current) {
+          setPending('reanalyze_taste')
+          setNotice(null)
+        }
+        try {
+          const res = await callV8('reanalyze_taste', { manual: true })
+          const words = res?.snapshot?.profile?.corpus?.word_count
+          const docs = res?.snapshot?.profile?.corpus?.document_count
+          const detail = Number.isFinite(words)
+            ? ` (${docs || 0} doc(s), ${words} words)`
+            : ''
+          if (mountedRef.current) {
+            setNotice(res.analyzed
+              ? `Updated Author Taste Profile snapshot${detail}.`
+              : `Author Taste Profile is already up to date${detail}.`)
+          }
+          if (rawState) await refresh()
+          return true
+        } catch (err) {
+          if (mountedRef.current) setError(errorMessage(err))
+          return false
+        } finally {
+          actionLockRef.current = false
+          if (mountedRef.current) setPending(null)
+        }
       },
       async voteCensus(prompt, option, voteType, bucket) {
         const arrow = await run('census_vote', async () => {
@@ -1822,9 +2185,18 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         setNotice(gone.deleted ? `Discarded draft ${blockId}.` : `Draft ${blockId} was already gone.`)
         return true
       },
-    }), [run, callV8, composer, ensureCensusPromptNode])
+    }), [run, callV8, composer, ensureCensusPromptNode, rawState, refresh])
 
-    if (loading && !rawState) {
+    const handleRefreshClick = useCallback(() => {
+      if (activeTab === 'memome') {
+        setMemomeRefreshNonce((n) => n + 1)
+        if (rawState) void refresh()
+      } else {
+        void refresh()
+      }
+    }, [activeTab, rawState, refresh])
+
+    if (activeTab !== 'memome' && loading && !rawState) {
       return h('div', { className: 'stet-v8-shell', 'data-stet-v8-field': '', 'data-stet-v8-loading': '' },
         h('style', null, FIELD_CSS), 'Loading the v8 Field…')
     }
@@ -1833,13 +2205,13 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     return h('main', { className: 'stet-v8-shell', 'data-stet-v8-field': '' },
       h('style', null, FIELD_CSS),
       h('header', { className: 'stet-v8-head' },
-        h('h1', { className: 'stet-v8-title' }, 'Stet Field'),
-        h('span', { className: 'stet-v8-sub' }, 'v8 · single live vault · immutable nodes, weighted arrows & traced provenance'),
+        h('h1', { className: 'stet-v8-title' }, 'Stet'),
+        h('span', { className: 'stet-v8-sub' }, 'Memome · Radial Hasse · immutable nodes & traced provenance'),
         h('select', {
           className: 'stet-v8-select',
           'aria-label': 'Active Mode profile',
           'data-stet-v8-console-active-profile': '',
-          value: normalizedState?.active_profile || 'summoned',
+          value: normalizedState?.active_profile || activeProfile || 'summoned',
           disabled: loading || busy,
           onChange: (ev) => { void actions.setActiveProfile(ev.target.value) },
         }, ACTIVE_MODE_PROFILES.map((opt) => h('option', { key: opt.value, value: opt.value }, `Mode: ${opt.label}`))),
@@ -1850,7 +2222,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
           disabled: loading || busy,
           onClick: () => { void actions.reanalyzeVoice() },
         }, pending === 'reanalyze_taste' ? 'Analyzing voice…' : 'Reanalyze Voice'),
-        h('button', { type: 'button', className: 'stet-v8-btn', onClick: () => { void refresh() }, disabled: loading || busy },
+        h('button', { type: 'button', className: 'stet-v8-btn', onClick: handleRefreshClick, disabled: loading || busy },
           loading ? 'Refreshing…' : 'Refresh'),
         activeTab === 'field' ? h('button', {
           type: 'button', className: 'stet-v8-btn', 'aria-pressed': readerMode,
@@ -1861,8 +2233,8 @@ export function createV8FieldPanel(React, panelOptions = {}) {
       // 4-Tab Console Bar
       h('nav', { className: 'stet-v8-tabs', role: 'tablist', 'aria-label': 'Stet v8 Console tabs' },
         [
+          ['memome', 'Memome · Radial Hasse'],
           ['field', 'Field & Arrows'],
-          ['graph', `Burst & Semantic Map${burstCount > 0 ? ` (${burstCount})` : ''}`],
           ['census', 'Genesis Census'],
           ['credo', 'Credo & Wire'],
         ].map(([id, label]) => h('button', {
@@ -1878,7 +2250,19 @@ export function createV8FieldPanel(React, panelOptions = {}) {
       error ? h('div', { className: 'stet-v8-error', role: 'alert' }, error) : null,
       notice ? h('div', { className: 'stet-v8-notice', role: 'status' }, notice) : null,
 
-      // TAB 1: Field & Arrows
+      // TAB 1 (Default): Memome · Radial Hasse
+      activeTab === 'memome'
+        ? h(RadialHasseMemome, {
+          callV8,
+          fieldState: normalizedState,
+          refreshNonce: memomeRefreshNonce,
+          onEnsureFieldState: refresh,
+          onNotice: setNotice,
+          onError: setError,
+        })
+        : null,
+
+      // TAB 2: Field & Arrows
       activeTab === 'field' ? h(React.Fragment, null,
         h('div', { className: 'stet-v8-toolbar' },
           h('button', {
@@ -1886,17 +2270,43 @@ export function createV8FieldPanel(React, panelOptions = {}) {
             className: 'stet-v8-btn stet-v8-btnSm' + (showDshTurns ? ' stet-v8-btnPrimary' : ''),
             'aria-pressed': showDshTurns ? 'true' : 'false',
             'data-stet-v8-toggle-dsh': '',
-            onClick: () => setShowDshTurns((prev) => !prev),
+            disabled: loading,
+            onClick: handleToggleDshTurns,
           }, showDshTurns ? `Hide DSH turns (${dshTurnCount})` : `Show DSH turns (${dshTurnCount})`),
           burstCount > 0 ? h('button', {
             type: 'button',
             className: 'stet-v8-btn stet-v8-btnSm' + (showBursts ? ' stet-v8-btnPrimary' : ''),
             'aria-pressed': showBursts ? 'true' : 'false',
             'data-stet-v8-toggle-bursts': '',
-            onClick: () => setShowBursts((prev) => !prev),
+            disabled: loading,
+            onClick: handleToggleBursts,
           }, showBursts ? `Hide bursts (${burstCount})` : `Show bursts (${burstCount})`) : null,
+          [
+            ['all', 'All'],
+            ['essay', 'Essays'],
+            ['block', 'Blocks'],
+            ['meme', '#Memes'],
+          ].map(([k, lbl]) => h('button', {
+            key: k,
+            type: 'button',
+            className: 'stet-v8-btn stet-v8-btnSm' + (fieldKindFilter === k ? ' stet-v8-btnPrimary' : ''),
+            'data-stet-v8-kind-filter': k,
+            onClick: () => setFieldKindFilter(k),
+          }, lbl)),
+          h('input', {
+            type: 'search',
+            className: 'stet-v8-select',
+            style: { minWidth: '170px' },
+            'aria-label': 'Filter field nodes',
+            'data-stet-v8-field-search': '',
+            placeholder: 'Filter nodes…',
+            value: fieldQuery,
+            onChange: (ev) => setFieldQuery(ev.target.value),
+          }),
           h('span', { style: { fontSize: '12px', opacity: 0.72 } },
-            `${filteredState?.nodes.length || 0} visible node(s) · ${filteredState?.arrows.length || 0} arrow(s)`),
+            consoleCounts?.truncated_nodes
+              ? `${filteredState?.nodes.length || 0} loaded of ${consoleCounts.total_matching_nodes} node(s) · ${filteredState?.arrows.length || 0} arrow(s)`
+              : `${filteredState?.nodes.length || 0} visible node(s) · ${filteredState?.arrows.length || 0} arrow(s)`),
         ),
         readerMode ? null : h('form', {
           className: 'stet-v8-newDoc',
@@ -1921,31 +2331,57 @@ export function createV8FieldPanel(React, panelOptions = {}) {
           ? h('p', null, dshTurnCount > 0 && !showDshTurns
             ? `No crafted essays or claims yet (${dshTurnCount} imported DSH turn node(s) hidden). Create a document above or open the Essay Palette.`
             : 'No nodes yet. Create a document above; imported v7 posts and new v8 nodes appear here.')
-          : null,
+          : (view && filteredRoots.length === 0
+            ? h('p', { style: { fontSize: '12.5px', opacity: 0.72 } }, 'No nodes match the current filter.')
+            : null),
         fieldView ? h('div', { className: 'stet-v8-thread' },
-          fieldView.roots.map((node) => h(FieldNode, {
-            key: node.id, node, view: fieldView, state: filteredState, depth: 0, collapsed, toggleCollapse, readerMode,
-            composer, actions, pending,
-          }))) : null,
+          visibleRoots.map((node) => h(FieldNode, {
+            key: node.id,
+            node,
+            parentId: null,
+            view: fieldView,
+            state: filteredState,
+            depth: 0,
+            ancestors: new Set(),
+            collapsed,
+            toggleCollapse,
+            expandedBodies,
+            toggleBodyExpand,
+            expandedKids,
+            toggleKidsExpand,
+            readerMode,
+            composer,
+            actions,
+            pending,
+          })),
+          (remainingRoots > 0 || (consoleCounts?.truncated_nodes && consoleNodeLimit < CONSOLE_MAX_LIMIT))
+            ? h('div', { className: 'stet-v8-actions', style: { marginTop: '10px' } },
+              remainingRoots > 0 ? h('button', {
+                type: 'button',
+                className: 'stet-v8-btn stet-v8-btnSm',
+                'data-stet-v8-roots-show-more': '',
+                onClick: () => setVisibleRootCount((c) => c + FIELD_ROOT_PAGE_SIZE),
+              }, `Show more roots (${remainingRoots} remaining)`) : null,
+              consoleCounts?.truncated_nodes && consoleNodeLimit < CONSOLE_MAX_LIMIT ? h('button', {
+                type: 'button',
+                className: 'stet-v8-btn stet-v8-btnSm',
+                'data-stet-v8-nodes-load-more-vault': '',
+                disabled: loading || busy,
+                onClick: handleLoadMoreVaultNodes,
+              }, loading ? 'Loading…' : `Load more from vault (${Math.max(0, consoleCounts.total_matching_nodes - (filteredState?.nodes.length || 0))} unloaded)`) : null)
+            : null) : null,
         filteredState ? h(ArrowsSection, {
           state: filteredState,
           readerMode,
           busy,
           actions,
+          counts: consoleCounts,
+          loading,
+          onLoadMoreVaultArrows: consoleArrowLimit < CONSOLE_MAX_LIMIT ? handleLoadMoreVaultArrows : null,
         }) : null,
       ) : null,
 
-      // TAB 1.5: Interactive 2D Burst Trajectory & Semantic Meme Graph
-      activeTab === 'graph' && normalizedState
-        ? h(BurstSemanticMap, {
-          state: normalizedState,
-          callV8,
-          onOpenEssay: actions.openInPalette,
-          onGraphMutated: refresh,
-        })
-        : null,
-
-      // TAB 2: Genesis Census v1
+      // TAB 3: Genesis Census v1
       activeTab === 'census' && normalizedState
         ? h(CensusTab, { state: normalizedState, busy, actions })
         : null,

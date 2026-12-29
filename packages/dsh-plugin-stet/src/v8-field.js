@@ -49,7 +49,7 @@ export function isValidArrowType(role, type) {
 
 function parseJsonRecord(raw) {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw
-  if (typeof raw !== 'string' || !raw) return {}
+  if (typeof raw !== 'string' || !raw || raw === '{}') return {}
   try {
     const value = JSON.parse(raw)
     return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
@@ -85,13 +85,18 @@ export function nodeProvenance(node) {
 
 export function isDshTurnNode(node) {
   if (!node || typeof node !== 'object') return false
-  const local = parseLocalMeta(node)
-  if (local.board === 'dsh') return true
-  const meta = parseNodeMeta(node)
-  if (meta.board === 'dsh') return true
-  if (node.kind === 'turn_user' || node.kind === 'turn_assistant') {
-    if (meta.dsh) return true
-    if (typeof meta.source_ref === 'string' && meta.source_ref.startsWith('dsh:')) return true
+  if (node.kind === 'turn_user' || node.kind === 'turn_assistant') return true
+  const rawLocal = node.local_meta_json !== undefined ? node.local_meta_json : node.local_meta
+  if (typeof rawLocal === 'string') {
+    if (rawLocal.includes('dsh') && parseJsonRecord(rawLocal).board === 'dsh') return true
+  } else if (rawLocal && typeof rawLocal === 'object' && rawLocal.board === 'dsh') {
+    return true
+  }
+  const rawMeta = node.meta_json
+  if (typeof rawMeta === 'string') {
+    if (rawMeta.includes('dsh') && parseJsonRecord(rawMeta).board === 'dsh') return true
+  } else if (rawMeta && typeof rawMeta === 'object' && rawMeta.board === 'dsh') {
+    return true
   }
   return false
 }
@@ -106,21 +111,24 @@ export function isBurstSnapshotNode(node) {
 
 export function splitDshFieldState(state, showDshTurns = false, showBursts = false) {
   const normalized = state && Array.isArray(state.nodes) ? state : normalizeFieldState(state)
-  let dshCount = 0
-  let burstCount = 0
+  let localDshCount = 0
+  let localBurstCount = 0
   const keptNodes = []
   for (const node of normalized.nodes) {
     if (isDshTurnNode(node)) {
-      dshCount += 1
+      localDshCount += 1
       if (showDshTurns) keptNodes.push(node)
     } else if (isBurstSnapshotNode(node)) {
-      burstCount += 1
+      localBurstCount += 1
       if (showBursts) keptNodes.push(node)
     } else {
       keptNodes.push(node)
     }
   }
-  if ((showDshTurns || dshCount === 0) && (showBursts || burstCount === 0)) {
+  const counts = normalized.counts && typeof normalized.counts === 'object' ? normalized.counts : null
+  const dshCount = Math.max(localDshCount, Number(counts?.dsh_turn_count) || 0)
+  const burstCount = Math.max(localBurstCount, Number(counts?.burst_count) || 0)
+  if ((showDshTurns || localDshCount === 0) && (showBursts || localBurstCount === 0)) {
     return { state: normalized, dshTurnCount: dshCount, burstCount }
   }
   const keptIds = new Set(keptNodes.map((node) => node.id))
@@ -198,10 +206,16 @@ export function normalizeFieldState(value) {
   const modelRouting = value.model_routing && typeof value.model_routing === 'object' && !Array.isArray(value.model_routing)
     ? value.model_routing
     : null
+  const scoped = typeof value.scoped === 'string' && value.scoped.trim() ? value.scoped.trim() : null
+  const counts = value.counts && typeof value.counts === 'object' && !Array.isArray(value.counts)
+    ? value.counts
+    : null
   return {
     author_pubkey: typeof value.author_pubkey === 'string' ? value.author_pubkey : null,
     schema_version: Number.isFinite(Number(value.schema_version)) ? Number(value.schema_version) : 8,
     active_profile: activeProfile,
+    ...(scoped ? { scoped } : {}),
+    ...(counts ? { counts } : {}),
     nodes,
     arrows,
     live_projections: live,
@@ -324,27 +338,76 @@ export function buildFieldThread(state) {
   const roots = all.filter((node) => !(parentsByNode.get(node.id) || []).length)
   const rootIds = new Set(roots.map((node) => node.id))
   const cycleBroken = []
-  // Nodes only reachable inside a causal cycle must remain visible rather than disappearing.
-  const visited = new Set()
-  const visit = (id) => {
-    if (visited.has(id)) return
-    visited.add(id)
-    for (const child of childrenByParent.get(id) || []) visit(child)
+  const cycleBrokenSet = new Set()
+  // Break BOTH unreachable causal cycles AND cycles reachable from a root via 3-color DFS so
+  // the resulting `(roots, childrenByParent)` forest is strictly acyclic and never overflows
+  // the React render stack.
+  const color = new Map() // 0/undef = white, 1 = gray (on active stack), 2 = black (done)
+  const breakEdge = (parentId, childId) => {
+    const ch = childrenByParent.get(parentId)
+    if (ch) childrenByParent.set(parentId, ch.filter((id) => id !== childId))
+    const ps = parentsByNode.get(childId)
+    if (ps) {
+      const nextPs = ps.filter((id) => id !== parentId)
+      if (nextPs.length === 0) parentsByNode.delete(childId)
+      else parentsByNode.set(childId, nextPs)
+    }
+    const mp = mergeParentsByNode.get(childId)
+    if (mp) {
+      const nextMp = mp.filter((id) => id !== parentId)
+      if (nextMp.length < 2) mergeParentsByNode.delete(childId)
+      else mergeParentsByNode.set(childId, nextMp)
+    }
+    if (!cycleBrokenSet.has(childId)) {
+      cycleBrokenSet.add(childId)
+      cycleBroken.push(childId)
+    }
   }
-  for (const root of roots) visit(root.id)
+  const dfsBreakCycles = (startId) => {
+    const stack = [{ id: startId, idx: 0 }]
+    color.set(startId, 1)
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1]
+      const children = childrenByParent.get(frame.id) || []
+      if (frame.idx >= children.length) {
+        color.set(frame.id, 2)
+        stack.pop()
+        continue
+      }
+      const childId = children[frame.idx]
+      const childColor = color.get(childId) || 0
+      if (childColor === 1) {
+        // Back-edge to an active ancestor: remove `(frame.id -> childId)` without advancing idx
+        // because `childrenByParent.get(frame.id)` just shrank.
+        breakEdge(frame.id, childId)
+        continue
+      }
+      frame.idx += 1
+      if (childColor === 0) {
+        color.set(childId, 1)
+        stack.push({ id: childId, idx: 0 })
+      }
+    }
+  }
+
+  for (const root of roots) {
+    if ((color.get(root.id) || 0) === 0) dfsBreakCycles(root.id)
+  }
   for (const node of all) {
-    if (!visited.has(node.id) && !rootIds.has(node.id)) {
-      // Break the render cycle at this node: make it a root and detach it from every parent.
-      // Some causal relation is necessarily lost in a cyclic input; the UI still shows every node.
-      for (const parentId of parentsByNode.get(node.id) || []) {
-        const children = childrenByParent.get(parentId)
-        if (children) childrenByParent.set(parentId, children.filter((child) => child !== node.id))
+    if ((color.get(node.id) || 0) === 0 && !rootIds.has(node.id)) {
+      // Unreachable cycle component: promote this node to a root, detach its parents, then DFS.
+      for (const parentId of (parentsByNode.get(node.id) || []).slice()) {
+        breakEdge(parentId, node.id)
       }
       parentsByNode.delete(node.id)
       mergeParentsByNode.delete(node.id)
-      cycleBroken.push(node.id)
+      if (!cycleBrokenSet.has(node.id)) {
+        cycleBrokenSet.add(node.id)
+        cycleBroken.push(node.id)
+      }
+      rootIds.add(node.id)
       roots.push(node)
-      visit(node.id)
+      dfsBreakCycles(node.id)
     }
   }
   roots.sort(compareNode)
@@ -818,10 +881,24 @@ export function buildParagraphMarginAttachments({
   }
 
   const seenEchoText = new Set()
-  // 3a. Superseded prior canon blocks / drafts
+  const docOwnedNodeIds = new Set()
+  if (docId) docOwnedNodeIds.add(docId)
+  for (const n of nodes) {
+    if (n && typeof n.id === 'string' && docId && n.parent_id === docId) {
+      docOwnedNodeIds.add(n.id)
+    }
+  }
+  const isNodeSuppressed = (n) => {
+    if (!n || typeof n !== 'object') return true
+    if (n.visibility === 'vault_only') return true
+    const local = parseLocalMeta(n)
+    return local.ui_state === 'pruned' || local.shredded === true || local.off_the_record === true
+  }
+  // 3a. Superseded prior canon blocks / drafts (never pull shredded, pruned, or vault_only drafts)
   const priorBlocks = nodes.filter((n) => {
     if (!n || typeof n.id !== 'string' || n.kind === 'meme' || n.kind === 'tool_run') return false
     if (n.id === docId) return false
+    if (isNodeSuppressed(n)) return false
     const content = String(n.content ?? '').trim()
     if (content.length < 12) return false
     if (supersededIds.has(n.id)) return true
@@ -890,12 +967,21 @@ export function buildParagraphMarginAttachments({
     })
   }
 
-  // 3b. Negative-space cuts / `ghost_hits` from `ghostModel.cuts` & `dpo_pairs`
+  // 3b. Negative-space cuts / `ghost_hits` strictly scoped to `docId` (never leak cuts from other drafts!)
+  const docScopedDpoPairs = (Array.isArray(state?.dpo_pairs) ? state.dpo_pairs : []).filter((p) => {
+    if (!p || typeof p.rejected_text !== 'string' || p.rejected_text.trim().length < 10) return false
+    if (!docId) return true
+    if (typeof p.meme_or_node_id === 'string' && docOwnedNodeIds.has(p.meme_or_node_id)) return true
+    if (typeof p.prompt_context === 'string' && p.prompt_context.includes(docId)) return true
+    return false
+  })
   const rawCuts = [
     ...(Array.isArray(ghostModel?.cuts) ? ghostModel.cuts : []),
-    ...((Array.isArray(state?.dpo_pairs) ? state.dpo_pairs : [])
-      .filter((p) => p && typeof p.rejected_text === 'string' && p.rejected_text.trim().length >= 10)
-      .map((p) => ({ text: p.rejected_text.trim(), source: p.signal_source || 'dpo_pair', detail: p.signal_source || 'cut' }))),
+    ...docScopedDpoPairs.map((p) => ({
+      text: p.rejected_text.trim(),
+      source: p.signal_source || 'dpo_pair',
+      detail: p.signal_source || 'cut',
+    })),
   ]
   for (let i = 0; i < rawCuts.length; i += 1) {
     const cut = rawCuts[i]

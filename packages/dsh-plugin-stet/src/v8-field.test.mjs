@@ -6,11 +6,13 @@ import {
   draftsByDocument,
   extractVerbatimExcerpt,
   formatProvenanceBadge,
+  isDshTurnNode,
   isPrunedNode,
   liveDraftBlocks,
   MARGIN_ATTACHMENT_TYPES,
   normalizeFieldState,
   readerNodeBody,
+  splitDshFieldState,
   verifyPeerQuoteSubstring,
 } from './v8-field.js'
 
@@ -106,6 +108,48 @@ describe('v8 field view model', () => {
     expect(view.cycleBroken.length).toBeGreaterThanOrEqual(1)
     expect(view.roots.length).toBeGreaterThan(0)
     expect(view.childrenByParent.get('a') || []).not.toContain('a')
+  })
+
+  it('breaks causal cycles reachable from a root so tree traversal stays strictly acyclic', () => {
+    const root = node('root', { created_at: 100 })
+    const a = node('a', { parent_id: 'root', created_at: 200 })
+    const b = node('b', { parent_id: 'a', created_at: 300 })
+    const arrows = [
+      arrow('back-edge', 'a', 'b', { type: 'replies_to' }), // makes b -> a while a -> b already exists
+    ]
+    const view = buildFieldThread(state([root, a, b], arrows))
+    expect(view.cycleBroken.length).toBeGreaterThanOrEqual(1)
+    expect(view.roots.map((n) => n.id)).toEqual(['root'])
+    // Verify DFS from every root terminates cleanly with no back-edge
+    const visiting = new Set()
+    const dfs = (id) => {
+      expect(visiting.has(id)).toBe(false)
+      visiting.add(id)
+      for (const cid of view.childrenByParent.get(id) || []) dfs(cid)
+      visiting.delete(id)
+    }
+    for (const r of view.roots) dfs(r.id)
+  })
+
+  it('classifies all turn_user/turn_assistant nodes as chat turns and preserves server console counts', () => {
+    const cliPrompt = node('p1', { kind: 'turn_user', content: 'Captured CLI prompt', meta_json: '{}' })
+    const cliReply = node('r1', { kind: 'turn_assistant', content: 'Assistant turn', meta_json: '{}' })
+    const block = node('b1', { kind: 'block', content: 'Crafted note' })
+    expect(isDshTurnNode(cliPrompt)).toBe(true)
+    expect(isDshTurnNode(cliReply)).toBe(true)
+    expect(isDshTurnNode(block)).toBe(false)
+
+    const split = splitDshFieldState(normalizeFieldState({
+      author_pubkey: 'cc'.repeat(32),
+      schema_version: 8,
+      scoped: 'console',
+      counts: { dsh_turn_count: 420, burst_count: 15, total_matching_nodes: 1, total_matching_arrows: 0 },
+      nodes: [block],
+      arrows: [],
+    }), false, false)
+    expect(split.dshTurnCount).toBe(420)
+    expect(split.burstCount).toBe(15)
+    expect(split.state.nodes.map((n) => n.id)).toEqual(['b1'])
   })
 
   it('reports live draft blocks separately from settled immutable nodes', () => {

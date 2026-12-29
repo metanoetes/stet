@@ -296,6 +296,118 @@ fn ppr_validation_errors_are_explicit() {
 }
 
 #[test]
+fn ppr_with_stance_conserves_mass_classifies_stances_and_scales_to_large_graphs() {
+    use crate::field::ppr::{
+        ppr_with_stance, ppr_with_stance_borrowed, EdgeStance, NodeStance, SignedPprEdge,
+        SignedPprEdgeRef,
+    };
+
+    let signed = vec![
+        SignedPprEdge {
+            source: "seed".into(),
+            target: "ally".into(),
+            weight: 2.0,
+            stance: EdgeStance::Endorsing,
+        },
+        SignedPprEdge {
+            source: "seed".into(),
+            target: "rival".into(),
+            weight: 1.5,
+            stance: EdgeStance::Contested,
+        },
+        SignedPprEdge {
+            source: "seed".into(),
+            target: "legacy".into(),
+            weight: 1.0,
+            stance: EdgeStance::Supersedes,
+        },
+        // Disconnected component must never dilute mass or slow down convergence.
+        SignedPprEdge {
+            source: "island-1".into(),
+            target: "island-2".into(),
+            weight: 5.0,
+            stance: EdgeStance::Endorsing,
+        },
+    ];
+    let opts = PprOptions {
+        min_mass: 0.001,
+        limit: 10,
+        ..PprOptions::default()
+    };
+    let stance_res = ppr_with_stance(&["seed".into()], &signed, &opts).unwrap();
+    let plain_edges: Vec<PprEdge> = signed
+        .iter()
+        .map(|e| PprEdge {
+            source: e.source.clone(),
+            target: e.target.clone(),
+            weight: e.weight,
+        })
+        .collect();
+    let plain_res = ppr(&["seed".into()], &plain_edges, &opts).unwrap();
+    assert_eq!(stance_res.items.len(), plain_res.items.len());
+    assert!((stance_res.total_mass - 1.0).abs() < 1e-8);
+    for (s, p) in stance_res.items.iter().zip(plain_res.items.iter()) {
+        assert_eq!(s.id, p.id);
+        assert!((s.score - p.score).abs() < 1e-11);
+    }
+    let stance_of = |id: &str| {
+        stance_res
+            .items
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.stance)
+            .unwrap()
+    };
+    assert_eq!(stance_of("seed"), NodeStance::Endorsed);
+    assert_eq!(stance_of("ally"), NodeStance::Endorsed);
+    assert_eq!(stance_of("rival"), NodeStance::Contested);
+    assert_eq!(stance_of("legacy"), NodeStance::Superseded);
+    assert!(!stance_res.items.iter().any(|e| e.id.starts_with("island")));
+
+    // Scale guard: 10,000 nodes / ~20,000 edges must converge cleanly well under 1s even in debug.
+    let node_ids: Vec<String> = (0..10_000).map(|i| format!("n{i:05}")).collect();
+    let mut big_edges: Vec<SignedPprEdgeRef<'_>> = Vec::with_capacity(20_000);
+    for i in 0..9_999 {
+        big_edges.push(SignedPprEdgeRef {
+            source: &node_ids[i],
+            target: &node_ids[i + 1],
+            weight: 1.0,
+            stance: EdgeStance::Endorsing,
+        });
+        if i + 7 < 10_000 {
+            big_edges.push(SignedPprEdgeRef {
+                source: &node_ids[i],
+                target: &node_ids[i + 7],
+                weight: 0.5,
+                stance: if i % 11 == 0 {
+                    EdgeStance::Contested
+                } else {
+                    EdgeStance::Endorsing
+                },
+            });
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let big = ppr_with_stance_borrowed(
+        &[node_ids[0].clone(), node_ids[500].clone()],
+        &big_edges,
+        &PprOptions {
+            min_mass: 0.005,
+            limit: 48,
+            ..PprOptions::default()
+        },
+    )
+    .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(!big.abstained);
+    assert!((big.total_mass - 1.0).abs() < 1e-6);
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "dense ppr_with_stance_borrowed took too long on 10k-node graph: {elapsed:?}"
+    );
+}
+
+#[test]
 fn context_text_is_escaped_and_trust_is_fixed() {
     let rendered = slice_context("s<1>", "peer&x", "<script>alert('x')</script>").unwrap();
     assert!(rendered.contains("slice=\"s&lt;1&gt;\""));

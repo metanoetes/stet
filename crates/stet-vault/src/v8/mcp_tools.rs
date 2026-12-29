@@ -1185,20 +1185,32 @@ fn round4(value: f64) -> f64 {
 
 fn build_five_cognitive_axes(
     conn: &Connection,
+    actor: &Actor,
     my_nodes: &[&Node],
     citable_arrows: &[Arrow],
     metrics: &ProfileMetrics,
     visible: &BTreeMap<String, Node>,
+    all_node_ids: &BTreeSet<String>,
 ) -> Result<CognitiveAxes, StoreError> {
     let my_node_ids: BTreeSet<&str> = my_nodes.iter().map(|n| n.id.as_str()).collect();
 
-    // 1. Divergence vs Convergence (`[-1.0, 1.0]`): exploratory branching vs synthesis/compression.
+    // 1. Divergence vs Convergence (`[-1.0, 1.0]`): explicit forks/contradictions and *novel*
+    //    meme introductions vs syntheses/supersessions, recurring meme reuse, and promoted motifs.
+    //    Reusing an existing `#meme` across another document is convergence, not branching.
     let mut div_arrows: Vec<String> = Vec::new();
     let mut conv_arrows: Vec<String> = Vec::new();
+    let mut seen_tagged_targets: BTreeSet<&str> = BTreeSet::new();
     for arrow in citable_arrows {
         match arrow.arrow_type {
-            ArrowType::ForksFrom | ArrowType::Contradicts | ArrowType::TaggedWith => {
+            ArrowType::ForksFrom | ArrowType::Contradicts => {
                 div_arrows.push(arrow.id.clone());
+            }
+            ArrowType::TaggedWith => {
+                if seen_tagged_targets.insert(arrow.target_id.as_str()) {
+                    div_arrows.push(arrow.id.clone());
+                } else {
+                    conv_arrows.push(arrow.id.clone());
+                }
             }
             ArrowType::Merges
             | ArrowType::Synthesizes
@@ -1211,20 +1223,30 @@ fn build_five_cognitive_axes(
             _ => {}
         }
     }
-    let meme_nodes: Vec<String> = my_nodes
-        .iter()
-        .filter(|n| matches!(n.kind, NodeKind::Meme | NodeKind::Motif))
-        .map(|n| n.id.clone())
-        .collect();
-    let div_total = div_arrows.len() + meme_nodes.len();
-    let conv_total = conv_arrows.len();
+    let mut div_nodes: Vec<String> = Vec::new();
+    let mut conv_nodes: Vec<String> = Vec::new();
+    for node in my_nodes {
+        match node.kind {
+            NodeKind::Meme if !seen_tagged_targets.contains(node.id.as_str()) => {
+                div_nodes.push(node.id.clone());
+            }
+            NodeKind::Motif => {
+                conv_nodes.push(node.id.clone());
+            }
+            _ => {}
+        }
+    }
+    let div_total = div_arrows.len() + div_nodes.len();
+    let conv_total = conv_arrows.len() + conv_nodes.len();
     let dc_sample = div_total + conv_total;
     let dc_score = if dc_sample == 0 {
         0.0
     } else {
         round4(((div_total as f64 - conv_total as f64) / dc_sample as f64).clamp(-1.0, 1.0))
     };
-    let dc_posture = if dc_score > 0.15 {
+    let dc_posture = if dc_sample == 0 {
+        "insufficient_signal"
+    } else if dc_score > 0.15 {
         "divergent"
     } else if dc_score < -0.15 {
         "convergent"
@@ -1235,26 +1257,29 @@ fn build_five_cognitive_axes(
         score: dc_score,
         posture: dc_posture.to_owned(),
         summary: format!(
-            "{div_total} exploratory/branching signal(s) vs {conv_total} convergent/synthesis signal(s)"
+            "{div_total} exploratory/novel-meme signal(s) vs {conv_total} convergent/reuse signal(s)"
         ),
         sample_size: dc_sample,
-        cited_nodes: cite(meme_nodes.into_iter()),
+        cited_nodes: cite(div_nodes.into_iter().chain(conv_nodes)),
         cited_arrows: cite(div_arrows.into_iter().chain(conv_arrows)),
     };
 
-    // 2. Epistemic Friction (`[0.0, 1.0]`): high-friction bursts, trace glosses, contradictions, cuts.
+    // 2. Epistemic Friction (`[0.0, 1.0]`): high-friction L2 bursts / trace glosses and
+    //    contradiction/rejection/supersession/fork density over *instrumented* units only.
+    //    Plain imported `turn_user` prompts and static `block` rows carry no L2 burst telemetry
+    //    and must not dilute the denominator.
     let mut friction_nodes: Vec<String> = Vec::new();
-    let mut burst_or_prose_nodes = 0usize;
+    let mut burst_units = 0usize;
     for node in my_nodes {
         match node.kind {
             NodeKind::TraceGloss => {
-                burst_or_prose_nodes += 1;
+                burst_units += 1;
                 friction_nodes.push(node.id.clone());
             }
             NodeKind::Snapshot => {
                 let meta = parse_json_object(&node.meta_json);
                 if meta.get("snapshot_role").and_then(Value::as_str) == Some("l2_burst") {
-                    burst_or_prose_nodes += 1;
+                    burst_units += 1;
                     let hf = meta
                         .get("burst")
                         .and_then(|b| b.get("high_friction"))
@@ -1270,25 +1295,51 @@ fn build_five_cognitive_axes(
                     }
                 }
             }
-            NodeKind::Block | NodeKind::TurnUser => {
-                burst_or_prose_nodes += 1;
+            _ => {}
+        }
+    }
+    let mut friction_arrows: Vec<String> = Vec::new();
+    let mut epistemic_arrow_units = 0usize;
+    for arrow in citable_arrows {
+        match arrow.arrow_type {
+            ArrowType::Contradicts
+            | ArrowType::Rejects
+            | ArrowType::Supersedes
+            | ArrowType::ForksFrom => {
+                epistemic_arrow_units += 1;
+                friction_arrows.push(arrow.id.clone());
+            }
+            ArrowType::Supports
+            | ArrowType::Prefers
+            | ArrowType::Synthesizes
+            | ArrowType::Abstracts
+            | ArrowType::Merges => {
+                epistemic_arrow_units += 1;
+            }
+            ArrowType::Namespaced(ref name) if arrow.role == ArrowRole::Associative => {
+                epistemic_arrow_units += 1;
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(":objection_to")
+                    || lower.ends_with(":contradicts")
+                    || lower.ends_with(":refines")
+                    || lower.ends_with(":rejects")
+                {
+                    friction_arrows.push(arrow.id.clone());
+                }
             }
             _ => {}
         }
     }
-    let contradiction_arrows: Vec<String> = citable_arrows
-        .iter()
-        .filter(|a| matches!(a.arrow_type, ArrowType::Contradicts | ArrowType::Rejects))
-        .map(|a| a.id.clone())
-        .collect();
-    let ef_denom = (burst_or_prose_nodes + contradiction_arrows.len()).max(1);
-    let ef_signals = friction_nodes.len() + contradiction_arrows.len();
-    let ef_score = if burst_or_prose_nodes == 0 && contradiction_arrows.is_empty() {
+    let ef_sample = burst_units + epistemic_arrow_units;
+    let ef_signals = friction_nodes.len() + friction_arrows.len();
+    let ef_score = if ef_sample == 0 {
         0.0
     } else {
-        round4((ef_signals as f64 / ef_denom as f64).clamp(0.0, 1.0))
+        round4((ef_signals as f64 / ef_sample as f64).clamp(0.0, 1.0))
     };
-    let ef_posture = if ef_score >= 0.45 {
+    let ef_posture = if ef_sample == 0 {
+        "insufficient_signal"
+    } else if ef_score >= 0.45 {
         "high_friction_deliberate"
     } else if ef_score >= 0.15 {
         "measured_revision"
@@ -1299,12 +1350,11 @@ fn build_five_cognitive_axes(
         score: ef_score,
         posture: ef_posture.to_owned(),
         summary: format!(
-            "{ef_signals} friction/contradiction witness(es) across {} observed composition unit(s)",
-            burst_or_prose_nodes + contradiction_arrows.len()
+            "{ef_signals} friction/revision witness(es) across {ef_sample} instrumented burst/epistemic unit(s)"
         ),
-        sample_size: burst_or_prose_nodes + contradiction_arrows.len(),
+        sample_size: ef_sample,
         cited_nodes: cite(friction_nodes.into_iter()),
-        cited_arrows: cite(contradiction_arrows.into_iter()),
+        cited_arrows: cite(friction_arrows.into_iter()),
     };
 
     // 3. Editorial Instinct (`[0.0, 1.0]`): negative-space cuts, superseded versions, and DPO rewrites.
@@ -1314,7 +1364,6 @@ fn build_five_cognitive_axes(
         .map(|a| a.id.clone())
         .collect();
     let mut dpo_editorial_nodes: Vec<String> = Vec::new();
-    let mut dpo_ai_rejections: Vec<String> = Vec::new();
     if table_exists(conn, "dpo_pairs")? {
         let mut stmt = conn.prepare(
             "SELECT meme_or_node_id, signal_source FROM dpo_pairs ORDER BY created_at, id",
@@ -1324,12 +1373,11 @@ fn build_five_cognitive_axes(
         })?;
         for row in rows {
             let (nid, src) = row?;
-            if visible.contains_key(&nid) && my_node_ids.contains(nid.as_str()) {
-                match src.as_str() {
-                    "burst_rewrite" | "branch_prune" => dpo_editorial_nodes.push(nid),
-                    "ai_rejection" | "human_edit_of_ai" => dpo_ai_rejections.push(nid),
-                    _ => {}
-                }
+            if visible.contains_key(&nid)
+                && my_node_ids.contains(nid.as_str())
+                && matches!(src.as_str(), "burst_rewrite" | "branch_prune")
+            {
+                dpo_editorial_nodes.push(nid);
             }
         }
     }
@@ -1360,19 +1408,22 @@ fn build_five_cognitive_axes(
         cited_arrows: cite(supersedes_arrows.clone().into_iter()),
     };
 
-    // 4. AI Posture (`[-1.0, 1.0]`): sovereign human authorship & AI edits/rejections vs delegation.
-    let human_nodes: Vec<String> = my_nodes
-        .iter()
-        .filter(|n| n.author_role == AuthorRole::Human)
-        .map(|n| n.id.clone())
-        .collect();
-    let sovereign_weight = human_nodes.len() + dpo_ai_rejections.len();
-    let delegation_weight = metrics.derived_children
-        + metrics
-            .arrows_by_status
-            .get(ArrowStatus::Proposed.as_str())
-            .copied()
-            .unwrap_or(0);
+    // 4. AI Posture (`[-1.0, 1.0]`): empirical human-vs-AI override/rejection vs adoption/delegation
+    //    signals across all derived non-human actors (consistent with `ai_posture_by_model`),
+    //    never counting raw human `turn_user` prompts as AI overrides.
+    let ai_counts = super::posture::compute_aggregate_ai_posture_in(
+        conn,
+        &actor.pubkey,
+        actor.author_role == AuthorRole::Human,
+        visible,
+        all_node_ids,
+    )?;
+    let sovereign_weight = ai_counts.cards_dismissed
+        + ai_counts.cards_modified
+        + ai_counts.arrows_pruned
+        + ai_counts.unlinked_dpo_overrides;
+    let delegation_weight =
+        ai_counts.cards_accepted + ai_counts.arrows_canon + ai_counts.turns_or_blocks;
     let ai_sample = sovereign_weight + delegation_weight;
     let ai_score = if ai_sample == 0 {
         0.0
@@ -1382,7 +1433,9 @@ fn build_five_cognitive_axes(
                 .clamp(-1.0, 1.0),
         )
     };
-    let ai_posture_label = if ai_score > 0.25 {
+    let ai_posture_label = if ai_sample == 0 {
+        "insufficient_signal"
+    } else if ai_score > 0.25 {
         "sovereign_skeptical"
     } else if ai_score < -0.25 {
         "collaborative_delegator"
@@ -1393,22 +1446,47 @@ fn build_five_cognitive_axes(
         score: ai_score,
         posture: ai_posture_label.to_owned(),
         summary: format!(
-            "{sovereign_weight} human-sovereign/override signal(s) vs {delegation_weight} derived-agent delegation signal(s)"
+            "{sovereign_weight} override/rejection signal(s) ({} dismissed, {} modified, {} pruned, {} dpo) vs {delegation_weight} delegation/adoption signal(s) ({} accepted, {} canon arrows, {} ai turns/blocks)",
+            ai_counts.cards_dismissed,
+            ai_counts.cards_modified,
+            ai_counts.arrows_pruned,
+            ai_counts.unlinked_dpo_overrides,
+            ai_counts.cards_accepted,
+            ai_counts.arrows_canon,
+            ai_counts.turns_or_blocks,
         ),
         sample_size: ai_sample,
-        cited_nodes: cite(dpo_ai_rejections.into_iter().chain(human_nodes)),
-        cited_arrows: Vec::new(),
+        cited_nodes: ai_counts.cited_nodes,
+        cited_arrows: ai_counts.cited_arrows,
     };
 
-    // 5. Temporal Plasticity (`[0.0, 1.0]`): multi-day concept return & temporal belief superseding.
+    // 5. Temporal Plasticity (`[0.0, 1.0]`): smooth Michaelis-Menten horizon saturation
+    //    (half-max at 30 active witness days) plus semantic belief-revision turnover rate
+    //    (half-max at 25% turnover), avoiding trivial saturation at 4 days / 4 arrows.
+    let semantic_arrow_count = citable_arrows
+        .iter()
+        .filter(|a| a.role != ArrowRole::Structural && a.arrow_type != ArrowType::RepliesTo)
+        .count();
     let temporal_arrows: Vec<String> = citable_arrows
         .iter()
-        .filter(|a| a.arrow_type == ArrowType::Supersedes || a.valid_until.is_some())
+        .filter(|a| {
+            a.arrow_type == ArrowType::Supersedes
+                || (a.valid_until.is_some()
+                    && a.role != ArrowRole::Structural
+                    && a.arrow_type != ArrowType::RepliesTo)
+        })
         .map(|a| a.id.clone())
         .collect();
-    let multi_day_factor = ((metrics.witness_session_days.saturating_sub(1)) as f64 / 4.0).min(0.7);
-    let revision_factor = (temporal_arrows.len() as f64 / 4.0).min(0.3);
-    let tp_score = round4((multi_day_factor + revision_factor).clamp(0.0, 1.0));
+    let days_after_first = metrics.witness_session_days.saturating_sub(1) as f64;
+    let horizon_factor = 0.5 * (days_after_first / (days_after_first + 30.0));
+    let revision_factor = if temporal_arrows.is_empty() {
+        0.0
+    } else {
+        let rev_ratio = temporal_arrows.len() as f64
+            / semantic_arrow_count.max(temporal_arrows.len()).max(1) as f64;
+        0.5 * (rev_ratio / (rev_ratio + 0.25))
+    };
+    let tp_score = round4((horizon_factor + revision_factor).clamp(0.0, 1.0));
     let tp_posture = if tp_score >= 0.50 {
         "long_horizon_iterative"
     } else if tp_score >= 0.15 {
@@ -1428,9 +1506,10 @@ fn build_five_cognitive_axes(
         score: tp_score,
         posture: tp_posture.to_owned(),
         summary: format!(
-            "{} distinct witness session day(s) and {} temporal superseding/retired arrow(s)",
+            "{} distinct witness session day(s) and {} temporal superseding/retired semantic arrow(s) across {} semantic arrow(s)",
             metrics.witness_session_days,
-            temporal_arrows.len()
+            temporal_arrows.len(),
+            semantic_arrow_count.max(temporal_arrows.len())
         ),
         sample_size: metrics.witness_session_days + temporal_arrows.len(),
         cited_nodes: cite(endpoint_nodes.into_iter()),
@@ -1467,7 +1546,16 @@ fn cognitive_in(
         })?,
     };
     let pubkey = actor.pubkey.clone();
-    let visible = readable_nodes(conn)?;
+    let hidden_project_ids: BTreeSet<String> = if super::project::project_tables_exist(conn)? {
+        let mut pstmt =
+            conn.prepare("SELECT node_id FROM v8_project_nodes WHERE thought_field_visible = 0")?;
+        let prows = pstmt.query_map([], |r| r.get::<_, String>(0))?;
+        prows.collect::<rusqlite::Result<BTreeSet<_>>>()?
+    } else {
+        BTreeSet::new()
+    };
+    let mut visible = readable_nodes(conn)?;
+    visible.retain(|id, _| !hidden_project_ids.contains(id));
     let all_node_ids: BTreeSet<String> = {
         let mut stmt = conn.prepare("SELECT id FROM nodes")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -1708,7 +1796,15 @@ fn cognitive_in(
         });
     }
 
-    let axes = build_five_cognitive_axes(conn, &my_nodes, &citable_arrows, &metrics, &visible)?;
+    let axes = build_five_cognitive_axes(
+        conn,
+        &actor,
+        &my_nodes,
+        &citable_arrows,
+        &metrics,
+        &visible,
+        &all_node_ids,
+    )?;
     let normalized_model_filter = super::posture::normalize_optional_model_id(model_filter)?;
     let ai_posture_by_model = super::posture::compute_ai_posture_by_model_in(
         conn,

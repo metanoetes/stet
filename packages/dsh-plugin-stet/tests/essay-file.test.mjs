@@ -132,8 +132,8 @@ test('missing files, bad paths, bad hashes and wrong types are rejected before a
 
   const relative = await route.call('read', { path: 'essay.md' })
   assert.equal(relative.error.code, 'invalid_params')
-  const notMarkdown = await route.call('read', { path: join(directory, 'notes.txt') })
-  assert.equal(notMarkdown.error.code, 'invalid_params')
+  const notMarkdownOrText = await route.call('read', { path: join(directory, 'script.js') })
+  assert.equal(notMarkdownOrText.error.code, 'invalid_params')
   const empty = await route.call('read', { path: '   ' })
   assert.equal(empty.error.code, 'invalid_params')
   const noPath = await route.call('read', {})
@@ -153,14 +153,73 @@ test('missing files, bad paths, bad hashes and wrong types are rejected before a
   assert.equal(unknown.error.code, 'unknown_method')
   assert.equal(typeof route.call('', {}), 'object')
   assert.equal((await route.call('', {})).error.code, 'invalid_request')
-  assert.deepEqual([...ESSAY_METHODS], ['read', 'write'])
+  assert.deepEqual([...ESSAY_METHODS], ['read', 'write', 'stat', 'create', 'list'])
   // Nothing above reached the disk.
   assert.equal(readFileSync(existing, 'utf8'), 'keep\n')
 
-  // A write to a missing file is refused (the bridge never creates files).
+  // A write to a missing file is refused (use `create` explicitly to create new files).
   const missingWrite = await route.call('write', { path: join(directory, 'nope.md'), text: 'x', expectedHash: 'a'.repeat(64) })
   assert.equal(missingWrite.ok, false)
   assert.equal(missingWrite.error.code, 'file_not_found')
+  await route.dispose()
+})
+
+test('plain .txt files, stat, create (non-clobbering), and directory list work cleanly', async (t) => {
+  const directory = tempDir(t)
+  const subDir = join(directory, 'notes')
+  mkdirSync(subDir)
+  mkdirSync(join(directory, '.hidden-dir'))
+  mkdirSync(join(directory, 'node_modules'))
+  writeFileSync(join(directory, 'ignore.js'), 'console.log(1)\n', 'utf8')
+  writeFileSync(join(directory, '.secret.md'), 'hidden\n', 'utf8')
+
+  const route = createEssayFileRoute({ webServer: fakeWebServer() })
+
+  // 1. `create` creates new .txt and .md files (including nested dirs) and refuses overwrite on EEXIST
+  const txtPath = join(subDir, 'scratch.txt')
+  const created = await route.call('create', { path: txtPath, text: 'first note line\n' })
+  assert.equal(created.ok, true)
+  assert.equal(created.value.path, txtPath)
+  assert.equal(created.value.text, 'first note line\n')
+  assert.equal(created.value.sha256, sha256Hex(Buffer.from('first note line\n')))
+
+  const dup = await route.call('create', { path: txtPath, text: 'overwrite attempt' })
+  assert.equal(dup.ok, false)
+  assert.equal(dup.error.code, 'file_exists')
+  assert.equal(readFileSync(txtPath, 'utf8'), 'first note line\n')
+
+  // 2. `stat` returns metadata + sha256 without shipping file text
+  const st = await route.call('stat', { path: txtPath })
+  assert.equal(st.ok, true)
+  assert.equal(st.value.sha256, created.value.sha256)
+  assert.equal('text' in st.value, false)
+
+  // 3. `read` & `write` work on `.txt` files too
+  const updated = await route.call('write', { path: txtPath, text: 'updated note\n', expectedHash: st.value.sha256 })
+  assert.equal(updated.ok, true)
+  const reread = await route.call('read', { path: txtPath })
+  assert.equal(reread.ok, true)
+  assert.equal(reread.value.text, 'updated note\n')
+
+  // 4. `list` returns non-hidden folders + .md/.markdown/.txt files only
+  const mdPath = join(directory, 'README.md')
+  writeFileSync(mdPath, '# Top\n', 'utf8')
+  const listedRoot = await route.call('list', { dir: directory })
+  assert.equal(listedRoot.ok, true)
+  assert.equal(listedRoot.value.dir, directory)
+  assert.ok(listedRoot.value.parentDir)
+  assert.deepEqual(
+    listedRoot.value.entries.map((e) => `${e.kind}:${e.name}`),
+    ['dir:notes', 'file:README.md'],
+  )
+
+  const listedSub = await route.call('list', { dir: subDir })
+  assert.equal(listedSub.ok, true)
+  assert.equal(listedSub.value.parentDir, directory)
+  assert.deepEqual(
+    listedSub.value.entries.map((e) => `${e.kind}:${e.name}`),
+    ['file:scratch.txt'],
+  )
   await route.dispose()
 })
 
