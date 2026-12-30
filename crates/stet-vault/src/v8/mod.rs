@@ -1,17 +1,15 @@
 //! The v8 vault: typed graph core (`nodes` / `arrows` / `arrow_witnesses`), one mutable text
 //! scratchpad (`live_projections`), key identity, and the one-way v7 → v8 migration.
 //!
-//! This module is additive. It reuses the v7 store's machinery without changing it: the same
-//! [`Key`] injection and SQLCipher unlock/pragmas, the same single writer thread and
-//! [`DurableAck`] (an ack is returned only after `COMMIT` under `synchronous=FULL`), and the same
-//! [`StoreError`]. The v7 [`crate::store::Vault`] keeps compiling and passing unchanged; after
-//! migration the `v7_*` tables are an encrypted archive that nothing in v8 reads or writes.
+//! This module is the sole vault runtime (`v8` typed graph). It reuses `crate::store`'s shared
+//! [`Key`], [`DurableAck`] (returned only after `COMMIT` under `synchronous=FULL`), [`StoreError`],
+//! and the v1–v6 → v7 schema upgrade path; after v7 → v8 migration the `v7_*` tables remain as a
+//! read-only encrypted archive inside the vault.
 //!
 //! **Open** ([`Vault::open`] / [`Vault::open_in_memory`]): unlock → locked pragmas →
 //! by `PRAGMA user_version`: `8` verifies; `7` migrates atomically; `0` creates v8 only if the
-//! file has no user objects; anything else fails closed (a file still on the v1–6 chain must be
-//! opened once with the v7 [`crate::store::Vault`] to reach 7). Then the root identity is
-//! created once if absent. Only then is the connection moved onto the writer thread.
+//! file has no user objects; anything else fails closed. Then the root identity is created once
+//! if absent. Only then is the connection moved onto the writer thread.
 //!
 //! **Identity** is silent: a 24-word BIP-39 phrase and secp256k1 root keypair are generated on
 //! first open and stored only inside the encrypted file. [`Vault::export_recovery_phrase`] is the
@@ -58,6 +56,7 @@ pub mod sleep;
 pub mod stances;
 pub mod themes;
 pub mod trace;
+pub(crate) mod util;
 mod writer;
 
 use schema::{apply_pragmas, read_pragma_state, set_busy_timeout, unlock};
@@ -76,7 +75,8 @@ pub use autowire::{
 pub use brief::{
     BriefCanonItem, BriefDpoContrast, BriefGhostMeme, BriefMemeItem, BriefMemeRelation,
     BriefNegativeSpace, BriefPivotItem, BriefSupersededItem, BriefSynthesisItem, BriefTensionItem,
-    BriefVoiceAndPosture, CachedDistillation, HumanDecisionEntry, TopicBrief, TopicBriefRequest,
+    BriefVoiceAndPosture, CachedDistillation, HumanDecisionEntry, TentativeDecisionEntry,
+    TopicBrief, TopicBriefRequest,
 };
 pub use crawler::{
     CrawlReport, CrawlRequest, CrawlerFindingSummary, CrawlerSpecies, HasseEdgeView,
@@ -111,7 +111,7 @@ pub use mcp_tools::{
     MarginCardDecision, MarginCardOutcome, MarginCardProposal, McpToolError, NewMarginCardProposal,
     NodeLineage, PeerSliceArrowView, PeerSliceNodeView, PeerSliceView, ProfileScope,
     ResolveMarginCardOutcome, ResolveMarginCardRequest, Superposition, SuperpositionRequest,
-    TasteProfile, TimeWindow,
+    CandidateTasteRule, TasteProfile, TimeWindow,
 };
 pub use memome::{
     ClearMemomeFlagRequest, EmitCrawlerFindingOutcome, EmitCrawlerFindingRequest, FindingKind,
@@ -549,16 +549,6 @@ impl Vault {
         self.writer.epoch()
     }
 
-    /// Configure (or disable) the daemon-owned HTTP semantic query/backfill embedder (`WP-U1`).
-    pub fn configure_embedder(
-        &self,
-        config: &EmbedderConfig,
-    ) -> Result<Option<String>, StoreError> {
-        self.embedder
-            .configure(config)
-            .map_err(StoreError::InvalidInput)
-    }
-
     /// Active semantic query/backfill embedding model name, if configured.
     pub fn embedder_model(&self) -> Option<String> {
         self.embedder.active_model()
@@ -572,6 +562,58 @@ impl Vault {
     ) {
         self.embedder
             .set_provider(provider, allow_remote_query_embed);
+    }
+
+    /// Resolve the vault's default human `provenance_label` for `stet ingest` so pre-existing
+    /// vaults preserve exact RFC 8785 JCS content-addressed IDs across re-ingestion without
+    /// hardcoding any personal name in source code.
+    ///
+    /// Checks `vault_meta['ingest_default_author_label']` first, then the dominant non-empty
+    /// `meta_json.provenance_label` already stored on root-authored `turn_user` rows, returning
+    /// `None` for brand-new vaults with no prior turns.
+    pub fn default_ingest_author_label(&self) -> Result<Option<String>, StoreError> {
+        self.read_only(|conn| {
+            let meta_val: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM vault_meta WHERE key = 'ingest_default_author_label'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = meta_val {
+                if let Ok(Value::String(s)) = serde_json::from_str::<Value>(&raw) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(Some(trimmed.to_owned()));
+                    }
+                }
+            }
+            let root_pk: Option<String> = conn
+                .query_row(
+                    "SELECT root_pubkey FROM vault_identity WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(root_pk) = root_pk else {
+                return Ok(None);
+            };
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT trim(json_extract(meta_json, '$.provenance_label')) AS lbl \
+                     FROM nodes \
+                     WHERE kind = 'turn_user' AND author_pubkey = ?1 \
+                       AND typeof(json_extract(meta_json, '$.provenance_label')) = 'text' \
+                       AND length(trim(json_extract(meta_json, '$.provenance_label'))) > 0 \
+                     GROUP BY lbl \
+                     ORDER BY count(*) DESC, max(created_at) DESC \
+                     LIMIT 1",
+                    params![root_pk],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(existing.filter(|s| !s.is_empty()))
+        })
     }
 
     /// Drain pooled WAL readers, drain queued writes, stop and join the writer thread, and close.
@@ -987,6 +1029,7 @@ impl Vault {
         &self,
         include_dsh_turns: bool,
         include_bursts: bool,
+        readable_only: bool,
         node_limit: usize,
         arrow_limit: usize,
     ) -> Result<(Vec<Node>, Vec<Arrow>, ConsoleFieldCounts), StoreError> {
@@ -994,14 +1037,68 @@ impl Vault {
         let arrow_cap = arrow_limit.clamp(1, 2000);
 
         self.read_only(move |conn| {
-            const TURN_PRED: &str = "(kind IN ('turn_user', 'turn_assistant') \
-                OR COALESCE(json_extract(local_meta_json, '$.board'), '') = 'dsh' \
-                OR COALESCE(json_extract(meta_json, '$.board'), '') = 'dsh')";
-            const BURST_PRED: &str = "(kind = 'snapshot' AND ( \
-                COALESCE(json_extract(meta_json, '$.snapshot_role'), '') = 'l2_burst' \
-                OR json_extract(meta_json, '$.burst') IS NOT NULL \
-                OR COALESCE(json_extract(local_meta_json, '$.board'), '') = 'burst' \
+            const TURN_PRED: &str = "(n.kind IN ('turn_user', 'turn_assistant') \
+                OR COALESCE(json_extract(n.local_meta_json, '$.board'), '') = 'dsh' \
+                OR COALESCE(json_extract(n.meta_json, '$.board'), '') = 'dsh')";
+            const BURST_PRED: &str = "(n.kind = 'snapshot' AND ( \
+                COALESCE(json_extract(n.meta_json, '$.snapshot_role'), '') = 'l2_burst' \
+                OR json_extract(n.meta_json, '$.burst') IS NOT NULL \
+                OR COALESCE(json_extract(n.local_meta_json, '$.board'), '') = 'burst' \
             ))";
+            const SECRET_ONLY_MEME_PRED: &str = "(n.kind = 'meme' \
+                AND EXISTS ( \
+                  SELECT 1 FROM arrows sm_a \
+                  JOIN nodes sm_s ON sm_s.id = sm_a.source_id \
+                  JOIN node_effective_visibility sm_ev ON sm_ev.node_id = sm_s.id \
+                  WHERE sm_a.target_id = n.id \
+                    AND sm_a.role = 'associative' AND sm_a.type = 'tagged_with' \
+                    AND sm_a.status <> 'pruned' AND sm_a.valid_until IS NULL \
+                    AND ( \
+                      sm_ev.effective_visibility = 'vault_only' \
+                      OR COALESCE(json_extract(sm_s.local_meta_json, '$.off_the_record'), 0) <> 0 \
+                      OR COALESCE(json_extract(sm_s.local_meta_json, '$.shredded'), 0) <> 0 \
+                      OR COALESCE(json_extract(sm_s.meta_json, '$.off_the_record'), 0) <> 0 \
+                      OR COALESCE(json_extract(sm_s.meta_json, '$.shredded'), 0) <> 0 \
+                    ) \
+                ) \
+                AND NOT EXISTS ( \
+                  SELECT 1 FROM arrows vm_a \
+                  JOIN nodes vm_s ON vm_s.id = vm_a.source_id \
+                  JOIN node_effective_visibility vm_ev ON vm_ev.node_id = vm_s.id \
+                  WHERE vm_a.target_id = n.id \
+                    AND vm_a.role = 'associative' AND vm_a.type = 'tagged_with' \
+                    AND vm_a.status <> 'pruned' AND vm_a.valid_until IS NULL \
+                    AND vm_ev.effective_visibility <> 'vault_only' \
+                    AND COALESCE(json_extract(vm_s.meta_json, '$.ui_state'), '') <> 'pruned' \
+                    AND COALESCE(json_extract(vm_s.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                    AND COALESCE(json_extract(vm_s.local_meta_json, '$.off_the_record'), 0) = 0 \
+                    AND COALESCE(json_extract(vm_s.local_meta_json, '$.shredded'), 0) = 0 \
+                    AND COALESCE(json_extract(vm_s.meta_json, '$.off_the_record'), 0) = 0 \
+                    AND COALESCE(json_extract(vm_s.meta_json, '$.shredded'), 0) = 0 \
+                    AND NOT EXISTS ( \
+                      SELECT 1 FROM arrows vm_pa \
+                      WHERE vm_pa.source_id = vm_s.id AND vm_pa.role = 'causal' \
+                        AND vm_pa.type = 'replies_to' AND vm_pa.status = 'pruned' \
+                        AND (vm_pa.author_pubkey = vm_s.author_pubkey \
+                             OR vm_pa.author_pubkey IN (SELECT pubkey FROM actors WHERE author_role = 'human')) \
+                    ) \
+                ))";
+            let readable_join = if readable_only {
+                "JOIN node_effective_visibility ev ON ev.node_id = n.id"
+            } else {
+                ""
+            };
+            let readable_where = if readable_only {
+                format!(
+                    "AND ({}) \
+                     AND COALESCE(json_extract(n.meta_json, '$.off_the_record'), 0) = 0 \
+                     AND COALESCE(json_extract(n.meta_json, '$.shredded'), 0) = 0 \
+                     AND NOT {SECRET_ONLY_MEME_PRED}",
+                    retrieval::READABLE_PREDICATE
+                )
+            } else {
+                String::new()
+            };
 
             let (dsh_turn_count, burst_count, total_matching_nodes): (usize, usize, usize) = conn
                 .query_row(
@@ -1011,7 +1108,8 @@ impl Vault {
                            COALESCE(SUM(CASE WHEN NOT {TURN_PRED} AND {BURST_PRED} THEN 1 ELSE 0 END), 0), \
                            COALESCE(SUM(CASE WHEN (?1 = 1 OR NOT {TURN_PRED}) \
                              AND (?2 = 1 OR NOT {BURST_PRED}) THEN 1 ELSE 0 END), 0) \
-                         FROM nodes"
+                         FROM nodes n {readable_join} \
+                         WHERE 1=1 {readable_where}"
                     ),
                     params![i64::from(include_dsh_turns), i64::from(include_bursts)],
                     |row| {
@@ -1059,28 +1157,37 @@ impl Vault {
             };
 
             // Priority-ordered bounded node query: live drafts & margin-card targets, Census nodes,
-            // essay roots, other non-meme roots, direct child blocks, `#meme`s, then remaining rows.
+            // essay roots, other non-turn/non-meme roots, direct child blocks, `#meme`s, then
+            // recent turns/remaining rows so thousands of turns never crowd out essays, blocks, or
+            // `#meme` hubs.
             {
+                let margin_card_clause = if util::table_exists(conn, "margin_card_proposals")? {
+                    "OR n.id IN (SELECT DISTINCT node_id FROM margin_card_proposals WHERE status = 'proposed')"
+                } else {
+                    ""
+                };
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT {NODE_COLUMNS} FROM nodes \
+                    "SELECT {NODE_COLUMNS} FROM nodes n {readable_join} \
                      WHERE (?1 = 1 OR NOT {TURN_PRED}) \
                        AND (?2 = 1 OR NOT {BURST_PRED}) \
+                       {readable_where} \
                      ORDER BY \
                        CASE \
-                         WHEN id IN (SELECT DISTINCT doc_id FROM live_projections) \
-                           OR id IN (SELECT DISTINCT node_id FROM margin_card_proposals WHERE status = 'proposed') THEN 0 \
-                         WHEN json_extract(local_meta_json, '$.census_code') IS NOT NULL \
-                           OR json_extract(meta_json, '$.census_code') IS NOT NULL THEN 1 \
-                         WHEN parent_id IS NULL AND ( \
-                           kind = 'motif' \
-                           OR COALESCE(json_extract(local_meta_json, '$.essay'), json_extract(meta_json, '$.essay'), 0) = 1 \
+                         WHEN n.id IN (SELECT DISTINCT doc_id FROM live_projections) \
+                           {margin_card_clause} THEN 0 \
+                         WHEN json_extract(n.local_meta_json, '$.census_code') IS NOT NULL \
+                           OR json_extract(n.meta_json, '$.census_code') IS NOT NULL THEN 1 \
+                         WHEN n.parent_id IS NULL AND ( \
+                           n.kind = 'motif' \
+                           OR COALESCE(json_extract(n.local_meta_json, '$.essay'), json_extract(n.meta_json, '$.essay'), 0) = 1 \
                          ) THEN 2 \
-                         WHEN parent_id IS NULL AND kind NOT IN ('meme', 'trace_gloss', 'tool_run') THEN 3 \
-                         WHEN parent_id IS NOT NULL AND kind = 'block' THEN 4 \
-                         WHEN kind = 'meme' THEN 5 \
-                         ELSE 6 \
+                         WHEN n.parent_id IS NULL AND n.kind NOT IN ('meme', 'trace_gloss', 'tool_run', 'turn_user', 'turn_assistant') THEN 3 \
+                         WHEN n.parent_id IS NOT NULL AND n.kind = 'block' THEN 4 \
+                         WHEN n.kind = 'meme' THEN 5 \
+                         WHEN n.kind = 'turn_user' THEN 6 \
+                         ELSE 7 \
                        END ASC, \
-                       created_at DESC, id DESC \
+                       n.created_at DESC, n.id DESC \
                      LIMIT ?3"
                 ))?;
                 let rows = stmt.query_map(
@@ -1099,8 +1206,55 @@ impl Vault {
                 }
             }
 
+            // When conversation turns are requested, always include a bounded recent thread slice
+            // (`turn_user` + their direct `turn_assistant` children) so neither essays/memes nor
+            // recent paired thread turns vanish under the cap.
+            if include_dsh_turns {
+                let recent_turn_cap = node_cap.min(200) as i64;
+                let mut turn_stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes n {readable_join} \
+                     WHERE n.kind = 'turn_user' {readable_where} \
+                     ORDER BY n.created_at DESC, n.id DESC LIMIT ?1"
+                ))?;
+                let recent_users: Vec<Node> = turn_stmt
+                    .query_map(params![recent_turn_cap], row_to_node)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut kept_user_ids: Vec<String> = Vec::new();
+                for u in recent_users {
+                    kept_user_ids.push(u.id.clone());
+                    if seen_ids.insert(u.id.clone()) {
+                        nodes.push(u);
+                    }
+                }
+                let mut child_stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes n {readable_join} \
+                     WHERE n.parent_id = ?1 AND n.kind = 'turn_assistant' {readable_where} \
+                     ORDER BY n.created_at ASC, n.id ASC LIMIT 4"
+                ))?;
+                let mut extra_replies = 0usize;
+                for uid in &kept_user_ids {
+                    if extra_replies >= 256 {
+                        break;
+                    }
+                    let children: Vec<Node> = child_stmt
+                        .query_map(params![uid], row_to_node)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    for child in children {
+                        if seen_ids.insert(child.id.clone()) {
+                            nodes.push(child);
+                            extra_replies += 1;
+                            if extra_replies >= 256 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
             // Hydrate missing direct parents of kept children (capped) so threads stay attached.
-            let mut node_stmt = conn.prepare(NODE_SELECT)?;
+            let mut node_stmt = conn.prepare(&format!(
+                "SELECT {NODE_COLUMNS} FROM nodes n {readable_join} WHERE n.id = ?1 {readable_where}"
+            ))?;
             let mut parent_queue: Vec<String> = nodes
                 .iter()
                 .filter_map(|n| n.parent_id.clone())
@@ -1138,6 +1292,12 @@ impl Vault {
                 let mut extra_endpoints = 0usize;
                 for row in prop_rows {
                     let arrow = row?;
+                    if readable_only
+                        && (!endpoint_is_non_vault_only_in(conn, &arrow.source_id, true)?
+                            || !endpoint_is_non_vault_only_in(conn, &arrow.target_id, true)?)
+                    {
+                        continue;
+                    }
                     let mut src_ok = seen_ids.contains(&arrow.source_id);
                     let mut dst_ok = seen_ids.contains(&arrow.target_id);
                     let mut fetched_src: Option<Node> = None;
@@ -1184,15 +1344,121 @@ impl Vault {
                 }
             }
 
+            // Fail-closed ancestry check for `readable_only`: drop any node whose `parent_id` chain
+            // or active incoming `contains` container includes a `vault_only`, `off_the_record`,
+            // `shredded`, or `pruned` ancestor (even if the ancestor was excluded by caps/filters).
+            if readable_only && !nodes.is_empty() {
+                fn check_node_and_ancestors_readable(
+                    conn: &Connection,
+                    id: &str,
+                    depth: usize,
+                    visiting: &mut std::collections::HashSet<String>,
+                    cache: &mut std::collections::HashMap<String, bool>,
+                ) -> Result<bool, StoreError> {
+                    if let Some(&ok) = cache.get(id) {
+                        return Ok(ok);
+                    }
+                    if depth > 32 || !visiting.insert(id.to_owned()) {
+                        return Ok(false);
+                    }
+                    let row: Option<(Option<String>, bool)> = conn
+                        .query_row(
+                            &format!(
+                                "SELECT n.parent_id, \
+                                        CASE WHEN ({}) \
+                                          AND COALESCE(json_extract(n.meta_json, '$.off_the_record'), 0) = 0 \
+                                          AND COALESCE(json_extract(n.meta_json, '$.shredded'), 0) = 0 \
+                                        THEN 1 ELSE 0 END \
+                                 FROM nodes n \
+                                 JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                                 WHERE n.id = ?1",
+                                retrieval::READABLE_PREDICATE
+                            ),
+                            params![id],
+                            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+                        )
+                        .optional()?;
+                    let mut ok = match row {
+                        Some((parent_id, self_ok)) => {
+                            if !self_ok {
+                                false
+                            } else if let Some(pid) = parent_id {
+                                check_node_and_ancestors_readable(
+                                    conn,
+                                    &pid,
+                                    depth + 1,
+                                    visiting,
+                                    cache,
+                                )?
+                            } else {
+                                true
+                            }
+                        }
+                        None => false,
+                    };
+                    if ok {
+                        let mut c_stmt = conn.prepare(
+                            "SELECT source_id FROM arrows \
+                             WHERE target_id = ?1 AND type = 'contains' AND status <> 'pruned'",
+                        )?;
+                        let containers: Vec<String> = c_stmt
+                            .query_map(params![id], |r| r.get(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        for cid in containers {
+                            if !check_node_and_ancestors_readable(
+                                conn,
+                                &cid,
+                                depth + 1,
+                                visiting,
+                                cache,
+                            )? {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    visiting.remove(id);
+                    cache.insert(id.to_owned(), ok);
+                    Ok(ok)
+                }
+
+                let mut cache = std::collections::HashMap::<String, bool>::new();
+                let mut visiting = std::collections::HashSet::<String>::new();
+                let mut filtered_nodes = Vec::with_capacity(nodes.len());
+                for node in nodes {
+                    if check_node_and_ancestors_readable(
+                        conn,
+                        &node.id,
+                        0,
+                        &mut visiting,
+                        &mut cache,
+                    )? {
+                        filtered_nodes.push(node);
+                    } else {
+                        seen_ids.remove(&node.id);
+                    }
+                }
+                nodes = filtered_nodes;
+                arrows.retain(|a| {
+                    seen_ids.contains(&a.source_id) && seen_ids.contains(&a.target_id)
+                });
+                seen_arrows = arrows.iter().map(|a| a.id.clone()).collect();
+            }
+
             // Fetch arrows connecting kept nodes using `idx_arrows_source` in 200-ID chunks.
             let kept_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+            let arrow_status_clause = if readable_only {
+                " AND status <> 'pruned'"
+            } else {
+                ""
+            };
             for chunk in kept_ids.chunks(200) {
                 let placeholders = (0..chunk.len())
                     .map(|idx| format!("?{}", idx + 1))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let sql_src = format!(
-                    "SELECT {ARROW_COLUMNS} FROM arrows WHERE source_id IN ({placeholders})"
+                    "SELECT {ARROW_COLUMNS} FROM arrows WHERE source_id IN ({placeholders}){arrow_status_clause}"
                 );
                 let mut stmt_src = conn.prepare(&sql_src)?;
                 let rows_src =
@@ -1964,9 +2230,15 @@ impl Vault {
                         retrieval::normalize_dedup_content(&node.content),
                     );
                     if let Some(&existing_idx) = pos_by_key.get(&key) {
-                        if node.created_at.abs_diff(deduped[existing_idx].created_at)
-                            <= retrieval::SESSION_TURN_DEDUP_WINDOW_MS
-                        {
+                        let within_window = node
+                            .created_at
+                            .abs_diff(deduped[existing_idx].created_at)
+                            <= retrieval::SESSION_TURN_DEDUP_WINDOW_MS;
+                        // Also collapse consecutive identical `turn_user` hook-wakeup duplicates
+                        // when no intervening `turn_assistant` or different `turn_user` occurred.
+                        let consecutive_user_wakeup = node.kind == NodeKind::TurnUser
+                            && existing_idx + 1 == deduped.len();
+                        if within_window || consecutive_user_wakeup {
                             let cand_anchor = around_node_id.as_deref() == Some(node.id.as_str());
                             let exist_anchor = around_node_id.as_deref()
                                 == Some(deduped[existing_idx].id.as_str());

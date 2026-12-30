@@ -226,19 +226,7 @@ struct KnnAnchor {
     vec: Vec<f32>,
 }
 
-fn json_flag_truthy(val: &Value) -> bool {
-    match val {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n
-            .as_i64()
-            .map(|v| v != 0)
-            .or_else(|| n.as_u64().map(|v| v != 0))
-            .or_else(|| n.as_f64().map(|v| v != 0.0 && !v.is_nan()))
-            .unwrap_or(true),
-        _ => true,
-    }
-}
+use super::util::json_flag_truthy;
 
 pub(crate) fn is_host_wrapper_content(content: &str) -> bool {
     let trimmed = content.trim();

@@ -205,7 +205,6 @@ pub(crate) fn read_quoted_blocks_from_local_meta(raw_json: &str) -> BTreeSet<Str
     out
 }
 
-#[allow(dead_code)]
 pub(crate) fn write_quoted_blocks_into_local_meta(
     raw_json: &str,
     quoted: &BTreeSet<String>,
@@ -2523,30 +2522,7 @@ pub(crate) fn rebuild_bursts_and_trace_in_tx(
     })
 }
 
-pub(crate) fn read_agent_blocks_from_local_meta(local_meta_json: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(local_meta_json) else {
-        return out;
-    };
-    match map.get("agent_blocks") {
-        Some(Value::Array(arr)) => {
-            for item in arr {
-                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    out.insert(s.to_owned());
-                }
-            }
-        }
-        Some(Value::Object(obj)) => {
-            for (k, v) in obj {
-                if v.as_bool() == Some(true) && !k.trim().is_empty() {
-                    out.insert(k.trim().to_owned());
-                }
-            }
-        }
-        _ => {}
-    }
-    out
-}
+pub(crate) use super::util::read_agent_blocks_from_local_meta;
 
 fn write_agent_blocks_into_local_meta(
     local_meta_json: &str,
@@ -6589,50 +6565,6 @@ impl Vault {
                 return Ok((expected_id, false));
             }
             let inserted_id = insert_node_with_local_meta_in_tx(tx, &input, &local_meta_json)?;
-            Ok((inserted_id, true))
-        })
-    }
-
-    /// Content-addressed idempotent arrow insertion for `stet ingest`: computes the 64-hex RFC 8785
-    /// JCS content ID; if already present, returns `(id, false)`; otherwise signs, inserts, and
-    /// records a root attestation when human-canon, returning `(id, true)`.
-    pub fn insert_content_arrow_idempotent(
-        &self,
-        mut input: NewArrow,
-    ) -> Result<(String, bool), StoreError> {
-        self.writer.write_value(move |tx| {
-            input.id.clear();
-            let base = match &input.rationale {
-                Some(r) => json!({"rationale": r}),
-                None => json!({}),
-            };
-            let merged_meta = super::merge_meta(base, input.meta_json.as_deref())?;
-            let expected_id = signing::compute_arrow_id(&input, &merged_meta);
-            if arrow_in_tx(tx, &expected_id)?.is_some() {
-                return Ok((expected_id, false));
-            }
-            let (root_pubkey, _) = root_seed(tx)?;
-            let is_root_canon =
-                input.author_pubkey == root_pubkey && input.status == ArrowStatus::Canon;
-            let created_at = input.created_at;
-            let source_id = input.source_id.clone();
-            let inserted_id = insert_arrow_returning_id_in_tx(tx, &input)?;
-            if is_root_canon {
-                insert_root_attestation_in_tx(
-                    tx,
-                    &inserted_id,
-                    AttestationStanding::Canon,
-                    None,
-                    created_at,
-                )?;
-                upsert_witness_if_source_node_in_tx(
-                    tx,
-                    &source_id,
-                    &inserted_id,
-                    true,
-                    created_at,
-                )?;
-            }
             Ok((inserted_id, true))
         })
     }

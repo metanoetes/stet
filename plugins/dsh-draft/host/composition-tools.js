@@ -20,8 +20,6 @@ const MAX_INJECTED_COMPOSITION_CHARS = 12000
 export const STET_COMPOSITION_TOOL_NAME = 'stet_composition'
 export const STET_COMPOSITION_PROMPT_NAME = 'stet:composition'
 export const STET_COMPOSITION_PROMPT_ORDER = 750
-export const STET_PEER_SLICES_PROMPT_NAME = 'stet:peer_slices'
-export const STET_PEER_SLICES_PROMPT_ORDER = 765
 
 export const STET_COMPOSITION_SECTION_TEXT = [
   'In the right panel of the DeepSeek Harness Web GUI is the user\'s thread-scoped Draft tab (Stet Draft) — a blank scratchpad subordinate to this conversation thread that both you and the user can read and edit live.',
@@ -2110,7 +2108,7 @@ export function createStetCompositionTool(bridge) {
  * Register the `stet_composition` native tool, `systemPrompt` section + live `<stet_composition>`
  * runtime context, and pre-step vault refresh on a Cordis Host context.
  */
-export function registerCompositionAgentIntegration(ctx, bridge, ontologyCompiler = null) {
+export function registerCompositionAgentIntegration(ctx, bridge) {
   if (!ctx || !bridge) return
 
   if (typeof ctx.inject === 'function') {
@@ -2182,18 +2180,6 @@ export function registerCompositionAgentIntegration(ctx, bridge, ontologyCompile
           : null
         if (typeof bridge.refreshPeerContext === 'function') {
           await bridge.refreshPeerContext({ promptText, sessionId, cacheKey: turnCacheKey })
-        }
-        if (ontologyCompiler) {
-          const sel = payload?.modelSelection
-          if (sel && sel.provider && sel.model) {
-            ontologyCompiler.rememberWorkingRoute(sel.provider, sel.model)
-          }
-          await ontologyCompiler.refreshPreStepCollisions({
-            promptText,
-            activeDocId,
-            sessionId,
-            cacheKey: turnCacheKey,
-          })
         }
         return next()
       },

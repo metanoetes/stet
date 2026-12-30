@@ -1,6 +1,6 @@
 //! Errors returned by the encrypted store.
 
-/// Every way an open, read, or write through [`crate::store::Vault`] can fail.
+/// Every way an open, read, or write through [`crate::v8::Vault`] can fail.
 ///
 /// SQLite constraint failures (CHECK, UNIQUE, FOREIGN KEY, and trigger `RAISE(ABORT)`) surface as
 /// [`StoreError::Sqlite`] with SQLite's own message intact, so callers can tell a cycle abort from
@@ -105,14 +105,6 @@ pub enum StoreError {
     #[error("edge not found: {0}")]
     EdgeNotFound(String),
 
-    /// The referenced post change does not exist.
-    #[error("post change not found: tx_id {0}")]
-    ChangeNotFound(i64),
-
-    /// Only a human actor may reparent a post.
-    #[error("only a human actor may reparent a post")]
-    ReparentRequiresHuman,
-
     /// Only a human actor may change a post's visibility.
     #[error("only a human actor may change the visibility of a post")]
     VisibilityRequiresHuman,
@@ -135,63 +127,9 @@ pub enum StoreError {
     #[error("edge conflict: {0}")]
     EdgeConflict(String),
 
-    /// The edge type is no longer part of the vocabulary (`tag` was dissolved into `subtag_of`
-    /// in v6). No new row may carry it, whatever its status.
-    #[error("edge type {0} is not accepted; file the post under a concept with subtag_of")]
-    EdgeTypeRejected(String),
-
-    /// Only a stored bot actor may write a bot initial snapshot.
-    #[error("only a bot actor may write an initial snapshot")]
-    BotSnapshotRequiresBot,
-
-    /// A bot may write the initial snapshot only of a post it authored itself.
-    #[error("post {0} was authored by another actor; a bot may snapshot only its own post")]
-    BotSnapshotAuthorMismatch(String),
-
-    /// The post already has changes (or the caller named a base), so this is not the first
-    /// snapshot. Later bot edits stay impossible; a human edits through `append_change`.
-    #[error("post {post_id} is past its first change (latest tx {current_tx_id:?}, base_tx_id {base_tx_id:?}); a bot may write only the initial snapshot")]
-    BotSnapshotNotFirst {
-        /// The post that already has a history.
-        post_id: String,
-        /// The `base_tx_id` the caller supplied; the initial snapshot requires `None`.
-        base_tx_id: Option<i64>,
-        /// The post's current `MAX(tx_id)`; the initial snapshot requires `None`.
-        current_tx_id: Option<i64>,
-    },
-
     /// Every change to main post text must be authored by a human actor.
     #[error("a bot may not author a post change")]
     BotCannotAuthorChange,
-
-    /// `base_tx_id` did not equal the post's current `MAX(tx_id)` when the write transaction ran.
-    #[error("stale base_tx_id for post {post_id}: expected {expected:?}, current {actual:?}")]
-    StaleBase {
-        /// The post whose change stream moved.
-        post_id: String,
-        /// The value the caller supplied as its base.
-        expected: Option<i64>,
-        /// The current `MAX(tx_id)` for the post at commit time.
-        actual: Option<i64>,
-    },
-
-    /// The same `(post_id, change_hash)` is already stored.
-    #[error("duplicate change for post {post_id}: change hash already stored")]
-    DuplicateChange {
-        /// The post receiving the duplicate change.
-        post_id: String,
-    },
-
-    /// A snapshot or burst pointed at a transaction that belongs to a different post.
-    #[error("{object} refers to tx_id {tx_id}, which does not belong to post {post_id}")]
-    TxPostMismatch {
-        /// `post_snapshot` or `burst`.
-        object: &'static str,
-        /// The post the row is about.
-        post_id: String,
-        /// The transaction id the row references.
-        tx_id: i64,
-    },
 
     /// The recursive privacy gate refused this post (the target or an ancestor is `vault_only`).
     #[error("post {0} is vault_only through itself or an ancestor; export/read refused")]
@@ -200,47 +138,4 @@ pub enum StoreError {
     /// The pulse JSON failed L0 envelope validation.
     #[error("invalid pulse batch: {0}")]
     InvalidPulse(String),
-
-    /// A pulse batch arrived out of order for its session.
-    #[error(
-        "pulse batch_seq for session {session_id} out of order: expected {expected}, got {got}"
-    )]
-    PulseSequenceOutOfOrder {
-        /// The session id.
-        session_id: String,
-        /// The next contiguous batch sequence number.
-        expected: i64,
-        /// The sequence number presented.
-        got: i64,
-    },
-
-    /// A session id from one post was reused for a different post.
-    #[error("pulse session {session_id} belongs to post {existing_post_id}, not {post_id}")]
-    PulseSessionPostMismatch {
-        /// The session id.
-        session_id: String,
-        /// The post already using the session.
-        existing_post_id: String,
-        /// The post presented with the same session id.
-        post_id: String,
-    },
-
-    /// A burst field disagrees with the corresponding field in its `snapshot_json`.
-    #[error("burst {column} disagrees with the DiffSnapshot JSON")]
-    BurstSnapshotMismatch {
-        /// The redundant column that disagrees.
-        column: String,
-    },
-
-    /// A DSH turn import was refused because the vault already holds a different or partial
-    /// version of that turn: the post behind `source_ref` exists with another content hash, only
-    /// one of the prompt/response pair exists, or a deterministic import id is taken by another
-    /// row. Nothing was written (the import is one transaction); the message says what to do.
-    #[error("dsh import conflict at {source_ref}: {reason}")]
-    DshImportConflict {
-        /// The `dsh:v1:…` source reference (or id) the conflict is about.
-        source_ref: String,
-        /// What the vault holds and why it does not match the import.
-        reason: String,
-    },
 }

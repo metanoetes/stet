@@ -2833,3 +2833,191 @@ fn reclassify_stance_arrow_atomic_prune_mint_bi_temporal_and_fail_closed() {
         );
     }
 }
+
+#[test]
+fn compile_stances_runs_newest_first_harvests_chat_dpo_and_surfaces_unpinned_taste_candidates() {
+    use stet_vault::v8::{ReanalyzeTasteRequest, TopicBriefRequest};
+
+    let (_dir, _db_path, vault) = open_file_vault([0x59; 32]);
+    let root = vault.root_actor().unwrap().pubkey;
+    let neon = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-ingest:gemini-4-neon-xhigh")
+        .unwrap()
+        .pubkey;
+    let base = 1_798_600_000_000i64;
+
+    // Seed an older pair (`base`) and a newer pair (`base + 1_000_000`).
+    for (prefix, ts, asst_txt, user_txt) in [
+        (
+            "old",
+            base,
+            "Older assistant proposal recommending verbose corporate boilerplate for the grant packet.",
+            "Older user reply asking to shorten the grant boilerplate significantly.",
+        ),
+        (
+            "new",
+            base + 1_000_000,
+            "Hey Songlin — as an independent researcher working with LLM assistance, here is my RoPE draft with em-dashes everywhere.",
+            "drop the independent researcher label and don't use em-dashes in the Songlin RoPE DM, start with the story",
+        ),
+    ] {
+        add_node(
+            &vault,
+            &format!("{prefix}_a"),
+            NodeKind::TurnAssistant,
+            &neon,
+            None,
+            asst_txt,
+            Visibility::Public,
+            Some(json!({"session_id": "sess-order", "model": "gemini-4-neon-xhigh"})),
+            ts,
+        );
+        add_node(
+            &vault,
+            &format!("{prefix}_u"),
+            NodeKind::TurnUser,
+            &root,
+            None,
+            user_txt,
+            Visibility::Public,
+            Some(json!({"session_id": "sess-order"})),
+            ts + 100,
+        );
+        add_arrow(
+            &vault,
+            &format!("{prefix}_reply"),
+            &format!("{prefix}_u"),
+            &format!("{prefix}_a"),
+            ArrowRole::Causal,
+            ArrowType::RepliesTo,
+            &root,
+            ArrowStatus::Canon,
+            None,
+            ts + 100,
+        );
+    }
+
+    // Configure mock compile endpoint capturing the prompt so we verify NEWEST-FIRST ordering
+    // when `limit = 1 < pending_pairs = 2`.
+    let mock_reply = json!({
+        "decisions": [{
+            "pair_index": 0,
+            "stance": "refine",
+            "confidence": 0.94,
+            "rationale": "User drops self-labels and em-dashes in favor of starting with the story."
+        }]
+    })
+    .to_string();
+    let (addr, captured_prompts, stop_flag, handle) = spawn_mock_chat_server(move |_| mock_reply.clone());
+    vault
+        .set_model_routing(SetModelRoutingRequest {
+            compile: Some(ModelRoleSlot {
+                route: Some("deepseek/deepseek-chat".into()),
+                endpoint: Some(format!("http://{addr}/v1/chat/completions")),
+                api_key_env: None,
+                enabled: Some(true),
+            }),
+            ..Default::default()
+        })
+        .expect("configure compile endpoint");
+
+    let outcome = vault
+        .compile_stances(CompileStancesRequest {
+            limit: Some(1),
+            dry_run: false,
+            force: false,
+        })
+        .expect("compile_stances newest-first limit 1");
+    stop_flag.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+
+    assert_eq!(outcome.pending_pairs, 2);
+    assert_eq!(outcome.evaluated_pairs, 1);
+    assert_eq!(outcome.proposed_refines, 1);
+
+    let prompts = captured_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].contains("Songlin RoPE DM"),
+        "limit=1 must evaluate the NEWEST pair first, got prompt: {}",
+        prompts[0]
+    );
+    assert!(
+        !prompts[0].contains("Older user reply"),
+        "older pair must not starve newest pair when limit=1"
+    );
+
+    // Chat-derived `dpo_pairs` (`chat_refinement`) was harvested automatically with model attribution
+    // and weight < 1.0 (never overwriting human DSH edits).
+    let dpos = vault.list_dpo_pairs().unwrap();
+    assert_eq!(dpos.len(), 1, "expected 1 chat_refinement dpo pair: {dpos:?}");
+    assert_eq!(dpos[0].signal_source, "chat_refinement");
+    assert_eq!(dpos[0].meme_or_node_id, "new_u");
+    assert_eq!(dpos[0].model_id.as_deref(), Some("gemini-4-neon-xhigh"));
+    assert!(dpos[0].weight < 1.0 && dpos[0].weight >= 0.50);
+
+    // `TopicBrief.negative_space_signals.dpo_contrasts` automatically surfaces it!
+    let brief = vault
+        .get_topic_brief(TopicBriefRequest {
+            query: "Songlin RoPE".into(),
+            as_of: Some(base + 2_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        brief.negative_space_signals.dpo_contrasts.len(),
+        1,
+        "brief dpo_contrasts should surface chat_refinement: {:?}",
+        brief.negative_space_signals
+    );
+    assert_eq!(
+        brief.negative_space_signals.dpo_contrasts[0].signal_source,
+        "chat_refinement"
+    );
+
+    // `reanalyze_taste` + `get_taste_profile` fold chat DPO into evidence and surface unpinned
+    // `candidate_negative_space_rules` (`status = "proposed"`) while keeping `rules` empty!
+    let re = vault
+        .reanalyze_taste(ReanalyzeTasteRequest {
+            scope: Some("global".into()),
+            scope_ref: None,
+            manual: true,
+        })
+        .unwrap();
+    assert!(re.analyzed);
+    let tp = vault.get_taste_profile().unwrap();
+    assert!(
+        tp.rules.is_empty(),
+        "bot-classified chat refinements must NEVER be auto-pinned into human taste_rules"
+    );
+    assert!(
+        !tp.candidate_negative_space_rules.is_empty(),
+        "expected candidate_negative_space_rules to surface chat editorial pattern"
+    );
+    assert_eq!(tp.candidate_negative_space_rules[0].status, "proposed");
+    assert_eq!(
+        tp.candidate_negative_space_rules[0].signal_source,
+        "chat_refinement"
+    );
+    assert!(tp
+        .evidence_counts
+        .iter()
+        .any(|ec| ec.kind == "revision" && ec.count >= 1));
+
+    // Pruning the bot-proposed stance arrow cleans up its chat-derived DPO row cleanly!
+    let prop_arrow_id = vault
+        .list_proposed_stances(ListProposedStancesRequest::default())
+        .unwrap()
+        .items[0]
+        .arrow_id
+        .clone();
+    vault
+        .prune_stance_arrow(PruneStanceRequest {
+            arrow_id: prop_arrow_id,
+        })
+        .unwrap();
+    assert!(
+        vault.list_dpo_pairs().unwrap().is_empty(),
+        "pruning a bot-proposed stance arrow must remove its linked chat_refinement DPO row"
+    );
+}

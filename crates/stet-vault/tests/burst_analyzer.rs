@@ -1,5 +1,5 @@
 //! Contract tests for the deterministic Layer 2 burst analyzer
-//! (`docs/PULSE_SCHEMA.md` §5). All inputs are synthetic and deterministic.
+//! (`docs/TRACE_SCHEMA.md` §5). All inputs are synthetic and deterministic.
 
 use stet_vault::burst::*;
 

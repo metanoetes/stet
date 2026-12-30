@@ -4,12 +4,12 @@
 //! Every vault here is opened with injected entropy (`*_with_entropy`), so no test touches OS
 //! randomness, a keychain, or a prompt.
 
+mod common;
+
 use std::collections::BTreeMap;
 
-use stet_vault::store::{
-    ActorKind, DshTurnImport, EdgeStatus, Key, NewActor, NewChange, NewEdge, NewPost, NodeInput,
-    Visibility as V7Visibility,
-};
+use rusqlite::params;
+use stet_vault::store::{open_v7_fixture_conn, Key};
 use stet_vault::v8::embedding::hash_embedding_384;
 use stet_vault::v8::retrieval::SearchFieldRequest;
 use stet_vault::v8::{
@@ -17,6 +17,8 @@ use stet_vault::v8::{
     LiveProjection, MigrationReport, NewArrow, NewLiveProjection, NewNode, NodeKind, RootEntropy,
     Vault, Visibility, SCHEMA_VERSION_V8,
 };
+
+use common::retrieval::V7Fixture;
 
 const KEY: [u8; 32] = [0x42; 32];
 const ENTROPY: [u8; 32] = [0x07; 32];
@@ -60,7 +62,7 @@ struct Fixture {
 /// with multi-head frontiers, votes/walks, canon/proposed/unmapped edges, and two imported DSH
 /// turns (which add `answers` + `next` edges between turn posts).
 fn build_v7_vault(path: &std::path::Path) -> Fixture {
-    let vault = stet_vault::store::Vault::open(path, key()).expect("open v7");
+    let mut v7 = V7Fixture::open_with_key(path, key());
     let human = [0x11; 32];
     let bot = [0x22; 32];
     let f = Fixture {
@@ -69,13 +71,13 @@ fn build_v7_vault(path: &std::path::Path) -> Fixture {
         pruned_post: "p-pruned".into(),
         vault_post: "p-vault".into(),
         tag_post: "p-tag".into(),
-        prompt0: String::new(),
-        response0: String::new(),
-        prompt1: String::new(),
-        response1: String::new(),
-        answer0: String::new(),
-        next0: String::new(),
-        next1: String::new(),
+        prompt0: "dsh-s1-t0-p".into(),
+        response0: "dsh-s1-t0-r".into(),
+        prompt1: "dsh-s1-t1-p".into(),
+        response1: "dsh-s1-t1-r".into(),
+        answer0: "e-dsh-ans-0".into(),
+        next0: "e-dsh-next-0".into(),
+        next1: "e-dsh-next-1".into(),
         tag_edge: "e-tag".into(),
         support_edge: "e-support".into(),
         proposed_edge: "e-proposed".into(),
@@ -83,238 +85,275 @@ fn build_v7_vault(path: &std::path::Path) -> Fixture {
         mystery_edge: "e-mystery".into(),
         root_heads: vec!["c".repeat(64), "a".repeat(64)],
     };
-    vault
-        .create_actor(NewActor {
-            pubkey: human,
-            kind: ActorKind::Human,
-            label: "Peter".into(),
-            parent_pubkey: None,
-            created_at: 1_000,
-        })
-        .expect("human actor");
-    vault
-        .create_actor(NewActor {
-            pubkey: bot,
-            kind: ActorKind::Bot,
-            label: "agent".into(),
-            parent_pubkey: Some(human),
-            created_at: 1_001,
-        })
-        .expect("bot actor");
+    v7.insert_actor(&human, "human", "Peter", None, 1_000);
+    v7.insert_actor(&bot, "bot", "agent", Some(&human), 1_001);
 
-    let post =
-        |id: &str, parent: Option<&str>, visibility, vault_only: bool, created_at: i64| NewPost {
-            post_id: id.into(),
-            parent_post_id: parent.map(Into::into),
-            author_pubkey: human,
-            board: "notes".into(),
-            visibility,
-            vault_only,
-            created_at,
-        };
-    vault
-        .create_post(post(&f.root_post, None, V7Visibility::Canon, false, 1_000))
-        .expect("root post");
-    vault
-        .create_post(post(
-            &f.child_post,
-            Some(&f.root_post),
-            V7Visibility::Open,
-            false,
-            1_010,
-        ))
-        .expect("child post");
-    vault
-        .create_post(post(
-            &f.pruned_post,
-            Some(&f.root_post),
-            V7Visibility::Pruned,
-            false,
-            1_020,
-        ))
-        .expect("pruned post");
-    vault
-        .create_post(post(
-            &f.vault_post,
-            Some(&f.root_post),
-            V7Visibility::Canon,
-            true,
-            1_030,
-        ))
-        .expect("vault-only post");
-    vault
-        .create_post(NewPost {
-            author_pubkey: bot,
-            ..post(&f.tag_post, None, V7Visibility::Open, false, 1_040)
-        })
-        .expect("tag post");
+    v7.insert_post(
+        &f.root_post,
+        None,
+        &human,
+        "notes",
+        "canon",
+        false,
+        "post",
+        1_000,
+    );
+    v7.insert_post(
+        &f.child_post,
+        Some(&f.root_post),
+        &human,
+        "notes",
+        "open",
+        false,
+        "post",
+        1_010,
+    );
+    v7.insert_post(
+        &f.pruned_post,
+        Some(&f.root_post),
+        &human,
+        "notes",
+        "pruned",
+        false,
+        "post",
+        1_020,
+    );
+    v7.insert_post(
+        &f.vault_post,
+        Some(&f.root_post),
+        &human,
+        "notes",
+        "canon",
+        true,
+        "post",
+        1_030,
+    );
+    v7.insert_post(
+        &f.tag_post,
+        None,
+        &bot,
+        "notes",
+        "open",
+        false,
+        "post",
+        1_040,
+    );
 
-    // Projections: the root post has two blocks and an unsorted, two-head frontier.
-    let node = |id: &str, ordinal: i64, heading: bool, text: &str| NodeInput {
-        node_id: id.into(),
-        ordinal,
-        kind: if heading {
-            stet_vault::store::NodeKind::Heading
-        } else {
-            stet_vault::store::NodeKind::Paragraph
-        },
-        text: text.into(),
-        attribution_json: "{}".into(),
-    };
-    vault
-        .append_change(NewChange {
-            post_id: f.root_post.clone(),
-            author_pubkey: human,
-            change_hash: [0xaa; 32],
-            heads: f.root_heads.clone(),
-            change_bytes: vec![1, 2, 3],
-            created_at: 1_100,
-            base_tx_id: None,
-            nodes: Some(vec![
-                node("n1", 0, false, "Hello root"),
-                node("n2", 1, true, "Title"),
-            ]),
-        })
-        .expect("root change");
-    vault
-        .append_change(NewChange {
-            post_id: f.child_post.clone(),
-            author_pubkey: human,
-            change_hash: [0xbb; 32],
-            heads: vec!["d".repeat(64)],
-            change_bytes: vec![4],
-            created_at: 1_110,
-            base_tx_id: None,
-            nodes: Some(vec![node("n1", 0, false, "child text")]),
-        })
-        .expect("child change");
+    v7.append_change(
+        &f.root_post,
+        &human,
+        Some([0xaa; 32]),
+        &f.root_heads,
+        1_100,
+        &[
+            ("n1", 0, "paragraph", "Hello root"),
+            ("n2", 1, "heading", "Title"),
+        ],
+    );
+    v7.append_change(
+        &f.child_post,
+        &human,
+        Some([0xbb; 32]),
+        &["d".repeat(64)],
+        1_110,
+        &[("n1", 0, "paragraph", "child text")],
+    );
 
-    let edge =
-        |id: &str, src: &str, dst: &str, ty: &str, author: [u8; 32], status: EdgeStatus| NewEdge {
-            edge_id: id.into(),
-            source_post_id: src.into(),
-            target_post_id: dst.into(),
-            edge_type: ty.into(),
-            author_pubkey: author,
-            rationale: format!("why {id}"),
-            status: Some(status),
-            anchor_node_id: None,
-            data_json: "{\"quote\":\"q\"}".into(),
-            created_at: 1_200,
-        };
-    vault
-        .create_edge(edge(
-            &f.tag_edge,
-            &f.child_post,
-            &f.tag_post,
-            "subtag_of",
-            human,
-            EdgeStatus::Canon,
-        ))
-        .expect("subtag_of");
-    vault
-        .create_edge(edge(
-            &f.support_edge,
-            &f.child_post,
-            &f.root_post,
-            "supports",
-            human,
-            EdgeStatus::Canon,
-        ))
-        .expect("supports");
-    vault
-        .create_edge(edge(
-            &f.proposed_edge,
-            &f.tag_post,
-            &f.root_post,
-            "contradicts",
-            bot,
-            EdgeStatus::Proposed,
-        ))
-        .expect("proposed contradicts");
-    vault
-        .create_edge(edge(
-            &f.echo_edge,
-            &f.child_post,
-            &f.tag_post,
-            "echoes",
-            human,
-            EdgeStatus::Canon,
-        ))
-        .expect("echoes");
-    vault
-        .create_edge(edge(
-            &f.mystery_edge,
-            &f.root_post,
-            &f.tag_post,
-            "mystery_link",
-            human,
-            EdgeStatus::Canon,
-        ))
-        .expect("unmapped type");
-    vault
-        .vote_edge(&f.support_edge, &human, 1, 1_301)
+    let dq = r#"{"quote":"q"}"#;
+    v7.insert_edge(
+        &f.tag_edge,
+        &f.child_post,
+        &f.tag_post,
+        "subtag_of",
+        &human,
+        "canon",
+        dq,
+        1_200,
+    );
+    v7.insert_edge(
+        &f.support_edge,
+        &f.child_post,
+        &f.root_post,
+        "supports",
+        &human,
+        "canon",
+        dq,
+        1_200,
+    );
+    v7.insert_edge(
+        &f.proposed_edge,
+        &f.tag_post,
+        &f.root_post,
+        "contradicts",
+        &bot,
+        "proposed",
+        dq,
+        1_200,
+    );
+    v7.insert_edge(
+        &f.echo_edge,
+        &f.child_post,
+        &f.tag_post,
+        "echoes",
+        &human,
+        "canon",
+        dq,
+        1_200,
+    );
+    v7.insert_edge(
+        &f.mystery_edge,
+        &f.root_post,
+        &f.tag_post,
+        "mystery_link",
+        &human,
+        "canon",
+        dq,
+        1_200,
+    );
+
+    v7.conn
+        .execute(
+            "INSERT INTO edge_votes(edge_id, actor_pubkey, value, created_at) VALUES (?1, ?2, 1, 1301)",
+            params![f.support_edge, human.as_slice()],
+        )
         .expect("human vote");
-    for i in 0..3 {
-        vault
-            .record_edge_walk(&f.support_edge, &human, "out", 1_310 + i)
+    for i in 0..3i64 {
+        v7.conn
+            .execute(
+                "INSERT INTO edge_walks(edge_id, actor_pubkey, direction, created_at) VALUES (?1, ?2, 'out', ?3)",
+                params![f.support_edge, human.as_slice(), 1_310 + i],
+            )
             .expect("walk");
     }
 
     // Two DSH turns: `response --answers--> prompt` and `prompt --next--> response`, plus
-    // `previous_message --next--> prompt` for the second turn.
-    let mut f = f;
-    for turn in 0..2i64 {
-        let result = vault
-            .import_dsh_turn(DshTurnImport {
-                session_id: "s1".into(),
-                turn,
-                prompt_text: format!("What is v8? ({turn})"),
-                response_text: format!("A schema. ({turn})"),
-                prompt_event_seqs: vec![turn * 2],
-                response_event_seqs: vec![turn * 2 + 1],
-                prompt_message_ids: vec![format!("m{}", turn * 2)],
-                response_message_ids: vec![format!("m{}", turn * 2 + 1)],
-                started_at_ms: 2_000 + turn * 100,
-                ended_at_ms: 2_050 + turn * 100,
-                outcome: "ok".into(),
-                provider: Some("test".into()),
-                model: Some("test-model".into()),
-                parent_session_id: None,
-                extractor_version: "t1".into(),
-                human_pubkey: human,
-                bot_pubkey: bot,
-                imported_at_ms: 2_200 + turn * 10,
-            })
-            .expect("import dsh turn");
-        match turn {
-            0 => {
-                f.prompt0 = result.prompt_post_id;
-                f.response0 = result.response_post_id;
-                f.answer0 = result.answer_edge_id;
-                assert_eq!(result.next_edge_ids.len(), 1);
-                f.next0 = result.next_edge_ids[0].clone();
-            }
-            _ => {
-                f.prompt1 = result.prompt_post_id;
-                f.response1 = result.response_post_id;
-                assert_eq!(
-                    result.next_edge_ids.len(),
-                    2,
-                    "previous_message -> prompt and prompt -> response"
-                );
-                // The cross-turn link is the `next` arrow whose target is this prompt.
-                f.next1 = vault
-                    .list_edges()
-                    .unwrap()
-                    .into_iter()
-                    .find(|e| e.edge_type == "next" && e.target_post_id == f.prompt1)
-                    .expect("previous_message -> prompt")
-                    .edge_id;
-            }
-        }
-    }
-    vault.close().expect("close v7");
+    // `response0 --next--> prompt1` for the cross-turn link.
+    let head = vec!["e".repeat(64)];
+    v7.insert_post(
+        &f.prompt0,
+        None,
+        &human,
+        "dsh",
+        "canon",
+        false,
+        "dsh_prompt",
+        2_000,
+    );
+    v7.append_change(
+        &f.prompt0,
+        &human,
+        None,
+        &head,
+        2_000,
+        &[("n_0", 0, "paragraph", "What is v8? (0)")],
+    );
+    v7.insert_post(
+        &f.response0,
+        None,
+        &bot,
+        "dsh",
+        "canon",
+        false,
+        "dsh_response",
+        2_050,
+    );
+    v7.append_change(
+        &f.response0,
+        &bot,
+        None,
+        &head,
+        2_050,
+        &[("n_0", 0, "paragraph", "A schema. (0)")],
+    );
+    v7.insert_edge(
+        &f.answer0,
+        &f.response0,
+        &f.prompt0,
+        "answers",
+        &bot,
+        "canon",
+        "{}",
+        2_200,
+    );
+    v7.insert_edge(
+        &f.next0,
+        &f.prompt0,
+        &f.response0,
+        "next",
+        &bot,
+        "canon",
+        "{}",
+        2_200,
+    );
+
+    v7.insert_post(
+        &f.prompt1,
+        None,
+        &human,
+        "dsh",
+        "canon",
+        false,
+        "dsh_prompt",
+        2_100,
+    );
+    v7.append_change(
+        &f.prompt1,
+        &human,
+        None,
+        &head,
+        2_100,
+        &[("n_0", 0, "paragraph", "What is v8? (1)")],
+    );
+    v7.insert_post(
+        &f.response1,
+        None,
+        &bot,
+        "dsh",
+        "canon",
+        false,
+        "dsh_response",
+        2_150,
+    );
+    v7.append_change(
+        &f.response1,
+        &bot,
+        None,
+        &head,
+        2_150,
+        &[("n_0", 0, "paragraph", "A schema. (1)")],
+    );
+    v7.insert_edge(
+        &f.next1,
+        &f.response0,
+        &f.prompt1,
+        "next",
+        &bot,
+        "canon",
+        "{}",
+        2_210,
+    );
+    v7.insert_edge(
+        "e-dsh-ans-1",
+        &f.response1,
+        &f.prompt1,
+        "answers",
+        &bot,
+        "canon",
+        "{}",
+        2_210,
+    );
+    v7.insert_edge(
+        "e-dsh-next-1b",
+        &f.prompt1,
+        &f.response1,
+        "next",
+        &bot,
+        "canon",
+        "{}",
+        2_210,
+    );
+
+    v7.close();
     f
 }
 
@@ -1014,9 +1053,9 @@ fn real_v7_vault_migrates_atomically_to_v8() {
         Vault::open(&path, Key::from_bytes([0x99; 32])),
         Err(stet_vault::store::StoreError::WrongKey)
     ));
-    // The v7 store, unchanged, fails closed on a v8 file instead of reading the archive.
+    // The v7 schema validator fails closed on a v8 file instead of reading the archive.
     assert!(matches!(
-        stet_vault::store::Vault::open(&path, key()),
+        open_v7_fixture_conn(&path, key()),
         Err(stet_vault::store::StoreError::SchemaVersion {
             found: 8,
             expected: 7
@@ -1482,4 +1521,36 @@ fn older_v8_files_gain_the_parity_shape_on_open_without_losing_rows() {
     assert_eq!(ghost.key_origin, KeyOrigin::EphemeralGhost);
     assert_eq!(ghost.author_role, AuthorRole::ProxySim);
     vault.close().unwrap();
+}
+
+#[test]
+fn session_id_expression_index_drives_turn_lookup_query_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    let vault = Vault::open_with_entropy(&path, key(), RootEntropy::from_bytes(ENTROPY)).unwrap();
+    vault.close().unwrap();
+
+    let conn = raw_open(&path);
+    let mut stmt = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN \
+             SELECT n.id FROM nodes n \
+             WHERE n.kind IN ('turn_user', 'turn_assistant') \
+               AND n.created_at <= 1000 \
+               AND json_extract(n.meta_json, '$.session_id') = 'sess-1' \
+             ORDER BY n.created_at DESC, n.rowid DESC \
+             LIMIT 1",
+        )
+        .unwrap();
+    let plans: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        plans
+            .iter()
+            .any(|p| p.contains("idx_nodes_session_created")),
+        "expected session lookup to use idx_nodes_session_created, got: {plans:?}"
+    );
 }

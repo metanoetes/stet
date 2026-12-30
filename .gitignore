@@ -1,4 +1,3 @@
-node_modules
 node_modules/
 dist/
 *.local
@@ -6,10 +5,9 @@ dist/
 *.tsbuildinfo
 coverage/
 target/
-src-tauri/target/
-src-tauri/gen/
-.agent-runs/
-apps/desktop/dist-bundle/
 packages/stet-bin/*/bin/stet*
 !packages/stet-bin/*/bin/.gitkeep
+plugins/dsh-draft/client.js
+plugins/dsh-console/client.js
+plugins/dsh-cjk/client.js
 __pycache__/

@@ -85,28 +85,12 @@ pub struct PruneReport {
 
 /// Resolve the default Plane 3 code cache root directory (`~/.stet/code`).
 pub fn resolve_default_code_dir() -> PathBuf {
-    if let Ok(explicit) = env::var("STET_CODE_DIR") {
-        if !explicit.trim().is_empty() {
-            return PathBuf::from(explicit.trim());
-        }
-    }
-    if let Ok(stet_home) = env::var("STET_HOME") {
-        if !stet_home.trim().is_empty() {
-            return PathBuf::from(stet_home.trim()).join("code");
-        }
-    }
-    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".stet").join("code")
+    stet_ipc::paths::resolve_default_code_dir()
 }
 
 /// Resolve the default `code.sock` IPC path.
 pub fn resolve_default_code_socket_path() -> PathBuf {
-    if let Ok(explicit) = env::var("STET_CODE_IPC_SOCKET") {
-        if !explicit.trim().is_empty() {
-            return PathBuf::from(explicit.trim());
-        }
-    }
-    resolve_default_code_dir().join("code.sock")
+    stet_ipc::paths::resolve_default_code_socket_path()
 }
 
 /// Canonicalize a repo/worktree directory (walking upward to the nearest `.git` or `.stet-project`
@@ -227,10 +211,6 @@ impl CodeRegistry {
             code_dir,
             registry_db_path,
         }
-    }
-
-    pub fn default_location() -> Self {
-        Self::new(resolve_default_code_dir())
     }
 
     pub fn worktree_db_path(&self, worktree_hash: &str) -> PathBuf {

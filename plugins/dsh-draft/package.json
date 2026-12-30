@@ -23,8 +23,8 @@
     "README.md"
   ],
   "scripts": {
-    "build": "node ./build-client.mjs",
-    "build:client": "node ./build-client.mjs",
+    "build": "node ../../scripts/build-plugin-client.mjs dsh-draft",
+    "build:client": "node ../../scripts/build-plugin-client.mjs dsh-draft",
     "test": "node --test --test-force-exit tests/*.test.mjs"
   },
   "dsh": {

@@ -2500,3 +2500,224 @@ fn modality_isolation_prevents_text_and_voice_cross_binding() {
 
     vault.close().unwrap();
 }
+
+#[test]
+fn prose_fences_are_preserved_while_long_code_fences_remain_omitted() {
+    let songlin_dm_text_fence = concat!(
+        "Even better — straight into the story, zero label:\n\n",
+        "```text\n",
+        "Hey Songlin —\n",
+        "\n",
+        "I was learning about how RoPE works when I realized we could make the positional clock\n",
+        "advance based on semantic novelty rather than raw token index.\n",
+        "That led to State-Gated RoPE and Kairos LM.\n",
+        "Everything runs inside unmodified FlashAttention with zero custom CUDA kernels.\n",
+        "At 124M scale on FineWeb-Edu and Python it beats matched RoPE GQA cleanly.\n",
+        "Would love your thoughts if you have a spare moment.\n",
+        "Thanks for all the work on FLA and Gated DeltaNet.\n",
+        "Best,\n",
+        "Peter\n",
+        "```\n\n",
+        "Drop the figure right after the DM."
+    );
+    assert!(is_substantive_assistant_proposal(songlin_dm_text_fence));
+    let compacted_text = compact_assistant_proposal_excerpt(songlin_dm_text_fence, 2_400);
+    assert!(
+        !compacted_text.contains("[code block omitted]"),
+        "```text prose draft must NEVER be replaced with [code block omitted]: {compacted_text}"
+    );
+    assert!(compacted_text.contains("Hey Songlin"));
+    assert!(compacted_text.contains("State-Gated RoPE"));
+
+    // Short intro + >8-line ```markdown draft must also count as substantive and preserve content!
+    let md_only_draft = concat!(
+        "Draft:\n\n```markdown\n",
+        "Hey Songlin —\n",
+        "Line two explains the relational positional clock idea clearly.\n",
+        "Line three notes that everything runs inside standard FlashAttention.\n",
+        "Line four summarizes the 124M FineWeb-Edu validation results.\n",
+        "Line five mentions the lossless sliding-window ring eviction win.\n",
+        "Line six links to the clean open-source repositories on GitHub.\n",
+        "Line seven credits FLA and Gated DeltaNet as direct inspirations.\n",
+        "Line eight keeps the ask light and respectful of her schedule.\n",
+        "Line nine closes warmly without corporate buzzwords.\n",
+        "Line ten signs off simply.\n",
+        "```"
+    );
+    assert!(
+        is_substantive_assistant_proposal(md_only_draft),
+        "short intro + ```markdown prose draft must be treated as substantive"
+    );
+    let compacted_md = compact_assistant_proposal_excerpt(md_only_draft, 2_400);
+    assert!(!compacted_md.contains("[code block omitted]"));
+    assert!(compacted_md.contains("Line ten signs off simply."));
+
+    // Unlabeled >8-line natural prose fence is preserved; unlabeled >8-line code fence is omitted.
+    let unlabeled_prose = concat!(
+        "Here is the tightened message for your outreach thread:\n\n```\n",
+        "Hey Songlin,\n",
+        "I have been studying positional encodings and sequence models from first principles.\n",
+        "Instead of advancing phase mechanically on every token, we gate phase by novelty.\n",
+        "This lets the model keep crisp local detail while retaining distant anchors.\n",
+        "We ran controlled 124M comparisons against standard RoPE on FineWeb-Edu.\n",
+        "The gains held across both language modeling and long-context needle retrieval.\n",
+        "All training scripts and preregistered evals are public on GitHub.\n",
+        "No pressure at all, just wanted to share since FLA inspired the direction.\n",
+        "Thanks again for the great papers and open code.\n",
+        "Best, Peter\n",
+        "```"
+    );
+    let compacted_unlabeled_prose = compact_assistant_proposal_excerpt(unlabeled_prose, 2_400);
+    assert!(
+        !compacted_unlabeled_prose.contains("[code block omitted]"),
+        "unlabeled prose fence should be preserved: {compacted_unlabeled_prose}"
+    );
+    assert!(compacted_unlabeled_prose.contains("Best, Peter"));
+
+    let unlabeled_code = concat!(
+        "Here is the helper function I wrote for the benchmark runner and verification harness:\n\n```\n",
+        "fn compute_metric(xs: &[f64]) -> f64 {\n",
+        "    let mut total = 0.0;\n",
+        "    let mut count = 0usize;\n",
+        "    for x in xs {\n",
+        "        if x.is_finite() {\n",
+        "            total += *x;\n",
+        "            count += 1;\n",
+        "        }\n",
+        "    }\n",
+        "    total / (count.max(1) as f64)\n",
+        "}\n",
+        "```"
+    );
+    let compacted_unlabeled_code = compact_assistant_proposal_excerpt(unlabeled_code, 2_400);
+    assert!(
+        compacted_unlabeled_code.contains("[code block omitted]"),
+        "unlabeled >8-line code fence should still be omitted: {compacted_unlabeled_code}"
+    );
+    assert!(!compacted_unlabeled_code.contains("fn compute_metric"));
+}
+
+#[test]
+fn consecutive_hook_wakeup_turn_users_deduplicate_beyond_120s_while_post_assistant_repeats_survive()
+{
+    let vault = open_mem();
+    let root_pk = vault.root_actor().unwrap().pubkey;
+    let bot_pk = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-ingest:gemini-4-neon-xhigh")
+        .unwrap()
+        .pubkey;
+    let base_ts = 1_798_630_000_000i64;
+
+    let make_hook_user = |content: &str, ts: i64| PreparedTurnNode {
+        node: NewNode {
+            id: String::new(),
+            kind: NodeKind::TurnUser,
+            author_pubkey: root_pk.clone(),
+            parent_id: None,
+            span: None,
+            content: content.to_owned(),
+            visibility: Visibility::Staged,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(
+                json!({
+                    "source_ref": "antigravity",
+                    "session_id": "sess-wakeup-dedup",
+                    "turn_index": 0,
+                    "provenance_role": "human",
+                    "provenance_label": "Peter Wei",
+                    "provenance_source": "prompt_capture",
+                    "host": "antigravity",
+                })
+                .to_string(),
+            ),
+            created_at: ts,
+        },
+        local_meta_json: r#"{"ui_state":"canon","prompt_signal":"substantive"}"#.to_owned(),
+        replies_to_prev_in_session: true,
+        session_key: "sess-wakeup-dedup".to_owned(),
+    };
+
+    // 1. Initial user prompt + 3 hook wakeups 300s, 700s, and 1100s later (>120s apart!) with NO
+    //    intervening TurnAssistant -> must collapse to ONE single TurnUser node!
+    let (ids1, ins1, _, dup1, _, _) = vault
+        .ingest_turns_batch_atomic(vec![make_hook_user("proceed with recs", base_ts)])
+        .unwrap();
+    assert_eq!(ins1, 1);
+    assert_eq!(dup1, 0);
+
+    for offset_ms in [300_000i64, 700_000, 1_100_000] {
+        let (ids_w, ins_w, _, dup_w, _, _) = vault
+            .ingest_turns_batch_atomic(vec![make_hook_user(
+                "  Proceed   with Recs ",
+                base_ts + offset_ms,
+            )])
+            .unwrap();
+        assert_eq!(
+            ins_w, 0,
+            "wakeup at +{offset_ms}ms must deduplicate against consecutive TurnUser"
+        );
+        assert_eq!(dup_w, 1);
+        assert_eq!(ids_w[0], ids1[0]);
+    }
+
+    // 2. Intervening TurnAssistant finishes the turn at +1_200s.
+    let (_, ins_asst, _, _, _, _) = vault
+        .ingest_turns_batch_atomic(vec![PreparedTurnNode {
+            node: NewNode {
+                id: String::new(),
+                kind: NodeKind::TurnAssistant,
+                author_pubkey: bot_pk,
+                parent_id: None,
+                span: None,
+                content: "Completed all five verification steps and prepared the next batch of recommendations.".to_owned(),
+                visibility: Visibility::Staged,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({
+                        "source_ref": "antigravity:transcript",
+                        "session_id": "sess-wakeup-dedup",
+                        "turn_index": 1,
+                        "provenance_role": "bot",
+                        "provenance_label": "stet-ingest:gemini-4-neon-xhigh",
+                        "provenance_source": "actor_signature",
+                        "model": "gemini-4-neon-xhigh",
+                        "host": "antigravity",
+                    })
+                    .to_string(),
+                ),
+                created_at: base_ts + 1_200_000,
+            },
+            local_meta_json: r#"{"ui_state":"canon","context_only":true}"#.to_owned(),
+            replies_to_prev_in_session: true,
+            session_key: "sess-wakeup-dedup".to_owned(),
+        }])
+        .unwrap();
+    assert_eq!(ins_asst, 1);
+
+    // 3. Legitimate repeated prompt `"proceed with recs"` AFTER the intervening assistant reply
+    //    MUST be ingested as a brand-new TurnUser!
+    let (ids2, ins2, _, dup2, _, _) = vault
+        .ingest_turns_batch_atomic(vec![make_hook_user(
+            "proceed with recs",
+            base_ts + 1_500_000,
+        )])
+        .unwrap();
+    assert_eq!(
+        ins2, 1,
+        "repeated prompt separated by an intervening TurnAssistant must be kept"
+    );
+    assert_eq!(dup2, 0);
+    assert_ne!(ids2[0], ids1[0]);
+
+    let turn_users: Vec<_> = vault
+        .list_nodes()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.kind == NodeKind::TurnUser)
+        .collect();
+    assert_eq!(turn_users.len(), 2);
+
+    vault.close().unwrap();
+}

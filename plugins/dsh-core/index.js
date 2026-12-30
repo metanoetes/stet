@@ -97,6 +97,7 @@ function mountCoreWebRoutes(
     llm: ctx.get?.('llm'),
     agentDefaultModel: ctx.get?.('agentDefaultModel'),
     config: config ?? {},
+    includeModel: isV8Mode(config),
     resolveRoute: ({ llm, agentDefaultModel, config: activeCfg, stage }) => resolveRoleRoute({
       llm,
       agentDefaultModel,

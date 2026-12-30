@@ -56,10 +56,11 @@ stet serve   # standalone localhost web studio (no DSH needed)
 ## Modular Architecture (Single Repo)
 
 ### Rust Engine (`crates/` → one `stet` binary)
+- [`crates/stet-ipc`](crates/stet-ipc) — Zero-SQLCipher shared IPC, path discovery, and hardened HTTP/curl transport primitives (`serde_json` + stdlib only).
 - [`crates/stet-vault`](crates/stet-vault) — Plane 1 encrypted SQLCipher thought-field + Plane 2 isolated project memory (`slice_id: "project:<slug>"`), NIP-06 / BIP-340 Schnorr signing, RFC 8785 JCS, L2 burst compilation, epigenetic memome & Markov crawlers, `stet-vaultd` Unix-socket daemon.
 - [`crates/stet-code`](crates/stet-code) — Plane 3 disposable per-worktree code intelligence (`tree-sitter` + Lisp/Clojure S-expr + optional `sqlite-vec` & SCIP) over `code.sock`, strictly outside encrypted `vault.db`.
-- [`crates/stet-mcp`](crates/stet-mcp) — Zero-key stdio MCP gatekeeper (26 fail-closed tools; runtime deps strictly `serde` + `serde_json`).
-- [`crates/stet-cli`](crates/stet-cli) — Unified `stet` CLI (`daemon`, `mcp`, `project`, `code`, `ingest`, `compile`, `analyze`, `doctor`, `crawl`, `flag`, `drone`, `stances`, `memosomes`, `census`, `export`/`import`, `backup`/`restore`, `keychain`, `setup`, `serve`).
+- [`crates/stet-mcp`](crates/stet-mcp) — Zero-key stdio MCP gatekeeper (26 fail-closed domain tools + `request_tools`; runtime deps strictly `serde_json` + `stet-ipc`).
+- [`crates/stet-cli`](crates/stet-cli) — Unified `stet` CLI (`daemon`, `mcp`, `project`, `code`, `ingest`, `compile`, `analyze`, `doctor`, `crawl`, `flag`, `drone`, `stances`, `memosomes`, `arrow`, `models`, `sensor`, `wrap`, `census`, `export`/`import`, `backup`/`restore`, `keychain`, `setup`, `serve`).
 
 ### Independent DSH Plugins (`plugins/`)
 
@@ -69,7 +70,7 @@ Every plugin declares a minor-locked `engines.dsh: "^0.3.0-rc.4"` and can be ena
 |---|---|---:|---|
 | [`plugins/dsh-core`](plugins/dsh-core) (`@stet/dsh-core`) | **Yes** (Web, TUI, headless) | `0 KB` | Host-only engine bridge: `stet-vaultd` + `/api/stet-v8`, passive DSH turn capture, `<stet_collisions>`, `stet_field` agent tools, background embedder, Active Mode, Cordis `stetHost` service. |
 | [`plugins/dsh-draft`](plugins/dsh-draft) (`@stet/dsh-draft`) | Needs `dsh-core` | `5.3 MB` | Native right-panel `Draft` tab (`CodeMirror 6` + `Automerge 3.5.0` WASM + `@stet/trace`), atomic `.md` bridge (`/api/stet-essay`), `stet_composition` tools, `◈ Map` drawer, Ghost Replay, Margin Rail. |
-| [`plugins/dsh-console`](plugins/dsh-console) (`@stet/dsh-console`) | Needs `dsh-core` | `146 KB` | Lightweight 4-tab `Stet` sidebar Console (zero CM6/WASM): **Memome · Radial Hasse**, **Field & Arrows**, **Genesis Census v1**, **Credo & `.stet.jsonl` Wire**. |
+| [`plugins/dsh-console`](plugins/dsh-console) (`@stet/dsh-console`) | Needs `dsh-core` | `204 KB` | Lightweight 4-tab `Stet` sidebar Console + right-panel thread subgraph (zero CM6/WASM): **Memome · Radial Hasse**, **Field & Arrows**, **Genesis Census v1**, **Credo & `.stet.jsonl` Wire**. |
 | [`plugins/dsh-focus-monitor`](plugins/dsh-focus-monitor) (`@stet/dsh-focus-monitor`) | **Yes** (talks to `vault.sock`) | `<30 KB` | Opt-in settled-highlight attention monitor planting decaying epigenetic `promote` flags for crawlers. |
 | [`plugins/dsh-cjk`](plugins/dsh-cjk) (`@stet/dsh-cjk`) | **Yes — Stet-independent** | `33 KB` | Offline CJK phrase grouping, tone-marked pinyin, hover-gloss popover, personal overrides, optional LLM fallback across DSH chat + Draft/Console. |
 | [`plugins/dsh-brand`](plugins/dsh-brand) (`@stet/dsh-brand`) | **Yes — Stet-independent** | `<25 KB` | Warm archival paper / obsidian theme, proofreader *stet* mark, custom title/favicons, hides DeepSeek branding. |
@@ -112,8 +113,6 @@ cargo fmt --all -- --check                                  # rustfmt clean
 | [`docs/AGGREGATION.md`](docs/AGGREGATION.md) | multi-user meme-graph overlap, decentralized signing vs. curated aggregation, and Observatory overlays |
 | [`docs/DSH_COMPATIBILITY.md`](docs/DSH_COMPATIBILITY.md) | DeepSeek Harness (`dsh`) minor-lock policy, seam checklist, and deliberate minor-upgrade ritual |
 | [`docs/TRACE_SCHEMA.md`](docs/TRACE_SCHEMA.md) | exact L0 trace envelope, timing, ring buffer, DiffSnapshot and biometric metrics |
-| [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md) | locked SQL schema |
 | [`docs/TASTE.md`](docs/TASTE.md) | Author Taste Profile: positive diction/style evidence, explicit pinned rules, full-corpus reanalysis |
-| [`docs/LINEAGE.md`](docs/LINEAGE.md) | semantic-lineage record and model reply contract |
 | [`docs/ACTIVE_MODE.md`](docs/ACTIVE_MODE.md) | priority-ordered recipes, profiles, four runner guardrails |
-| [`docs/STATUS.md`](docs/STATUS.md) | disk-truth handoff: files, tests, and measured gates |
+| [`docs/STATUS.md`](docs/STATUS.md) | disk-truth handoff: active v8.2 layout, crates, plugins, and measured gates |

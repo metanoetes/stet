@@ -1,7 +1,6 @@
 # TASTE — Author Taste Profile and full-corpus reanalysis
 
-**Status:** binding for WP4. The deterministic foundation is implemented in
-`crates/stet-vault/src/lineage/taste.rs`; schema v2 is specified in `docs/CORE_SCHEMA.md`.
+**Status:** Active in v8 (`crates/stet-vault/src/lineage/{taste,reanalysis}.rs` + `crates/stet-vault/src/v8/active.rs`).
 
 ## 1. What the profile is
 
@@ -80,35 +79,16 @@ instead of inserting a duplicate. The DSH host calls `reanalyzeTaste` shortly af
 every five minutes (unref'd timers, overlap-suppressed, disposed with the plugin effect). The
 **Reanalyze my voice** header button calls the same method with `manual: true`.
 
-## 4. Storage (schema v2–v4)
+## 4. v8 Storage & Isolation
 
-`taste_rules` stores explicit directions with author pubkey, scope, polarity, instruction, active
-flag and timestamps. The store requires a stored human actor and validates scope/polarity.
-
-`taste_evidence` is append-only. It stores a stable evidence id, kind, polarity, scope, subject,
-arbitrary valid-JSON detail, optional post/node/tx citation, origin, and observation time. When a
-citation is present all three of post/node/tx are required; the store verifies that the tx belongs to
-the post, the node is in that post's current projection, and no `vault_only` ancestor applies.
-
-`taste_snapshots` is immutable. Its schema/algorithm/watermark columns must agree with the parsed
-`profile_json`.
-
-Schema `user_version` is now **2**. A v1 vault is migrated in one transaction by adding the taste
-tables and bumping the version; all WP2 core tables and rows are untouched. The migration and all
-taste invariants are covered by `crates/stet-vault/tests/taste_store.rs`.
-
-## 5. WP4 gate requirements still to come
-
-This document specifies the taste input half. The semantic-lineage record/parser/storage slice is
-specified in `docs/LINEAGE.md`. Still required for the full WP4 gate:
-
-- semantic lineage model dispatch on high-friction bursts (the scripted `LineageModel` boundary and
-  immutable storage exist; no automatic worker is wired yet);
-- `voice_drift` comparison against effective scoped rules/tendencies;
-- the four Active Mode runner guardrails and the recipe precedence;
-- margin-card rows and the human Accept/Modify path;
-- an end-to-end typing → L2 → L3 → taste → gated card plus stale-tx drop test.
+In v8 (`crates/stet-vault/src/v8/active.rs`), `ensure_v8_taste_tables` lazily creates `taste_rules`,
+`taste_evidence`, and `taste_snapshots` on first write (keeping untouched fresh vaults minimal).
+`collect_v8_taste_corpus` scans strictly human-authored, readable Plane 1 prose:
+- excludes `vault_only` effective-visibility closure;
+- excludes `unverified` historical imports, `bot`-signed prose, and unmodified `human_accepted_ai` blocks below the manual-reclaim threshold;
+- excludes Plane 2 project memory (`v8_project_nodes` where `thought_field_visible = 0`);
+- excludes `> ` blockquotes, dictation, and external file diffs from stylometric diction counts.
 
 Explicit rules can conflict with observed usage; the profile reports both. An inference never
-deletes or silently inverts an explicit rule. The runtime guardrail wording is in
-`docs/ACTIVE_MODE.md`.
+deletes or silently inverts an explicit rule. See `docs/ACTIVE_MODE.md` for runtime guardrails and
+`crates/stet-vault/tests/v8_active_taste_superposition.rs` for the v8 test suite.

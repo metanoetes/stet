@@ -19,14 +19,15 @@
   "files": [
     "index.js",
     "client.js",
+    "src/v8-census.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
     "README.md"
   ],
   "scripts": {
-    "build": "node ./build-client.mjs",
-    "build:client": "node ./build-client.mjs",
+    "build": "node ../../scripts/build-plugin-client.mjs dsh-console",
+    "build:client": "node ../../scripts/build-plugin-client.mjs dsh-console",
     "test": "node --test --test-force-exit tests/*.test.mjs"
   },
   "dsh": {

@@ -49,9 +49,7 @@
   /* Two-Column Thread View: Left (Prompter above Composer) | Right (Prompt/Turn Readout) */
   .main { flex: 1 1 0; min-width: 0; height: 100%; display: flex; overflow: hidden; }
   .columns { flex: 1 1 0; min-width: 0; height: 100%; display: flex; flex-direction: row; overflow: hidden; }
-  .left-col { width: var(--left-w, 420px); flex: 0 0 var(--left-w, 420px); min-width: 260px; max-width: 740px; height: 100%; display: flex; flex-direction: column; padding: 10px 8px 10px 12px; gap: 6px; overflow: hidden; }
-  .col-resizer { width: 6px; flex: 0 0 6px; cursor: ew-resize; background: transparent; border-left: 1px solid var(--dsw-alias-border-l1); }
-  .col-resizer:hover { border-left-color: var(--dsw-alias-state-business-primary); }
+  .left-col { width: var(--left-w, 420px); flex: 0 0 var(--left-w, 420px); min-width: 260px; max-width: 740px; height: 100%; display: flex; flex-direction: column; padding: 10px 8px 10px 12px; gap: 6px; overflow: hidden; border-right: 0.5px solid var(--dsw-alias-border-l1); }
   .right-col { flex: 1 1 0; min-width: 280px; height: 100%; display: flex; flex-direction: column; overflow: hidden; }
 
   .box { display: flex; flex-direction: column; border-radius: 14px; background: var(--dsw-specific-input-major); box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l2); overflow: hidden; }
@@ -126,7 +124,6 @@
         <div class="box prompter-box" data-dsh-prompter="">
           <div class="box-head">
             <strong>Prompter</strong>
-            <span id="reply-chip" class="pill" style="display:none"></span>
           </div>
           <textarea id="prompter-input" data-composer-input="" placeholder="Shoot a prompt into this thread… (⌘Enter to send)"></textarea>
           <div class="box-foot">
@@ -155,8 +152,6 @@
           </div>
         </div>
       </section>
-
-      <div class="col-resizer" id="col-resizer"></div>
 
       <!-- RIGHT COLUMN: PROMPT & TURN READOUT -->
       <main class="right-col" data-dsh-turn-readout="">
@@ -192,7 +187,6 @@ let activeView = 'thread';
 let fieldState = null;
 let censusState = null;
 let activeThreadId = 'th_' + Date.now().toString(36);
-let replyParentId = null;
 let activeEssayId = null;
 
 async function rpc(method, params = {}) {
@@ -241,7 +235,6 @@ function showView(v) {
 
 function startNewThread() {
   activeThreadId = 'th_' + Date.now().toString(36);
-  replyParentId = null;
   showView('thread');
   document.getElementById('prompter-input').focus();
 }
@@ -253,7 +246,7 @@ async function shootPrompt() {
   try {
     setErr('');
     const turns = currentThreads().get(activeThreadId) || [];
-    const parent = replyParentId || (turns.length ? turns[turns.length - 1].id : null);
+    const parent = turns.length ? turns[turns.length - 1].id : null;
     const created = await rpc('create_node', {
       content,
       kind: 'turn_user',
@@ -270,7 +263,6 @@ async function shootPrompt() {
       });
     }
     box.value = '';
-    replyParentId = null;
     await refreshAll();
   } catch (e) { setErr(e.message); }
 }
@@ -382,7 +374,10 @@ function currentThreads() {
 async function refreshAll() {
   try {
     setErr('');
-    [fieldState, censusState] = await Promise.all([rpc('field_state'), rpc('census_state')]);
+    [fieldState, censusState] = await Promise.all([
+      rpc('field_state', { scope: 'console', include_dsh_turns: true, node_limit: 800, arrow_limit: 1000 }),
+      rpc('census_state')
+    ]);
     document.getElementById('pubkey').textContent = (fieldState.author_pubkey || '').slice(0, 12) + '…';
     const map = currentThreads();
     if (!map.has(activeThreadId) && map.size > 0) activeThreadId = [...map.keys()][map.size - 1];
@@ -616,10 +611,13 @@ function render() {
           <button class="btn" data-vote-prompt="${esc(p.prompt_id)}" data-vote-option="${esc(o.option_id)}" data-vote-pref="rejects">Reject</button></span></div>`).join('')}
       </div>`).join('');
   } else if (activeView === 'field') {
-    other.innerHTML = (fieldState.nodes || []).slice().reverse().map(n => `<div class="card">
+    const truncBanner = fieldState.counts?.truncated_nodes
+      ? `<div class="card"><span class="pill">Showing bounded window (${esc((fieldState.nodes||[]).length)} of ${esc(fieldState.counts.total_matching_nodes)} nodes)</span></div>`
+      : '';
+    other.innerHTML = truncBanner + ((fieldState.nodes || []).slice().reverse().map(n => `<div class="card">
       <div><span class="pill">${esc(n.kind)}</span></div>
       <div style="margin-top:6px;white-space:pre-wrap">${esc(n.content)}</div>
-    </div>`).join('') || '<div class="card">Field is empty.</div>';
+    </div>`).join('') || '<div class="card">Field is empty.</div>');
   } else if (activeView === 'credo') {
     other.innerHTML = `<div class="card"><strong>Portable Living Credo</strong>
       <div style="margin:8px 0;display:flex;gap:8px">

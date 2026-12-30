@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""4-Gate adversarial verification suite for /Users/peterwei/wokshop/stet."""
+"""4-Gate adversarial verification suite for the Stet repository."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-STET_ROOT = Path("/Users/peterwei/wokshop/stet").resolve()
+STET_ROOT = Path(__file__).resolve().parents[4]
 
 SECRET_LOG_RE = re.compile(
     r"\b(?:println!|eprintln!|dbg!|console\.log)\s*\([^)]*\b(?:mnemonic|seed_phrase|root_secret_key|sqlcipher_key|passphrase)\b",
@@ -120,12 +120,28 @@ def main() -> int:
             ["node", "--test", "--test-force-exit", "--test-timeout=30000", *rel_tests],
         )
 
+    # Gate 3d: Python crawler unit tests
+    if (STET_ROOT / "tools/crawlers").exists():
+        run_step(
+            "Gate 3d: Python Crawler Tests",
+            ["python3", "-m", "unittest", "discover", "-s", "tools/crawlers", "-p", "test_*.py"],
+        )
+
     # Gate 4: Security hygiene scan + Rust cargo tests
     gate4_security_static_scan()
     if args.quick:
         run_step(
             "Gate 4b: Rust v8 Protocol & Taste Tests (--quick)",
-            ["cargo", "test", "-p", "stet-vault", "--test", "v8_protocol_editions", "--test", "taste_store"],
+            [
+                "cargo",
+                "test",
+                "-p",
+                "stet-vault",
+                "--test",
+                "v8_protocol_editions",
+                "--test",
+                "v8_active_taste_superposition",
+            ],
         )
     else:
         run_step("Gate 4b: Cargo Workspace Tests", ["cargo", "test", "--workspace"])

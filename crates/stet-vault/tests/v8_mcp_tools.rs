@@ -11,10 +11,9 @@ mod common;
 
 use std::path::Path;
 
+use rusqlite::params;
 use serde_json::json;
-use stet_vault::lineage::taste::{NewTasteEvidence, NewTasteRule};
-use stet_vault::lineage::{LineageKind, NewLineageNode, ReanalysisPolicy};
-use stet_vault::store::{CloseReason, Key, NewBurst, NodeKind as V7NodeKind, StoreError};
+use stet_vault::store::{Key, StoreError};
 use stet_vault::v8::mcp_tools::MAX_OPEN_PROPOSALS_PER_NODE;
 use stet_vault::v8::{
     ArrowRole, ArrowStatus, ArrowType, AttestArrowRequest, AttestationStanding, AuthorRole,
@@ -25,7 +24,7 @@ use stet_vault::v8::{
     TopicBriefRequest, Vault, Visibility,
 };
 
-use common::retrieval::Fixture;
+use common::retrieval::{V7Fixture, HUMAN};
 
 const KEY: [u8; 32] = [0x61; 32];
 const ENTROPY: [u8; 32] = [0x08; 32];
@@ -602,22 +601,6 @@ fn margin_cards_are_proposal_only_bot_authored_anchored_and_idempotent() {
 // Migrated v7 vault (auxiliary archives present)
 // ---------------------------------------------------------------------------------------------
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// A raw SQLCipher connection to the still-v7 file (the v7 API refuses writing evidence on a
-/// vault_only post; the raw row proves the v8 read gate, not the v7 write gate).
-fn raw_conn(path: &Path) -> rusqlite::Connection {
-    let conn = rusqlite::Connection::open(path).unwrap();
-    conn.execute_batch(&format!(
-        "PRAGMA key = \"x'{}'\";",
-        hex(&common::retrieval::KEY_BYTES)
-    ))
-    .unwrap();
-    conn
-}
-
 fn burst_snapshot(
     post_id: &str,
     node_id: &str,
@@ -671,121 +654,85 @@ fn burst_snapshot(
 /// Build a v7 vault with two changes on `p1`, a burst, a lineage node, a taste rule, two
 /// evidence rows (one linked to the hidden post) and a global taste snapshot; then migrate.
 fn migrated_vault(path: &Path) -> Vault {
-    let mut fixture = Fixture::open(path);
+    let mut fixture = V7Fixture::open(path);
     let tx1 = fixture.post("p1", &format!("{PUBLIC_TEXT}\n\nSecond paragraph."));
-    let tx2 = fixture.edit(
+    let revised = format!("{PUBLIC_TEXT} (revised)");
+    let tx2 = fixture.append_change(
         "p1",
-        vec![
-            Fixture::node(
-                "n_0",
-                0,
-                V7NodeKind::Paragraph,
-                &format!("{PUBLIC_TEXT} (revised)"),
-            ),
-            Fixture::node("n_1", 1, V7NodeKind::Paragraph, "Second paragraph."),
+        &HUMAN,
+        None,
+        &["head".to_owned()],
+        40,
+        &[
+            ("n_0", 0, "paragraph", revised.as_str()),
+            ("n_1", 1, "paragraph", "Second paragraph."),
         ],
     );
-    fixture
-        .vault
-        .create_post(Fixture::new_post_with("p_hidden", None, true))
-        .unwrap();
-    let tx_hidden = fixture.append(
+    fixture.insert_post("p_hidden", None, &HUMAN, "stet", "canon", true, "post", 10);
+    let tx_hidden = fixture.append_change(
         "p_hidden",
+        &HUMAN,
         None,
-        vec![Fixture::node("n_0", 0, V7NodeKind::Paragraph, HIDDEN_TEXT)],
+        &["head".to_owned()],
+        30,
+        &[("n_0", 0, "paragraph", HIDDEN_TEXT)],
+    );
+    let burst_id = fixture.insert_burst(
+        "p1",
+        "n_0",
+        tx1,
+        tx2,
+        &burst_snapshot("p1", "n_0", tx1, tx2, true),
     );
     fixture
-        .vault
-        .insert_burst(NewBurst {
-            post_id: "p1".into(),
-            node_id: "n_0".into(),
-            tx_first: tx1,
-            tx_last: tx2,
-            t_start_hw_us: 1_000_000,
-            t_end_hw_us: 2_000_000,
-            close_reason: CloseReason::Pause,
-            high_friction: true,
-            snapshot_json: burst_snapshot("p1", "n_0", tx1, tx2, true),
-            created_at: 500,
-        })
-        .unwrap();
-    let burst_id = fixture.vault.list_bursts("p1").unwrap()[0].burst_id;
-    fixture
-        .vault
-        .add_lineage_node(NewLineageNode {
-            lineage_id: "lin-1".into(),
-            post_id: "p1".into(),
-            node_id: "n_0".into(),
-            burst_id,
-            tx_id: tx2,
-            kind: LineageKind::Refinement,
-            before_text: PUBLIC_TEXT.into(),
-            after_text: format!("{PUBLIC_TEXT} (revised)"),
-            summary: "a refinement of the same paragraph".into(),
-            detail_json: "{}".into(),
-            created_at: 600,
-        })
-        .unwrap();
-    fixture
-        .vault
-        .add_taste_rule(NewTasteRule {
-            rule_id: "rule-1".into(),
-            author_pubkey: common::retrieval::HUMAN,
-            scope: "global".into(),
-            scope_ref: String::new(),
-            polarity: "prefer".into(),
-            instruction: "prefer concrete verbs".into(),
-            created_at: 10,
-        })
-        .unwrap();
-    // Evidence linked to the visible post goes through the v7 API. (The API itself refuses
-    // evidence on a vault_only post, so the hidden-linked row is inserted raw below to prove the
-    // v8 read gate drops it.)
-    fixture
-        .vault
-        .add_taste_evidence(NewTasteEvidence {
-            evidence_id: "ev-1".into(),
-            kind: "diction".into(),
-            polarity: "positive".into(),
-            scope: "global".into(),
-            scope_ref: String::new(),
-            subject: "concrete verb".into(),
-            detail_json: "{}".into(),
-            post_id: Some("p1".into()),
-            node_id: Some("n_0".into()),
-            tx_id: Some(tx1),
-            origin: "human".into(),
-            observed_at: 700,
-        })
-        .unwrap();
-    let snapshot = fixture
-        .vault
-        .reanalyze_taste_if_due(
-            "global",
-            "",
-            1_000,
-            "snap-1",
-            &ReanalysisPolicy::default(),
-            true,
+        .conn
+        .execute(
+            "INSERT INTO lineage_nodes(lineage_id, post_id, node_id, burst_id, tx_id, kind, \
+                                       before_text, after_text, summary, detail_json, created_at) \
+             VALUES ('lin-1', 'p1', 'n_0', ?1, ?2, 'refinement', ?3, ?4, \
+                     'a refinement of the same paragraph', '{}', 600)",
+            params![burst_id, tx2, PUBLIC_TEXT, revised],
         )
         .unwrap();
-    assert!(
-        snapshot.is_some(),
-        "manual reanalysis writes the global snapshot"
-    );
-    fixture.vault.close().unwrap();
-
-    {
-        let conn = raw_conn(path);
-        conn.execute(
+    fixture
+        .conn
+        .execute(
+            "INSERT INTO taste_rules(rule_id, author_pubkey, scope, scope_ref, polarity, \
+                                     instruction, active, created_at, updated_at) \
+             VALUES ('rule-1', ?1, 'global', '', 'prefer', 'prefer concrete verbs', 1, 10, 10)",
+            params![HUMAN.as_slice()],
+        )
+        .unwrap();
+    fixture
+        .conn
+        .execute(
             "INSERT INTO taste_evidence(evidence_id, kind, polarity, scope, scope_ref, subject, \
-                     detail_json, post_id, node_id, tx_id, origin, observed_at) \
+                                        detail_json, post_id, node_id, tx_id, origin, observed_at) \
+             VALUES ('ev-1', 'diction', 'positive', 'global', '', 'concrete verb', '{}', \
+                     'p1', 'n_0', ?1, 'human', 700)",
+            params![tx1],
+        )
+        .unwrap();
+    fixture
+        .conn
+        .execute(
+            "INSERT INTO taste_evidence(evidence_id, kind, polarity, scope, scope_ref, subject, \
+                                        detail_json, post_id, node_id, tx_id, origin, observed_at) \
              VALUES ('ev-hidden', 'diction', 'positive', 'global', '', 'secret diction', '{}', \
                      'p_hidden', 'n_0', ?1, 'human', 701)",
-            [tx_hidden],
+            params![tx_hidden],
         )
         .unwrap();
-    }
+    fixture
+        .conn
+        .execute(
+            "INSERT INTO taste_snapshots(snapshot_id, scope, scope_ref, schema, algorithm_version, \
+                                         corpus_watermark, profile_json, created_at) \
+             VALUES ('snap-1', 'global', '', 'stet.taste.profile.v1', '1', 'wm-test-1', ?1, 1000)",
+            params![V7Fixture::minimal_taste_snapshot_json()],
+        )
+        .unwrap();
+    fixture.close();
 
     let vault =
         Vault::open(path, Key::from_bytes(common::retrieval::KEY_BYTES)).expect("migrate v7 → v8");
@@ -1606,16 +1553,274 @@ fn cognitive_profile_axes_resist_turn_user_dilution_meme_reuse_and_saturation() 
         .ai_posture_by_model
         .get("test-model")
         .expect("per-model entry present");
-    // 2 visible dismissed cards + 3 visible pruned arrows = 5 overrides vs 1 accepted card + 1 visible bot turn = 2 adoptions.
-    // (`bot_turn_hidden` and `bot_proposed_ignored` must both be excluded.)
-    assert_eq!(with_ai.axes.ai_posture.sample_size, 7);
+    // 2 visible dismissed cards + 3 visible pruned arrows = 5 overrides vs 1 accepted card = 1 adoption.
+    // Unendorsed `bot_turn_1` (`TurnAssistant`), `bot_turn_hidden`, and `bot_proposed_ignored`
+    // must all be excluded from passive delegation.
+    assert_eq!(with_ai.axes.ai_posture.sample_size, 6);
     assert_eq!(with_ai.axes.ai_posture.score, per_model.score);
     assert_eq!(with_ai.axes.ai_posture.posture, "sovereign_skeptical");
     assert_eq!(per_model.posture, "sovereign_skeptical");
+    assert_eq!(per_model.turns_or_blocks, 0);
 
     let wire = serialized(&with_ai);
     assert!(!wire.contains("SECRET_HIDDEN_BURST_NEVER_LEAK"));
     assert!(!wire.contains("SECRET_HIDDEN_BOT_TURN_NEVER_LEAK"));
     assert!(!wire.contains("burst_hidden"));
     assert!(!wire.contains("bot_turn_hidden"));
+}
+
+#[test]
+fn conversational_stances_drive_ai_posture_by_model_and_epistemic_friction_without_auto_canon() {
+    let vault = fresh_vault();
+    let root = vault.root_actor().unwrap().pubkey;
+    let neon_bot = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-ingest:gemini-4-neon-xhigh")
+        .unwrap();
+    let classifier_bot = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-mcp:deepseek-chat")
+        .unwrap();
+
+    // Seed 5 unendorsed `dialogue_context` assistant turns PLUS unverified bulk-import (`ProxySim`)
+    // and bulk `cli_override` markdown paragraph `Block`s: none may inflate passive delegation.
+    let unverified_actor = vault
+        .ensure_derived_actor(AuthorRole::ProxySim, "stet-ingest:unverified")
+        .unwrap();
+    let bulk_coauthored_actor = vault
+        .ensure_derived_actor(AuthorRole::HumanAcceptedAi, "stet-ingest:obsidian")
+        .unwrap();
+    for i in 0..5 {
+        vault
+            .insert_node(NewNode {
+                id: format!("unendorsed_asst_{i}"),
+                kind: NodeKind::TurnAssistant,
+                author_pubkey: neon_bot.pubkey.clone(),
+                parent_id: None,
+                span: None,
+                content: format!("Draft suggestion #{i} for outreach email."),
+                visibility: Visibility::Staged,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(r#"{"model":"gemini-4-neon-xhigh"}"#.into()),
+                created_at: 10_000 + i * 100,
+            })
+            .unwrap();
+    }
+    vault
+        .insert_node(NewNode {
+            id: "unverified_import_block".into(),
+            kind: NodeKind::Block,
+            author_pubkey: unverified_actor.pubkey.clone(),
+            parent_id: None,
+            span: None,
+            content: "---".into(),
+            visibility: Visibility::Staged,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(r#"{"provenance_source":"unverified_import"}"#.into()),
+            created_at: 10_010,
+        })
+        .unwrap();
+    vault
+        .insert_node(NewNode {
+            id: "bulk_cli_override_block".into(),
+            kind: NodeKind::Block,
+            author_pubkey: bulk_coauthored_actor.pubkey.clone(),
+            parent_id: None,
+            span: None,
+            content: "Paragraph chunk from bulk-imported Obsidian markdown file.".into(),
+            visibility: Visibility::Staged,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(r#"{"provenance_source":"cli_override"}"#.into()),
+            created_at: 10_020,
+        })
+        .unwrap();
+    let before = vault
+        .get_cognitive_profile(CognitiveProfileRequest {
+            scope: ProfileScope::Own,
+            pubkey: None,
+        })
+        .unwrap();
+    assert_eq!(
+        before.axes.ai_posture.sample_size, 0,
+        "unendorsed TurnAssistant turns must not count as passive delegation"
+    );
+    assert_eq!(before.axes.ai_posture.posture, "insufficient_signal");
+    assert!(before.ai_posture_by_model.is_empty());
+
+    // Now add 4 human replies:
+    // - pair 0: human canon `prefers` (1 delegation)
+    // - pair 1: bot proposed `rejects` (conf 0.92 -> 1 override + 1 friction)
+    // - pair 2: bot proposed `stet:refines` (conf 0.88 -> 1 override + 1 friction)
+    // - pair 3: bot proposed `rejects` (conf 0.72 < 0.80 -> ignored!)
+    // - pair 4: untrusted MCP proposed `prefers` (no stance_classifier="llm" -> ignored!)
+    for i in 0..5 {
+        vault
+            .insert_node(NewNode {
+                id: format!("u_reply_{i}"),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: format!("Human response #{i} steering the draft direction."),
+                visibility: Visibility::Staged,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(r#"{"session_id":"sess-posture"}"#.into()),
+                created_at: 10_050 + i * 100,
+            })
+            .unwrap();
+    }
+
+    // Pair 0: human canon prefers
+    vault
+        .insert_arrow(NewArrow {
+            id: "stance_canon_pref".into(),
+            source_id: "u_reply_0".into(),
+            target_id: "unendorsed_asst_0".into(),
+            role: ArrowRole::Preference,
+            arrow_type: ArrowType::Prefers,
+            author_pubkey: root.clone(),
+            status: ArrowStatus::Canon,
+            rationale: Some("ok proceed".into()),
+            meta_json: None,
+            valid_from: 10_060,
+            valid_until: None,
+            created_at: 10_060,
+        })
+        .unwrap();
+    // Pair 1: high-conf proposed rejects (0.92)
+    vault
+        .insert_arrow(NewArrow {
+            id: "stance_prop_rej".into(),
+            source_id: "u_reply_1".into(),
+            target_id: "unendorsed_asst_1".into(),
+            role: ArrowRole::Preference,
+            arrow_type: ArrowType::Rejects,
+            author_pubkey: classifier_bot.pubkey.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: Some("User drops the tweet thread".into()),
+            meta_json: Some(
+                r#"{"stance_classifier":"llm","stance":"reject","confidence":0.92,"model":"deepseek-chat"}"#
+                    .into(),
+            ),
+            valid_from: 10_160,
+            valid_until: None,
+            created_at: 10_160,
+        })
+        .unwrap();
+    // Pair 2: high-conf proposed stet:refines (0.88)
+    vault
+        .insert_arrow(NewArrow {
+            id: "stance_prop_ref".into(),
+            source_id: "u_reply_2".into(),
+            target_id: "unendorsed_asst_2".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Namespaced("stet:refines".into()),
+            author_pubkey: classifier_bot.pubkey.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: Some("User cuts length in half and drops em-dashes".into()),
+            meta_json: Some(
+                r#"{"stance_classifier":"llm","stance":"refine","confidence":0.88,"model":"deepseek-chat"}"#
+                    .into(),
+            ),
+            valid_from: 10_260,
+            valid_until: None,
+            created_at: 10_260,
+        })
+        .unwrap();
+    // Pair 3: sub-threshold proposed rejects (0.72 < 0.80) -> must NOT count
+    vault
+        .insert_arrow(NewArrow {
+            id: "stance_low_conf_rej".into(),
+            source_id: "u_reply_3".into(),
+            target_id: "unendorsed_asst_3".into(),
+            role: ArrowRole::Preference,
+            arrow_type: ArrowType::Rejects,
+            author_pubkey: classifier_bot.pubkey.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: Some("Ambiguous follow-up".into()),
+            meta_json: Some(
+                r#"{"stance_classifier":"llm","stance":"reject","confidence":0.72,"model":"deepseek-chat"}"#
+                    .into(),
+            ),
+            valid_from: 10_360,
+            valid_until: None,
+            created_at: 10_360,
+        })
+        .unwrap();
+    // Pair 4: untrusted MCP proposed prefers (no stance_classifier="llm") -> must NOT dilute!
+    vault
+        .insert_arrow(NewArrow {
+            id: "stance_untrusted_pref".into(),
+            source_id: "u_reply_4".into(),
+            target_id: "unendorsed_asst_4".into(),
+            role: ArrowRole::Preference,
+            arrow_type: ArrowType::Prefers,
+            author_pubkey: neon_bot.pubkey.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: Some("Attempted self-dilution".into()),
+            meta_json: Some(r#"{"confidence":0.99}"#.into()),
+            valid_from: 10_460,
+            valid_until: None,
+            created_at: 10_460,
+        })
+        .unwrap();
+
+    let after = vault
+        .get_cognitive_profile(CognitiveProfileRequest {
+            scope: ProfileScope::Own,
+            pubkey: None,
+        })
+        .unwrap();
+
+    // Aggregate ai_posture: 2 overrides (1 reject + 1 refine) vs 1 delegation (1 canon prefers)
+    // => score = (2 - 1) / 3 = 0.3333 (`sovereign_skeptical`).
+    assert_eq!(after.axes.ai_posture.sample_size, 3);
+    assert_eq!(after.axes.ai_posture.score, 0.3333);
+    assert_eq!(after.axes.ai_posture.posture, "sovereign_skeptical");
+    assert!(after.axes.ai_posture.summary.contains("1 chat rejects [1 proposed>=0.80]"));
+    assert!(after.axes.ai_posture.summary.contains("1 chat refines [1 proposed>=0.80]"));
+
+    // Per-model attribution lands on `gemini-4-neon-xhigh`, NEVER on classifier `deepseek-chat`!
+    let neon = after
+        .ai_posture_by_model
+        .get("gemini-4-neon-xhigh")
+        .expect("gemini-4-neon-xhigh posture present");
+    assert_eq!(neon.sample_size, 3);
+    assert_eq!(neon.stance_endorsed, 1);
+    assert_eq!(neon.stance_rejected, 1);
+    assert_eq!(neon.stance_refined, 1);
+    assert_eq!(neon.proposed_stance_rejected, 1);
+    assert_eq!(neon.proposed_stance_refined, 1);
+    assert_eq!(neon.score, 0.3333);
+    assert_eq!(neon.posture, "sovereign_skeptical");
+    assert!(
+        !after.ai_posture_by_model.contains_key("deepseek-chat"),
+        "stance classifier must not inherit target model's posture or delegation counts"
+    );
+
+    // Epistemic friction: 2 friction (proposed reject + refine) out of 3 conversational units => 0.6667!
+    assert_eq!(after.axes.epistemic_friction.sample_size, 3);
+    assert_eq!(after.axes.epistemic_friction.score, 0.6667);
+    assert_eq!(
+        after.axes.epistemic_friction.posture,
+        "high_friction_deliberate"
+    );
+    assert!(after
+        .axes
+        .epistemic_friction
+        .summary
+        .contains("2 proposed>=0.80 chat rejects/refines"));
+
+    // Human sovereignty invariant: proposed arrows MUST remain `Proposed` in SQLite!
+    let arrows = vault.list_arrows().unwrap();
+    for id in ["stance_prop_rej", "stance_prop_ref"] {
+        let a = arrows.iter().find(|x| x.id == id).unwrap();
+        assert_eq!(
+            a.status,
+            ArrowStatus::Proposed,
+            "computing cognitive profile must never mutate proposed arrow {id} to canon"
+        );
+    }
 }

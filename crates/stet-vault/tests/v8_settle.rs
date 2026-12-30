@@ -20,7 +20,7 @@ use stet_vault::v8::{
     SCHEMA_VERSION_V8,
 };
 
-use common::retrieval::Fixture;
+use common::retrieval::V7Fixture;
 
 const KEY: [u8; 32] = [0x5e; 32];
 const ENTROPY: [u8; 32] = [0x09; 32];
@@ -342,12 +342,12 @@ fn migrated_v7_blocks_settle_under_their_post_and_v7_tables_stay_archived() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault.sqlite");
     {
-        let mut fixture = Fixture::open(&path);
+        let mut fixture = V7Fixture::open(&path);
         fixture.post(
             "p1",
             "First migrated paragraph.\n\nSecond migrated paragraph.",
         );
-        fixture.vault.close().unwrap();
+        fixture.close();
     }
     let vault =
         Vault::open(&path, Key::from_bytes(common::retrieval::KEY_BYTES)).expect("migrate v7 → v8");

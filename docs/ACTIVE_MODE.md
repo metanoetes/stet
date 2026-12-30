@@ -1,23 +1,13 @@
 # ACTIVE_MODE — DSH-first recipes, profiles, and runner guardrails
 
-**Status:** binding for WP3/WP4. Revised 2026-12-20. Supersedes the pre-core-first `docs/active-mode.md`
-and the older cooldown wording in `docs/margin-and-modes.md`.
+**Status:** Active in v8 (`crates/stet-vault/src/v8/active.rs`, `crates/stet-vault/src/v8/posture.rs`, and `crates/stet-vault/src/lineage/{recipe,active,runner}.rs`).
 
 Active Mode lets Stet propose a margin card when deterministic Layer 2 signals show the writer is
 stuck, looping, cutting, or drifting. It never writes a post body. Every model result is either
-`NO_OP` or one margin card; the DSH plugin presents cards and only a human Accept/Modify can enter text
-into the post.
-
-**Implementation status (partial WP4):** the deterministic recipe predicates, §5 reply validation, and
-in-memory G1–G4 guardrail runner are implemented in `crates/stet-vault/src/lineage/{recipe,active,runner}.rs`
-(`docs/RUNNER.md`); schema v4 and `Vault::{add,list,count,resolve}_margin_card*` persist card rows
-(`docs/CORE_SCHEMA.md` §4.3). The resumable manual sweep engine is in
-`crates/stet-vault/src/lineage/manual_sweep.rs`. The DSH host `llm` wrapper and orchestrator are
-wired to sidecar phase RPCs after `ingestPulse`; the margin-card UI and human resolution workflow
-exist, and the header exposes the Summoned / Drafting / Revising profile selector. The host stall
-recheck path is implemented, and the host lineage orchestrator classifies high-friction bursts. A
-live-provider smoke test, L1 burst facts, and manual-summon wiring remain. This note does not relax
-any rule below.
+`NO_OP` or one proposal-only margin card in `margin_card_proposals`; `@stet/dsh-draft` presents
+cards and only a human Accept/Modify (`resolve_margin_card`) can enter text into the draft. Per-model
+ceilings are governed by `model_posture_policies` (`v8/posture.rs`), and background `gate`/`draft`
+calls route through explicit `model_routing` slots (`v8/routing.rs`).
 
 ## 1. Invariants
 
@@ -68,9 +58,8 @@ Each recipe is a deterministic local predicate plus a narrow instruction. The mo
 | **`voice_drift`** | the last three lineage nodes on this post are `tone_shift` away from the profile, or a muted trait would predict the drift | one comment naming the drift with one quoted example | the effective profile is unreadable, the drift is toward a *pinned* trait, or there are fewer than three such nodes |
 | **`stall_bridge`** | the last burst on the node closed as `pause` and the author has stopped for at least 20 s since `t_end_hw_us`, with no edit since (including an open burst) | one bridge sentence or transition into the next paragraph | the stall is at the very end, the previous card on this post was dismissed, or a `stall_bridge` card already exists on this node this session |
 
-`stall_bridge` measures silence **after** the burst closes. L2's `pause_us` (3–5 s, default 4 s) closes
-there, so a value inside a burst can never reach the 20 s recipe threshold. `loop_breaker` precedes
-`voice_drift` now; the earlier ordering is retired.
+`stall_bridge` measures silence **after** the burst closes. L2's `pause_us` (3–15 s, default 8 s) closes
+there, so a value inside a burst can never reach the 20 s recipe threshold.
 
 `whole_work_upgrade` is a **manual** Summoned sweep, not a recipe that an automatic trigger can fire.
 It walks the post's nodes in document order, may use all five recipe predicates because the human

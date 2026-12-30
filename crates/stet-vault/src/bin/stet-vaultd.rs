@@ -295,4 +295,258 @@ mod tests {
         assert_eq!(tight["scoped"], "console");
         assert_eq!(tight["counts"]["truncated_nodes"], true);
     }
+
+    #[test]
+    fn console_field_state_readable_only_enforces_privacy_and_includes_prompts() {
+        let vault = Vault::open_in_memory_with_entropy(
+            Key::from_bytes([0x5Au8; 32]),
+            RootEntropy::from_bytes([0x22u8; 32]),
+        )
+        .unwrap();
+
+        let pub_essay = dispatch(
+            &vault,
+            "create_node",
+            json!({
+                "kind": "block",
+                "content": "# Public Essay\nReadable reflection on memory and craft.",
+                "visibility": "staged",
+                "meta": {"essay": true}
+            }),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pub_prompt = dispatch(
+            &vault,
+            "create_node",
+            json!({
+                "kind": "turn_user",
+                "content": "How does sovereign listening differ from passive reception?",
+                "visibility": "staged"
+            }),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Private root (`vault_only`) + settled `staged` child inheriting `vault_only` via
+        // `parent_id`, plus a `staged` block tainted via a `causal` `replies_to` arrow from a
+        // `vault_only` turn.
+        let vo_root = dispatch(
+            &vault,
+            "create_node",
+            json!({
+                "kind": "block",
+                "content": "Secret diary entry that must never leave vault_only.",
+                "visibility": "staged"
+            }),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        dispatch(
+            &vault,
+            "save_essay_draft",
+            json!({
+                "doc_id": vo_root,
+                "blocks": [
+                    {"block_id": "vob1", "ordinal": 0, "kind": "paragraph", "content": "Staged child inheriting vault_only from secret parent."}
+                ]
+            }),
+        )
+        .unwrap();
+        let vo_ed = dispatch(&vault, "settle_edition", json!({"doc_id": vo_root})).unwrap();
+        let vo_child = vo_ed["minted_blocks"][0]["node_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        dispatch(
+            &vault,
+            "set_visibility",
+            json!({"node_id": vo_root, "visibility": "vault_only"}),
+        )
+        .unwrap();
+
+        let vo_turn = dispatch(
+            &vault,
+            "create_node",
+            json!({
+                "kind": "turn_user",
+                "content": "Confidential prompt.",
+                "visibility": "vault_only"
+            }),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let vo_reply_block = dispatch(
+            &vault,
+            "create_node",
+            json!({
+                "kind": "block",
+                "content": "Staged synthesis derived from confidential prompt.",
+                "visibility": "staged"
+            }),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        dispatch(
+            &vault,
+            "create_arrow",
+            json!({
+                "source_id": vo_reply_block,
+                "target_id": vo_turn,
+                "role": "causal",
+                "type": "replies_to"
+            }),
+        )
+        .unwrap();
+
+        // Pruned root + non-pruned settled child block (must be excluded via ancestry check).
+        let pruned_root = dispatch(
+            &vault,
+            "create_node",
+            json!({
+                "kind": "block",
+                "content": "Pruned draft root.",
+                "visibility": "staged"
+            }),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        dispatch(
+            &vault,
+            "save_essay_draft",
+            json!({
+                "doc_id": pruned_root,
+                "blocks": [
+                    {"block_id": "pb1", "ordinal": 0, "kind": "paragraph", "content": "Child of pruned draft root."}
+                ]
+            }),
+        )
+        .unwrap();
+        let pruned_ed = dispatch(&vault, "settle_edition", json!({"doc_id": pruned_root})).unwrap();
+        let pruned_child = pruned_ed["minted_blocks"][0]["node_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        dispatch(
+            &vault,
+            "prune_node",
+            json!({"node_id": pruned_root, "restore": false}),
+        )
+        .unwrap();
+
+        // Secret-only `#meme` vs shared `#meme`
+        let secret_meme = dispatch(
+            &vault,
+            "ensure_meme",
+            json!({"label": "secret-only-tag", "by_human": true}),
+        )
+        .unwrap()["node"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        dispatch(
+            &vault,
+            "create_arrow",
+            json!({
+                "source_id": vo_root,
+                "target_id": secret_meme,
+                "role": "associative",
+                "type": "tagged_with"
+            }),
+        )
+        .unwrap();
+        let shared_meme = dispatch(
+            &vault,
+            "ensure_meme",
+            json!({"label": "shared-tag", "by_human": true}),
+        )
+        .unwrap()["node"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        dispatch(
+            &vault,
+            "create_arrow",
+            json!({
+                "source_id": vo_root,
+                "target_id": shared_meme,
+                "role": "associative",
+                "type": "tagged_with"
+            }),
+        )
+        .unwrap();
+        dispatch(
+            &vault,
+            "create_arrow",
+            json!({
+                "source_id": pub_essay,
+                "target_id": shared_meme,
+                "role": "associative",
+                "type": "tagged_with"
+            }),
+        )
+        .unwrap();
+
+        let res = dispatch(
+            &vault,
+            "field_state",
+            json!({
+                "scope": "console",
+                "include_dsh_turns": true,
+                "readable_only": true,
+                "node_limit": 200,
+                "arrow_limit": 200
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["scoped"], "console");
+        assert_eq!(res["readable_only"], true);
+        assert!(res["live_projections"].as_array().unwrap().is_empty());
+        assert!(res["margin_cards"].as_array().unwrap().is_empty());
+        assert!(res["dpo_pairs"].as_array().unwrap().is_empty());
+
+        let returned_ids: std::collections::HashSet<&str> = res["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["id"].as_str())
+            .collect();
+        assert!(returned_ids.contains(pub_essay.as_str()));
+        assert!(returned_ids.contains(pub_prompt.as_str()));
+        assert!(returned_ids.contains(shared_meme.as_str()));
+        for hidden in [
+            vo_root.as_str(),
+            vo_child.as_str(),
+            vo_turn.as_str(),
+            vo_reply_block.as_str(),
+            pruned_root.as_str(),
+            pruned_child.as_str(),
+            secret_meme.as_str(),
+        ] {
+            assert!(
+                !returned_ids.contains(hidden),
+                "readable_only console field_state leaked hidden node {hidden}"
+            );
+        }
+        let arrows = res["arrows"].as_array().unwrap();
+        assert!(
+            arrows.iter().all(|a| {
+                a["source_id"].as_str() != Some(vo_root.as_str())
+                    && a["target_id"].as_str() != Some(vo_root.as_str())
+            }),
+            "readable_only console field_state must not emit arrows touching vault_only nodes"
+        );
+    }
 }

@@ -13,13 +13,11 @@
 //!   active, strictly allowlisted by frontmost application, and never reading typed characters.
 
 use std::collections::BTreeSet;
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::io::{self, BufRead};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use serde_json::{json, Value};
 
 use stet_vault::v8::daemon::{
     open_configured_vault, resolve_vault_runtime_config, VaultRuntimeConfig,
@@ -280,44 +278,13 @@ fn try_stage_via_daemon(
     socket_path: &Path,
     req: &StageSensorBurstRequest,
 ) -> Option<Result<StageSensorBurstOutcome, String>> {
-    let stream = UnixStream::connect(socket_path).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut writer = stream.try_clone().ok()?;
-    let mut reader = BufReader::new(stream);
-    let payload = json!({
-        "id": 1,
-        "method": "stage_sensor_burst",
-        "params": req,
-    });
-    let mut line = serde_json::to_string(&payload).ok()?;
-    line.push('\n');
-    if writer
-        .write_all(line.as_bytes())
-        .and_then(|_| writer.flush())
-        .is_err()
-    {
-        return None;
-    }
-    let mut resp_line = String::new();
-    if reader.read_line(&mut resp_line).ok()? == 0 {
-        return None;
-    }
-    let resp: Value = serde_json::from_str(&resp_line).ok()?;
-    if resp.get("ok").and_then(Value::as_bool) == Some(true) {
-        let val = resp.get("value")?.clone();
-        match serde_json::from_value::<StageSensorBurstOutcome>(val) {
-            Ok(outcome) => Some(Ok(outcome)),
-            Err(err) => Some(Err(format!("invalid daemon sensor response: {err}"))),
-        }
-    } else {
-        let msg = resp
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(Value::as_str)
-            .unwrap_or("daemon refused stage_sensor_burst");
-        Some(Err(msg.to_owned()))
-    }
+    let params = serde_json::to_value(req).ok()?;
+    crate::try_daemon_rpc_with_timeout(
+        socket_path,
+        "stage_sensor_burst",
+        params,
+        Some(Duration::from_secs(5)),
+    )
 }
 
 pub(crate) fn stage_burst_to_vault(

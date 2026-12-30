@@ -41,22 +41,7 @@ pub const KEYCHAIN_SENTINEL_PREFIX: &str = "keychain:";
 pub const KEYCHAIN_SERVICE: &str = "stet-vault-v8";
 const MS_PER_UTC_DAY: i64 = 86_400_000;
 
-/// Interpret a JSON boolean/numeric flag with exact SQLite `COALESCE(json_extract(...), 0) <> 0`
-/// fail-closed parity: `null`, `false`, and numeric `0` are false; `true`, non-zero numbers, and
-/// unexpected non-null JSON values fail closed as true.
-fn json_flag_truthy(val: &Value) -> bool {
-    match val {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n
-            .as_i64()
-            .map(|v| v != 0)
-            .or_else(|| n.as_u64().map(|v| v != 0))
-            .or_else(|| n.as_f64().map(|v| v != 0.0 && !v.is_nan()))
-            .unwrap_or(true),
-        _ => true,
-    }
-}
+use super::util::json_flag_truthy;
 
 /// True when `local_meta_json` enables Off-the-Record scratch mode (`off_the_record` truthy,
 /// matching SQLite's `COALESCE(json_extract(..., '$.off_the_record'), 0) <> 0`).
@@ -530,21 +515,6 @@ impl Vault {
             base.public_node_count += ghost_node_count;
             base.records.extend(ghost_records);
             Ok(base)
-        })
-    }
-
-    /// Export ONLY `obfuscated` nodes as trace-stripped, unlinked `ephemeral_ghost` `.stet.jsonl` records.
-    pub fn export_obfuscated_ghosts(&self) -> Result<ExportJsonlOutcome, StoreError> {
-        self.writer.read(move |conn| {
-            let (ghost_lines, ghost_records, ghost_node_count) =
-                export_obfuscated_ghost_records_in_conn(conn)?;
-            Ok(ExportJsonlOutcome {
-                author_pubkey: "ephemeral_ghost".into(),
-                record_count: ghost_records.len(),
-                public_node_count: ghost_node_count,
-                jsonl: ghost_lines.join("\n"),
-                records: ghost_records,
-            })
         })
     }
 

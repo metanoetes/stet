@@ -20,13 +20,15 @@
     "index.js",
     "client.js",
     "host",
+    "src/cjk-cm6.js",
+    "src/cjk-cm6-factory.js",
     "data/cjk-lexicon.json.gz",
     "cordis.patch.yml",
     "README.md"
   ],
   "scripts": {
-    "build": "node ./build-client.mjs",
-    "build:client": "node ./build-client.mjs",
+    "build": "node ../../scripts/build-plugin-client.mjs dsh-cjk",
+    "build:client": "node ../../scripts/build-plugin-client.mjs dsh-cjk",
     "test": "node --test tests/*.test.mjs"
   },
   "dsh": {

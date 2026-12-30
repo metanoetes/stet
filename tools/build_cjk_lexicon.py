@@ -321,7 +321,7 @@ def build(cedict_path: Path, tbl_char_dir: Path | None, out_gz: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compile offline CJK lexicon for Stet.")
     parser.add_argument("--cedict", type=Path, default=Path("/tmp/stet_cedict_ts.u8"))
-    parser.add_argument("--tbl-chars", type=Path, default=Path("/Users/peterwei/wokshop/the-big-learn/content/references/characters"))
+    parser.add_argument("--tbl-chars", type=Path, default=None, help="Optional directory of character markdown cards")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     build(args.cedict, args.tbl_chars, args.out)

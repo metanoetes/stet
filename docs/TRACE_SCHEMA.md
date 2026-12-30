@@ -225,7 +225,7 @@ Default thresholds (all values are stored with the snapshot; changing defaults n
 
 | name | default | rule |
 |---|---:|---|
-| `pause_us` | 4_000_000 | close when the gap is **strictly greater**; allowed range 3_000_000–5_000_000 |
+| `pause_us` | 8_000_000 | close when the gap is **strictly greater**; allowed range 3_000_000–15_000_000 |
 | `big_delete_chars` | 20 | one delete closes when **strictly greater** than 20 characters |
 | `rewrite_window_us` | 600_000_000 | trailing window for same-node rewrite/oscillation counts |
 | `stall_gap_us` | 1_500_000 | an internal gap at or above this is a stall gap |

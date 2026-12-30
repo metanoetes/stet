@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use rusqlite::{Connection, OpenFlags, Transaction};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use super::schema::{ensure_sqlite_vec, set_busy_timeout, unlock};
 use crate::store::{DurableAck, Key, StoreError};
@@ -190,7 +190,7 @@ fn writer_loop(mut conn: Connection, rx: Receiver<Command>, epoch: Arc<AtomicU64
 }
 
 fn execute_write(conn: &mut Connection, run: WriteRun) -> Result<DurableAck, StoreError> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     run(&tx)?; // an error drops `tx`, which rolls back every statement so far
     tx.commit()?; // under synchronous=FULL, fsync happens before commit returns
     Ok(DurableAck::new(None))
@@ -200,7 +200,7 @@ fn execute_write_value(
     conn: &mut Connection,
     run: WriteValueRun,
 ) -> Result<WriteValue, StoreError> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let value = run(&tx)?;
     tx.commit()?; // under synchronous=FULL, fsync happens before commit returns
     Ok(value)

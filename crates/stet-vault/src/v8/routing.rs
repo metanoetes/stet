@@ -17,21 +17,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use stet_ipc::http::{
+    contains_header_control_chars, is_loopback_host, parse_host_port, post_http_json,
+    post_https_via_curl_stdin as ipc_post_https_via_curl_stdin, post_unix_http_json,
+    validate_api_key_env_name, HttpPostOptions, DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+};
 
 use crate::store::StoreError;
 
 use super::autowire::{normalize_meme_label, stem_word};
-use super::embedding::{decode_http_response, is_loopback_host, parse_host_port};
 use super::model::{ArrowRole, ArrowStatus, ArrowType, AuthorRole, NewArrow, Node};
 use super::posture::{derived_bot_label, normalize_optional_model_id};
 use super::protocol::{
@@ -211,53 +211,9 @@ impl ModelRoleSlot {
     }
 }
 
-const FORBIDDEN_INTERNAL_ENV_VARS: &[&str] = &[
-    "STET_VAULT_KEY_HEX",
-    "STET_VAULT_KEY_FILE",
-    "STET_VAULT_DB",
-    "STET_IPC_SOCKET",
-];
-
 fn validate_env_var_name(name: &str, role: ModelRole) -> Result<(), StoreError> {
-    let lower = name.to_ascii_lowercase();
-    if lower.starts_with("sk-")
-        || lower.starts_with("bearer ")
-        || lower.starts_with("hf_")
-        || lower.starts_with("gsk_")
-        || lower.starts_with("ghp_")
-        || lower.starts_with("github_pat_")
-        || lower.starts_with("aiza")
-        || lower.starts_with("xoxb-")
-        || lower.starts_with("xoxp-")
-    {
-        return Err(StoreError::InvalidInput(format!(
-            "{}.api_key_env must be an environment variable name (e.g. OPENROUTER_API_KEY), never a raw API key",
-            role.as_str()
-        )));
-    }
-    let upper = name.to_ascii_uppercase();
-    if FORBIDDEN_INTERNAL_ENV_VARS.contains(&upper.as_str()) {
-        return Err(StoreError::InvalidInput(format!(
-            "{}.api_key_env must not reference internal Stet vault/IPC secret environment variables",
-            role.as_str()
-        )));
-    }
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return Err(StoreError::InvalidInput(format!(
-            "{}.api_key_env must not be empty",
-            role.as_str()
-        )));
-    };
-    let valid_first = first.is_ascii_uppercase() || first == '_';
-    let valid_rest = chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-    if !valid_first || !valid_rest || name.len() > 128 {
-        return Err(StoreError::InvalidInput(format!(
-            "{}.api_key_env must be a valid uppercase POSIX environment variable identifier (A-Z, 0-9, _, <= 128 chars) and never a raw secret",
-            role.as_str()
-        )));
-    }
-    Ok(())
+    validate_api_key_env_name(name, &format!("{}.api_key_env", role.as_str()))
+        .map_err(StoreError::InvalidInput)
 }
 
 /// Vault-persisted 5-slot model routing configuration (`vault_meta['model_routing']`).
@@ -676,15 +632,18 @@ impl HttpChatEndpoint {
         // (`api.deepseek.com`, `api.openai.com`), strip a leading `deepseek/` or `openai/` prefix
         // only when talking directly to that provider's host, otherwise preserve verbatim.
         let model = normalize_http_model_name(&endpoint, &raw_route);
-        let api_key = cfg
-            .compile
-            .api_key_env
-            .as_deref()
-            .and_then(env_non_empty)
-            .or_else(|| env_non_empty("STET_COMPILE_API_KEY"));
+        let is_remote = endpoint_is_remote(&endpoint);
+        let is_local_http = !is_remote && endpoint.trim().starts_with("http://");
+        let api_key = if let Some(explicit_env) = cfg.compile.api_key_env.as_deref() {
+            env_non_empty(explicit_env)
+        } else if is_local_http {
+            None
+        } else {
+            env_non_empty("STET_COMPILE_API_KEY")
+        };
 
         Ok(Some(Self {
-            is_remote: endpoint_is_remote(&endpoint),
+            is_remote,
             endpoint,
             model,
             api_key,
@@ -781,10 +740,6 @@ fn is_ollama_chat_path(path: &str) -> bool {
         .ends_with("/api/chat")
 }
 
-pub(crate) fn contains_header_control_chars(s: &str) -> bool {
-    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0')
-}
-
 pub fn call_chat_completion(
     client: &HttpChatEndpoint,
     system_prompt: &str,
@@ -847,77 +802,32 @@ pub fn call_chat_completion(
         if contains_header_control_chars(sock_path) || contains_header_control_chars(req_path) {
             return Err("unix chat socket/path must not contain CR, LF, or NUL bytes".into());
         }
-        let mut stream = UnixStream::connect(sock_path)
-            .map_err(|e| format!("connect unix `{sock_path}` failed: {e}"))?;
-        let _ = stream.set_read_timeout(Some(client.timeout));
-        let _ = stream.set_write_timeout(Some(client.timeout));
-        let mut req = format!(
-            "POST {req_path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-            payload.len()
-        );
-        if let Some(key) = &client.api_key {
-            req.push_str(&format!("Authorization: Bearer {key}\r\n"));
-        }
-        req.push_str("\r\n");
-        let mut wire = Vec::with_capacity(req.len() + payload.len());
-        wire.extend_from_slice(req.as_bytes());
-        wire.extend_from_slice(&payload);
-        stream
-            .write_all(&wire)
-            .and_then(|_| stream.flush())
-            .map_err(|e| format!("write unix chat HTTP request failed: {e}"))?;
-        let mut raw_resp = Vec::new();
-        stream
-            .read_to_end(&mut raw_resp)
-            .map_err(|e| format!("read unix chat HTTP response failed: {e}"))?;
-        decode_http_response(&raw_resp)?
+        post_unix_http_json(
+            sock_path,
+            req_path,
+            client.api_key.as_deref(),
+            &payload,
+            client.timeout,
+            DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+        )?
     } else if let Some(rest) = raw.strip_prefix("http://") {
         let (authority, path) = match rest.find('/') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/v1/chat/completions"),
         };
         let (host, port) = parse_host_port(authority, 80)?;
-        if contains_header_control_chars(&host) || contains_header_control_chars(path) {
-            return Err("chat endpoint host/path must not contain CR, LF, or NUL bytes".into());
-        }
-        let host_header = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]")
-        } else {
-            host.clone()
-        };
-        let addr_str = format!("{host_header}:{port}");
-        let addrs: Vec<SocketAddr> = addr_str
-            .to_socket_addrs()
-            .map_err(|e| format!("resolve `{addr_str}` failed: {e}"))?
-            .collect();
-        let addr = addrs
-            .first()
-            .copied()
-            .ok_or_else(|| format!("no socket address resolved for `{addr_str}`"))?;
-        let mut stream = TcpStream::connect_timeout(&addr, client.timeout)
-            .map_err(|e| format!("connect `{addr}` failed: {e}"))?;
-        let _ = stream.set_read_timeout(Some(client.timeout));
-        let _ = stream.set_write_timeout(Some(client.timeout));
-        let mut req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host_header}:{port}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-            payload.len()
-        );
-        if let Some(key) = &client.api_key {
-            req.push_str(&format!("Authorization: Bearer {key}\r\n"));
-        }
-        req.push_str("\r\n");
-        let mut wire = Vec::with_capacity(req.len() + payload.len());
-        wire.extend_from_slice(req.as_bytes());
-        wire.extend_from_slice(&payload);
-        stream
-            .write_all(&wire)
-            .and_then(|_| stream.flush())
-            .map_err(|e| format!("write chat HTTP request failed: {e}"))?;
-        let mut raw_resp = Vec::new();
-        stream
-            .read_to_end(&mut raw_resp)
-            .map_err(|e| format!("read chat HTTP response failed: {e}"))?;
-        decode_http_response(&raw_resp)?
+        post_http_json(
+            &host,
+            port,
+            path,
+            client.api_key.as_deref(),
+            &payload,
+            HttpPostOptions {
+                timeout: client.timeout,
+                max_bytes: DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+                require_loopback_for_http_bearer: true,
+            },
+        )?
     } else if raw.starts_with("https://") {
         post_https_via_curl_stdin(raw, client.api_key.as_deref(), &payload, client.timeout)?
     } else {
@@ -931,102 +841,20 @@ pub fn call_chat_completion(
     extract_chat_content(&resp_body)
 }
 
-fn escape_curl_config_value(val: &str) -> String {
-    let mut out = String::with_capacity(val.len() + 8);
-    for ch in val.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Execute an HTTPS POST using OS `curl --config -` so neither headers nor API keys ever appear
-/// in `argv` / process listings, and redirects can never downgrade away from `https://`.
+/// Execute an HTTPS POST using OS `curl --config -` via `stet-ipc`.
 pub(crate) fn post_https_via_curl_stdin(
     url: &str,
     api_key: Option<&str>,
     payload: &[u8],
     timeout: Duration,
 ) -> Result<(u16, String), String> {
-    if !url.starts_with("https://") {
-        return Err("HTTPS transport requires an https:// URL".into());
-    }
-    if contains_header_control_chars(url) {
-        return Err("HTTPS URL must not contain CR, LF, or NUL bytes".into());
-    }
-    if api_key.is_some_and(contains_header_control_chars) {
-        return Err("HTTPS API key must not contain CR, LF, or NUL bytes".into());
-    }
-    let max_secs = timeout.as_millis().div_ceil(1_000).max(1);
-    let body_str = std::str::from_utf8(payload).map_err(|e| e.to_string())?;
-    let mut curl_cfg = String::new();
-    curl_cfg.push_str(&format!("url = \"{}\"\n", escape_curl_config_value(url)));
-    curl_cfg.push_str("request = \"POST\"\n");
-    curl_cfg.push_str("header = \"Content-Type: application/json\"\n");
-    curl_cfg.push_str("header = \"Accept: application/json\"\n");
-    if let Some(key) = api_key {
-        curl_cfg.push_str(&format!(
-            "header = \"Authorization: Bearer {}\"\n",
-            escape_curl_config_value(key)
-        ));
-    }
-    curl_cfg.push_str(&format!(
-        "data-binary = \"{}\"\n",
-        escape_curl_config_value(body_str)
-    ));
-
-    let mut child = Command::new("curl")
-        .args([
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-time",
-            &max_secs.to_string(),
-            "--write-out",
-            "\n__STET_HTTP_STATUS__:%{http_code}",
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed spawning curl for HTTPS request: {e}"))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(curl_cfg.as_bytes()) {
-            drop(stdin);
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("failed piping config to curl stdin: {e}"));
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("curl wait failed: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("curl HTTPS request failed: {}", stderr.trim()));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let Some((body, status_str)) = stdout.rsplit_once("\n__STET_HTTP_STATUS__:") else {
-        return Err("missing HTTP status trailer from curl".into());
-    };
-    let status = status_str
-        .trim()
-        .parse::<u16>()
-        .map_err(|_| format!("invalid curl HTTP status `{}`", status_str.trim()))?;
-    Ok((status, body.to_owned()))
+    ipc_post_https_via_curl_stdin(
+        url,
+        api_key,
+        payload,
+        timeout,
+        DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+    )
 }
 
 fn extract_chat_content(raw_body: &str) -> Result<String, String> {

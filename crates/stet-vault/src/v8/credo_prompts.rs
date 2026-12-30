@@ -1111,14 +1111,173 @@ const ASSISTANT_WRAPPER_PREFIXES: &[&str] = &[
     "<codex_delegation>",
 ];
 
-fn opening_fence_ticks(line: &str) -> Option<usize> {
+fn opening_fence_info(line: &str) -> Option<(usize, String)> {
     let trimmed = line.trim_start();
     let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
     if ticks >= 3 {
-        Some(ticks)
+        let info = trimmed[ticks..]
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| matches!(c, '.' | '{' | '}'))
+            .to_ascii_lowercase();
+        Some((ticks, info))
     } else {
         None
     }
+}
+
+fn is_prose_fence(lang_tag: &str, body_lines: &[&str]) -> bool {
+    if matches!(
+        lang_tag,
+        "text"
+            | "txt"
+            | "plain"
+            | "plaintext"
+            | "markdown"
+            | "md"
+            | "prose"
+            | "email"
+            | "mail"
+            | "message"
+            | "dm"
+            | "draft"
+            | "letter"
+            | "quote"
+            | "tweet"
+            | "post"
+            | "copy"
+    ) {
+        return true;
+    }
+    if matches!(
+        lang_tag,
+        "rust"
+            | "rs"
+            | "python"
+            | "py"
+            | "ts"
+            | "tsx"
+            | "typescript"
+            | "js"
+            | "jsx"
+            | "javascript"
+            | "mjs"
+            | "cjs"
+            | "json"
+            | "jsonc"
+            | "jsonl"
+            | "ndjson"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "sql"
+            | "bash"
+            | "sh"
+            | "zsh"
+            | "fish"
+            | "shell"
+            | "console"
+            | "terminal"
+            | "diff"
+            | "patch"
+            | "c"
+            | "cpp"
+            | "cc"
+            | "cxx"
+            | "h"
+            | "hpp"
+            | "go"
+            | "java"
+            | "kt"
+            | "kotlin"
+            | "swift"
+            | "rb"
+            | "ruby"
+            | "php"
+            | "css"
+            | "scss"
+            | "less"
+            | "html"
+            | "htm"
+            | "xml"
+            | "svg"
+            | "hcl"
+            | "tf"
+            | "terraform"
+            | "dockerfile"
+            | "docker"
+            | "makefile"
+            | "make"
+            | "cmake"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "proto"
+            | "protobuf"
+            | "graphql"
+            | "gql"
+            | "lua"
+            | "zig"
+            | "nix"
+            | "clojure"
+            | "clj"
+            | "cljs"
+            | "edn"
+            | "elisp"
+            | "lisp"
+            | "scheme"
+            | "ocaml"
+            | "ml"
+            | "haskell"
+            | "hs"
+            | "scala"
+            | "r"
+            | "matlab"
+            | "cuda"
+            | "cu"
+            | "ptx"
+            | "asm"
+            | "s"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "env"
+            | "dotenv"
+            | "regex"
+            | "mermaid"
+            | "latex"
+            | "tex"
+            | "bib"
+            | "http"
+    ) {
+        return false;
+    }
+
+    let non_empty: Vec<&str> = body_lines
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return false;
+    }
+    let code_lines = non_empty
+        .iter()
+        .filter(|l| is_assistant_code_or_log_line(l))
+        .count();
+    if code_lines * 100 >= non_empty.len() * 35 {
+        return false;
+    }
+    let prose_words: usize = non_empty
+        .iter()
+        .flat_map(|l| l.split_whitespace())
+        .filter(|tok| {
+            let cleaned = tok.trim_matches(|c: char| !c.is_alphanumeric());
+            cleaned.chars().count() >= 2 && cleaned.chars().any(char::is_alphabetic)
+        })
+        .count();
+    prose_words >= 8
 }
 
 fn is_closing_fence(line: &str, open_ticks: usize) -> bool {
@@ -1288,17 +1447,30 @@ pub fn is_substantive_assistant_proposal(text: &str) -> bool {
         return false;
     }
 
-    let mut in_fence: Option<usize> = None;
+    let mut in_fence: Option<(usize, String)> = None;
+    let mut fence_body: Vec<&str> = Vec::new();
     let mut prose_lines: Vec<&str> = Vec::new();
     for line in trimmed.lines() {
-        if let Some(ticks) = in_fence {
+        if let Some((ticks, ref lang)) = in_fence {
             if is_closing_fence(line, ticks) {
+                if is_prose_fence(lang, &fence_body) {
+                    prose_lines.extend(fence_body.iter().copied());
+                }
+                fence_body.clear();
                 in_fence = None;
+            } else {
+                fence_body.push(line);
             }
-        } else if let Some(ticks) = opening_fence_ticks(line) {
-            in_fence = Some(ticks);
+        } else if let Some(info) = opening_fence_info(line) {
+            in_fence = Some(info);
+            fence_body.clear();
         } else {
             prose_lines.push(line);
+        }
+    }
+    if let Some((_, ref lang)) = in_fence {
+        if is_prose_fence(lang, &fence_body) {
+            prose_lines.extend(fence_body.iter().copied());
         }
     }
 
@@ -1337,21 +1509,27 @@ pub fn is_substantive_assistant_proposal(text: &str) -> bool {
     true
 }
 
-/// Compact a substantive assistant proposal for storage/display: replaces fenced code blocks
-/// longer than 8 body lines with `[code block omitted]`, collapses runs of 3+ newlines down to 2,
-/// and truncates UTF-8-safely at `max_chars.max(64)` characters on a clean boundary when possible.
+/// Compact a substantive assistant proposal for storage/display: replaces fenced *code* blocks
+/// longer than 8 body lines with `[code block omitted]` while preserving prose fences (`text`,
+/// `markdown`, `plain`, `prose`, and natural-language unlabeled blocks), collapses runs of 3+
+/// newlines down to 2, and truncates UTF-8-safely at `max_chars.max(64)` characters on a clean
+/// boundary when possible.
 pub fn compact_assistant_proposal_excerpt(text: &str, max_chars: usize) -> String {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut out_lines: Vec<String> = Vec::new();
-    let mut in_fence: Option<usize> = None;
+    let mut in_fence: Option<(usize, String)> = None;
     let mut fence_buf: Vec<&str> = Vec::new();
 
     for line in normalized.lines() {
-        if let Some(ticks) = in_fence {
+        if let Some((ticks, ref lang)) = in_fence {
             fence_buf.push(line);
             if is_closing_fence(line, ticks) {
-                let body_lines = fence_buf.len().saturating_sub(2);
-                if body_lines > 8 {
+                let body = if fence_buf.len() >= 2 {
+                    &fence_buf[1..fence_buf.len() - 1]
+                } else {
+                    &[]
+                };
+                if body.len() > 8 && !is_prose_fence(lang, body) {
                     out_lines.push("[code block omitted]".to_owned());
                 } else {
                     for fl in &fence_buf {
@@ -1361,17 +1539,21 @@ pub fn compact_assistant_proposal_excerpt(text: &str, max_chars: usize) -> Strin
                 fence_buf.clear();
                 in_fence = None;
             }
-        } else if let Some(ticks) = opening_fence_ticks(line) {
-            in_fence = Some(ticks);
+        } else if let Some(info) = opening_fence_info(line) {
+            in_fence = Some(info);
             fence_buf.clear();
             fence_buf.push(line);
         } else {
             out_lines.push(line.to_owned());
         }
     }
-    if in_fence.is_some() {
-        let body_lines = fence_buf.len().saturating_sub(1);
-        if body_lines > 8 {
+    if let Some((_, ref lang)) = in_fence {
+        let body = if !fence_buf.is_empty() {
+            &fence_buf[1..]
+        } else {
+            &[]
+        };
+        if body.len() > 8 && !is_prose_fence(lang, body) {
             out_lines.push("[code block omitted]".to_owned());
         } else {
             for fl in &fence_buf {
@@ -1954,7 +2136,98 @@ fn find_fuzzy_duplicate_turn_user_in_tx(
         }
     }
 
-    Ok(best_exact_ts_shift.or(best_fallback))
+    if let Some(matched) = best_exact_ts_shift.or(best_fallback) {
+        return Ok(Some(matched));
+    }
+
+    // Consecutive-wakeup deduplication: during long tool/subagent runs (>120s), Antigravity's
+    // `PreInvocation` hook can re-fire with `invocationNum == 0` carrying the exact same
+    // `lastUserInput` while no intervening `turn_assistant` or distinct `turn_user` occurred.
+    // Collapse consecutive identical `(session_id, normalized_content)` `turn_user` captures
+    // whenever the immediately preceding non-pruned turn in this exact partition is that same
+    // human `turn_user` — while still allowing legitimate repeated prompts separated by an
+    // intervening `turn_assistant`, different `turn_user`, or distinct explicit positive
+    // `turn_index` from the same transcript source.
+    let latest_turn_sql = format!(
+        "SELECT n.id, n.kind, n.author_pubkey, n.content, n.created_at, n.meta_json, n.local_meta_json \
+         FROM nodes n \
+         JOIN node_effective_visibility ev ON ev.node_id = n.id \
+         WHERE n.kind IN ('turn_user', 'turn_assistant') \
+           AND n.created_at <= ?1 \
+           AND json_extract(n.meta_json, '$.session_id') = ?2 \
+           AND COALESCE(json_extract(n.meta_json, '$.modality'), '') = ?3 \
+           AND n.visibility = ?4 \
+           AND ev.effective_visibility = ?4 \
+           AND {otr_clause} \
+           AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+           AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+           AND COALESCE(json_extract(n.local_meta_json, '$.shredded'), 0) = 0 \
+           AND NOT ({}) \
+         ORDER BY n.created_at DESC, n.rowid DESC \
+         LIMIT 1",
+        super::retrieval::PRUNED_REPLY_TOMBSTONE_EXISTS
+    );
+    let latest: Option<(String, String, String, String, i64, String, String)> = tx
+        .query_row(
+            &latest_turn_sql,
+            params![ts, scope.session_id, scope.modality, scope.visibility.as_str()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((latest_id, latest_kind, latest_author, latest_content, latest_ts, latest_meta, latest_local)) =
+        latest
+    {
+        if latest_kind == "turn_user"
+            && latest_author == scope.author_pubkey
+            && collapse_whitespace_lowercase(&latest_content) == collapse_whitespace_lowercase(content)
+        {
+            let latest_is_otr_or_shredded =
+                super::privacy::is_off_the_record_local_meta(&latest_local)
+                    || super::privacy::is_shredded_local_meta(&latest_local);
+            if latest_is_otr_or_shredded == scope.is_otr_or_shredded {
+                let e_meta = serde_json::from_str::<Value>(&latest_meta).ok();
+                let e_source_ref = e_meta
+                    .as_ref()
+                    .and_then(|v| v.get("source_ref").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let e_turn_index = e_meta
+                    .as_ref()
+                    .and_then(|v| v.get("turn_index").and_then(Value::as_i64));
+                let e_effective_idx =
+                    effective_turn_index_from_json(&latest_meta, &latest_local);
+                let distinct_same_source_turn = e_source_ref.is_some()
+                    && e_source_ref == in_source_ref
+                    && e_turn_index.is_some()
+                    && in_turn_index.is_some()
+                    && e_turn_index != in_turn_index;
+                let distinct_positive_indices = matches!(
+                    (e_effective_idx, in_turn_index),
+                    (Some(ei), Some(ii)) if ei > 0 && ii > 0 && ei != ii
+                );
+                if !distinct_same_source_turn && !distinct_positive_indices {
+                    return Ok(Some(ExistingTurnCandidate {
+                        id: latest_id,
+                        created_at: latest_ts,
+                        meta_json: latest_meta,
+                        local_meta_json: latest_local,
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 fn merge_turn_local_meta_in_tx(

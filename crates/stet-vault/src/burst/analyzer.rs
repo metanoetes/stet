@@ -184,7 +184,7 @@ fn structural_reason(event: &BurstEvent, thresholds: &BurstThresholds) -> Option
 /// be in this burst, otherwise that pair yields no sample. The later keydown
 /// may precede that keyup, which produces a signed negative (rollover) flight.
 ///
-/// The composition rules follow PULSE_SCHEMA §4: composition start clears held
+/// The composition rules follow `docs/TRACE_SCHEMA.md` §4: composition start clears held
 /// keys and starts a timing break; composition end closes the segment, so the
 /// next typing keydown has no prior flight.
 fn timing_samples(log: &[L0LogEntry]) -> (Vec<i64>, Vec<i64>) {

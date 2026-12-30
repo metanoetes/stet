@@ -49,17 +49,6 @@ pub fn nostr_event_digest(
     Sha256::digest(signing::canonicalize_jcs(&commitment).as_bytes()).into()
 }
 
-/// Compute the 64-character lowercase hex NIP-01 event `id`.
-pub fn compute_nostr_event_id(
-    pubkey: &str,
-    created_at: i64,
-    kind: u16,
-    tags: &[Vec<String>],
-    content: &str,
-) -> String {
-    hex::encode(nostr_event_digest(pubkey, created_at, kind, tags, content))
-}
-
 /// Construct and BIP-340 sign a NIP-01 [`NostrEvent`].
 pub fn sign_nostr_event(
     secret_key: &SecretKey,

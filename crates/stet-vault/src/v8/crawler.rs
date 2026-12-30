@@ -29,7 +29,7 @@ use crate::store::StoreError;
 use super::autowire::stem_word;
 use super::embedding::{cosine_similarity, hash_embedding_384, vector_from_blob, EMBEDDING_DIM};
 use super::memome::{
-    emit_crawler_finding_in_tx, excerpt_clean, flag_decay_factor, is_crawler_anchor_type,
+    emit_crawler_finding_with_cap_in_tx, excerpt_clean, flag_decay_factor, is_crawler_anchor_type,
     resolve_binding_profiles_in_conn, set_memome_flag_in_tx, species_unread_inbox_count_in_conn,
     EmitCrawlerFindingRequest, FindingKind, FlagMarkKind, FlagPolarity, FlagSource, MemomeFlag,
     ResolvedBindingProfile, SetMemomeFlagRequest, SuggestedEdge, MAX_UNREAD_PER_SPECIES,
@@ -291,6 +291,10 @@ pub struct CrawlRequest {
     /// Optional deterministic RNG seed for reproducible walks in tests.
     #[serde(default)]
     pub rng_seed: Option<u64>,
+    /// Opt-in override to continue walking and emitting up to `max_findings` even when this
+    /// species' unread inbox has reached `MAX_UNREAD_PER_SPECIES` (25). Defaults to `false`.
+    #[serde(default)]
+    pub ignore_inbox_cap: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -784,19 +788,7 @@ fn est_tokens(text: &str) -> usize {
     (text.chars().count() / 4).max(8)
 }
 
-fn extract_session_id_from_meta(meta_json: &str) -> Option<String> {
-    let val: Value = serde_json::from_str(meta_json).ok()?;
-    val.get("session_id")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            val.get("dsh")
-                .and_then(|d| d.get("session_id"))
-                .and_then(Value::as_str)
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
+use super::util::extract_node_session_id_str as extract_session_id_from_meta;
 
 fn root_doc_id(snapshot: &TopologySnapshot, node_id: &str, now: i64) -> Option<String> {
     let meta = snapshot.readable_node_at(node_id, now)?;
@@ -1746,12 +1738,13 @@ impl Vault {
             }
 
             // Pause finding-emitting crawlers BEFORE walking or calling any LLM when this
-            // species' subconscious inbox is already at `MAX_UNREAD_PER_SPECIES`.
+            // species' subconscious inbox is already at `MAX_UNREAD_PER_SPECIES` (unless the
+            // caller explicitly passed `ignore_inbox_cap: true`).
             let sp_name = species.as_str().to_owned();
             let sp_for_unread = sp_name.clone();
             let species_unread = self
                 .read_only(move |conn| species_unread_inbox_count_in_conn(conn, &sp_for_unread))?;
-            if !dry_run && species_unread >= MAX_UNREAD_PER_SPECIES {
+            if !dry_run && !req.ignore_inbox_cap && species_unread >= MAX_UNREAD_PER_SPECIES {
                 species_reports.push(SpeciesCrawlReport {
                     species: sp_name,
                     steps_executed: 0,
@@ -1769,7 +1762,7 @@ impl Vault {
                 });
                 continue;
             }
-            let max_findings = if dry_run {
+            let max_findings = if dry_run || req.ignore_inbox_cap {
                 max_findings
             } else {
                 max_findings.min(MAX_UNREAD_PER_SPECIES.saturating_sub(species_unread))
@@ -2660,6 +2653,7 @@ impl Vault {
                     }
                 }
             } else if !planned_writes.is_empty() {
+                let ignore_cap = req.ignore_inbox_cap;
                 let outcome = self.writer.write_value(move |tx| {
                     let mut f_emitted = 0usize;
                     let mut f_dedup = 0usize;
@@ -2679,7 +2673,7 @@ impl Vault {
                             }
                         }
                         if let Some(f_req) = pw.finding {
-                            let res = emit_crawler_finding_in_tx(tx, &f_req)?;
+                            let res = emit_crawler_finding_with_cap_in_tx(tx, &f_req, ignore_cap)?;
                             if res.emitted {
                                 f_emitted += 1;
                             } else if res.deduplicated {

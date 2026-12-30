@@ -1027,6 +1027,14 @@ pub(crate) fn emit_crawler_finding_in_tx(
     tx: &Transaction<'_>,
     req: &EmitCrawlerFindingRequest,
 ) -> Result<EmitCrawlerFindingOutcome, StoreError> {
+    emit_crawler_finding_with_cap_in_tx(tx, req, false)
+}
+
+pub(crate) fn emit_crawler_finding_with_cap_in_tx(
+    tx: &Transaction<'_>,
+    req: &EmitCrawlerFindingRequest,
+    ignore_species_cap: bool,
+) -> Result<EmitCrawlerFindingOutcome, StoreError> {
     let species = normalize_species(Some(&req.species))?;
     if species == "*" {
         return Err(StoreError::InvalidInput(
@@ -1077,7 +1085,7 @@ pub(crate) fn emit_crawler_finding_in_tx(
 
     // Burst cap per species & per anchor to prevent immutable `nodes` bloat.
     let species_unread = species_unread_inbox_count_in_conn(tx, &species)?;
-    if species_unread >= MAX_UNREAD_PER_SPECIES {
+    if !ignore_species_cap && species_unread >= MAX_UNREAD_PER_SPECIES {
         return Ok(EmitCrawlerFindingOutcome {
             emitted: false,
             deduplicated: false,
@@ -1723,30 +1731,6 @@ impl Vault {
                 out.push(flag);
             }
             Ok(out)
-        })
-    }
-
-    /// Record that surfaced inbox arrows were shown to the reader (incrementing `surface_count`
-    /// and advancing `'unread'` -> `'surfaced'` for habituation scoring).
-    pub fn mark_inbox_surfaced(&self, arrow_ids: Vec<String>) -> Result<usize, StoreError> {
-        if arrow_ids.is_empty() {
-            return Ok(0);
-        }
-        self.writer.write_value(move |tx| {
-            let now = now_ms();
-            let mut updated = 0usize;
-            for aid in arrow_ids {
-                updated += tx.execute(
-                    "UPDATE v8_inbox_markers \
-                     SET inbox_state = CASE WHEN inbox_state = 'unread' THEN 'surfaced' ELSE inbox_state END, \
-                         surface_count = surface_count + 1, \
-                         last_surfaced_at = ?1, \
-                         updated_at = ?1 \
-                     WHERE arrow_id = ?2 AND inbox_state IN ('unread','surfaced')",
-                    params![now, aid],
-                )?;
-            }
-            Ok(updated)
         })
     }
 

@@ -4,7 +4,6 @@
 //! measurements plus explicit pinned rules and an evidence summary. The semantic lineage worker and
 //! Active Mode support build on this module later.
 pub mod active;
-pub mod manual_sweep;
 pub mod node;
 pub mod reanalysis;
 pub mod recipe;
@@ -15,7 +14,6 @@ pub use active::{
     gate_allows_draft, parse_active_reply, validate_active_card, validate_active_card_against_ids,
     ActiveReply, ActiveReplyError, CardDiff, CardDraft, CardKind,
 };
-pub use manual_sweep::{run_manual_sweep, ManualSweep, SweepOutcome, WHOLE_WORK_CAP};
 pub use node::{
     lineage_node_from_reply, parse_lineage_reply, LineageJudgement, LineageKind, LineageModel,
     LineageNode, LineageReplyError, LineageRequest, NewLineageNode,

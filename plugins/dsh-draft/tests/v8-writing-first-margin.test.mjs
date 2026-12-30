@@ -11,6 +11,7 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 
@@ -796,7 +797,7 @@ test('Thread AI peer-citation wiring: <slice_context trust="untrusted_peer">, XM
   assert.match(collXml, /provenance="\[your canon\]"/)
 
   // Validate against real DSH Tools JSON schema when installed
-  const dshToolsPath = '/Users/peterwei/.nvm/versions/node/v24.24.0/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-tools/lib/index.js'
+  const dshToolsPath = join(dirname(dirname(process.execPath)), 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-tools', 'lib', 'index.js')
   if (existsSync(dshToolsPath)) {
     const ToolsMod = await import(pathToFileURL(dshToolsPath).href)
     ToolsMod.assertObjectJsonSchema(fieldTool.parameters)

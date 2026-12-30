@@ -25,8 +25,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub enum CodeError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
-    #[error("worktree not indexed: {0}")]
-    NotIndexed(String),
     #[error("embedding error: {0}")]
     Embed(String),
     #[error("SCIP error: {0}")]

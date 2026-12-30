@@ -1,5 +1,5 @@
 //! Offline CJK phrase segmentation, tone-marked pinyin + sandhi, and 3-tier gloss lookup
-//! for `stet serve` (`POST /api/stet-cjk`), mirroring `packages/dsh-plugin-stet/host/cjk-lexicon.js`.
+//! for `stet serve` (`POST /api/stet-cjk`), mirroring `plugins/dsh-cjk/host/cjk-lexicon.js`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -207,7 +207,6 @@ fn locate_lexicon_path() -> Option<PathBuf> {
     let mut candidates = vec![
         user_data_dir().join("cjk-lexicon.json.gz"),
         PathBuf::from("plugins/dsh-cjk/data/cjk-lexicon.json.gz"),
-        PathBuf::from("packages/dsh-plugin-stet/data/cjk-lexicon.json.gz"),
     ];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -215,7 +214,6 @@ fn locate_lexicon_path() -> Option<PathBuf> {
             candidates.push(dir.join("../share/stet/cjk-lexicon.json.gz"));
             if let Some(repo) = dir.parent().and_then(Path::parent) {
                 candidates.push(repo.join("plugins/dsh-cjk/data/cjk-lexicon.json.gz"));
-                candidates.push(repo.join("packages/dsh-plugin-stet/data/cjk-lexicon.json.gz"));
             }
         }
     }
@@ -658,6 +656,13 @@ pub fn dispatch_cjk_rpc(method: &str, params: &Value) -> Result<Value, Value> {
             );
             write_user_entries_atomic(&personal_path, personal)
                 .map_err(|m| json!({"code": "io", "message": m}))?;
+            // Evict any stale LLM fallback entry for this phrase (matching dsh-cjk host semantics).
+            let simp = to_simplified(lex, word);
+            let mut llm_cache = load_user_entries(&llm_path);
+            if llm_cache.remove(word).is_some() | llm_cache.remove(&simp).is_some() {
+                write_user_entries_atomic(&llm_path, llm_cache)
+                    .map_err(|m| json!({"code": "io", "message": m}))?;
+            }
             Ok(json!({
                 "word": word,
                 "pinyin": py_opt,
@@ -765,5 +770,49 @@ mod tests {
         assert_eq!(res.spans[0].source, "classical-override");
         assert_eq!(res.spans[2].source, "CC-CEDICT");
         assert!(chars_out.contains_key("學"));
+    }
+
+    #[test]
+    fn pin_override_evicts_stale_llm_cache_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let llm_path = dir.path().join("cjk-llm-cache.json");
+        let personal_path = dir.path().join("cjk-overrides.json");
+        let mut seeded = BTreeMap::new();
+        seeded.insert(
+            "無為".to_owned(),
+            UserOverrideEntry {
+                pinyin: Some("wú wéi".into()),
+                gloss: "stale llm gloss".into(),
+                source: Some("llm".into()),
+                model: Some("test-model".into()),
+                updated_at: Some(1),
+                created_at: Some(1),
+            },
+        );
+        write_user_entries_atomic(&llm_path, seeded).unwrap();
+
+        let prev = std::env::var_os("STET_CJK_DATA_DIR");
+        std::env::set_var("STET_CJK_DATA_DIR", dir.path());
+        let res = dispatch_cjk_rpc(
+            "pin_override",
+            &json!({ "word": "無為", "pinyin": "wú wéi", "gloss": "effortless action" }),
+        );
+        match prev {
+            Some(v) => std::env::set_var("STET_CJK_DATA_DIR", v),
+            None => std::env::remove_var("STET_CJK_DATA_DIR"),
+        }
+
+        let val = res.expect("pin_override succeeds");
+        assert_eq!(val["source"], "personal");
+        let personal = load_user_entries(&personal_path);
+        assert_eq!(
+            personal.get("無為").map(|e| e.gloss.as_str()),
+            Some("effortless action")
+        );
+        let llm = load_user_entries(&llm_path);
+        assert!(
+            !llm.contains_key("無為"),
+            "stale LLM cache entry must be evicted on pin_override"
+        );
     }
 }

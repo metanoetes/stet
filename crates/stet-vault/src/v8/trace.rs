@@ -337,16 +337,4 @@ pub fn extract_trace_commitment(node: &Node) -> Option<TraceCommitment> {
     commitment.normalized().ok()
 }
 
-/// Determine a node's [`AuthorshipTier`] (`Traced` when a valid `stet.trace.v1` commitment is
-/// signed under `meta.trace`, `Signed` otherwise).
-pub fn node_authorship_tier(node: &Node) -> AuthorshipTier {
-    if extract_trace_commitment(node).is_some() {
-        AuthorshipTier::Traced
-    } else {
-        AuthorshipTier::Signed
-    }
-}
-
-fn is_hex64(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
+use super::util::is_hex64;

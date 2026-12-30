@@ -425,6 +425,63 @@ class TestWenValidationAndCrawl(unittest.TestCase):
         self.assertEqual(wen.effective_affinity(g_wen, "open_node"), 1.0)
         self.assertEqual(wen.effective_affinity(g_pioneer, "open_node"), 0.0)
 
+    def test_fetch_graph_from_daemon_requests_readable_only_and_fails_closed(self) -> None:
+        now = 1_798_200_000_000
+
+        class ConsoleClient:
+            def __init__(self, echo_readable_only: bool) -> None:
+                self.echo_readable_only = echo_readable_only
+                self.calls: List[tuple] = []
+
+            def try_call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Optional[Any]:
+                self.calls.append(("try_call", method, params))
+                if method == "list_memome_flags":
+                    return {"flags": []}
+                return None
+
+            def call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Any:
+                self.calls.append(("call", method, params))
+                if method == "field_state":
+                    resp: Dict[str, Any] = {
+                        "scoped": "console",
+                        "nodes": [
+                            make_node("m1", "meme", "sovereign listening", visibility="public", created_at=now),
+                            make_node(
+                                "p1",
+                                "turn_user",
+                                "What does it mean to listen without collapsing into inner monologue over long spans of work?",
+                                visibility="staged",
+                                created_at=now,
+                            ),
+                        ],
+                        "arrows": [],
+                    }
+                    if self.echo_readable_only:
+                        resp["readable_only"] = True
+                    return resp
+                raise AssertionError(f"unexpected call {method}")
+
+        with tempfile.TemporaryDirectory() as td:
+            st = wen.WenStateStore(Path(td), species="wen")
+            good = ConsoleClient(echo_readable_only=True)
+            graph, seeds = wen.fetch_graph_from_daemon(good, st, now)
+            self.assertIsNone(seeds)
+            self.assertIn("p1", graph.nodes)
+            self.assertIn("m1", graph.nodes)
+            fs_calls = [c for c in good.calls if c[1] == "field_state"]
+            self.assertEqual(len(fs_calls), 1)
+            self.assertEqual(fs_calls[0][2]["scope"], "console")
+            self.assertTrue(fs_calls[0][2]["include_dsh_turns"])
+            self.assertTrue(fs_calls[0][2]["readable_only"])
+            # Prompt stratum must yield hotspots
+            prompt_hotspots = wen.score_hotspots(graph, st, now, focus="prompts")
+            self.assertTrue(any(h.node_id == "p1" for h in prompt_hotspots))
+
+            # Stale daemon returning `scoped: "console"` without `readable_only: True` MUST fail closed.
+            stale = ConsoleClient(echo_readable_only=False)
+            with self.assertRaises(RuntimeError):
+                wen.fetch_graph_from_daemon(stale, st, now)
+
 
 if __name__ == "__main__":
     unittest.main()

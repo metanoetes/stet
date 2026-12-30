@@ -271,20 +271,7 @@ fn path_matches_imports(candidate_path: &str, imports: &[String]) -> bool {
 }
 
 fn infer_project_slug(root: &Path) -> String {
-    let pin = root.join(".stet-project");
-    if let Ok(text) = fs::read_to_string(&pin) {
-        if let Some(first) = text
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with('#'))
-        {
-            return first.to_ascii_lowercase();
-        }
-    }
-    root.file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("repo")
-        .to_ascii_lowercase()
+    stet_ipc::paths::discover_project_slug_from_dir(root).unwrap_or_else(|| "repo".to_owned())
 }
 
 /// Synchronize one worktree's disposable SQLite WAL index incrementally (or `--full`).
@@ -422,7 +409,10 @@ where
     }
 
     if !updates.is_empty() {
-        let mut del_fts = tx.prepare("DELETE FROM code_fts WHERE file_path = ?1")?;
+        let mut del_fts = tx.prepare(
+            "DELETE FROM code_fts WHERE symbol_id IN \
+             (SELECT id FROM symbols WHERE file_path = ?1 AND source_backend = 'tree_sitter')",
+        )?;
         let mut del_ts_refs =
             tx.prepare("DELETE FROM refs WHERE file_path = ?1 AND source_backend = 'tree_sitter'")?;
         let mut del_ts_syms = tx.prepare(

@@ -11,14 +11,12 @@ export interface CodemirrorTraceOptions extends Omit<
   /** Reads the live Automerge anchors for the current CodeMirror selection. */
   getRange: (view: EditorView) => SelectionRange | null
 }
-export type CodemirrorPulseOptions = CodemirrorTraceOptions
 
 export interface CodemirrorTraceAttachment {
   session: TraceSession
   view: EditorView
   detach(): void
 }
-export type CodemirrorPulseAttachment = CodemirrorTraceAttachment
 
 /**
  * The CM6 L0 trace adapter. DOM key/text events attach to the opted-in contentDOM;
@@ -68,5 +66,3 @@ export function attachCodemirrorTrace(
     },
   }
 }
-
-export const attachCodemirrorPulse = attachCodemirrorTrace

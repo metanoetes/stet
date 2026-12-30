@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Universal incremental auto-ingest sync for Stet (`~/.stet/sync_all.py`).
+"""Universal incremental auto-ingest sync for Stet (`tools/sync_all.py`).
 
-Incrementally harvests un-ingested conversations and notes from all 8 local sources on macOS:
+Incrementally harvests un-ingested conversations and notes from up to 8 local sources:
   1. Antigravity (`agy`)  : ~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl
   2. Hermes               : ~/.hermes/state.db
   3. Z.ai (`ZCode`)       : ~/.zcode/cli/db/db.sqlite (top-level sessions only, `parent_id IS NULL`)
@@ -9,7 +9,7 @@ Incrementally harvests un-ingested conversations and notes from all 8 local sour
   5. Claude Code          : ~/.claude/projects/**/*.jsonl (skips `isSidechain` subagents)
   6. Codex                : ~/.codex/sessions/**/*.jsonl (skips developer/system/boilerplate frames)
   7. Cursor               : ~/Library/Application Support/Cursor/User/globalStorage/state.vscdb (`isSubagent=0`)
-  8. Obsidian             : ~/wokshop/obsidian/**/*.md (native `stet ingest --format markdown`)
+  8. Obsidian             : $STET_OBSIDIAN_DIR or --obsidian-dir (opt-in; native `stet ingest --format markdown`)
 
 Provenance guarantees (enforced natively by compiled Rust `stet`):
   - User turns -> `NodeKind::TurnUser`, signed by root human actor (`provenance_role="human"`).
@@ -51,7 +51,8 @@ def _default_vault_dir() -> Path:
 _DEFAULT_VAULT_DIR = _default_vault_dir()
 VAULT_DB = Path(os.environ.get("STET_VAULT_DB", str(_DEFAULT_VAULT_DIR / "vault.db")))
 VAULT_KEY = Path(os.environ.get("STET_VAULT_KEY_FILE", str(_DEFAULT_VAULT_DIR / "vault.key")))
-OBSIDIAN_DIR = Path(os.environ.get("STET_OBSIDIAN_DIR", os.path.expanduser("~/wokshop/obsidian")))
+_RAW_OBSIDIAN_DIR = os.environ.get("STET_OBSIDIAN_DIR", "").strip()
+OBSIDIAN_DIR: Optional[Path] = Path(os.path.expanduser(_RAW_OBSIDIAN_DIR)) if _RAW_OBSIDIAN_DIR else None
 STATE_FILE = Path(os.path.expanduser("~/.stet/sync_state.json"))
 LOCK_FILE = Path(os.path.expanduser("~/.stet/sync_all.lock"))
 
@@ -928,7 +929,7 @@ def harvest_cursor(state: Dict[str, Any], prompts_only: bool) -> Tuple[List[Dict
         con.close()
 
 
-# ---- 8. Obsidian (`~/wokshop/obsidian/**/*.md`) --------------------------------------------
+# ---- 8. Obsidian ($STET_OBSIDIAN_DIR/**/*.md) ----------------------------------------------
 
 
 def _is_excluded_ml_artifact_md(rel_path: Path) -> bool:
@@ -953,15 +954,19 @@ def _is_excluded_ml_artifact_md(rel_path: Path) -> bool:
     )
 
 
-def harvest_obsidian(state: Dict[str, Any]) -> Tuple[List[Path], Dict[str, str]]:
+def harvest_obsidian(
+    state: Dict[str, Any],
+    obsidian_dir: Optional[Path] = None,
+) -> Tuple[List[Path], Dict[str, str]]:
     seen: Dict[str, str] = dict(state.get("obsidian_files", {}))
     updated_seen = dict(seen)
     changed: List[Path] = []
-    if not OBSIDIAN_DIR.is_dir():
+    root = obsidian_dir if obsidian_dir is not None else OBSIDIAN_DIR
+    if root is None or not root.is_dir():
         return changed, updated_seen
 
-    for md in sorted(OBSIDIAN_DIR.rglob("*.md")):
-        rel = md.relative_to(OBSIDIAN_DIR)
+    for md in sorted(root.rglob("*.md")):
+        rel = md.relative_to(root)
         parts = set(rel.parts)
         if parts & {".obsidian", ".trash", ".git", "node_modules"}:
             continue
@@ -1086,10 +1091,11 @@ def run_stet_ingest_turns(host: str, turns: List[Dict[str, Any]], prompts_only: 
     return totals
 
 
-def run_stet_ingest_markdown(files: List[Path]) -> Dict[str, int]:
+def run_stet_ingest_markdown(files: List[Path], obsidian_dir: Optional[Path] = None) -> Dict[str, int]:
+    root = obsidian_dir if obsidian_dir is not None else OBSIDIAN_DIR
     totals = {"ingested_nodes": 0, "skipped_duplicates": 0, "files": 0, "errors": 0}
     for md in files:
-        rel = str(md.relative_to(OBSIDIAN_DIR))
+        rel = str(md.relative_to(root)) if root is not None else md.name
         cmd = [
             str(STET_BIN),
             "--vault",
@@ -1143,8 +1149,11 @@ def main() -> None:
     )
     parser.add_argument("--embed", action="store_true", help="Run `stet compile --embed` via local Ollama.")
     parser.add_argument("--embed-limit", type=int, default=0, help="Max unembedded nodes per run (0 = all when new nodes exist; >0 = trickle-backfill up to N nodes every run).")
+    parser.add_argument("--stances-limit", type=int, default=0, help="Run newest-first `stet compile --stances --limit N` after ingest inside the shared lock (0 = disabled).")
+    parser.add_argument("--taste", action="store_true", help="Run policy-gated `stet compile --taste` (`reanalyze_taste`) after ingest/stances inside the shared lock.")
     parser.add_argument("--sources", default=",".join(ALL_SOURCES), help="Comma-separated subset of sources.")
-    parser.add_argument("--include-exports", action="store_true", help="Also scan ~/Downloads & ~/.stet/inbox for un-ingested export zips.")
+    parser.add_argument("--obsidian-dir", type=Path, default=None, help="Path to an Obsidian vault directory (overrides STET_OBSIDIAN_DIR).")
+    parser.add_argument("--include-exports", action="store_true", help="Also scan ~/Downloads & ~/.stet/inbox via optional local `ingest_exports` module.")
     parser.add_argument("--reset-state", action="store_true", help="Ignore sync_state.json watermarks (stet JCS still deduplicates).")
     parser.add_argument("--quiet", action="store_true", help="Minimal output (for background hooks/launchd).")
     args = parser.parse_args()
@@ -1259,16 +1268,17 @@ def main() -> None:
                 arrows_info = f" | new_arrows={summary[name].get('ingested_arrows', 0):4d}" if args.backfill_decisions else ""
                 print(f"  [{name:8s}] turns={summary[name]['turns']:5d} | new_nodes={summary[name]['ingested_nodes']:5d}{arrows_info} ({summary[name]['sec']:.2f}s)", flush=True)
 
+    obsidian_dir = args.obsidian_dir.expanduser() if args.obsidian_dir is not None else OBSIDIAN_DIR
     if "obsidian" in wanted:
         t_s = time.time()
-        md_files, md_cursor = harvest_obsidian(state)
+        md_files, md_cursor = harvest_obsidian(state, obsidian_dir=obsidian_dir)
         if args.dry_run:
             summary["obsidian"] = {"changed_md_files": len(md_files), "scan_sec": round(time.time() - t_s, 2)}
             if not args.quiet:
                 print(f"  [obsidian] DRY-RUN changed_md_files={len(md_files):5d} in {time.time()-t_s:.2f}s", flush=True)
         else:
             if md_files:
-                rep = run_stet_ingest_markdown(md_files)
+                rep = run_stet_ingest_markdown(md_files, obsidian_dir=obsidian_dir)
                 total_new_nodes += rep["ingested_nodes"]
                 summary["obsidian"] = {**rep, "sec": round(time.time() - t_s, 2)}
             else:
@@ -1281,18 +1291,26 @@ def main() -> None:
     if args.include_exports:
         try:
             import ingest_exports  # type: ignore
-
-            exp_new = ingest_exports.sync_exports(
-                new_state,
-                dry_run=args.dry_run,
-                prompts_only=effective_prompts_only,
-                reset_state=args.reset_state,
-                quiet=args.quiet,
-            )
-            total_new_nodes += exp_new
-        except Exception as exc:
+        except ModuleNotFoundError:
             if not args.quiet:
-                print(f"  [exports ] warning: {exc}", file=sys.stderr, flush=True)
+                print(
+                    "  [exports ] skipped: optional external `ingest_exports` module is not installed on PYTHONPATH",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        else:
+            try:
+                exp_new = ingest_exports.sync_exports(
+                    new_state,
+                    dry_run=args.dry_run,
+                    prompts_only=effective_prompts_only,
+                    reset_state=args.reset_state,
+                    quiet=args.quiet,
+                )
+                total_new_nodes += exp_new
+            except Exception as exc:
+                if not args.quiet:
+                    print(f"  [exports ] warning: {exc}", file=sys.stderr, flush=True)
 
     if (not args.dry_run) and args.embed and (total_new_nodes > 0 or args.embed_limit > 0):
         t_e = time.time()
@@ -1302,6 +1320,28 @@ def main() -> None:
         proc = _run_stet_with_retry(embed_cmd)
         if not args.quiet:
             print(f"  [embed   ] rc={proc.returncode} in {time.time()-t_e:.1f}s | {(proc.stdout or proc.stderr).strip()[:160]}", flush=True)
+
+    if (not args.dry_run) and args.stances_limit > 0:
+        t_st = time.time()
+        stances_cmd = [
+            str(STET_BIN),
+            "--vault",
+            str(VAULT_DB),
+            "compile",
+            "--stances",
+            "--limit",
+            str(args.stances_limit),
+        ]
+        proc = _run_stet_with_retry(stances_cmd)
+        if not args.quiet:
+            print(f"  [stances ] rc={proc.returncode} in {time.time()-t_st:.1f}s | {(proc.stdout or proc.stderr).strip()[:160]}", flush=True)
+
+    if (not args.dry_run) and args.taste:
+        t_ta = time.time()
+        taste_cmd = [str(STET_BIN), "--vault", str(VAULT_DB), "compile", "--taste"]
+        proc = _run_stet_with_retry(taste_cmd)
+        if not args.quiet:
+            print(f"  [taste   ] rc={proc.returncode} in {time.time()-t_ta:.1f}s | {(proc.stdout or proc.stderr).strip()[:160]}", flush=True)
 
     if not args.quiet:
         mode = "DRY-RUN" if args.dry_run else f"SYNC DONE (total_new_nodes={total_new_nodes})"

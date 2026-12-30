@@ -1,6 +1,6 @@
 # Stet Protocol (`stet/v1`) — Draft Specification & Distribution Architecture
 
-**Status:** Implemented in `crates/stet-vault/src/v8/` and `packages/dsh-plugin-stet/` (2026-12-22). Sits alongside [STAGE1_PROPOSAL.md](./STAGE1_PROPOSAL.md) (Stage 1 graph foundation), [AGGREGATION.md](./AGGREGATION.md) (multi-user meme-graph overlap & curated Observatory overlays), and [STATUS.md](./STATUS.md) (live workspace state & measured gates).
+**Status:** Implemented in `crates/stet-{ipc,vault,code,mcp,cli}` and `plugins/dsh-{core,draft,console,focus-monitor,cjk,brand}`. Sits alongside [AGGREGATION.md](./AGGREGATION.md) (multi-user meme-graph overlap & curated Observatory overlays), [SECURITY.md](./SECURITY.md) (trust boundaries), and [STATUS.md](./STATUS.md) (live workspace state & measured gates).
 
 ---
 
@@ -12,14 +12,14 @@ To stay focused without duplicating an AI harness, Stet ships **one decoupled Ru
 
 | Audience | Distribution Artifact | Entry Experience |
 |---|---|---|
-| **1. Interactive Writing Studio & AI Workbench** | **`@stet/dsh-plugin-stet`** (inside DeepSeek Harness + `@stet/bin-<platform>-<arch>`) | Sole GUI head: 2-column Essay Palette (`traced` CM6 + Automerge 3.5.0 + `@stet/trace`), live 2D Burst & Semantic Map, G1–G4 Active Mode, `stet_composition`, **Genesis Census v1**, and `stet-mcp`. *(Any future desktop `.dmg` wraps DSH + `@stet/dsh-plugin-stet` directly rather than maintaining a separate standalone desktop UI.)* |
-| **2. External Agents, CLI & Protocol Builders** *(Claude Code, Cursor, Codex, Antigravity, Obsidian)* | **`stet` Protocol Engine** (headless CLI / daemon / `stet-mcp` binary) + **`stet-core/v1` spec & test vectors** | `stet setup` auto-wires `stet mcp` + `stet ingest` against the same encrypted `vault.db` — or implement the storage-agnostic wire spec directly in any language. |
+| **1. Interactive Writing Studio & AI Workbench** | **6 modular `@stet/dsh-*` plugins** (`plugins/dsh-{core,draft,console,focus-monitor,cjk,brand}`) | Composable DSH GUI head: native `sidebarRight` `Draft` tab (`traced` CM6 + Automerge 3.5.0 + `@stet/trace`), live 2D Burst Map, Radial Hasse Memome Console, G1–G4 Active Mode, `stet_composition`, **Genesis Census v1**, and `stet-mcp`. |
+| **2. External Agents, CLI & Protocol Builders** *(Claude Code, Cursor, Codex, Antigravity, Obsidian)* | **`stet` Protocol Engine** (headless CLI / daemon / `stet-mcp` / `stet-code` binary) + **`stet-core/v1` spec & test vectors** | `stet setup` auto-wires `stet mcp` + `stet ingest` against the same encrypted `vault.db` — or implement the storage-agnostic wire spec directly in any language. |
 
-Every tier shares the same local vault format and wire protocol: a user can start with `stet mcp` in Claude Code / Antigravity / Hermes and graduate into `@stet/dsh-plugin-stet` for `traced` long-form writing with zero migration.
+Every tier shares the same local vault format and wire protocol: a user can start with `stet mcp` in Claude Code / Antigravity / Hermes and graduate into the modular DSH plugins for `traced` long-form writing with zero migration.
 
 ```text
-  DSH Sole GUI Head                     Headless Agents & CLI (Claude Code,
-  @stet/dsh-plugin-stet + @stet/trace   Cursor, Antigravity, Hermes, Codex, Obsidian)
+  Modular DSH GUI Head                  Headless Agents & CLI (Claude Code,
+  plugins/dsh-* + @stet/trace           Cursor, Antigravity, Hermes, Codex, Obsidian)
           │                                                │
      POST /api/stet-v8                             MCP stdio / stet ingest / stet wrap
           │                                                │
@@ -169,7 +169,7 @@ Raw keystroke telemetry never leaves the local vault, **but editing-trace proven
 `stet/v1` separates **adoption width** from **provenance depth** via two first-class authorship tiers on any `Node`:
 
 1. **`signed` (baseline, zero-friction):** Any compliant tool (CLI, MCP, Obsidian, mobile Census votes) can author a valid signed `Node` with no editor instrumentation required.
-2. **`traced` (high-trust, Stet-native):** Editors instrumented with `@stet/trace` + Automerge (`@stet/dsh-plugin-stet`, or future editor plugins) attach an optional immutable `meta.trace` (`stet-trace/v1`) commitment inside the signed `Node` payload:
+2. **`traced` (high-trust, Stet-native):** Editors instrumented with `@stet/trace` + Automerge (`@stet/dsh-draft`, or future editor plugins) attach an optional immutable `meta.trace` (`stet-trace/v1`) commitment inside the signed `Node` payload:
 
 ```json
 {
@@ -209,30 +209,30 @@ Consolidate `stet-vaultd`, `stet-mcp`, and CLI tooling into one statically linke
 | Subcommand | Role |
 |---|---|
 | `stet daemon` | Owns the SQLCipher vault (1 serialized `Writer` + read-only WAL `ReaderPool`), root seed, `Arc<TopologySnapshot>`, homogeneous embedder gate (`WP-U1`), IPC socket (`vault.sock`), and idle shutdown |
-| `stet mcp` | Thin stdio MCP gatekeeper exposing 18 fail-closed tools (`search_field`, `walk_arrows` + lenses, `get_node_subgraph`, `get_topic_brief`, `get_meme_web`, `get_chronology_findings`, `get_subconscious_inbox`, `get_memome_strands`, `list_memome_flags`, `set_memome_flag`, `propose_arrow`, `propose_node`, `propose_margin_card`, etc.) — zero DB/key access |
-| `stet models` | Inspect or configure 5-slot role-based model routing (`gate`, `compile`, `audit`, `draft`, `embed`) |
-| `stet ingest` | Deterministic content-addressed JSON/stdin/Markdown/Mermaid/voice ingest (`--prompts-only`, `--min-chars`, `--hook`, `--source hermes|antigravity`) with synchronous Rust L2.5 self-wiring (`WP-U3`) |
+| `stet mcp` | Thin stdio MCP gatekeeper exposing **26 fail-closed domain tools** (22 Plane 1–2 vault/project tools + 4 strictly-local Plane 3 `code_*` tools) plus `request_tools` (`--advertise core`, `--surface`, `--remote`) — zero DB/key access |
+| `stet project` / `stet code` | Plane 2 isolated project memory (`init`, `record`, `brief`, `list`, `export-md`, `promote`, `demote`) and Plane 3 disposable per-worktree code intelligence (`daemon`, `sync`, `status`, `prune`, `search`, `def`/`refs`/`callers`/`callees`/`blast`, `context`, `embed`, `import-scip`) |
+| `stet models` | Inspect or configure 6-slot role-based model routing (`gate`, `compile`, `audit`, `draft`, `embed`, `code_embed`) |
+| `stet ingest` | Deterministic content-addressed JSON/stdin/Markdown/Mermaid/voice/gstack ingest (`--prompts-only`, `--min-chars`, `--hook`, `--source hermes|antigravity|gstack`) with synchronous Rust L2.5 self-wiring (`WP-U3`) |
 | `stet sensor` / `stet wrap` | Privacy-first character-free prompt keystroke-timing sensor (`macos` / `stdin`) and zero-permission POSIX PTY wrapper for CLI agents (`hermes`, `claude`, `codex`, `gemini`) |
-| `stet compile` / `stet analyze` | Headless L2.5/L3 ontology compilation (`--llm`, `--synthesize-memes`, `--embed`, `--align`) and single-essay argument/chronology decomposition (`--audit`, `--web`) |
+| `stet compile` / `stet analyze` / `stet stances` | Headless L2.5/L3 ontology compilation (`--llm`, `--synthesize-memes`, `--embed`, `--align`, `--densify`, `--stances`, `--themes`), single-essay argument/chronology decomposition (`--audit`, `--web`), and interactive stance review |
 | `stet doctor` / `stet crawl` / `stet flag` / `stet drone` / `stet memosomes` / `stet arrow` | Deterministic full-graph invariant audit/repair, 5-species epigenetic Markov crawlers, chromatin binding flags, unread subconscious inbox triage, Hasse memosome decomposition, and direct mutable-arrow editing |
 | `stet census` | Seed, vote, state, fork, render Living Credo, and diff *Genesis Census v1* |
 | `stet export` / `stet import` | Read/write verified `.stet.jsonl` and NIP-01 Nostr streams (enforcing `visibility = public` and stripping `vault_only` closure) |
 | `stet backup` / `stet restore` / `stet keychain` | Verified SQLCipher `VACUUM INTO` snapshots (live-daemon guarded on restore) and macOS Keychain wrapping via `/usr/bin/security -i` stdin |
-| `stet setup` | One-command registration of `stet mcp` (and optional `--with-hooks` prompt/turn-ingest hooks) into detected hosts (DSH, Claude Code, Cursor, Antigravity, Hermes, Codex) |
-| `stet serve` | Standalone localhost HTTP studio (`Arc<Vault>` bounded worker pool + Host/Origin/Content-Type CSRF guards) for browsing/answering the Field without DSH |
+| `stet setup` | One-command registration of `stet mcp` (and optional `--with-hooks` / `--with-skills`) into detected hosts (DSH, Claude Code, Cursor, Antigravity, Hermes, Codex) |
+| `stet serve` | Standalone localhost HTTP studio + authenticated split-engine `POST /mcp` (`Arc<Vault>` bounded worker pool + Host/Origin/Content-Type CSRF guards) |
 
-### 4.2 Distributing `@stet/dsh-plugin-stet` (Tier 2: DSH Users)
+### 4.2 Distributing the Modular DSH Plugins (`plugins/dsh-*`)
 
-`@stet/dsh-plugin-stet` plugs directly into an existing DSH installation with full CodeMirror 6 + Automerge + `@stet/trace` (`traced` composition), Essay mode, and Active Mode:
+Six independent, `engines.dsh: "^0.3.0-rc.4"` lockstep plugins plug into DeepSeek Harness via `pnpm run setup` (`profiles/stet` or `profiles/stet-minimal`):
 
-1. **Pure v8 daemon + MCP runtime:** The legacy v7 `stet-vault-host` sidecar is retired; `@stet/dsh-plugin-stet` depends only on `stet` (`daemon` + `mcp`).
-2. **Binary resolution (`host/binary-resolver.js`):** Resolves installed platform `optionalDependencies` (`@stet/bin-darwin-arm64`, `@stet/bin-darwin-x64`, `@stet/bin-linux-x64`, `@stet/bin-linux-arm64`, `@stet/bin-win32-x64`) first, then `~/.stet/bin/stet`, `PATH`, and Cargo `target/` during local development.
-3. **Wire MCP in `cordis.patch.yml`:** Installing the DSH plugin configures `@deepseek-ai/dsh-mcp-client` against the resolved `stet mcp` entrypoint automatically.
-4. **Publish clean package metadata:** remove `"private": true`, strip dev/build scripts from `"files"`, and ship only runtime Host files, bundled `client.js`, locales, icon, and patch manifest.
+1. **Pure v8 daemon + MCP runtime:** The legacy v7 `stet-vault-host` binary is removed; `@stet/dsh-core` depends only on `stet` (`daemon` + `mcp`).
+2. **Binary resolution (`plugins/dsh-core/host/binary-resolver.js`):** Resolves explicit overrides → installed npm `@stet/bin-<platform>-<arch>` → bundled `bin/` & `~/.stet/bin/stet` (installed by `pnpm run setup`) → workspace staging / Cargo `target/` → `PATH`.
+3. **Composable plugins:** `@stet/dsh-core` provides the Cordis `stetHost` service; `@stet/dsh-draft`, `@stet/dsh-console`, `@stet/dsh-focus-monitor`, `@stet/dsh-cjk`, and `@stet/dsh-brand` compose cleanly or run standalone.
 
 ### 4.3 Future Desktop Packaging Note (Wrap DSH Directly, No Separate GUI)
 
-The standalone `apps/desktop` clone of DSH and the historical `src/` + `src-tauri/` prototype have been retired so `@stet/dsh-plugin-stet` is the single GUI codebase. If a double-clickable desktop installer (`.dmg` / `.msi` / `.AppImage`) is distributed in the future, it should package a pinned DSH runtime with `@stet/dsh-plugin-stet` and `@stet/bin-*` preinstalled rather than maintaining a parallel UI or custom LLM bridge.
+Any future double-clickable desktop installer (`.dmg` / `.msi` / `.AppImage`) should package a pinned DSH runtime with `profiles/stet` (`plugins/dsh-*`) and `stet` preinstalled rather than maintaining a separate standalone GUI.
 
 ---
 
@@ -295,12 +295,9 @@ Completing Tier 1–2 renders a portable, self-owned **Living Credo** (both a ve
 
 ---
 
-## 7. Conformance & Recommended Sequence
+## 7. Conformance & Evolution Status
 
-A protocol is real when a second independent implementation can pass its test vectors. Recommended build sequence after Stage 1:
-
-1. **Freeze `stet-core/v1` + `stet-trace/v1` + Test Vectors:** Apply the 3 `signing.rs` fixes (JCS canonicalization + split `local_meta`, signed `Delegation`, signed `Attestation`), define the `stet.trace.v1` commitment hash, and publish a tiny JSON conformance fixture suite (`input → canonical bytes → id → BIP-340 sig → visibility gate`).
-2. **Standalone `stet` Engine + Distributable DSH Plugin:** Finish the v8 composer cutover, bundle platform binaries via `optionalDependencies`, and ship `stet setup` for MCP hosts (`@stet/dsh-plugin-stet` is the sole GUI head; legacy `Stet.app`/Tauri is retired).
-3. **`.stet.jsonl` Export/Import + Genesis Census v1:** Ship the 30-prompt Census primitive, interactive CLI/DSH onboarding, and static HTTP/file import so any two users can exchange and diff signed (and `traced`) Credos immediately.
-4. **Nostr Relay Adapter:** Map public `stet-core/v1` records and Census prompt subscriptions onto Nostr relays.
-5. **Direct P2P Sync (Iroh / WebRTC):** Add encrypted multi-device vault sync and selective 1-to-1 sharing for private slices.
+1. **Frozen `stet-core/v1` + `stet-trace/v1` + Cross-Language Test Vectors:** Implemented in `crates/stet-vault/src/v8/{identity,signing,trace,protocol}.rs` and verified against `contract/stet-core-v1-vectors.json` by `contract/verify-stet-core-v1.test.mjs`.
+2. **Standalone `stet` 3-Plane Engine + 6 Modular DSH Plugins:** Implemented across `crates/stet-{ipc,vault,code,mcp,cli}` and `plugins/dsh-{core,draft,console,focus-monitor,cjk,brand}` with `pnpm run setup` + `stet setup`.
+3. **`.stet.jsonl` Export/Import + Genesis Census v1 + Nostr NIP-01 Projection:** Implemented in `v8/{protocol,census,nostr}.rs` and `@stet/dsh-console`.
+4. **Next Frontier — Direct P2P Sync (Iroh / WebRTC):** Encrypted multi-device vault sync and selective 1-to-1 sharing for private slices.

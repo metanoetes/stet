@@ -11,7 +11,6 @@ import test from 'node:test'
 import {
   computeFieldCollisions,
   createStetFieldTool,
-  createStetMemeBridge,
   createV8OntologyCompiler,
   isTrivialMechanicalTurn,
   normalizeMemeLabel,
@@ -300,14 +299,6 @@ test('eval (T9/R9): ontology compiler, collisions, meme command, and bridge make
   assert.equal(memesRes.ok, true)
   assert.equal(memesRes.memes[0].label, 'local custody')
 
-  // 4. StetMemeBridge getNodeMemes + getTurnTagsByTurn
-  const bridge = createStetMemeBridge({ getHostCall: () => hostCall })
-  const docMemes = await bridge.getNodeMemes('doc_1')
-  assert.equal(docMemes.length, 1)
-  assert.equal(docMemes[0].label, 'local custody')
-  const sessTags = await bridge.getTurnTagsByTurn('sess_old')
-  assert.equal(sessTags.get(1)?.[0]?.label, 'local custody')
-
   assert.equal(
     fullFieldStateCalls,
     0,
@@ -315,12 +306,6 @@ test('eval (T9/R9): ontology compiler, collisions, meme command, and bridge make
   )
   assert.ok(seenBoundedMethods.has('list_top_memes'))
   assert.ok(seenBoundedMethods.has('get_nodes_by_ids'))
-  assert.ok(seenBoundedMethods.has('get_session_turns'))
-
-  // 5. listFieldMemeEntries + removeTurnTag underscore normalization also make 0 field_state({}) calls
-  const dirEntries = await bridge.listFieldMemeEntries()
-  assert.ok(dirEntries.length >= 1)
-  assert.equal(fullFieldStateCalls, 0, 'listFieldMemeEntries must use bounded RPCs')
 })
 
 test('eval (security): bounded RPC failure or missing node fails closed without calling remote LLM', async () => {

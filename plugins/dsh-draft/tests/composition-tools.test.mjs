@@ -3,6 +3,7 @@
 
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 
@@ -354,9 +355,10 @@ test('registerCompositionAgentIntegration wires tools.register, systemPrompt sec
 })
 
 test('stet_composition tool schema passes real @deepseek-ai/dsh-tools registration validation when DSH is installed', async (t) => {
-  const dshToolsPath = '/Users/peterwei/.nvm/versions/node/v24.24.0/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-tools/lib/index.js'
+  const globalDshNm = join(dirname(dirname(process.execPath)), 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai')
+  const dshToolsPath = join(globalDshNm, 'dsh-tools', 'lib', 'index.js')
   if (!existsSync(dshToolsPath)) {
-    t.skip('@deepseek-ai/dsh-tools not installed at expected nvm path')
+    t.skip('@deepseek-ai/dsh-tools not installed alongside active Node prefix')
     return
   }
 
@@ -364,7 +366,7 @@ test('stet_composition tool schema passes real @deepseek-ai/dsh-tools registrati
   const bridge = createCompositionBridge({ getHostCall: () => hostCall })
   const tool = createStetCompositionTool(bridge)
 
-  const cordisPath = '/Users/peterwei/.nvm/versions/node/v24.24.0/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/cordis/lib/index.js'
+  const cordisPath = join(globalDshNm, 'cordis', 'lib', 'index.js')
   if (!existsSync(cordisPath)) {
     t.skip('@deepseek-ai/cordis not found')
     return
@@ -372,7 +374,7 @@ test('stet_composition tool schema passes real @deepseek-ai/dsh-tools registrati
 
   const { Context } = await import(pathToFileURL(cordisPath).href)
   const SystemPromptMod = await import(
-    pathToFileURL('/Users/peterwei/.nvm/versions/node/v24.24.0/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-system-prompt/lib/index.js').href
+    pathToFileURL(join(globalDshNm, 'dsh-system-prompt', 'lib', 'index.js')).href
   )
   const ToolsMod = await import(pathToFileURL(dshToolsPath).href)
 

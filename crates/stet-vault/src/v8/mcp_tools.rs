@@ -219,16 +219,7 @@ pub(crate) fn arrow_endpoints_visible<'a>(
     ok
 }
 
-fn table_exists(conn: &Connection, name: &str) -> Result<bool, StoreError> {
-    let kind: Option<String> = conn
-        .query_row(
-            "SELECT type FROM sqlite_master WHERE name = ?1",
-            params![name],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(kind.as_deref() == Some("table"))
-}
+use super::util::{is_hex64, round4, table_exists};
 
 fn validate_id(value: &str, name: &str) -> Result<(), StoreError> {
     if value.trim().is_empty() || value.chars().count() > 4096 {
@@ -246,10 +237,6 @@ fn validate_text(value: &str, name: &str, max: usize) -> Result<(), StoreError> 
         )));
     }
     Ok(())
-}
-
-fn is_hex64(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn parse_json_object(text: &str) -> Value {
@@ -920,6 +907,21 @@ pub struct TasteEvidenceCited {
 }
 
 /// Result of `get_taste_profile`.
+/// Unpinned, deterministically surfaced candidate negative-space taste pattern derived from
+/// readable `dpo_pairs` (`chat_rejection`, `chat_refinement`, `ai_rejection`, `human_edit_of_ai`).
+/// Always carries `status = "proposed"` — NEVER silently pinned into human `taste_rules`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CandidateTasteRule {
+    pub status: String,
+    pub polarity: String,
+    pub instruction: String,
+    pub signal_source: String,
+    pub weight: f64,
+    pub evidence_node_id: String,
+    pub dpo_pair_id: String,
+    pub observed_at: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TasteProfile {
     /// `true` when a global snapshot exists.
@@ -928,11 +930,60 @@ pub struct TasteProfile {
     pub global: Option<TasteSnapshotOut>,
     /// Latest snapshot per project/document scope (document scopes only when visible).
     pub scoped: Vec<TasteSnapshotOut>,
-    /// Active rules (document-scoped rules only when the document is visible).
+    /// Active pinned human rules (document-scoped rules only when the document is visible).
     pub rules: Vec<TasteRuleOut>,
+    /// Unpinned (`status = "proposed"`) negative-space taste candidates derived from readable
+    /// `dpo_pairs` contrasts (never silently pinned into `rules`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_negative_space_rules: Vec<CandidateTasteRule>,
     pub evidence_counts: Vec<TasteEvidenceCount>,
     pub evidence_cited: Vec<TasteEvidenceCited>,
     pub legacy_tables: BTreeMap<String, bool>,
+}
+
+fn is_editorial_taste_directive(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "don't ",
+        "dont ",
+        "do not ",
+        "drop ",
+        "skip ",
+        "avoid ",
+        "never ",
+        "stop ",
+        "cut ",
+        "remove ",
+        "em-dash",
+        "em dash",
+        "shorter",
+        "half the length",
+        "too long",
+        "too formal",
+        "too stiff",
+        "my voice",
+        "flavor",
+        "plain language",
+        "plain english",
+        "tone",
+        "instead of",
+        "forget the",
+        "less ",
+        "no ",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
+}
+
+fn bound_taste_instruction(text: &str, max_chars: usize) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max_chars {
+        flat
+    } else {
+        let mut s: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
 }
 
 fn taste_in(conn: &Connection) -> Result<TasteProfile, StoreError> {
@@ -1003,8 +1054,9 @@ fn taste_in(conn: &Connection) -> Result<TasteProfile, StoreError> {
         }
     }
 
-    let mut evidence_counts: Vec<TasteEvidenceCount> = Vec::new();
+    let mut evidence_count_map: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut evidence_cited: Vec<TasteEvidenceCited> = Vec::new();
+    let mut existing_evidence_card_ids: BTreeSet<String> = BTreeSet::new();
     if has_evidence {
         let mut stmt = conn.prepare(
             "SELECT te.kind, te.polarity, count(*) \
@@ -1017,14 +1069,23 @@ fn taste_in(conn: &Connection) -> Result<TasteProfile, StoreError> {
              GROUP BY te.kind, te.polarity ORDER BY te.kind, te.polarity",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok(TasteEvidenceCount {
-                kind: row.get(0)?,
-                polarity: row.get(1)?,
-                count: row.get::<_, i64>(2)?.max(0) as usize,
-            })
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?.max(0) as usize,
+            ))
         })?;
         for row in rows {
-            evidence_counts.push(row?);
+            let (kind, polarity, count) = row?;
+            *evidence_count_map.entry((kind, polarity)).or_default() += count;
+        }
+        let mut card_stmt = conn.prepare(
+            "SELECT json_extract(detail_json, '$.card_id') FROM taste_evidence \
+             WHERE json_extract(detail_json, '$.card_id') IS NOT NULL",
+        )?;
+        let card_rows = card_stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in card_rows {
+            existing_evidence_card_ids.insert(row?);
         }
         let mut stmt = conn.prepare(
             "SELECT evidence_id, kind, polarity, scope, scope_ref, subject, post_id, \
@@ -1075,6 +1136,138 @@ fn taste_in(conn: &Connection) -> Result<TasteProfile, StoreError> {
         }
     }
 
+    // Fold readable `dpo_pairs` (including chat-derived `chat_rejection` / `chat_refinement`)
+    // into evidence counts/citations and unpinned `candidate_negative_space_rules` (strictly
+    // `status = "proposed"`, never pinned into `rules`, and strictly fail-closed on `vault_only`).
+    let mut candidate_negative_space_rules: Vec<CandidateTasteRule> = Vec::new();
+    if table_exists(conn, "dpo_pairs")? {
+        let has_card_col: i64 = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('dpo_pairs') WHERE name = 'card_id')",
+            [],
+            |r| r.get(0),
+        )?;
+        let card_expr = if has_card_col != 0 { "card_id" } else { "NULL" };
+        let sql = format!(
+            "SELECT id, meme_or_node_id, prompt_context, preferred_text, signal_source, \
+                    weight, created_at, {card_expr} \
+             FROM dpo_pairs ORDER BY created_at DESC, id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, f64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<String>>(7)?,
+            ))
+        })?;
+        let mut candidate_pool: Vec<(bool, f64, i64, CandidateTasteRule)> = Vec::new();
+        for row in rows {
+            let (
+                dpo_id,
+                target_id,
+                prompt_context,
+                preferred_text,
+                signal_source,
+                weight,
+                created_at,
+                card_id,
+            ) = row?;
+            if !visible.contains_key(&target_id) {
+                continue;
+            }
+            let already_in_taste_evidence = card_id
+                .as_deref()
+                .is_some_and(|cid| existing_evidence_card_ids.contains(cid));
+            if !already_in_taste_evidence {
+                let (kind, polarity, origin) = match signal_source.as_str() {
+                    "ai_rejection" | "chat_rejection" => ("rejection", "negative", "ai"),
+                    "human_edit_of_ai" | "chat_refinement" => ("revision", "positive", "human"),
+                    "branch_prune" => ("revision", "negative", "human"),
+                    _ => ("revision", "positive", "human"),
+                };
+                *evidence_count_map
+                    .entry((kind.to_owned(), polarity.to_owned()))
+                    .or_default() += 1;
+                if evidence_cited.len() < MAX_CITED_EVIDENCE {
+                    evidence_cited.push(TasteEvidenceCited {
+                        evidence_id: format!("dpo:{dpo_id}"),
+                        kind: kind.to_owned(),
+                        polarity: polarity.to_owned(),
+                        scope: "global".to_owned(),
+                        origin: origin.to_owned(),
+                        observed_at: created_at,
+                        subject: Some(signal_source.clone()),
+                        post_id: Some(target_id.clone()),
+                        node_id: Some("root".to_owned()),
+                        tx_id: Some(created_at.max(1)),
+                    });
+                }
+            }
+
+            if matches!(
+                signal_source.as_str(),
+                "chat_rejection" | "chat_refinement" | "ai_rejection" | "human_edit_of_ai"
+            ) {
+                let directive_hit = is_editorial_taste_directive(&preferred_text)
+                    || is_editorial_taste_directive(&prompt_context);
+                let polarity = if matches!(signal_source.as_str(), "chat_rejection" | "ai_rejection")
+                {
+                    "avoid"
+                } else {
+                    "prefer"
+                };
+                let instruction = bound_taste_instruction(&preferred_text, 180);
+                if instruction.chars().count() >= 12 {
+                    candidate_pool.push((
+                        directive_hit,
+                        weight,
+                        created_at,
+                        CandidateTasteRule {
+                            status: "proposed".to_owned(),
+                            polarity: polarity.to_owned(),
+                            instruction,
+                            signal_source,
+                            weight: round4(weight),
+                            evidence_node_id: target_id,
+                            dpo_pair_id: dpo_id,
+                            observed_at: created_at,
+                        },
+                    ));
+                }
+            }
+        }
+        candidate_pool.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.dpo_pair_id.cmp(&b.3.dpo_pair_id))
+        });
+        let mut seen_instr: BTreeSet<String> = BTreeSet::new();
+        for (_, _, _, cand) in candidate_pool {
+            let key = cand.instruction.to_ascii_lowercase();
+            if seen_instr.insert(key) {
+                candidate_negative_space_rules.push(cand);
+                if candidate_negative_space_rules.len() >= 12 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let evidence_counts: Vec<TasteEvidenceCount> = evidence_count_map
+        .into_iter()
+        .map(|((kind, polarity), count)| TasteEvidenceCount {
+            kind,
+            polarity,
+            count,
+        })
+        .collect();
+
     let mut legacy_tables = BTreeMap::new();
     legacy_tables.insert("taste_snapshots".to_owned(), has_snapshots);
     legacy_tables.insert("taste_rules".to_owned(), has_rules);
@@ -1085,6 +1278,7 @@ fn taste_in(conn: &Connection) -> Result<TasteProfile, StoreError> {
         global,
         scoped,
         rules,
+        candidate_negative_space_rules,
         evidence_counts,
         evidence_cited,
         legacy_tables,
@@ -1179,15 +1373,14 @@ pub struct CognitiveProfile {
     pub limits: Vec<String>,
 }
 
-fn round4(value: f64) -> f64 {
-    (value * 10_000.0).round() / 10_000.0
-}
-
+#[allow(clippy::too_many_arguments)]
 fn build_five_cognitive_axes(
     conn: &Connection,
     actor: &Actor,
     my_nodes: &[&Node],
     citable_arrows: &[Arrow],
+    all_arrows: &[Arrow],
+    arrow_endpoints: &BTreeMap<String, (String, String)>,
     metrics: &ProfileMetrics,
     visible: &BTreeMap<String, Node>,
     all_node_ids: &BTreeSet<String>,
@@ -1301,6 +1494,9 @@ fn build_five_cognitive_axes(
     let mut friction_arrows: Vec<String> = Vec::new();
     let mut epistemic_arrow_units = 0usize;
     for arrow in citable_arrows {
+        if super::posture::is_conversational_stance_arrow(arrow, visible) {
+            continue;
+        }
         match arrow.arrow_type {
             ArrowType::Contradicts
             | ArrowType::Rejects
@@ -1330,6 +1526,33 @@ fn build_five_cognitive_axes(
             _ => {}
         }
     }
+    let conv_stances_for_friction = super::posture::collect_conversational_stances_in(
+        conn,
+        all_arrows,
+        visible,
+        all_node_ids,
+        arrow_endpoints,
+        Some(&actor.pubkey),
+        None,
+    )?;
+    let mut proposed_chat_friction = 0usize;
+    let mut proposed_chat_total = 0usize;
+    for st in conv_stances_for_friction {
+        epistemic_arrow_units += 1;
+        if st.is_proposed {
+            proposed_chat_total += 1;
+        }
+        if matches!(
+            st.kind,
+            super::posture::ConversationalStanceKind::Rejected
+                | super::posture::ConversationalStanceKind::Refined
+        ) {
+            if st.is_proposed {
+                proposed_chat_friction += 1;
+            }
+            friction_arrows.push(st.arrow_id);
+        }
+    }
     let ef_sample = burst_units + epistemic_arrow_units;
     let ef_signals = friction_nodes.len() + friction_arrows.len();
     let ef_score = if ef_sample == 0 {
@@ -1346,12 +1569,20 @@ fn build_five_cognitive_axes(
     } else {
         "low_friction_fluent"
     };
+    let ef_summary = if proposed_chat_total > 0 {
+        let canon_or_burst_friction = ef_signals.saturating_sub(proposed_chat_friction);
+        format!(
+            "{ef_signals} friction/revision witness(es) ({canon_or_burst_friction} canon/burst, {proposed_chat_friction} proposed>=0.80 chat rejects/refines) across {ef_sample} instrumented burst/epistemic unit(s) ({proposed_chat_total} proposed>=0.80 chat stances)"
+        )
+    } else {
+        format!(
+            "{ef_signals} friction/revision witness(es) across {ef_sample} instrumented burst/epistemic unit(s)"
+        )
+    };
     let epistemic_friction = CognitiveAxis {
         score: ef_score,
         posture: ef_posture.to_owned(),
-        summary: format!(
-            "{ef_signals} friction/revision witness(es) across {ef_sample} instrumented burst/epistemic unit(s)"
-        ),
+        summary: ef_summary,
         sample_size: ef_sample,
         cited_nodes: cite(friction_nodes.into_iter()),
         cited_arrows: cite(friction_arrows.into_iter()),
@@ -1421,9 +1652,13 @@ fn build_five_cognitive_axes(
     let sovereign_weight = ai_counts.cards_dismissed
         + ai_counts.cards_modified
         + ai_counts.arrows_pruned
-        + ai_counts.unlinked_dpo_overrides;
-    let delegation_weight =
-        ai_counts.cards_accepted + ai_counts.arrows_canon + ai_counts.turns_or_blocks;
+        + ai_counts.unlinked_dpo_overrides
+        + ai_counts.stance_rejected
+        + ai_counts.stance_refined;
+    let delegation_weight = ai_counts.cards_accepted
+        + ai_counts.arrows_canon
+        + ai_counts.turns_or_blocks
+        + ai_counts.stance_endorsed;
     let ai_sample = sovereign_weight + delegation_weight;
     let ai_score = if ai_sample == 0 {
         0.0
@@ -1446,14 +1681,20 @@ fn build_five_cognitive_axes(
         score: ai_score,
         posture: ai_posture_label.to_owned(),
         summary: format!(
-            "{sovereign_weight} override/rejection signal(s) ({} dismissed, {} modified, {} pruned, {} dpo) vs {delegation_weight} delegation/adoption signal(s) ({} accepted, {} canon arrows, {} ai turns/blocks)",
+            "{sovereign_weight} override/rejection signal(s) ({} dismissed, {} modified, {} pruned, {} dpo, {} chat rejects [{} proposed>=0.80], {} chat refines [{} proposed>=0.80]) vs {delegation_weight} delegation/adoption signal(s) ({} accepted, {} canon arrows, {} ai blocks, {} chat endorses [{} proposed>=0.80])",
             ai_counts.cards_dismissed,
             ai_counts.cards_modified,
             ai_counts.arrows_pruned,
             ai_counts.unlinked_dpo_overrides,
+            ai_counts.stance_rejected,
+            ai_counts.proposed_stance_rejected,
+            ai_counts.stance_refined,
+            ai_counts.proposed_stance_refined,
             ai_counts.cards_accepted,
             ai_counts.arrows_canon,
             ai_counts.turns_or_blocks,
+            ai_counts.stance_endorsed,
+            ai_counts.proposed_stance_endorsed,
         ),
         sample_size: ai_sample,
         cited_nodes: ai_counts.cited_nodes,
@@ -1606,27 +1847,26 @@ fn cognitive_in(
         );
     }
 
-    // Arrows authored by the actor whose transitive endpoints are all visible.
-    let arrow_endpoints: BTreeMap<String, (String, String)> = {
-        let mut stmt = conn.prepare("SELECT id, source_id, target_id FROM arrows")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                (row.get::<_, String>(1)?, row.get::<_, String>(2)?),
-            ))
-        })?;
-        rows.collect::<rusqlite::Result<_>>()?
+    // All arrows (for endpoint-visibility resolution and conversational stance aggregation).
+    let all_arrows: Vec<Arrow> = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM arrows ORDER BY created_at, id",
+            super::ARROW_COLUMNS
+        ))?;
+        let rows = stmt.query_map([], super::row_to_arrow)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
+    let arrow_endpoints: BTreeMap<String, (String, String)> = all_arrows
+        .iter()
+        .map(|a| (a.id.clone(), (a.source_id.clone(), a.target_id.clone())))
+        .collect();
     let mut citable_arrows: Vec<Arrow> = Vec::new();
     {
         let mut arrow_vis_memo: BTreeMap<&str, bool> = BTreeMap::new();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {} FROM arrows WHERE author_pubkey = ?1 ORDER BY created_at, id",
-            super::ARROW_COLUMNS
-        ))?;
-        let rows = stmt.query_map(params![pubkey], super::row_to_arrow)?;
-        for row in rows {
-            let arrow = row?;
+        for arrow in &all_arrows {
+            if arrow.author_pubkey != pubkey {
+                continue;
+            }
             if !arrow_endpoints_visible(
                 &arrow.id,
                 &arrow.source_id,
@@ -1651,7 +1891,7 @@ fn cognitive_in(
                 .arrows_by_type
                 .entry(arrow.arrow_type.as_str().to_owned())
                 .or_default() += 1;
-            citable_arrows.push(arrow);
+            citable_arrows.push(arrow.clone());
         }
     }
 
@@ -1801,6 +2041,8 @@ fn cognitive_in(
         &actor,
         &my_nodes,
         &citable_arrows,
+        &all_arrows,
+        &arrow_endpoints,
         &metrics,
         &visible,
         &all_node_ids,
@@ -3054,14 +3296,6 @@ impl MarginCardAction {
         match self {
             MarginCardAction::Comment => "COMMENT",
             MarginCardAction::InlineEdit => "INLINE_EDIT",
-        }
-    }
-
-    /// The v7 `margin_cards.kind` spelling, for UI parity.
-    pub fn legacy_kind(self) -> &'static str {
-        match self {
-            MarginCardAction::Comment => "comment",
-            MarginCardAction::InlineEdit => "inline_edit",
         }
     }
 }

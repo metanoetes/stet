@@ -2,7 +2,7 @@
 //!
 //! Every type here is plain `serde` data: no handles, clocks, or I/O. The JSON
 //! field names of [`BurstThresholds`] and [`DiffSnapshot`] are the names in
-//! `docs/PULSE_SCHEMA.md` §5 and cross the TypeScript/Rust boundary unchanged.
+//! `docs/TRACE_SCHEMA.md` §5 and cross the TypeScript/Rust boundary unchanged.
 
 use serde::{Deserialize, Serialize};
 
@@ -196,7 +196,7 @@ pub struct L0Payload {
 }
 
 impl L0Payload {
-    /// Whether this record is a typing key per PULSE_SCHEMA §4: the sensor's
+    /// Whether this record is a typing key per `docs/TRACE_SCHEMA.md` §4: the sensor's
     /// `typing_key` flag is set and the event is not part of a composition.
     /// Repeat is a keydown-only exclusion applied by [`Self::is_typing_keydown`].
     pub fn is_typing_key(&self) -> bool {
@@ -372,7 +372,7 @@ pub(crate) fn nearest_rank_index(percent: u64, n: usize) -> usize {
 /// The deterministic Layer 2 output for one closed burst.
 ///
 /// `schema` and the field names/serialization shape are the committed
-/// `stet.burst.v1` shape from PULSE_SCHEMA §5. A snapshot produced by the pure
+/// `stet.burst.v1` shape from `docs/TRACE_SCHEMA.md` §5. A snapshot produced by the pure
 /// analyzer is a **draft**: [`DiffSnapshot::burst_id`] is `None` because the
 /// store assigns the id after the deterministic result. Call
 /// [`DiffSnapshot::with_burst_id`] before persisting; with an id set, the JSON

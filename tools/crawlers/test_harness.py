@@ -414,6 +414,106 @@ class TestGeneValidationAndSecurity(unittest.TestCase):
             self.assertEqual(rep_direct["steps_attempted"], 0)
             self.assertEqual(len(llm_calls), 0)
 
+    def test_fetch_gene_graph_fast_discovers_tagged_json_and_supersedes_lineage(self) -> None:
+        now = 1_798_200_000_000
+        v0_spec = harness.default_wen_gene_spec()
+        v1_spec = harness.default_wen_gene_spec()
+        v1_spec.default_steps = 4
+        v2_spec = harness.default_wen_gene_spec()
+        v2_spec.default_steps = 6
+
+        json_only_spec = harness.default_wen_gene_spec()
+        json_only_spec.species = "pioneer"
+        json_only_spec.predicate = "stet:pioneer_note"
+
+        hub_node = {
+            "id": "m_crawler_gene",
+            "kind": "meme",
+            "content": "crawler-gene",
+            "author_pubkey": ROOT_PK,
+            "author_role": "human",
+            "visibility": "public",
+            "parent_id": None,
+            "created_at": now - 50_000,
+            "meta_json": None,
+            "local_meta_json": None,
+        }
+        g_v0 = make_gene_node("g_v0", v0_spec, author_pubkey=ROOT_PK, created_at=now - 40_000)
+        g_v1 = make_gene_node("g_v1", v1_spec, author_pubkey=ROOT_PK, created_at=now - 30_000)
+        g_v2 = make_gene_node("g_v2", v2_spec, author_pubkey=ROOT_PK, created_at=now - 20_000)
+        # Pure-JSON node with NO `stet_role` and NO fenced block — discoverable ONLY via `#crawler-gene` tag!
+        g_pure_json = {
+            "id": "g_json_only",
+            "kind": "block",
+            "content": json.dumps(json_only_spec.to_dict()),
+            "author_pubkey": ROOT_PK,
+            "author_role": "human",
+            "visibility": "staged",
+            "parent_id": None,
+            "created_at": now - 10_000,
+            "meta_json": "{}",
+            "local_meta_json": None,
+        }
+        all_nodes = {n["id"]: n for n in (hub_node, g_v0, g_v1, g_v2, g_pure_json)}
+        all_arrows = [
+            make_arrow("a_tag_v2", "g_v2", "m_crawler_gene", "tagged_with", created_at=now - 20_000),
+            make_arrow("a_tag_v1", "g_v1", "m_crawler_gene", "tagged_with", created_at=now - 30_000),
+            make_arrow("a_tag_json", "g_json_only", "m_crawler_gene", "tagged_with", created_at=now - 10_000),
+            make_arrow("a_sup_21", "g_v2", "g_v1", "supersedes", created_at=now - 20_000),
+            make_arrow("a_sup_10", "g_v1", "g_v0", "supersedes", created_at=now - 30_000),
+        ]
+
+        class GeneVaultClient:
+            def try_call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Optional[Any]:
+                params = params or {}
+                if method == "list_memome_flags":
+                    return {"flags": []}
+                if method == "search_field":
+                    q = str(params.get("query", ""))
+                    if q == harness.GENE_MEME_LABEL:
+                        return {"items": [{"node": hub_node}]}
+                    if q == "stet-crawler-gene":
+                        # Deliberately returns BOTH co-seeded editions (g_v2, g_v1), omitting g_v0 and g_json_only
+                        return {"items": [{"node": g_v2}, {"node": g_v1}]}
+                    return {"items": []}
+                if method == "get_readable_nodes_by_ids":
+                    req_ids = set(params.get("ids") or [])
+                    out_nodes = {nid: all_nodes[nid] for nid in req_ids if nid in all_nodes}
+                    out_arrows = []
+                    if params.get("include_arrows"):
+                        for a in all_arrows:
+                            if a["source_id"] in req_ids or a["target_id"] in req_ids:
+                                out_arrows.append(a)
+                                for ep in (a["source_id"], a["target_id"]):
+                                    if ep in all_nodes:
+                                        out_nodes[ep] = all_nodes[ep]
+                    return {
+                        "nodes": list(out_nodes.values()),
+                        "arrows": out_arrows,
+                        "effective_visibility_by_id": {nid: n["visibility"] for nid, n in out_nodes.items()},
+                    }
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            st = wen.WenStateStore(Path(td), species="wen")
+            graph = harness.fetch_gene_graph_fast(GeneVaultClient(), st, now)
+            genes = harness.discover_crawler_genes(graph, ROOT_PK)
+            by_id = {d.node_id: d for d in genes}
+
+            self.assertIn("g_json_only", by_id)
+            self.assertTrue(by_id["g_json_only"].is_active_terminal)
+            self.assertEqual(by_id["g_json_only"].species, "pioneer")
+
+            self.assertIn("g_v2", by_id)
+            self.assertIn("g_v1", by_id)
+            self.assertIn("g_v0", by_id)
+            self.assertTrue(by_id["g_v2"].is_active_terminal)
+            self.assertEqual(by_id["g_v2"].lineage_ancestors, ["g_v1", "g_v0"])
+            self.assertEqual(by_id["g_v1"].superseded_by, "g_v2")
+            self.assertEqual(by_id["g_v1"].regulated_state, "superseded")
+            self.assertEqual(by_id["g_v0"].superseded_by, "g_v1")
+            self.assertEqual(by_id["g_v0"].regulated_state, "superseded")
+
 
 if __name__ == "__main__":
     unittest.main()

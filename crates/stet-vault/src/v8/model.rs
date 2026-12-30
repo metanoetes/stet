@@ -703,9 +703,7 @@ pub fn canonical_heads(heads: &[String]) -> CanonicalHeads {
     }
 }
 
-fn is_hex64(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
+use super::util::is_hex64;
 
 #[cfg(test)]
 mod tests {

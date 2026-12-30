@@ -547,11 +547,8 @@ pub fn import_scip_bytes(
 
     let git_head = read_git_head(&root);
     let size_bytes = sqlite_bundle_size_bytes(&db_path);
-    let project_slug = root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("repo")
-        .to_ascii_lowercase();
+    let project_slug =
+        stet_ipc::paths::discover_project_slug_from_dir(&root).unwrap_or_else(|| "repo".to_owned());
     registry.upsert_worktree(&WorktreeEntry {
         worktree_hash,
         canonical_root: root.to_string_lossy().into_owned(),

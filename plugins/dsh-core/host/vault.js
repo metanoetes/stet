@@ -96,7 +96,7 @@ export function readOrCreateKey(keyPath) {
  * DSH profile (`<profile>/stet/vault.db` and `vault.key`). With no discoverable profile the
  * fallback is `$DSH_HOME/stet` or `~/.dsh/stet`.
  *
- * Canonical config fields: `vaultPath`, `keyPath`, `vaultKeyHex`, `sidecarPath`, `profileDir`.
+ * Canonical config fields: `vaultPath`, `keyPath`, `vaultKeyHex`, `profileDir`.
  */
 export function resolveVaultSettings({ config = {}, env = process.env, profileDir } = {}) {
   const cfg = config ?? {}
@@ -135,12 +135,10 @@ export function resolveVaultSettings({ config = {}, env = process.env, profileDi
     keychainWrapped = entry.keychainWrapped
   }
 
-  const sidecar = cfg.sidecarPath ?? cfg.hostBin ?? cfg.vaultHostBin ?? variables.STET_VAULT_HOST_BIN
   return {
     vaultPath,
     keyHex,
     keyPath,
     keychainWrapped,
-    sidecarPath: typeof sidecar === 'string' && sidecar.length > 0 ? resolve(sidecar) : undefined,
   }
 }

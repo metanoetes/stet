@@ -10,6 +10,7 @@ description = "Stet Plane 3 disposable per-worktree code intelligence engine (tr
 path = "src/lib.rs"
 
 [dependencies]
+stet-ipc = { path = "../stet-ipc" }
 rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher-vendored-openssl"] }
 sqlite-vec = "0.1.9"
 ignore = "0.4"

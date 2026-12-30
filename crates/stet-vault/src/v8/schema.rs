@@ -12,7 +12,6 @@
 //! renames the v7 graph to `v7_*`, builds v8, copies, runs `PRAGMA foreign_key_check`, verifies
 //! and commits, then turns enforcement back on. Any failure rolls back at v7.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Once;
 use std::time::Duration;
@@ -95,6 +94,7 @@ CREATE TABLE nodes (
 CREATE INDEX idx_nodes_parent ON nodes(parent_id, created_at);
 CREATE INDEX idx_nodes_vis ON nodes(visibility, publish_after);
 CREATE INDEX idx_nodes_kind ON nodes(kind, created_at);
+CREATE INDEX idx_nodes_session_created ON nodes(json_extract(meta_json, '$.session_id'), created_at DESC);
 
 CREATE TABLE arrows (
   id            TEXT PRIMARY KEY CHECK (length(id) > 0),
@@ -162,7 +162,7 @@ CREATE TABLE dpo_pairs (
   preferred_text  TEXT NOT NULL,
   rejected_text   TEXT NOT NULL,
   signal_source   TEXT NOT NULL CHECK (signal_source IN
-                    ('burst_rewrite','ai_rejection','human_edit_of_ai','branch_prune')),
+                    ('burst_rewrite','ai_rejection','human_edit_of_ai','branch_prune','chat_rejection','chat_refinement')),
   weight          REAL NOT NULL DEFAULT 1.0,
   created_at      INTEGER NOT NULL CHECK (created_at >= 0),
   CHECK (preferred_text <> rejected_text)
@@ -227,19 +227,21 @@ CREATE TABLE vault_meta (
   value TEXT NOT NULL CHECK (json_valid(value))
 ) STRICT;
 
-CREATE TABLE v8_embedding_meta (
-  node_id      TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE RESTRICT,
-  model        TEXT NOT NULL CHECK (length(trim(model)) > 0),
-  content_hash TEXT NOT NULL CHECK (length(content_hash) = 64),
-  updated_at   INTEGER NOT NULL CHECK (updated_at >= 0)
+CREATE TABLE v8_node_effective_visibility (
+  node_id              TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE RESTRICT,
+  effective_visibility TEXT NOT NULL
+                         CHECK (effective_visibility IN ('public','staged','obfuscated','vault_only'))
 ) STRICT;
+CREATE INDEX idx_v8_node_eff_vis_vis ON v8_node_effective_visibility(effective_visibility);
 
-CREATE VIRTUAL TABLE nodes_semantic_vec USING vec0(
-  node_id TEXT PRIMARY KEY,
-  embedding float[384]
-);
+CREATE VIEW node_effective_visibility AS
+SELECT node_id, effective_visibility FROM v8_node_effective_visibility;
+"#;
 
-CREATE TABLE delegations (
+/// Additive parity tables shared between fresh v8 creation ([`V8_DDL_BATCHES`]) and in-place
+/// upgrades of older v8 files ([`ensure_parity_columns`]).
+const PARITY_TABLES_CORE_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS delegations (
   id              TEXT PRIMARY KEY CHECK (length(id) > 0),
   operator_pubkey TEXT NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
   child_pubkey    TEXT NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
@@ -249,9 +251,9 @@ CREATE TABLE delegations (
   expires_at      INTEGER,
   author_sig      BLOB NOT NULL CHECK (length(author_sig) = 64)
 ) STRICT;
-CREATE INDEX idx_delegations_child ON delegations(child_pubkey, created_at);
+CREATE INDEX IF NOT EXISTS idx_delegations_child ON delegations(child_pubkey, created_at);
 
-CREATE TABLE attestations (
+CREATE TABLE IF NOT EXISTS attestations (
   id            TEXT PRIMARY KEY CHECK (length(id) > 0),
   target_id     TEXT NOT NULL CHECK (length(target_id) > 0),
   author_pubkey TEXT NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
@@ -260,9 +262,9 @@ CREATE TABLE attestations (
   created_at    INTEGER NOT NULL CHECK (created_at >= 0),
   author_sig    BLOB NOT NULL CHECK (length(author_sig) = 64)
 ) STRICT;
-CREATE INDEX idx_attestations_target ON attestations(target_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_attestations_target ON attestations(target_id, created_at);
 
-CREATE TABLE v8_trace_batches (
+CREATE TABLE IF NOT EXISTS v8_trace_batches (
   id                INTEGER PRIMARY KEY,
   doc_id            TEXT NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
   session_id        TEXT NOT NULL CHECK (length(session_id) > 0),
@@ -277,9 +279,9 @@ CREATE TABLE v8_trace_batches (
   created_at        INTEGER NOT NULL CHECK (created_at >= 0),
   UNIQUE (session_id, doc_id, batch_seq)
 ) STRICT;
-CREATE INDEX idx_v8_trace_doc ON v8_trace_batches(doc_id, id);
+CREATE INDEX IF NOT EXISTS idx_v8_trace_doc ON v8_trace_batches(doc_id, id);
 
-CREATE TABLE v8_bursts (
+CREATE TABLE IF NOT EXISTS v8_bursts (
   burst_id       INTEGER PRIMARY KEY,
   doc_id         TEXT NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
   block_id       TEXT NOT NULL DEFAULT '',
@@ -294,19 +296,21 @@ CREATE TABLE v8_bursts (
   snapshot_json  TEXT NOT NULL CHECK (json_valid(snapshot_json) AND json_type(snapshot_json) = 'object'),
   created_at     INTEGER NOT NULL CHECK (created_at >= 0)
 ) STRICT;
-CREATE INDEX idx_v8_bursts_doc ON v8_bursts(doc_id, created_at DESC, burst_id DESC);
+CREATE INDEX IF NOT EXISTS idx_v8_bursts_doc ON v8_bursts(doc_id, created_at DESC, burst_id DESC);
 
-CREATE TABLE v8_node_effective_visibility (
-  node_id              TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE RESTRICT,
-  effective_visibility TEXT NOT NULL
-                         CHECK (effective_visibility IN ('public','staged','obfuscated','vault_only'))
+CREATE TABLE IF NOT EXISTS v8_embedding_meta (
+  node_id      TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE RESTRICT,
+  model        TEXT NOT NULL CHECK (length(trim(model)) > 0),
+  content_hash TEXT NOT NULL CHECK (length(content_hash) = 64),
+  updated_at   INTEGER NOT NULL CHECK (updated_at >= 0)
 ) STRICT;
-CREATE INDEX idx_v8_node_eff_vis_vis ON v8_node_effective_visibility(effective_visibility);
 
-CREATE VIEW node_effective_visibility AS
-SELECT node_id, effective_visibility FROM v8_node_effective_visibility;
+CREATE VIRTUAL TABLE IF NOT EXISTS nodes_semantic_vec USING vec0(
+  node_id TEXT PRIMARY KEY,
+  embedding float[384]
+);
 
-CREATE TABLE v8_memome_flags (
+CREATE TABLE IF NOT EXISTS v8_memome_flags (
   id           TEXT PRIMARY KEY CHECK (length(id) > 0),
   target_id    TEXT NOT NULL CHECK (length(target_id) > 0),
   species      TEXT NOT NULL DEFAULT '*' CHECK (length(trim(species)) > 0),
@@ -322,10 +326,10 @@ CREATE TABLE v8_memome_flags (
   updated_at   INTEGER NOT NULL CHECK (updated_at >= created_at),
   UNIQUE (target_id, species, source, mark_kind)
 ) STRICT;
-CREATE INDEX idx_v8_memome_flags_target ON v8_memome_flags(target_id, mark_kind, species);
-CREATE INDEX idx_v8_memome_flags_species ON v8_memome_flags(species, mark_kind, polarity, expires_at);
+CREATE INDEX IF NOT EXISTS idx_v8_memome_flags_target ON v8_memome_flags(target_id, mark_kind, species);
+CREATE INDEX IF NOT EXISTS idx_v8_memome_flags_species ON v8_memome_flags(species, mark_kind, polarity, expires_at);
 
-CREATE TABLE v8_inbox_markers (
+CREATE TABLE IF NOT EXISTS v8_inbox_markers (
   arrow_id         TEXT PRIMARY KEY REFERENCES arrows(id) ON DELETE CASCADE,
   finding_node_id  TEXT NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
   anchor_id        TEXT NOT NULL CHECK (length(anchor_id) > 0),
@@ -342,13 +346,13 @@ CREATE TABLE v8_inbox_markers (
   created_at       INTEGER NOT NULL CHECK (created_at >= 0),
   updated_at       INTEGER NOT NULL CHECK (updated_at >= created_at)
 ) STRICT;
-CREATE INDEX idx_v8_inbox_anchor ON v8_inbox_markers(anchor_id, inbox_state, salience DESC);
-CREATE INDEX idx_v8_inbox_state ON v8_inbox_markers(inbox_state, salience DESC, updated_at DESC);
-CREATE INDEX idx_v8_inbox_finding ON v8_inbox_markers(finding_node_id);
+CREATE INDEX IF NOT EXISTS idx_v8_inbox_anchor ON v8_inbox_markers(anchor_id, inbox_state, salience DESC);
+CREATE INDEX IF NOT EXISTS idx_v8_inbox_state ON v8_inbox_markers(inbox_state, salience DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_v8_inbox_finding ON v8_inbox_markers(finding_node_id);
 "#;
 
-/// The complete v8 DDL in creation order: the proposal's §2.1 objects, then the internal ones.
-pub const V8_DDL_BATCHES: [&str; 2] = [V8_DDL, INTERNAL_DDL];
+/// The complete v8 DDL in creation order: core graph, internal ledgers, and parity tables.
+pub const V8_DDL_BATCHES: [&str; 3] = [V8_DDL, INTERNAL_DDL, PARITY_TABLES_CORE_DDL];
 
 fn create_v8_objects(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
     for batch in V8_DDL_BATCHES {
@@ -457,7 +461,7 @@ pub const EXPORTABLE_PREDICATE: &str = "effective_visibility <> 'vault_only'";
 
 /// Set a writer-friendly busy timeout.
 pub(crate) fn set_busy_timeout(conn: &Connection) -> Result<(), StoreError> {
-    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.busy_timeout(Duration::from_secs(30))?;
     Ok(())
 }
 
@@ -1235,118 +1239,9 @@ const PARITY_COLUMNS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-const PARITY_TABLES_DDL: &str = r#"
+const PARITY_UPGRADE_FIXUPS_DDL: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind, created_at);
-
-CREATE TABLE IF NOT EXISTS delegations (
-  id              TEXT PRIMARY KEY CHECK (length(id) > 0),
-  operator_pubkey TEXT NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
-  child_pubkey    TEXT NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
-  author_role     TEXT NOT NULL CHECK (author_role IN ('human_accepted_ai','bot','proxy_sim')),
-  label           TEXT NOT NULL CHECK (length(trim(label)) > 0),
-  created_at      INTEGER NOT NULL CHECK (created_at >= 0),
-  expires_at      INTEGER,
-  author_sig      BLOB NOT NULL CHECK (length(author_sig) = 64)
-) STRICT;
-CREATE INDEX IF NOT EXISTS idx_delegations_child ON delegations(child_pubkey, created_at);
-
-CREATE TABLE IF NOT EXISTS attestations (
-  id            TEXT PRIMARY KEY CHECK (length(id) > 0),
-  target_id     TEXT NOT NULL CHECK (length(target_id) > 0),
-  author_pubkey TEXT NOT NULL REFERENCES actors(pubkey) ON DELETE RESTRICT,
-  standing      TEXT NOT NULL CHECK (standing IN ('canon','pruned','revoked')),
-  valid_until   INTEGER,
-  created_at    INTEGER NOT NULL CHECK (created_at >= 0),
-  author_sig    BLOB NOT NULL CHECK (length(author_sig) = 64)
-) STRICT;
-CREATE INDEX IF NOT EXISTS idx_attestations_target ON attestations(target_id, created_at);
-
-CREATE TABLE IF NOT EXISTS v8_trace_batches (
-  id                INTEGER PRIMARY KEY,
-  doc_id            TEXT NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
-  session_id        TEXT NOT NULL CHECK (length(session_id) > 0),
-  batch_seq         INTEGER NOT NULL CHECK (batch_seq >= 0),
-  event_count       INTEGER NOT NULL CHECK (event_count >= 0),
-  paste_bytes       INTEGER NOT NULL DEFAULT 0 CHECK (paste_bytes >= 0),
-  typed_bytes       INTEGER NOT NULL DEFAULT 0 CHECK (typed_bytes >= 0),
-  min_hw_ts_us      INTEGER,
-  max_hw_ts_us      INTEGER,
-  batch_hash        TEXT NOT NULL CHECK (length(batch_hash) = 64),
-  events_json       TEXT NOT NULL CHECK (json_valid(events_json) AND json_type(events_json) = 'array'),
-  created_at        INTEGER NOT NULL CHECK (created_at >= 0),
-  UNIQUE (session_id, doc_id, batch_seq)
-) STRICT;
-CREATE INDEX IF NOT EXISTS idx_v8_trace_doc ON v8_trace_batches(doc_id, id);
-
-CREATE TABLE IF NOT EXISTS v8_bursts (
-  burst_id       INTEGER PRIMARY KEY,
-  doc_id         TEXT NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
-  block_id       TEXT NOT NULL DEFAULT '',
-  tx_first       INTEGER NOT NULL DEFAULT 0,
-  tx_last        INTEGER NOT NULL DEFAULT 0,
-  t_start_hw_us  INTEGER NOT NULL CHECK (t_start_hw_us >= 0),
-  t_end_hw_us    INTEGER NOT NULL CHECK (t_end_hw_us >= t_start_hw_us),
-  close_reason   TEXT NOT NULL,
-  high_friction  INTEGER NOT NULL DEFAULT 0 CHECK (high_friction IN (0,1)),
-  is_revision    INTEGER NOT NULL DEFAULT 0 CHECK (is_revision IN (0,1)),
-  paste_bytes    INTEGER NOT NULL DEFAULT 0 CHECK (paste_bytes >= 0),
-  snapshot_json  TEXT NOT NULL CHECK (json_valid(snapshot_json) AND json_type(snapshot_json) = 'object'),
-  created_at     INTEGER NOT NULL CHECK (created_at >= 0)
-) STRICT;
-CREATE INDEX IF NOT EXISTS idx_v8_bursts_doc ON v8_bursts(doc_id, created_at DESC, burst_id DESC);
-
-CREATE TABLE IF NOT EXISTS v8_embedding_meta (
-  node_id      TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE RESTRICT,
-  model        TEXT NOT NULL CHECK (length(trim(model)) > 0),
-  content_hash TEXT NOT NULL CHECK (length(content_hash) = 64),
-  updated_at   INTEGER NOT NULL CHECK (updated_at >= 0)
-) STRICT;
-
-CREATE VIRTUAL TABLE IF NOT EXISTS nodes_semantic_vec USING vec0(
-  node_id TEXT PRIMARY KEY,
-  embedding float[384]
-);
-
-CREATE TABLE IF NOT EXISTS v8_memome_flags (
-  id           TEXT PRIMARY KEY CHECK (length(id) > 0),
-  target_id    TEXT NOT NULL CHECK (length(target_id) > 0),
-  species      TEXT NOT NULL DEFAULT '*' CHECK (length(trim(species)) > 0),
-  mark_kind    TEXT NOT NULL DEFAULT 'affinity'
-                 CHECK (mark_kind IN ('accessibility','affinity','insulator','poised','refractory')),
-  polarity     TEXT NOT NULL CHECK (polarity IN ('promote','inhibit')),
-  strength     REAL NOT NULL DEFAULT 1.0 CHECK (strength > 0.0 AND strength <= 10.0),
-  source       TEXT NOT NULL DEFAULT 'human' CHECK (source IN ('human','crawler','system')),
-  reason       TEXT NOT NULL DEFAULT '',
-  half_life_ms INTEGER CHECK (half_life_ms IS NULL OR half_life_ms > 0),
-  expires_at   INTEGER,
-  created_at   INTEGER NOT NULL CHECK (created_at >= 0),
-  updated_at   INTEGER NOT NULL CHECK (updated_at >= created_at),
-  UNIQUE (target_id, species, source, mark_kind)
-) STRICT;
-CREATE INDEX IF NOT EXISTS idx_v8_memome_flags_target ON v8_memome_flags(target_id, mark_kind, species);
-CREATE INDEX IF NOT EXISTS idx_v8_memome_flags_species ON v8_memome_flags(species, mark_kind, polarity, expires_at);
-
-CREATE TABLE IF NOT EXISTS v8_inbox_markers (
-  arrow_id         TEXT PRIMARY KEY REFERENCES arrows(id) ON DELETE CASCADE,
-  finding_node_id  TEXT NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
-  anchor_id        TEXT NOT NULL CHECK (length(anchor_id) > 0),
-  species          TEXT NOT NULL CHECK (length(trim(species)) > 0),
-  finding_kind     TEXT NOT NULL
-                     CHECK (length(trim(finding_kind)) BETWEEN 1 AND 64
-                            AND finding_kind NOT LIKE '% %'),
-  inbox_state      TEXT NOT NULL DEFAULT 'unread'
-                     CHECK (inbox_state IN ('unread','surfaced','acknowledged','promoted','dismissed')),
-  salience         REAL NOT NULL DEFAULT 0.5 CHECK (salience >= 0.0 AND salience <= 1.0),
-  evidence_hash    TEXT NOT NULL DEFAULT '',
-  surface_count    INTEGER NOT NULL DEFAULT 0 CHECK (surface_count >= 0),
-  last_surfaced_at INTEGER,
-  created_at       INTEGER NOT NULL CHECK (created_at >= 0),
-  updated_at       INTEGER NOT NULL CHECK (updated_at >= created_at)
-) STRICT;
-CREATE INDEX IF NOT EXISTS idx_v8_inbox_anchor ON v8_inbox_markers(anchor_id, inbox_state, salience DESC);
-CREATE INDEX IF NOT EXISTS idx_v8_inbox_state ON v8_inbox_markers(inbox_state, salience DESC, updated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_v8_inbox_finding ON v8_inbox_markers(finding_node_id);
-
+CREATE INDEX IF NOT EXISTS idx_nodes_session_created ON nodes(json_extract(meta_json, '$.session_id'), created_at DESC);
 DROP TRIGGER IF EXISTS arrows_identity_immutable;
 DROP TRIGGER IF EXISTS arrows_no_delete;
 "#;
@@ -1415,7 +1310,8 @@ pub fn ensure_parity_columns(conn: &Connection) -> Result<(), StoreError> {
     {
         rebuild_inbox_markers_for_custom_kinds(conn)?;
     }
-    conn.execute_batch(PARITY_TABLES_DDL)?;
+    conn.execute_batch(PARITY_TABLES_CORE_DDL)?;
+    conn.execute_batch(PARITY_UPGRADE_FIXUPS_DDL)?;
     reconcile_homogeneous_vector_tables(conn, had_semantic_vec_table == 0)?;
     let actors_sql: Option<String> = conn
         .query_row(
@@ -2207,12 +2103,4 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
-}
-
-/// Order two head hashes the way [`canonical_heads`] sorts them (byte order). Kept for callers
-/// that need the same ordering without re-deriving it.
-pub fn compare_heads(a: &str, b: &str) -> Ordering {
-    a.trim()
-        .to_ascii_lowercase()
-        .cmp(&b.trim().to_ascii_lowercase())
 }

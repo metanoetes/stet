@@ -5314,3 +5314,220 @@ fn human_attested_bot_preference_unquarantines_and_surfaces_across_brief_timelin
         "human-attested bot preference must allow autowire_node to mint memes/arrows: {post_aw:?}"
     );
 }
+
+#[test]
+fn topic_brief_separates_canon_human_decisions_from_tentative_decisions_and_surfaces_chat_dpo() {
+    let vault = open_mem([0x88; 32]);
+    let root = vault.root_actor().unwrap().pubkey;
+    let neon = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-ingest:gemini-4-neon-xhigh")
+        .unwrap()
+        .pubkey;
+    let clf = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-mcp:deepseek-chat")
+        .unwrap()
+        .pubkey;
+    let now = 1_798_650_000_000i64;
+
+    // Pair 1: canon human `prefers` on Songlin outreach.
+    add_node_with_meta(
+        &vault,
+        "asst_songlin_ok",
+        NodeKind::TurnAssistant,
+        &neon,
+        None,
+        "Songlin RoPE outreach plan: send the X DM first and hold the Gmail draft as backup.",
+        Visibility::Public,
+        Some(json!({"session_id": "sess-songlin", "model": "gemini-4-neon-xhigh"})),
+        now - 10_000,
+    );
+    add_node_with_meta(
+        &vault,
+        "u_songlin_ok",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "ok proceed with Songlin DM plan",
+        Visibility::Public,
+        Some(json!({"session_id": "sess-songlin"})),
+        now - 9_000,
+    );
+    add_arrow(
+        &vault,
+        "arr_canon_pref_songlin",
+        "u_songlin_ok",
+        "asst_songlin_ok",
+        ArrowRole::Preference,
+        ArrowType::Prefers,
+        &root,
+        ArrowStatus::Canon,
+        Some("human endorsement"),
+        now - 9_000,
+    );
+
+    // Pair 2: high-confidence (>= 0.80) bot `proposed` `stet:refines` on Songlin DM voice.
+    add_node_with_meta(
+        &vault,
+        "asst_songlin_draft",
+        NodeKind::TurnAssistant,
+        &neon,
+        None,
+        "Hey Songlin — as an independent researcher working with LLM assistance, I built State-Gated RoPE.",
+        Visibility::Public,
+        Some(json!({"session_id": "sess-songlin", "model": "gemini-4-neon-xhigh"})),
+        now - 6_000,
+    );
+    add_node_with_meta(
+        &vault,
+        "u_songlin_refine",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "drop the independent researcher label and LLM assistance for Songlin, start straight with the RoPE story",
+        Visibility::Public,
+        Some(json!({"session_id": "sess-songlin"})),
+        now - 5_000,
+    );
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr_prop_refine_songlin".into(),
+            source_id: "u_songlin_refine".into(),
+            target_id: "asst_songlin_draft".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Namespaced("stet:refines".into()),
+            author_pubkey: clf.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: Some("User strips self-labels and opens with the technical story.".into()),
+            meta_json: Some(
+                json!({
+                    "stance_classifier": "llm",
+                    "stance": "refine",
+                    "confidence": 0.93,
+                    "model": "deepseek-chat",
+                })
+                .to_string(),
+            ),
+            valid_from: now - 5_000,
+            valid_until: None,
+            created_at: now - 5_000,
+        })
+        .unwrap();
+
+    // Pair 3: sub-threshold (0.74 < 0.80) bot `proposed` `rejects` -> must NOT appear!
+    add_node_with_meta(
+        &vault,
+        "asst_songlin_low",
+        NodeKind::TurnAssistant,
+        &neon,
+        None,
+        "Songlin RoPE low-confidence candidate draft.",
+        Visibility::Public,
+        Some(json!({"session_id": "sess-songlin"})),
+        now - 4_000,
+    );
+    add_node_with_meta(
+        &vault,
+        "u_songlin_low",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "hmm maybe revisit Songlin RoPE draft later",
+        Visibility::Public,
+        Some(json!({"session_id": "sess-songlin"})),
+        now - 3_000,
+    );
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr_prop_low_songlin".into(),
+            source_id: "u_songlin_low".into(),
+            target_id: "asst_songlin_low".into(),
+            role: ArrowRole::Preference,
+            arrow_type: ArrowType::Rejects,
+            author_pubkey: clf.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: Some("Low confidence".into()),
+            meta_json: Some(
+                json!({
+                    "stance_classifier": "llm",
+                    "stance": "reject",
+                    "confidence": 0.74,
+                    "model": "deepseek-chat",
+                })
+                .to_string(),
+            ),
+            valid_from: now - 3_000,
+            valid_until: None,
+            created_at: now - 3_000,
+        })
+        .unwrap();
+
+    // Pair 4: `vault_only` proposed rejection -> must NEVER leak!
+    add_node_with_meta(
+        &vault,
+        "asst_songlin_secret",
+        NodeKind::TurnAssistant,
+        &neon,
+        None,
+        "SECRET_VAULT_ONLY_SONGLIN_DRAFT never leak",
+        Visibility::VaultOnly,
+        Some(json!({"session_id": "sess-secret"})),
+        now - 2_000,
+    );
+    add_node_with_meta(
+        &vault,
+        "u_songlin_secret",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "drop SECRET_VAULT_ONLY_SONGLIN_DRAFT completely",
+        Visibility::VaultOnly,
+        Some(json!({"session_id": "sess-secret"})),
+        now - 1_000,
+    );
+
+    let brief = vault
+        .get_topic_brief(TopicBriefRequest {
+            query: "Songlin RoPE".into(),
+            as_of: Some(now),
+            ..Default::default()
+        })
+        .expect("get_topic_brief Songlin RoPE");
+
+    // `human_decisions` remains strictly canon-only!
+    assert_eq!(brief.human_decisions.len(), 1);
+    assert_eq!(brief.human_decisions[0].stance, "endorsed");
+    assert_eq!(brief.human_decisions[0].user_node_id, "u_songlin_ok");
+
+    // `tentative_decisions` surfaces ONLY high-conf (>= 0.80) proposed pushback with rationale & provenance!
+    assert_eq!(
+        brief.tentative_decisions.len(),
+        1,
+        "tentative_decisions={:?}",
+        brief.tentative_decisions
+    );
+    let td = &brief.tentative_decisions[0];
+    assert_eq!(td.stance, "refined");
+    assert_eq!(td.status, "proposed");
+    assert_eq!(td.arrow_id, "arr_prop_refine_songlin");
+    assert_eq!(td.confidence, 0.93);
+    assert_eq!(td.classifier_model.as_deref(), Some("deepseek-chat"));
+    assert!(td
+        .rationale
+        .as_deref()
+        .is_some_and(|r| r.contains("strips self-labels")));
+    assert_eq!(td.user_node_id, "u_songlin_refine");
+
+    // `as_of` before `arr_prop_refine_songlin` hides it cleanly.
+    let earlier = vault
+        .get_topic_brief(TopicBriefRequest {
+            query: "Songlin RoPE".into(),
+            as_of: Some(now - 8_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(earlier.tentative_decisions.is_empty());
+
+    // Zero vault_only leakage.
+    let wire = serde_json::to_string(&brief).unwrap();
+    assert!(!wire.contains("SECRET_VAULT_ONLY_SONGLIN_DRAFT"));
+}

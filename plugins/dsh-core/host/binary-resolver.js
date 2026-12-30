@@ -1,10 +1,10 @@
-// Distributable binary resolution for @stet/dsh-plugin-stet.
+// Distributable binary resolution for @stet/dsh-core.
 //
 // Resolves both the v8 vault daemon (`stet daemon` or standalone `stet-vaultd`) and the zero-key
 // stdio MCP server (`stet mcp` or standalone `stet-mcp`) across five deterministic tiers:
 //   1. Explicit plugin config / STET_* environment overrides
-//   2. Installed platform npm package `@stet/bin-<platform>-<arch>`
-//   3. Plugin-bundled `bin/` directory (`packages/dsh-plugin-stet/bin/`)
+//   2. Installed platform npm package `@stet/bin-<platform>-<arch>` (node_modules)
+//   3. Plugin-bundled `bin/` directory + `~/.stet/bin` (from `pnpm run setup`) + workspace staging
 //   4. Cargo build output (`CARGO_TARGET_DIR` and ancestor `target/{release,debug}`)
 //   5. System `PATH`
 
@@ -104,17 +104,9 @@ function buildCandidates(kind, options = {}) {
       if (parent === nmCursor) break
       nmCursor = parent
     }
-
-    // Workspace sibling staging directory (`packages/stet-bin/<platform>-<arch>/bin`).
-    const siblingStagedBin = resolve(packageDir, '..', 'stet-bin', targetTuple, 'bin')
-    add(join(siblingStagedBin, unifiedName), [subcommand], `${pkgName} (workspace)`)
-    add(join(siblingStagedBin, standaloneName), [], `${pkgName} (workspace)`)
-    const monorepoStagedBin = resolve(packageDir, '..', '..', 'packages', 'stet-bin', targetTuple, 'bin')
-    add(join(monorepoStagedBin, unifiedName), [subcommand], `${pkgName} (monorepo)`)
-    add(join(monorepoStagedBin, standaloneName), [], `${pkgName} (monorepo)`)
   }
 
-  // 3. Bundled `bin/` directory + `~/.stet/bin`.
+  // 3. Bundled `bin/` directory, `~/.stet/bin` (installed by `pnpm run setup`), and monorepo staging.
   const bundledBinDir = join(packageDir, 'bin')
   add(join(bundledBinDir, unifiedName), [subcommand], 'bundled')
   add(join(bundledBinDir, standaloneName), [], 'bundled')
@@ -126,6 +118,12 @@ function buildCandidates(kind, options = {}) {
     const userStetBin = join(homedir(), '.stet', 'bin')
     add(join(userStetBin, unifiedName), [subcommand], 'user-stet-bin')
     add(join(userStetBin, standaloneName), [], 'user-stet-bin')
+  }
+  if (pkgName !== null) {
+    const targetTuple = `${platform}-${arch}`
+    const monorepoStagedBin = resolve(packageDir, '..', '..', 'packages', 'stet-bin', targetTuple, 'bin')
+    add(join(monorepoStagedBin, unifiedName), [subcommand], `${pkgName} (monorepo)`)
+    add(join(monorepoStagedBin, standaloneName), [], `${pkgName} (monorepo)`)
   }
 
   // 4. CARGO_TARGET_DIR and ancestor `target/{release,debug}/{stet,stet-vaultd|stet-mcp}`.

@@ -4,8 +4,8 @@
 //! Shares the exact 30 Tier 1–3 prompts (`T1.01`..`T3.10`), Option A / Option B texts, RFC 8785 JCS
 //! content-addressed prompt/option IDs, and `meta` schema (`census_id = "genesis-census-v1"`,
 //! `census_code`, `census_role`, `census_option_key`, `census_prompt_jcs_id`) with
-//! `packages/dsh-plugin-stet/src/v8-census.js` so CLI (`stet census`), MCP (`stet-mcp`), and DSH
-//! (`@stet/dsh-plugin-stet`) operate seamlessly on one graph.
+//! `plugins/dsh-console/src/v8-census.js` so CLI (`stet census`), MCP (`stet-mcp`), and DSH
+//! (`@stet/dsh-console`) operate seamlessly on one graph.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;

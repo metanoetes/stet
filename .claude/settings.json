@@ -3,6 +3,8 @@
   "permissions": {
     "allow": [
       "Bash(cargo:*)",
+      "Bash(pnpm:*)",
+      "Bash(python3:*)",
       "Bash(npm:*)",
       "Bash(npx:*)",
       "Bash(node:*)",

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * DSH compatibility policy validator and lockstep range bumper for `@stet/dsh-plugin-stet`
- * and its sibling local DSH companion bundles.
+ * DSH compatibility policy validator and lockstep range bumper for `@stet/dsh-core`
+ * and its sibling modular DSH companion bundles under `plugins/`.
  *
  * Policy (see `docs/DSH_COMPATIBILITY.md`):
  * - `engines.dsh` is the single compatibility source of truth (no `@deepseek-ai/dsh*` deps/peers).
@@ -15,7 +15,6 @@
 
 import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -425,10 +424,10 @@ function parseCliArgs(argv) {
         'Usage: check-dsh-compat.mjs [options]',
         '',
         'Options:',
-        '  --bump <range>        Update engines.dsh across @stet/dsh-plugin-stet and all companion bundles',
+        '  --bump <range>        Update engines.dsh across @stet/dsh-core and all companion bundles',
         '  --dry-run             Preview --bump changes without modifying files',
-        '  --bundles-dir <dir>   Override sibling companion bundles directory (default: ../../dsh)',
-        '  --no-companions       Check only @stet/dsh-plugin-stet',
+        '  --bundles-dir <dir>   Override sibling companion bundles directory (default: plugins/)',
+        '  --no-companions       Check only @stet/dsh-core',
         '  --skip-runtime        Skip checking locally installed `dsh --version`',
       ].join('\n'))
       process.exit(0)

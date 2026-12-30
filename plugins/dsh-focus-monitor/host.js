@@ -533,6 +533,35 @@ async function sendNodeResponse(res, response) {
   res.end(buf)
 }
 
+function isSameOrigin(req) {
+  const headers = req?.headers ?? {}
+  const secFetchSite = String(headers['sec-fetch-site'] || '').trim().toLowerCase()
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    return false
+  }
+  const origin = headers.origin
+  if (!origin) return true
+  const host = headers.host
+  if (!host) return false
+  try {
+    return new URL(String(origin)).host.toLowerCase() === String(host).toLowerCase()
+  } catch {
+    return false
+  }
+}
+
+export async function invokeStetHostCall(hostCall, method, params) {
+  const res = await hostCall(method, params)
+  if (res && res.ok === true) {
+    return res.value
+  }
+  const code = res?.error?.code || 'rpc_error'
+  const message = res?.error?.message || `stetHost rejected ${method}`
+  const err = new Error(message)
+  err.code = code
+  throw err
+}
+
 export function apply(ctx, config = {}) {
   const profile = ctx.get?.('profileContext')
   const profileDir = typeof profile?.dir === 'string' && profile.dir.length > 0 ? profile.dir : undefined
@@ -547,7 +576,13 @@ export function apply(ctx, config = {}) {
   const queuePath = resolveQueuePath({ config })
   const service = createFocusMonitorService({
     socketPath: fallbackSocketPath,
-    rpcCall: (method, params, opts) => callStetDaemon(resolveLiveSocketPath(), method, params, opts),
+    rpcCall: (method, params, opts) => {
+      const host = ctx.get?.('stetHost')
+      if (typeof host?.hostCall === 'function') {
+        return invokeStetHostCall(host.hostCall, method, params)
+      }
+      return callStetDaemon(resolveLiveSocketPath(), method, params, opts)
+    },
     queuePath,
     logger,
     searchLimit: Number.isInteger(config.searchLimit) ? config.searchLimit : DEFAULT_SEARCH_LIMIT,
@@ -583,6 +618,13 @@ export function apply(ctx, config = {}) {
               ok: false,
               error: { code: 'method_not_allowed', message: 'Only GET and POST are supported.' },
             }, 405))
+            return
+          }
+          if (!isSameOrigin(req)) {
+            await sendNodeResponse(res, jsonResponse({
+              ok: false,
+              error: { code: 'forbidden', message: 'Cross-origin requests are not allowed.' },
+            }, 403))
             return
           }
           const body = await readJsonBody(req)

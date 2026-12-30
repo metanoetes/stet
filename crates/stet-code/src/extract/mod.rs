@@ -107,26 +107,6 @@ impl SymbolKind {
             Self::Record => "record",
         }
     }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "fn" | "function" => Some(Self::Fn),
-            "method" => Some(Self::Method),
-            "struct" => Some(Self::Struct),
-            "enum" => Some(Self::Enum),
-            "trait" => Some(Self::Trait),
-            "impl" => Some(Self::Impl),
-            "class" => Some(Self::Class),
-            "interface" => Some(Self::Interface),
-            "type" => Some(Self::Type),
-            "const" | "constant" | "var" => Some(Self::Const),
-            "module" | "mod" | "ns" | "namespace" => Some(Self::Module),
-            "macro" => Some(Self::Macro),
-            "protocol" => Some(Self::Protocol),
-            "record" => Some(Self::Record),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -147,17 +127,6 @@ impl RefKind {
             Self::TypeRef => "type_ref",
             Self::Impl => "impl",
             Self::Export => "export",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "call" => Some(Self::Call),
-            "import" => Some(Self::Import),
-            "type_ref" => Some(Self::TypeRef),
-            "impl" => Some(Self::Impl),
-            "export" => Some(Self::Export),
-            _ => None,
         }
     }
 }

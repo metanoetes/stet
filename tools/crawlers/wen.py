@@ -259,8 +259,8 @@ def default_socket_path() -> Path:
     if env_sock:
         return Path(env_sock).expanduser()
     candidates = [
-        Path("~/.dsh/profiles/web/stet/vault.sock").expanduser(),
         Path("~/.stet/vault.sock").expanduser(),
+        Path("~/.dsh/profiles/web/stet/vault.sock").expanduser(),
         Path("~/.dsh/stet/vault.sock").expanduser(),
     ]
     for p in candidates:
@@ -1894,22 +1894,22 @@ def load_api_key(env_var: Optional[str], *, allow_deepseek_fallback: bool = Fals
         val = os.environ.get(name, "").strip()
         if val:
             return val
-    # Fallback: read from ~/.hermes/.env if present (owner-readable)
-    hermes_env = Path("~/.hermes/.env").expanduser()
-    if hermes_env.exists():
-        try:
-            for line in hermes_env.read_text(encoding="utf-8", errors="ignore").splitlines():
-                s = line.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                k = k.strip().removeprefix("export ").strip()
-                if k in names:
-                    v = v.strip().strip('"').strip("'")
-                    if v:
-                        return v
-        except OSError:
-            pass
+    # Fallback: read from ~/.env if present (owner-readable)
+    for env_file in (Path("~/.env").expanduser(),):
+        if env_file.exists():
+            try:
+                for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    k = k.strip().removeprefix("export ").strip()
+                    if k in names:
+                        v = v.strip().strip('"').strip("'")
+                        if v:
+                            return v
+            except OSError:
+                pass
     return None
 
 
@@ -2227,7 +2227,7 @@ def fetch_graph_from_daemon(
     """
     Fetch readable graph from the live Stet daemon.
     - When `topic` is set, uses fast indexed `search_field` + `get_node_subgraph` (<1s!).
-    - Otherwise fetches full `field_state` so hotspots span the entire memome.
+    - Otherwise fetches a bounded console `field_state` snapshot (`scope: "console"`, up to 2000 nodes/arrows).
     """
     if load_all_species_flags:
         flags = load_daemon_flags(client, now, species=None)
@@ -2277,7 +2277,21 @@ def fetch_graph_from_daemon(
         )
         return graph, [sid for sid in seed_ids if sid in graph.nodes]
 
-    fs = client.call("field_state")
+    fs = client.call(
+        "field_state",
+        {
+            "scope": "console",
+            "include_dsh_turns": True,
+            "readable_only": True,
+            "node_limit": 2000,
+            "arrow_limit": 2000,
+        },
+    )
+    if fs.get("scoped") == "console" and fs.get("readable_only") is not True:
+        raise RuntimeError(
+            "running stet-vaultd does not support readable_only console field_state; "
+            "rebuild/restart stet-vaultd or pass --topic so vault_only closure cannot be truncated"
+        )
     graph = build_memome_graph(
         fs.get("nodes") or [], fs.get("arrows") or [], flags, now, species=filter_species
     )

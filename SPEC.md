@@ -1,7 +1,7 @@
 SPEC.md — Stet v8: Local-First Thought-Field Engine, Predictive Harness & P2P Actor Network
 Status: Supersedes v7 (posts / post_edges) and earlier Tauri-only / Nostr drafts.
 
-Primary & Sole GUI Head: Implemented as `@stet/dsh-plugin-stet` (DeepSeek Harness plugin) backed by the decoupled local Rust engine (`stet-vault`, `stet-mcp`, `stet-cli`).
+Primary & Sole GUI Head: Implemented as **6 independent modular DeepSeek Harness plugins** (`plugins/dsh-{core,draft,console,focus-monitor,cjk,brand}`) backed by the decoupled 3-plane Rust engine (`stet-ipc`, `stet-vault`, `stet-code`, `stet-mcp`, `stet-cli`).
 1. Core Thesis & Non-Negotiable Invariants
 Stet ("let it stand") is a local-first, encrypted thought-field engine, writing studio, and open signed-graph protocol (`stet-core/v1` + `stet-trace/v1`). It captures human writing, keystroke biometrics, edits, deletions, and LLM turns into a unified weighted graph; uses that graph for 3-way Hybrid GraphRAG, Author Taste Profiling, Active Mode margin assistance, and 5-axis empirical cognitive profiling; and shares opted-in public slices across a 3-layer transport ladder: **Layer A** (`.stet.jsonl` static HTTP/Git/files), **Layer B** (NIP-01 Nostr relays using the vault's NIP-06 `secp256k1` identity), and **Layer C** (direct encrypted P2P via Iroh / WebRTC for private device sync and selective non-public slice sharing).
 
@@ -10,27 +10,36 @@ Strict Authorship & Attribution Boundary: Autonomous background agents (`stet-mc
 Immutable Nodes, Mutable Draft Scratchpads: Active editing happens in a mutable `live_projections` block scratchpad (CodeMirror 6 + Automerge 3.5.0 binary CRDT state + DAG heads). Rows in `nodes` are strictly immutable and content-addressed via RFC 8785 (JCS) + BIP-340 Schnorr `author_sig`; mutable UI metadata (`ui_state`, `essay`, `title`, `pinned`, `board`, `agent_blocks`) lives in unsigned `local_meta_json` so UI actions never invalidate cryptographic signatures.
 Silent Cryptographic Provenance: Silently generate a local 24-word BIP-39 mnemonic and NIP-06 (`m/44'/1237'/0'/0/0`) `secp256k1` root keypair on first launch (recovery-phrase export lives in Settings/CLI only — zero first-launch key UI). Deterministically derive operator-linked child keypairs (`HMAC-SHA256` + root-signed `stet.delegation.v1` records) for every local AI agent/proxy (`human_accepted_ai`, `bot`, `proxy_sim`). Human-signed canon, human-accepted AI drafts, autonomous bot turns, and simulated proxy outputs remain cryptographically distinguishable everywhere.
 Fail-Closed Privacy (`vault_only`): Raw L0–L1 keystroke timings, negative space (deleted bursts, hesitations, explicit undos), and L2 burst `snapshot` nodes never cross the public `.stet.jsonl` or Nostr wire; public settled editions expose only coarse `stet-trace/v1` summaries and a selective-disclosure SHA-256 Merkle root (`trace_root_hash`). Any node marked `vault_only` (or inheriting `vault_only` via `node_effective_visibility`) is hard-blocked at the store, `stet-mcp`, LLM-dispatch, and export boundaries.
-Sole GUI Head, Decoupled Protocol Engine: `stet-vault` owns storage, graph traversal, taste/cognitive profiling, Active Mode guardrails, and wire verification. `@stet/dsh-plugin-stet` (inside DeepSeek Harness) is the sole GUI & AI harness head, while external coding/research agents connect to the exact same vault headlessly via `stet-mcp` and `stet-cli` over Unix-socket IPC (`vault.sock`).
+Sole GUI Head, Decoupled 3-Plane Engine: `stet-vault` owns Plane 1 (encrypted personal thought-field) and Plane 2 (isolated project engineering memory via `slice_id: "project:<slug>"`, `thought_field_visible = 0`); `stet-code` owns Plane 3 disposable per-worktree code intelligence (`~/.stet/code/*.db`, `code.sock`, strictly outside `vault.db`); `stet-ipc` owns shared zero-SQLCipher HTTP/socket/path primitives. Six composable DSH plugins under `plugins/dsh-*` provide the GUI head, while external coding/research agents connect headlessly via `stet-mcp` and `stet-cli`.
 2. Monorepo & Module Architecture
 stet/
 ├── contract/                   # Cross-language stet-core/v1 + stet-trace/v1 JCS/BIP-340 test vectors
 ├── packages/
 │   ├── trace/                  # @stet/trace — zero-dep TS biometric composition trace sensor (L0) + vendored CM6/Automerge 3.5.0
-│   ├── dsh-plugin-stet/        # SOLE GUI HEAD: DeepSeek Harness (DSH) 2-column Essay Workbench, 2D Burst Map & 4-tab Console
+│   ├── ui-shared/              # @stet/ui-shared — shared zero-WASM v8 field/graph helpers, Burst Map, optional bridges
 │   └── stet-bin/               # Prebuilt platform binary packages (@stet/bin-<platform>-<arch>)
+├── plugins/
+│   ├── dsh-core/               # @stet/dsh-core — host-only stet-vaultd bridge, /api/stet-v8, turn capture, collisions, Active Mode
+│   ├── dsh-draft/              # @stet/dsh-draft — native sidebarRight Draft tab (CM6 + Automerge + @stet/trace + /api/stet-essay)
+│   ├── dsh-console/            # @stet/dsh-console — lightweight 4-tab Stet Console + right-panel thread subgraph
+│   ├── dsh-focus-monitor/      # @stet/dsh-focus-monitor — reading/highlight attention sensor -> memome promote flags
+│   ├── dsh-cjk/                # @stet/dsh-cjk — standalone offline CJK phrase/pinyin/gloss annotator
+│   └── dsh-brand/              # @stet/dsh-brand — standalone Stet visual theme, mark & favicons
 └── crates/
-    ├── stet-vault/             # Core Rust engine & stet-vaultd IPC daemon (1 Writer + ReaderPool)
+    ├── stet-ipc/               # Zero-SQLCipher shared IPC, path discovery & hardened HTTP/curl transport (`serde_json` + stdlib)
+    ├── stet-vault/             # Planes 1–2 Rust engine & stet-vaultd IPC daemon (1 Writer + ReaderPool)
     │   └── src/
     │       ├── burst/          # Pure L2 deterministic trace + edit friction chunker (DiffSnapshot)
-    │       ├── field/          # Pure RRF 3-way fusion, stance-aware PPR + topological lenses, fenced context
-    │       ├── lineage/        # Pure Author Taste Profile analyzer, G1–G4 Active Mode recipes/runner, lineage parser
-    │       ├── store/          # Preserved v7 SQLCipher store (for v1..v7 migration & legacy v8Field:false tests)
-    │       └── v8/             # Unified v8/v8.1 engine: schema, NIP-06 identity, JCS signing, trace Merkle proofs,
-    │                           #   nostr, census, retrieval (homogeneous vec + TopologySnapshot), autowire (L2.5),
-    │                           #   protocol (L2 burst->graph, editions, settle gate, wire), prompt_essay, posture,
-    │                           #   sleep (align_memes), brief (get_topic_brief), active, mcp_tools, daemon
-    ├── stet-mcp/               # Rust stdio MCP gatekeeper (12 fail-closed §10.2 tools over vault.sock)
-    └── stet-cli/               # Headless unified `stet` binary (daemon, mcp, ingest, compile, census, export, import, setup, serve)
+    │       ├── field/          # Pure RRF 3-way fusion, stance-aware PPR + topological lenses
+    │       ├── lineage/        # Pure Author Taste Profile analyzer, G1–G4 Active Mode recipes/runner
+    │       ├── store/          # Shared Key, StoreError, DurableAck, and v1–v6->v7->v8 schema upgrade path
+    │       └── v8/             # Unified v8.2 engine: schema, NIP-06 identity, JCS signing, trace Merkle proofs,
+    │                           #   nostr, census, retrieval, autowire (L2.5), protocol, prompt_essay, posture,
+    │                           #   sleep, brief, active, mcp_tools, memome, crawler, densify, stances, themes,
+    │                           #   doctor, project (Plane 2), sensor_trace, daemon
+    ├── stet-code/              # Plane 3 disposable per-worktree code intelligence (tree-sitter, Lisp, FTS5, sqlite-vec, SCIP)
+    ├── stet-mcp/               # Rust stdio MCP gatekeeper (26 fail-closed domain tools + request_tools; vault.sock + code.sock + --remote)
+    └── stet-cli/               # Headless unified `stet` binary (daemon, mcp, project, code, ingest, compile, analyze, doctor, crawl, flag, drone, stances, memosomes, arrow, models, sensor, wrap, census, export, import, backup, restore, keychain, setup, serve)
 3. Compilation Pipeline & Multi-Scale Graph Floor
 Raw keystrokes and character transactions stay below the ontological graph as a lossless local substrate. The graph begins at compiled L2 boundaries, while default semantic/MCP retrieval starts at the Macro + Semantic Floor (§3.1).
 
@@ -414,23 +423,18 @@ Memetic Chromosomes & Crossing Over:
 Definition: A Census Pack is the blank set of loci; an actor's answers are the alleles; the internal supports / contradicts / abstracts / supersedes arrows wiring those answers together form a Chromosome (a linked bundle of beliefs).
 Dual Formation: Supported both as Emergent Chromosomes (tightly linked recurring subgraphs promoted to kind = 'motif') and Explicit Strands (community-packaged named anchors). Comparing Explicit − Emergent diffs exposes dogma vs. reality drift.
 Crossing Over (Recombination): When align_memes lines up homologous strands from two different demographics of thought across a Bridging Node (chiasma), a synthesizes or merges arrow splicing Segment A from one strand onto Segment B from another creates a traceable recombinant worldview. stet-vault::field scores recombinant novelty and can propose guided crossovers in Active Mode.
-10. First Head (dsh-plugin-stet) & MCP Interface (stet-mcp)
+10. Modular DSH GUI Head (`plugins/dsh-*`) & MCP Interface (`stet-mcp`)
 10.1 DeepSeek Harness, Headless Harnesses & Prompt-to-Essay Seam
-Day-1 Zero-Plugin MCP & Hook Setup: Wire `stet-mcp` (`stet mcp`) into DSH, Claude Code, Cursor, Antigravity, or Codex (`stet setup [--with-hooks]`), exposing Stet's 12 fail-closed §10.2 graph tools over `vault.sock` plus optional idempotent turn-end `stet ingest --format turns` hooks and headless `stet compile [--align]` ontology passes.
-Two-Surface DSH GUI Workbench (`@stet/dsh-plugin-stet` — Sole GUI Head):
-Surface 1 — Always-Split Left Column: Head 1-off Prompter (`dsh-slot` `@stet/trace` pre-submit ring with Substance & Friction Gate) above a draggable horizontal splitter above the vault-global **Essay Palette** (`mountV8EssayEditor`: single active vendored CodeMirror 6 + Automerge 3.5.0 + `@stet/trace` editor, debounced `save_essay_draft` with Automerge binary/heads, Active Mode profile selector [`Summoned` | `Drafting` | `Revising`], live `◈ Map` 2D Burst & Semantic Graph drawer, inline `margin_card_proposals`, `↑ Quote` (`mint_quote_span`) / `📎 Attach` (`stet:prompts_on` / `stet:quotes` / `stet:edits_draft`) seam bridge, `preview_settle_edition` pre-flight check, and non-destructive Edition `Commit` / `settle_edition`).
-Surface 2 — 4-Tab Field Console: (1) **Field & Arrows** (DAG thread tree, Reader Mode, arrow canonize/prune/vote), (2) **Burst & Semantic Map** (interactive 2D SVG visualizer mapping chronologically compiled L2 bursts, surviving `canon` vs. negative-space `ghost` `#meme` hubs, `meme_prompt_hits`, `dpo_pairs`, and settled Edition blocks), (3) **Genesis Census v1** (30 deterministic JCS prompts), and (4) **Credo & `.stet.jsonl` Wire** (`Reanalyze Voice`, Living Credo export, and peer `.stet.jsonl` verification/diff).
-10.2 stet-mcp Tool Surface (12 Fail-Closed Tools)
-search_field(query, slice_id?, kinds?, as_of?, min_score?, limit) — 3-way RRF entry (BM25 + homogeneous `nodes_vec` + `#meme` tags) defaulting to `DEFAULT_RETRIEVAL_KINDS` (§3.1) with explicit abstention floor.
-walk_arrows(seed_ids, roles?, types?, slice_id?, lens?, as_of?, min_score?, limit) — Stance-aware bi-temporal Personalized PageRank over `Arc<TopologySnapshot>` supporting `lens: "default" | "spar" | "crossover" | "lineage"` (§5.4).
-get_node_subgraph(content_node_id) — Reconstructs a single node's local directional meme-graph.
-get_topic_brief(query, slice_id?, peer_slice_id?, lens?, as_of?, max_canon?, model?) — Single-call witness-cited epistemic brief (`live_canon`, `open_tensions`, `negative_space_signals`, `pivot_trail`, `voice_and_posture`, plus `subgraph_watermark`-validated `distills` cache; §5.3).
-replay_node_lineage(doc_id, block_id) & get_recent_friction_events(doc_id, limit) — `v8` burst & negative-space lineage inspection.
-get_taste_profile() & get_cognitive_profile(scope: "self" | "peer", pubkey?, model?) — Witness-cited taste and 5-axis + per-model `ai_posture_by_model` profiles.
-compute_superposition(slice_a, slice_b?, seed_meme?, time_window?) — Cross-slice aligned consensus, contradiction heat, `A − B` differentials, and bridging nodes across `solo` and verified `peer_slice_records`.
-propose_margin_card(node_id, target_block_id, anchor_tx_id, action: "COMMENT" | "INLINE_EDIT", rationale, body, model?) — Strict proposal-only margin write enforced by `model_posture_policies`.
-propose_arrow(source_id, target_id, role, type, rationale, model?) — Creates `status = 'proposed'` arrow signed by `stet-mcp:<model>`.
-propose_node(kind: "turn_assistant" | "block", content, proposed_arrows, parent_id?, model?) — Appends an immutable `bot`-signed observation/synthesis node (`stet-mcp:<model>`, `20/hr` + `model_posture_policies` cap, never entering positive `TASTE` diction) wired exclusively via `status = 'proposed'` arrows to readable targets (`WP-U3`).
+Day-1 Zero-Plugin MCP & Hook Setup: Wire `stet-mcp` (`stet mcp`) into DSH, Claude Code, Cursor, Antigravity, Hermes, or Codex (`stet setup [--with-hooks] [--with-skills]`), exposing Stet's **26 fail-closed domain tools** (22 Plane 1–2 vault/project tools + 4 local Plane 3 `code_*` tools) plus `request_tools` progressive disclosure (`--advertise core`), optional idempotent `stet ingest` hooks, and headless `stet compile` / `stet code sync` passes.
+Modular 6-Plugin DSH GUI Studio (`plugins/dsh-{core,draft,console,focus-monitor,cjk,brand}`):
+- `@stet/dsh-core` (0 KB browser JS): Host-only `stet-vaultd` + `/api/stet-v8`, DSH turn capture, `<stet_collisions>`, `stet_field` agent tool, background semantic embedder, Active Mode G1–G4, and Cordis `stetHost` service.
+- `@stet/dsh-draft`: Native `sidebarRight` `Draft` tab (`mountV8EssayEditor`: CodeMirror 6 + Automerge 3.5.0 + `@stet/trace`, 600ms debounced `save_essay_draft`, 8.2s burst sealing, Active Mode profile selector, `◈ Map` 2D Burst drawer, Ghost Replay, Margin Rail, atomic `.md` bridge `/api/stet-essay`, `stet_composition` tool).
+- `@stet/dsh-console`: Lightweight 4-tab `Stet` Console + right-panel thread subgraph (Memome Radial Hasse, bounded Field & Arrows, Genesis Census v1, Credo & `.stet.jsonl` Wire + Model Routing).
+- Optional standalone companions: `@stet/dsh-focus-monitor` (attention → memome `promote` flags), `@stet/dsh-cjk` (offline CJK phrase/pinyin/gloss annotator), `@stet/dsh-brand` (archival paper/obsidian theme).
+10.2 stet-mcp Tool Surface (26 Fail-Closed Domain Tools + `request_tools`)
+- **Thought & Project (22 tools over `vault.sock` or `--remote`):** `search_field`, `query_timeline`, `get_nodes`, `get_topic_brief`, `propose_node`, `record_project_note`, `get_taste_profile`, `get_cognitive_profile`, `propose_margin_card`, `replay_node_lineage`, `get_recent_friction_events`, `get_subconscious_inbox`, `get_memome_strands`, `list_memome_flags`, `set_memome_flag`, `get_meme_web`, `get_chronology_findings`, `walk_arrows`, `get_node_subgraph`, `get_session_turns`, `propose_arrow`, `compute_superposition`.
+- **Plane 3 Code Intelligence (4 strictly-local tools over `code.sock`):** `code_search`, `code_symbol`, `code_context` (2-RPC cross-plane join with Plane 2 project decisions), `code_sync`.
+- **Progressive Disclosure:** `request_tools` unlocks named toolsets (`writing`, `memome`, `graph`, `code`, `peer`, `all`) under `--advertise core`.
 11. Phased Implementation Plan & Verification Gates
 Execute one stage at a time. Never advance until the current stage's headless automated test gate is green and committed, and update docs/STATUS.md after every work package.
 

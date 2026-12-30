@@ -872,8 +872,7 @@ fn target_is_current(claim: &ActiveClaim, current: (i64, Option<String>)) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lineage::manual_sweep::{run_manual_sweep, ManualSweep, SweepOutcome};
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::rc::Rc;
 
     struct Scripted {
@@ -960,27 +959,6 @@ mod tests {
         comment_json_for_node("n_one", text)
     }
 
-    struct AlwaysCard {
-        gate_calls: usize,
-        draft_calls: usize,
-    }
-
-    impl ActiveModelTransport for AlwaysCard {
-        fn gate(&mut self, request: &ActiveModelRequest) -> Result<String, String> {
-            self.gate_calls += 1;
-            Ok(comment_json_for_node(&request.node_id, "gate"))
-        }
-
-        fn draft(
-            &mut self,
-            request: &ActiveModelRequest,
-            _gate_card: &CardDraft,
-        ) -> Result<String, String> {
-            self.draft_calls += 1;
-            Ok(comment_json_for_node(&request.node_id, "draft"))
-        }
-    }
-
     fn context() -> RecipeContext {
         let burst: crate::burst::DiffSnapshot = serde_json::from_value(serde_json::json!({
             "schema": "stet.burst.v1", "burst_id": 1, "post_id": "p_one", "node_id": "n_one",
@@ -1004,21 +982,6 @@ mod tests {
         context.current_tx_id = 9;
         context.now_ms = 1_000_000;
         context
-    }
-
-    fn sweep_context(index: usize) -> RecipeContext {
-        let mut context = context();
-        let node_id = format!("n_{index}");
-        context.node_id = node_id.clone();
-        context.current_text = Some(format!("Now {index}"));
-        context.burst.node_id = Some(node_id);
-        context.burst.burst_id = Some(100 + index as i64);
-        context.now_ms = 1_000_000 + index as i64 * 90_000;
-        context
-    }
-
-    fn sweep_current(context: &RecipeContext) -> (i64, Option<String>) {
-        (context.current_tx_id, context.current_text.clone())
     }
 
     #[test]
@@ -1247,115 +1210,6 @@ mod tests {
     }
 
     #[test]
-    fn manual_sweep_pauses_at_budget_then_resumes_to_the_five_card_cap() {
-        let contexts: Vec<_> = (0..6).map(sweep_context).collect();
-        let mut runner = ActiveModeRunner::new(ActiveProfile::Summoned);
-        let mut sweep = ManualSweep::default();
-        let mut transport = AlwaysCard {
-            gate_calls: 0,
-            draft_calls: 0,
-        };
-        let mut current = sweep_current;
-        let mut never_cancel = || false;
-        let first = run_manual_sweep(
-            &mut sweep,
-            &contexts,
-            &mut runner,
-            &mut transport,
-            &mut current,
-            &mut never_cancel,
-        );
-        assert_eq!(
-            first,
-            SweepOutcome::BudgetPaused {
-                next_index: 3,
-                cards_created: 3
-            }
-        );
-        assert_eq!(sweep.created_card_ids.len(), 3);
-        assert_eq!(runner.unresolved_card_count("p_one"), 3);
-
-        let created = sweep.created_card_ids.clone();
-        for card_id in created {
-            assert!(runner.resolve_card(card_id));
-        }
-        assert_eq!(runner.unresolved_card_count("p_one"), 0);
-        let resumed = run_manual_sweep(
-            &mut sweep,
-            &contexts,
-            &mut runner,
-            &mut transport,
-            &mut current,
-            &mut never_cancel,
-        );
-        assert_eq!(resumed, SweepOutcome::CapReached { cards_created: 5 });
-        assert_eq!(
-            sweep.next_index, 5,
-            "the sixth context is beyond the 5-card cap"
-        );
-        assert_eq!(sweep.created_card_ids.len(), 5);
-        assert_eq!(runner.unresolved_card_count("p_one"), 2);
-    }
-
-    #[test]
-    fn manual_sweep_is_one_card_per_node_and_can_cancel_mid_sweep() {
-        let mut duplicate = sweep_context(1);
-        duplicate.node_id = "n_0".into();
-        duplicate.current_text = Some("Now 0".into());
-        duplicate.burst.node_id = Some("n_0".into());
-        let contexts = vec![sweep_context(0), duplicate];
-        let mut runner = ActiveModeRunner::new(ActiveProfile::Summoned);
-        let mut sweep = ManualSweep::default();
-        let mut transport = AlwaysCard {
-            gate_calls: 0,
-            draft_calls: 0,
-        };
-        let mut current = sweep_current;
-        let mut never_cancel = || false;
-        let outcome = run_manual_sweep(
-            &mut sweep,
-            &contexts,
-            &mut runner,
-            &mut transport,
-            &mut current,
-            &mut never_cancel,
-        );
-        assert_eq!(outcome, SweepOutcome::Completed { cards_created: 1 });
-        assert_eq!(runner.unresolved_card_count("p_one"), 1);
-
-        let contexts: Vec<_> = (0..5).map(sweep_context).collect();
-        let mut runner = ActiveModeRunner::new(ActiveProfile::Summoned);
-        let mut sweep = ManualSweep::default();
-        let mut transport = AlwaysCard {
-            gate_calls: 0,
-            draft_calls: 0,
-        };
-        let mut current = sweep_current;
-        let calls = Cell::new(0usize);
-        let mut cancel_after_first = || {
-            calls.set(calls.get() + 1);
-            calls.get() > 1
-        };
-        let outcome = run_manual_sweep(
-            &mut sweep,
-            &contexts,
-            &mut runner,
-            &mut transport,
-            &mut current,
-            &mut cancel_after_first,
-        );
-        assert_eq!(outcome, SweepOutcome::Cancelled { cards_created: 1 });
-        assert!(sweep.finished);
-        assert_eq!(sweep.created_card_ids.len(), 1);
-        assert_eq!(runner.unresolved_card_count("p_one"), 1);
-        assert_eq!(
-            runner.cards().len(),
-            1,
-            "cancel leaves created cards in place"
-        );
-    }
-
-    #[test]
     fn valid_gate_then_valid_draft_registers_one_card() {
         let mut runner = ActiveModeRunner::new(ActiveProfile::Revising);
         let context = context();
@@ -1391,97 +1245,13 @@ mod tests {
     }
 
     #[test]
-    fn vault_persisted_cards_seed_guardrails_and_sync_resolution() {
-        use crate::store::{
-            ActorKind, Key, MarginCardStatus, NewActor, NewChange, NewMarginCard, NewPost,
-            NodeInput, NodeKind, Vault, Visibility,
-        };
-
-        let vault = Vault::open_in_memory(Key::from_bytes([0x44; 32])).unwrap();
-        let human = [0x11; 32];
-        let bot = [0x21; 32];
-        vault
-            .create_actor(NewActor {
-                pubkey: human,
-                kind: ActorKind::Human,
-                label: "author".into(),
-                parent_pubkey: None,
-                created_at: 1,
-            })
-            .unwrap();
-        vault
-            .create_actor(NewActor {
-                pubkey: bot,
-                kind: ActorKind::Bot,
-                label: "bot".into(),
-                parent_pubkey: Some(human),
-                created_at: 2,
-            })
-            .unwrap();
-        vault
-            .create_post(NewPost {
-                post_id: "p_one".into(),
-                parent_post_id: None,
-                author_pubkey: human,
-                board: "stet".into(),
-                visibility: Visibility::Canon,
-                vault_only: false,
-                created_at: 3,
-            })
-            .unwrap();
-        vault
-            .append_change(NewChange {
-                post_id: "p_one".into(),
-                author_pubkey: human,
-                change_hash: [0x55; 32],
-                heads: vec!["h".into()],
-                change_bytes: vec![1, 2, 3],
-                created_at: 4,
-                base_tx_id: None,
-                nodes: Some(vec![NodeInput {
-                    node_id: "n_one".into(),
-                    ordinal: 0,
-                    kind: NodeKind::Paragraph,
-                    text: "Now".into(),
-                    attribution_json: "[]".into(),
-                }]),
-            })
-            .unwrap();
-        for id in ["mc_1", "mc_2", "mc_3"] {
-            vault
-                .add_margin_card(NewMarginCard {
-                    card_id: id.into(),
-                    post_id: "p_one".into(),
-                    target_node_id: "n_one".into(),
-                    author_pubkey: bot,
-                    recipe: "cut_check".into(),
-                    kind: "comment".into(),
-                    body: "A note.".into(),
-                    diff_from: None,
-                    diff_to: None,
-                    rationale: "relevant".into(),
-                    evidence_json: "{}".into(),
-                    created_at: 1_000_000,
-                })
-                .unwrap();
-        }
-        let cards = vault.list_margin_cards("p_one").unwrap();
+    fn persisted_cards_seed_guardrails_and_sync_resolution() {
         let mut runner = ActiveModeRunner::new(ActiveProfile::Revising);
-        for card in &cards {
-            runner.observe_persistent_card(
-                &card.card_id,
-                &card.post_id,
-                card.created_at,
-                card.status == MarginCardStatus::Proposed,
-            );
+        for id in ["mc_1", "mc_2", "mc_3"] {
+            runner.observe_persistent_card(id, "p_one", 1_000_000, true);
         }
         let before_resync = runner.cards().len();
-        runner.observe_persistent_card(
-            &cards[0].card_id,
-            &cards[0].post_id,
-            cards[0].created_at,
-            true,
-        );
+        runner.observe_persistent_card("mc_1", "p_one", 1_000_000, true);
         assert_eq!(
             runner.cards().len(),
             before_resync,
@@ -1495,23 +1265,14 @@ mod tests {
         );
 
         // A stored human dismissal syncs to the current session mute.
-        vault
-            .resolve_margin_card("mc_1", &human, MarginCardStatus::Dismissed, None, 1_000_010)
-            .unwrap();
         assert!(runner.mark_persistent_card_resolved("mc_1", true));
         assert!(runner.is_muted("p_one"));
 
         // A fresh session seeded from the same rows gets cooldown but not yesterday's mute.
         let mut fresh = ActiveModeRunner::new(ActiveProfile::Revising);
-        let changed = vault.list_margin_cards("p_one").unwrap();
-        for card in &changed {
-            fresh.observe_persistent_card(
-                &card.card_id,
-                &card.post_id,
-                card.created_at,
-                card.status == MarginCardStatus::Proposed,
-            );
-        }
+        fresh.observe_persistent_card("mc_1", "p_one", 1_000_000, false);
+        fresh.observe_persistent_card("mc_2", "p_one", 1_000_000, true);
+        fresh.observe_persistent_card("mc_3", "p_one", 1_000_000, true);
         assert!(!fresh.is_muted("p_one"));
         let mut context = context();
         context.now_ms = 1_000_000; // within 90 s of committed cards

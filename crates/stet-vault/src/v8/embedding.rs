@@ -234,18 +234,7 @@ pub fn project_to_unit_384(raw: &[f32]) -> Option<[f32; EMBEDDING_DIM]> {
 
 /// True when `host` resolves strictly to loopback (`localhost`, `127.0.0.0/8`, `::1`).
 pub fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    if trimmed == "localhost" || trimmed == "::1" || trimmed == "127.0.0.1" {
-        return true;
-    }
-    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
-        return ip.is_loopback();
-    }
-    false
+    stet_ipc::http::is_loopback_host(host)
 }
 
 /// Pluggable semantic query/document embedder hosted inside `stet-vaultd`.
@@ -399,13 +388,13 @@ pub struct HttpQueryEmbedder {
 
 impl HttpQueryEmbedder {
     pub fn from_config(cfg: &EmbedderConfig) -> Result<Self, String> {
-        if super::routing::contains_header_control_chars(&cfg.endpoint) {
+        if stet_ipc::http::contains_header_control_chars(&cfg.endpoint) {
             return Err("embedding endpoint URL must not contain CR, LF, or NUL bytes".into());
         }
         if cfg
             .api_key
             .as_deref()
-            .is_some_and(super::routing::contains_header_control_chars)
+            .is_some_and(stet_ipc::http::contains_header_control_chars)
         {
             return Err("embedding API key must not contain CR, LF, or NUL bytes".into());
         }
@@ -418,8 +407,8 @@ impl HttpQueryEmbedder {
             if sock_path.is_empty() {
                 return Err("unix:// embedding socket path must not be empty".into());
             }
-            if super::routing::contains_header_control_chars(sock_path)
-                || super::routing::contains_header_control_chars(req_path)
+            if stet_ipc::http::contains_header_control_chars(sock_path)
+                || stet_ipc::http::contains_header_control_chars(req_path)
             {
                 return Err(
                     "unix:// embedding socket/path must not contain CR, LF, or NUL bytes".into(),
@@ -465,8 +454,8 @@ impl HttpQueryEmbedder {
         if host.trim().is_empty() {
             return Err("embedding URL host must not be empty".into());
         }
-        if super::routing::contains_header_control_chars(&host)
-            || super::routing::contains_header_control_chars(path)
+        if stet_ipc::http::contains_header_control_chars(&host)
+            || stet_ipc::http::contains_header_control_chars(path)
         {
             return Err(
                 "embedding endpoint host/path must not contain CR, LF, or NUL bytes".into(),
@@ -564,11 +553,12 @@ impl HttpQueryEmbedder {
             } else {
                 format!("https://{host_part}:{}{}", self.port, self.path)
             };
-            return super::routing::post_https_via_curl_stdin(
+            return stet_ipc::http::post_https_via_curl_stdin(
                 &url,
                 self.api_key.as_deref(),
                 &payload,
                 io_timeout,
+                stet_ipc::http::DEFAULT_MAX_HTTP_RESPONSE_BYTES,
             )
             .map_err(|msg| {
                 let lower = msg.to_ascii_lowercase();
@@ -859,91 +849,15 @@ impl QueryEmbedder for HttpQueryEmbedder {
 }
 
 pub(crate) fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), String> {
-    let auth = authority.trim();
-    if let Some(rest) = auth.strip_prefix('[') {
-        let end = rest
-            .find(']')
-            .ok_or_else(|| format!("malformed IPv6 host in `{authority}`"))?;
-        let host = rest[..end].to_owned();
-        let after = &rest[end + 1..];
-        let port = if let Some(p) = after.strip_prefix(':') {
-            p.parse::<u16>()
-                .map_err(|_| format!("invalid port in `{authority}`"))?
-        } else {
-            default_port
-        };
-        return Ok((host, port));
-    }
-    if let Some((h, p)) = auth.rsplit_once(':') {
-        if !h.contains(':') {
-            let port = p
-                .parse::<u16>()
-                .map_err(|_| format!("invalid port in `{authority}`"))?;
-            return Ok((h.to_owned(), port));
-        }
-    }
-    Ok((auth.to_owned(), default_port))
+    stet_ipc::http::parse_host_port(authority, default_port)
 }
 
 pub(crate) fn decode_http_response(raw: &[u8]) -> Result<(u16, String), String> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response headers".to_owned())?;
-    let header_text = std::str::from_utf8(&raw[..split]).map_err(|e| e.to_string())?;
-    let body_bytes = &raw[split + 4..];
-    let first_line = header_text
-        .lines()
-        .next()
-        .ok_or_else(|| "empty HTTP status line".to_owned())?;
-    let status = first_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| format!("invalid HTTP status line `{first_line}`"))?;
-    let chunked = header_text.lines().any(|line| {
-        line.to_ascii_lowercase().starts_with("transfer-encoding:")
-            && line.to_ascii_lowercase().contains("chunked")
-    });
-    let decoded = if chunked {
-        decode_chunked_body(body_bytes)?
-    } else {
-        body_bytes.to_vec()
-    };
-    let text = String::from_utf8(decoded).map_err(|e| e.to_string())?;
-    Ok((status, text))
+    stet_ipc::http::decode_http_response(raw)
 }
 
-fn decode_chunked_body(mut slice: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let crlf = slice
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| "malformed chunked encoding".to_owned())?;
-        let size_hex = std::str::from_utf8(&slice[..crlf])
-            .map_err(|e| e.to_string())?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| format!("invalid chunk size `{size_hex}`"))?;
-        slice = &slice[crlf + 2..];
-        if len == 0 {
-            break;
-        }
-        let needed = len
-            .checked_add(2)
-            .ok_or_else(|| format!("chunk size overflow `{size_hex}`"))?;
-        if slice.len() < needed {
-            return Err("truncated HTTP chunk payload".into());
-        }
-        out.extend_from_slice(&slice[..len]);
-        slice = &slice[needed..];
-    }
-    Ok(out)
-}
+#[cfg(test)]
+use stet_ipc::http::decode_chunked_body;
 
 fn parse_embeddings_json(
     body: &str,

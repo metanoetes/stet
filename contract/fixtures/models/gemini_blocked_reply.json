@@ -1,6 +1,0 @@
-{
-  "promptFeedback": {
-    "blockReason": "SAFETY",
-    "safetyRatings": [ { "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "probability": "NEGLIGIBLE" } ]
-  }
-}

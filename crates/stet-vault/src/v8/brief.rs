@@ -15,11 +15,12 @@ use crate::store::StoreError;
 
 use super::mcp_tools::{McpToolError, SuperpositionRequest};
 use super::model::{ArrowRole, ArrowStatus, ArrowType, AuthorRole, Node, NodeKind};
-use super::posture::{normalize_optional_model_id, ModelAiPosture};
+use super::posture::{normalize_optional_model_id, ModelAiPosture, HIGH_CONF_STANCE_THRESHOLD};
 use super::retrieval::{
     compute_rocchio_vector_in_conn, extract_node_turn_index, hydrate_readable_nodes_by_ids_in_conn,
     normalize_dedup_content, query_active_human_preference_edges_in_conn,
-    rocchio_expand_semantic_candidates_in_conn, ActivePreferenceEdge, BroadcastDedupTracker,
+    query_active_proposed_pushback_edges_in_conn, rocchio_expand_semantic_candidates_in_conn,
+    ActivePreferenceEdge, ActiveProposedPushbackEdge, BroadcastDedupTracker,
     SearchFieldExtendedRequest, TopologyLens, TopologySnapshot, WalkArrowsRequest,
     SESSION_TURN_DEDUP_WINDOW_MS,
 };
@@ -201,12 +202,40 @@ pub struct BriefSynthesisItem {
     pub created_at: i64,
 }
 
-/// One human-signed `preference.prefers` / `preference.rejects` decision pairing a human
-/// `TurnUser` reaction with a `TurnAssistant` proposal in [`TopicBrief::human_decisions`].
+/// One human-signed `preference.prefers` / `preference.rejects` / `associative.stet:refines`
+/// decision pairing a human `TurnUser` reaction with a `TurnAssistant` proposal in
+/// [`TopicBrief::human_decisions`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HumanDecisionEntry {
-    /// `"endorsed"` (`preference.prefers`) or `"rejected"` (`preference.rejects`).
+    /// `"endorsed"` (`preference.prefers`), `"rejected"` (`preference.rejects`), or `"refined"` (`associative.stet:refines`).
     pub stance: String,
+    pub user_node_id: String,
+    pub user_trigger: String,
+    pub assistant_node_id: String,
+    pub assistant_excerpt: String,
+    pub created_at: i64,
+    pub date_iso: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub score: f64,
+}
+
+/// One high-confidence (`>= 0.80`) bot-`proposed` conversational pushback (`preference.rejects`
+/// or `associative.stet:refines`) pairing a human `TurnUser` reaction with a `TurnAssistant`
+/// proposal in [`TopicBrief::tentative_decisions`] (kept strictly separate from canon
+/// [`TopicBrief::human_decisions`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TentativeDecisionEntry {
+    /// `"rejected"` (`preference.rejects`) or `"refined"` (`associative.stet:refines`).
+    pub stance: String,
+    pub arrow_id: String,
+    /// Always `"proposed"` — never auto-promoted to human `canon`.
+    pub status: String,
+    pub confidence: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_model: Option<String>,
     pub user_node_id: String,
     pub user_trigger: String,
     pub assistant_node_id: String,
@@ -251,6 +280,10 @@ pub struct TopicBrief {
     pub prompt_quotes: Vec<super::credo_prompts::PromptQuoteHit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub human_decisions: Vec<HumanDecisionEntry>,
+    /// High-confidence (`>= 0.80`) bot-`proposed` conversational rejections and refinements
+    /// touching the topic neighborhood (kept strictly separate from canon `human_decisions`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tentative_decisions: Vec<TentativeDecisionEntry>,
     /// Unread/surfaced salient crawler findings anchored to nodes/memes in this topic region.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subconscious_inbox: Vec<super::memome::RegionInboxItem>,
@@ -300,19 +333,7 @@ fn brief_lexical_query_terms(query: &str) -> Vec<String> {
     terms
 }
 
-fn extract_node_session_id(meta_json: &str) -> Option<String> {
-    let val: Value = serde_json::from_str(meta_json).ok()?;
-    val.get("session_id")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            val.get("dsh")
-                .and_then(|d| d.get("session_id"))
-                .and_then(Value::as_str)
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
+use super::util::extract_node_session_id_str as extract_node_session_id;
 
 fn extract_node_source_ref(meta_json: &str) -> Option<String> {
     let val: Value = serde_json::from_str(meta_json).ok()?;
@@ -734,6 +755,7 @@ impl Vault {
                 chronology_findings: Vec::new(),
                 prompt_quotes: Vec::new(),
                 human_decisions: Vec::new(),
+                tentative_decisions: Vec::new(),
                 subconscious_inbox: Vec::new(),
                 voice_and_posture: voice,
             });
@@ -1891,54 +1913,6 @@ impl Vault {
             });
             ghost_memes.truncate(8);
 
-            // Match up to 3 visible `dpo_pairs` contrasts tied to relevant memes or neighborhood nodes.
-            let mut dpo_subjects: Vec<String> = relevant_memes.iter().cloned().collect();
-            for item in &live_canon {
-                dpo_subjects.push(item.node_id.clone());
-                if let Some(pid) = &item.parent_id {
-                    if snapshot.readable_node_at(pid, as_of).is_some() {
-                        dpo_subjects.push(pid.clone());
-                    }
-                }
-            }
-            dpo_subjects.sort();
-            dpo_subjects.dedup();
-            let mut dpo_contrasts = Vec::new();
-            if !dpo_subjects.is_empty() {
-                let placeholders = (1..=dpo_subjects.len())
-                    .map(|i| format!("?{i}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let as_of_param = dpo_subjects.len() + 1;
-                let sql = format!(
-                    "SELECT d.id, d.meme_or_node_id, d.signal_source, d.preferred_text, \
-                            d.rejected_text, d.weight \
-                     FROM dpo_pairs d \
-                     LEFT JOIN node_effective_visibility ev ON ev.node_id = d.meme_or_node_id \
-                     WHERE d.meme_or_node_id IN ({placeholders}) \
-                       AND d.created_at <= ?{as_of_param} \
-                       AND COALESCE(ev.effective_visibility, 'public') <> 'vault_only' \
-                     ORDER BY d.weight DESC, d.created_at DESC, d.id ASC LIMIT 3"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let mut bound_vals: Vec<rusqlite::types::Value> = dpo_subjects
-                    .iter()
-                    .map(|s| rusqlite::types::Value::Text(s.clone()))
-                    .collect();
-                bound_vals.push(rusqlite::types::Value::Integer(as_of));
-                let rows = stmt.query_map(params_from_iter(bound_vals.iter()), |r| {
-                    Ok(BriefDpoContrast {
-                        pair_id: r.get(0)?,
-                        subject_id: r.get(1)?,
-                        signal_source: r.get(2)?,
-                        preferred_text: excerpt(&r.get::<_, String>(3)?, 200),
-                        rejected_text: excerpt(&r.get::<_, String>(4)?, 200),
-                        weight: r.get(5)?,
-                    })
-                })?;
-                dpo_contrasts = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            }
-
             let mut pivot_trail = Vec::new();
             for (vf, aid, new_id, old_id) in pivot_pairs {
                 let gloss_sql = format!(
@@ -2215,6 +2189,10 @@ impl Vault {
                 };
                 let lex_bonus = (0.5 * lex_coverage) / (1.0 + (kept_lex_idx as f64) * 0.15);
                 kept_lex_idx += 1;
+                decision_candidate_scores
+                    .entry(p.node_id.clone())
+                    .and_modify(|prev| *prev = prev.max(lex_bonus))
+                    .or_insert(lex_bonus);
                 merged_prompts
                     .entry(p.node_id.clone())
                     .and_modify(|(score, existing)| {
@@ -2492,6 +2470,217 @@ impl Vault {
                 });
             }
 
+            let canon_decision_pairs: BTreeSet<(String, String)> = decision_rows
+                .iter()
+                .map(|(entry, _)| (entry.user_node_id.clone(), entry.assistant_node_id.clone()))
+                .collect();
+            let mut tentative_decision_rows: Vec<(TentativeDecisionEntry, String, String)> =
+                Vec::new();
+            if !decision_candidate_ids.is_empty() {
+                let raw_proposed_edges = query_active_proposed_pushback_edges_in_conn(
+                    conn,
+                    &decision_candidate_ids,
+                    as_of,
+                    HIGH_CONF_STANCE_THRESHOLD,
+                )?;
+                let mut eligible_proposed: Vec<ActiveProposedPushbackEdge> = Vec::new();
+                let mut endpoint_ids: BTreeSet<String> = BTreeSet::new();
+                for edge in raw_proposed_edges {
+                    if distill_source_ids.contains(&edge.user_node_id)
+                        || distill_source_ids.contains(&edge.assistant_node_id)
+                        || canon_decision_pairs
+                            .contains(&(edge.user_node_id.clone(), edge.assistant_node_id.clone()))
+                    {
+                        continue;
+                    }
+                    let Some(user_meta) = snapshot.readable_node_at(&edge.user_node_id, as_of)
+                    else {
+                        continue;
+                    };
+                    let Some(asst_meta) = snapshot.readable_node_at(&edge.assistant_node_id, as_of)
+                    else {
+                        continue;
+                    };
+                    if user_meta.kind != NodeKind::TurnUser
+                        || user_meta.author_role != AuthorRole::Human
+                        || asst_meta.kind != NodeKind::TurnAssistant
+                    {
+                        continue;
+                    }
+                    endpoint_ids.insert(edge.user_node_id.clone());
+                    endpoint_ids.insert(edge.assistant_node_id.clone());
+                    eligible_proposed.push(edge);
+                }
+                if !eligible_proposed.is_empty() {
+                    let id_vec: Vec<String> = endpoint_ids.into_iter().collect();
+                    let readable_endpoints = hydrate_readable_nodes_by_ids_in_conn(conn, &id_vec)?;
+                    let mut seen_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+                    for edge in eligible_proposed {
+                        let Some(user_node) = readable_endpoints.get(&edge.user_node_id) else {
+                            continue;
+                        };
+                        let Some(asst_node) = readable_endpoints.get(&edge.assistant_node_id)
+                        else {
+                            continue;
+                        };
+                        if user_node.created_at > as_of || asst_node.created_at > as_of {
+                            continue;
+                        }
+                        if is_self_echo_turn(user_node, &query, as_of, exclude_session_id.as_deref())
+                        {
+                            continue;
+                        }
+                        let user_session = extract_node_session_id(&user_node.meta_json);
+                        let asst_session = extract_node_session_id(&asst_node.meta_json);
+                        if exclude_session_id.as_deref().is_some_and(|ex_sid| {
+                            user_session.as_deref() == Some(ex_sid)
+                                || asst_session.as_deref() == Some(ex_sid)
+                        }) {
+                            continue;
+                        }
+                        if !seen_pairs.insert((user_node.id.clone(), asst_node.id.clone())) {
+                            continue;
+                        }
+                        let user_score = decision_candidate_scores
+                            .get(&user_node.id)
+                            .copied()
+                            .unwrap_or(0.0);
+                        let asst_score = decision_candidate_scores
+                            .get(&asst_node.id)
+                            .copied()
+                            .unwrap_or(0.0);
+                        let score = user_score.max(asst_score);
+                        let created_at = user_node.created_at;
+                        tentative_decision_rows.push((
+                            TentativeDecisionEntry {
+                                stance: edge.stance.to_owned(),
+                                arrow_id: edge.arrow_id.clone(),
+                                status: "proposed".to_owned(),
+                                confidence: edge.confidence,
+                                rationale: edge.rationale,
+                                classifier_model: edge.classifier_model,
+                                user_node_id: user_node.id.clone(),
+                                user_trigger: trim_excerpt_max_chars(&user_node.content, 160),
+                                assistant_node_id: asst_node.id.clone(),
+                                assistant_excerpt: trim_excerpt_max_chars(&asst_node.content, 480),
+                                created_at,
+                                date_iso: super::routing::format_epoch_ms_iso_date(created_at),
+                                session_id: user_session.or(asst_session),
+                                score,
+                            },
+                            edge.arrow_id,
+                            normalize_dedup_content(&asst_node.content),
+                        ));
+                    }
+                }
+            }
+            tentative_decision_rows.sort_by(|a, b| {
+                b.0.score
+                    .total_cmp(&a.0.score)
+                    .then_with(|| b.0.confidence.total_cmp(&a.0.confidence))
+                    .then_with(|| b.0.created_at.cmp(&a.0.created_at))
+                    .then_with(|| a.0.user_node_id.cmp(&b.0.user_node_id))
+                    .then_with(|| a.0.assistant_node_id.cmp(&b.0.assistant_node_id))
+            });
+            let mut seen_tent_broadcasts: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
+            let mut deduped_tentative: Vec<(TentativeDecisionEntry, String)> =
+                Vec::with_capacity(tentative_decision_rows.len());
+            for (entry, arrow_id, norm_asst) in tentative_decision_rows {
+                if !norm_asst.is_empty() {
+                    let key = (entry.stance.clone(), norm_asst);
+                    let timestamps = seen_tent_broadcasts.entry(key).or_default();
+                    if timestamps
+                        .iter()
+                        .any(|&ts| entry.created_at.abs_diff(ts) <= SESSION_TURN_DEDUP_WINDOW_MS)
+                    {
+                        continue;
+                    }
+                    timestamps.push(entry.created_at);
+                }
+                deduped_tentative.push((entry, arrow_id));
+            }
+            let mut tentative_decision_rows = deduped_tentative;
+            tentative_decision_rows.truncate(6);
+            if lens == TopologyLens::Lineage {
+                tentative_decision_rows.sort_by(|a, b| {
+                    a.0.created_at
+                        .cmp(&b.0.created_at)
+                        .then_with(|| a.0.user_node_id.cmp(&b.0.user_node_id))
+                        .then_with(|| a.0.assistant_node_id.cmp(&b.0.assistant_node_id))
+                });
+            }
+
+            // Match up to 6 visible `dpo_pairs` contrasts tied to relevant memes, canon nodes,
+            // prompt quotes, or human/tentative conversational decisions in this neighborhood.
+            let mut dpo_subjects: Vec<String> = relevant_memes.iter().cloned().collect();
+            for item in &live_canon {
+                dpo_subjects.push(item.node_id.clone());
+                if let Some(pid) = &item.parent_id {
+                    if snapshot.readable_node_at(pid, as_of).is_some() {
+                        dpo_subjects.push(pid.clone());
+                    }
+                }
+            }
+            for item in &prompt_quotes {
+                dpo_subjects.push(item.node_id.clone());
+            }
+            for (item, _) in &decision_rows {
+                dpo_subjects.push(item.user_node_id.clone());
+                dpo_subjects.push(item.assistant_node_id.clone());
+            }
+            for (item, _) in &tentative_decision_rows {
+                dpo_subjects.push(item.user_node_id.clone());
+                dpo_subjects.push(item.assistant_node_id.clone());
+            }
+            dpo_subjects.sort();
+            dpo_subjects.dedup();
+            let mut dpo_contrasts = Vec::new();
+            if !dpo_subjects.is_empty() {
+                let placeholders = (1..=dpo_subjects.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let as_of_param = dpo_subjects.len() + 1;
+                let sql = format!(
+                    "SELECT d.id, d.meme_or_node_id, d.signal_source, d.preferred_text, \
+                            d.rejected_text, d.weight \
+                     FROM dpo_pairs d \
+                     LEFT JOIN node_effective_visibility ev ON ev.node_id = d.meme_or_node_id \
+                     WHERE d.meme_or_node_id IN ({placeholders}) \
+                       AND d.created_at <= ?{as_of_param} \
+                       AND COALESCE(ev.effective_visibility, 'public') <> 'vault_only' \
+                     ORDER BY d.weight DESC, d.created_at DESC, d.id ASC LIMIT 24"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut bound_vals: Vec<rusqlite::types::Value> = dpo_subjects
+                    .iter()
+                    .map(|s| rusqlite::types::Value::Text(s.clone()))
+                    .collect();
+                bound_vals.push(rusqlite::types::Value::Integer(as_of));
+                let rows = stmt.query_map(params_from_iter(bound_vals.iter()), |r| {
+                    Ok(BriefDpoContrast {
+                        pair_id: r.get(0)?,
+                        subject_id: r.get(1)?,
+                        signal_source: r.get(2)?,
+                        preferred_text: excerpt(&r.get::<_, String>(3)?, 200),
+                        rejected_text: excerpt(&r.get::<_, String>(4)?, 200),
+                        weight: r.get(5)?,
+                    })
+                })?;
+                let mut seen_dpo_keys = BTreeSet::new();
+                for row in rows {
+                    let contrast = row?;
+                    if seen_dpo_keys
+                        .insert((contrast.subject_id.clone(), contrast.preferred_text.clone()))
+                    {
+                        dpo_contrasts.push(contrast);
+                        if dpo_contrasts.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+            }
+
             let mut watermark_nodes: BTreeSet<String> = BTreeSet::new();
             for item in &live_canon {
                 watermark_nodes.insert(item.node_id.clone());
@@ -2517,6 +2706,11 @@ impl Vault {
                 watermark_nodes.insert(item.assistant_node_id.clone());
                 active_subgraph_arrows.insert(arrow_id.clone());
             }
+            for (item, arrow_id) in &tentative_decision_rows {
+                watermark_nodes.insert(item.user_node_id.clone());
+                watermark_nodes.insert(item.assistant_node_id.clone());
+                active_subgraph_arrows.insert(arrow_id.clone());
+            }
             let subgraph_watermark = compute_subgraph_watermark(
                 &watermark_nodes,
                 &active_subgraph_arrows,
@@ -2538,6 +2732,10 @@ impl Vault {
                 anchor_ids.insert(item.node_id.clone());
             }
             for (item, _) in &decision_rows {
+                anchor_ids.insert(item.user_node_id.clone());
+                anchor_ids.insert(item.assistant_node_id.clone());
+            }
+            for (item, _) in &tentative_decision_rows {
                 anchor_ids.insert(item.user_node_id.clone());
                 anchor_ids.insert(item.assistant_node_id.clone());
             }
@@ -2575,6 +2773,11 @@ impl Vault {
                 inbox_region_ids.insert(item.assistant_node_id.clone());
                 inbox_region_ids.insert(arrow_id.clone());
             }
+            for (item, arrow_id) in &tentative_decision_rows {
+                inbox_region_ids.insert(item.user_node_id.clone());
+                inbox_region_ids.insert(item.assistant_node_id.clone());
+                inbox_region_ids.insert(arrow_id.clone());
+            }
             let mut subconscious_inbox =
                 super::memome::surface_region_inbox_in_conn(conn, &inbox_region_ids, 16)?;
             subconscious_inbox.retain(|item| item.created_at <= as_of);
@@ -2582,6 +2785,10 @@ impl Vault {
 
             let human_decisions: Vec<HumanDecisionEntry> =
                 decision_rows.into_iter().map(|(entry, _)| entry).collect();
+            let tentative_decisions: Vec<TentativeDecisionEntry> = tentative_decision_rows
+                .into_iter()
+                .map(|(entry, _)| entry)
+                .collect();
 
             Ok(TopicBrief {
                 query,
@@ -2591,7 +2798,8 @@ impl Vault {
                     && prompt_quotes.is_empty()
                     && working_syntheses.is_empty()
                     && tentative_pivots.is_empty()
-                    && human_decisions.is_empty(),
+                    && human_decisions.is_empty()
+                    && tentative_decisions.is_empty(),
                 slice_id,
                 peer_slice_id,
                 lens: lens.as_str().to_owned(),
@@ -2613,6 +2821,7 @@ impl Vault {
                 chronology_findings,
                 prompt_quotes,
                 human_decisions,
+                tentative_decisions,
                 subconscious_inbox,
                 voice_and_posture: voice,
             })

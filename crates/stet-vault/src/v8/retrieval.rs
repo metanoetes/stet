@@ -1337,21 +1337,7 @@ fn effective_search_kinds(kinds: &Option<Vec<NodeKind>>) -> BTreeSet<String> {
     effective_search_kinds_slice(kinds.as_deref())
 }
 
-pub(crate) fn extract_node_session_id(meta: Option<&Value>) -> Option<String> {
-    let obj = meta?;
-    obj.get("session_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            obj.get("dsh")
-                .and_then(|d| d.get("session_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .map(ToOwned::to_owned)
-}
+pub(crate) use super::util::extract_node_session_id;
 
 fn extract_normalized_turn_modality(meta: Option<&Value>) -> String {
     meta.and_then(|v| v.get("modality"))
@@ -2459,10 +2445,10 @@ pub(crate) struct ActivePreferenceEdge {
     pub created_at: i64,
 }
 
-/// Query active human-signed or human-attested `canon` `preference.prefers` /
-/// `preference.rejects` arrows (`valid_from <= as_of`, `created_at <= as_of`,
-/// `valid_until IS NULL OR valid_until > as_of`) touching any ID in `candidate_ids`,
-/// ordered deterministically newest-first.
+/// Query active human-signed or human-attested `canon` conversational stance arrows
+/// (`preference.prefers`, `preference.rejects`, or `associative.stet:refines`;
+/// `valid_from <= as_of`, `created_at <= as_of`, `valid_until IS NULL OR valid_until > as_of`)
+/// touching any ID in `candidate_ids`, ordered deterministically newest-first.
 pub(crate) fn query_active_human_preference_edges_in_conn(
     conn: &Connection,
     candidate_ids: &[String],
@@ -2471,19 +2457,22 @@ pub(crate) fn query_active_human_preference_edges_in_conn(
     if candidate_ids.is_empty() {
         return Ok(Vec::new());
     }
+    let pred_refines = super::stances::PRED_REFINES;
     let mut seen_arrows: BTreeSet<String> = BTreeSet::new();
     let mut edges: Vec<ActivePreferenceEdge> = Vec::new();
     for chunk in candidate_ids.chunks(450) {
         let placeholders = (0..chunk.len())
-            .map(|i| format!("?{}", i + 2))
+            .map(|i| format!("?{}", i + 3))
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT a.id, a.source_id, a.target_id, a.type, a.valid_from, a.created_at \
+            "SELECT a.id, a.source_id, a.target_id, a.role, a.type, a.valid_from, a.created_at \
              FROM arrows a \
              JOIN actors act ON act.pubkey = a.author_pubkey \
-             WHERE a.role = 'preference' \
-               AND a.type IN ('prefers', 'rejects') \
+             WHERE ( \
+                 (a.role = 'preference' AND a.type IN ('prefers', 'rejects')) \
+                 OR (a.role = 'associative' AND a.type = ?2) \
+               ) \
                AND a.status = 'canon' \
                AND ( \
                  act.author_role = 'human' \
@@ -2502,8 +2491,9 @@ pub(crate) fn query_active_human_preference_edges_in_conn(
                AND (a.valid_until IS NULL OR a.valid_until > ?1) \
                AND (a.source_id IN ({placeholders}) OR a.target_id IN ({placeholders}))"
         );
-        let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+        let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
         bound.push(rusqlite::types::Value::Integer(as_of));
+        bound.push(rusqlite::types::Value::Text(pred_refines.to_owned()));
         for id in chunk {
             bound.push(rusqlite::types::Value::Text(id.clone()));
         }
@@ -2514,18 +2504,23 @@ pub(crate) fn query_active_human_preference_edges_in_conn(
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
+                row.get::<_, String>(4)?,
                 row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
             ))
         })?;
         for row in rows {
-            let (arrow_id, source_id, target_id, arrow_type_raw, valid_from, created_at) = row?;
+            let (arrow_id, source_id, target_id, role_raw, arrow_type_raw, valid_from, created_at) =
+                row?;
             if !seen_arrows.insert(arrow_id.clone()) {
                 continue;
             }
-            let stance = match ArrowType::from_stored(&arrow_type_raw) {
-                Ok(ArrowType::Prefers) => "endorsed",
-                Ok(ArrowType::Rejects) => "rejected",
+            let stance = match (role_raw.as_str(), ArrowType::from_stored(&arrow_type_raw)) {
+                ("preference", Ok(ArrowType::Prefers)) => "endorsed",
+                ("preference", Ok(ArrowType::Rejects)) => "rejected",
+                ("associative", Ok(ArrowType::Namespaced(ref name))) if name == pred_refines => {
+                    "refined"
+                }
                 _ => continue,
             };
             edges.push(ActivePreferenceEdge {
@@ -2541,6 +2536,164 @@ pub(crate) fn query_active_human_preference_edges_in_conn(
     edges.sort_by(|a, b| {
         b.valid_from
             .cmp(&a.valid_from)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.arrow_id.cmp(&b.arrow_id))
+    });
+    Ok(edges)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveProposedPushbackEdge {
+    pub arrow_id: String,
+    pub user_node_id: String,
+    pub assistant_node_id: String,
+    pub stance: &'static str,
+    pub confidence: f64,
+    pub rationale: Option<String>,
+    pub classifier_model: Option<String>,
+    pub valid_from: i64,
+    pub created_at: i64,
+}
+
+/// Query active high-confidence (`>= min_confidence`, `stance_classifier == "llm"`) bot-`proposed`
+/// conversational pushbacks (`preference.rejects` and `associative.stet:refines`) touching any ID
+/// in `candidate_ids` as of `as_of`, excluding pairs that already have an active human-canon stance.
+/// Never mutates arrow status — surfaced strictly in `TopicBrief::tentative_decisions`.
+pub(crate) fn query_active_proposed_pushback_edges_in_conn(
+    conn: &Connection,
+    candidate_ids: &[String],
+    as_of: i64,
+    min_confidence: f64,
+) -> Result<Vec<ActiveProposedPushbackEdge>, StoreError> {
+    if candidate_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pred_refines = super::stances::PRED_REFINES;
+    let mut seen_arrows: BTreeSet<String> = BTreeSet::new();
+    let mut edges: Vec<ActiveProposedPushbackEdge> = Vec::new();
+    for chunk in candidate_ids.chunks(450) {
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT a.id, a.source_id, a.target_id, a.role, a.type, a.meta_json, \
+                    a.valid_from, a.created_at \
+             FROM arrows a \
+             JOIN actors act ON act.pubkey = a.author_pubkey \
+             WHERE ( \
+                 (a.role = 'preference' AND a.type = 'rejects') \
+                 OR (a.role = 'associative' AND a.type = ?2) \
+               ) \
+               AND a.status = 'proposed' \
+               AND act.author_role = 'bot' \
+               AND a.valid_from <= ?1 \
+               AND a.created_at <= ?1 \
+               AND (a.valid_until IS NULL OR a.valid_until > ?1) \
+               AND (a.source_id IN ({placeholders}) OR a.target_id IN ({placeholders})) \
+               AND NOT EXISTS ( \
+                 SELECT 1 FROM arrows hc \
+                 JOIN actors hc_act ON hc_act.pubkey = hc.author_pubkey \
+                 WHERE hc.source_id = a.source_id \
+                   AND hc.target_id = a.target_id \
+                   AND ( \
+                     (hc.role = 'preference' AND hc.type IN ('prefers', 'rejects')) \
+                     OR (hc.role = 'associative' AND hc.type = ?2) \
+                   ) \
+                   AND hc.status = 'canon' \
+                   AND hc.valid_from <= ?1 \
+                   AND hc.created_at <= ?1 \
+                   AND (hc.valid_until IS NULL OR hc.valid_until > ?1) \
+                   AND ( \
+                     hc_act.author_role = 'human' \
+                     OR EXISTS ( \
+                       SELECT 1 FROM attestations att \
+                       JOIN actors att_act ON att_act.pubkey = att.author_pubkey \
+                       WHERE att.target_id = hc.id \
+                         AND att.standing = 'canon' \
+                         AND att_act.author_role = 'human' \
+                         AND att.created_at <= ?1 \
+                         AND (att.valid_until IS NULL OR att.valid_until > ?1) \
+                     ) \
+                   ) \
+               )"
+        );
+        let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+        bound.push(rusqlite::types::Value::Integer(as_of));
+        bound.push(rusqlite::types::Value::Text(pred_refines.to_owned()));
+        for id in chunk {
+            bound.push(rusqlite::types::Value::Text(id.clone()));
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bound.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                arrow_id,
+                source_id,
+                target_id,
+                role_raw,
+                arrow_type_raw,
+                meta_json,
+                valid_from,
+                created_at,
+            ) = row?;
+            if !seen_arrows.insert(arrow_id.clone()) {
+                continue;
+            }
+            let stance = match (role_raw.as_str(), ArrowType::from_stored(&arrow_type_raw)) {
+                ("preference", Ok(ArrowType::Rejects)) => "rejected",
+                ("associative", Ok(ArrowType::Namespaced(ref name))) if name == pred_refines => {
+                    "refined"
+                }
+                _ => continue,
+            };
+            let Some(confidence) = super::posture::extract_llm_stance_confidence(&meta_json) else {
+                continue;
+            };
+            if confidence < min_confidence {
+                continue;
+            }
+            let parsed_meta = serde_json::from_str::<Value>(&meta_json).ok();
+            let rationale = parsed_meta
+                .as_ref()
+                .and_then(|v| v.get("rationale").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let classifier_model = parsed_meta
+                .as_ref()
+                .and_then(|v| v.get("model").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            edges.push(ActiveProposedPushbackEdge {
+                arrow_id,
+                user_node_id: source_id,
+                assistant_node_id: target_id,
+                stance,
+                confidence: super::util::round4(confidence),
+                rationale,
+                classifier_model,
+                valid_from,
+                created_at,
+            });
+        }
+    }
+    edges.sort_by(|a, b| {
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then_with(|| b.valid_from.cmp(&a.valid_from))
             .then_with(|| b.created_at.cmp(&a.created_at))
             .then_with(|| a.arrow_id.cmp(&b.arrow_id))
     });

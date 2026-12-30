@@ -1,4 +1,4 @@
-//! Deterministic Layer 2 burst analyzer (`docs/PULSE_SCHEMA.md` §5).
+//! Deterministic Layer 2 burst analyzer (`docs/TRACE_SCHEMA.md` §5).
 //!
 //! This module fuses ordered L0 pulse events with Layer 1 text diffs and
 //! returns immutable `stet.burst.v1` [`DiffSnapshot`]s. It is a pure function

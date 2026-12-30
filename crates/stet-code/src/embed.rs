@@ -7,22 +7,18 @@
 //!   `curl --config -` over stdin for `https://` endpoints (Voyage / OpenAI / OpenRouter).
 
 use std::env;
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use stet_ipc::http::{post_json_endpoint, validate_api_key_env_name, HttpPostOptions};
 
 use crate::schema::{ensure_code_vec_table, open_worktree_rw};
 use crate::{now_ms, CodeError};
 
 const EMBED_BATCH_SIZE: usize = 32;
-const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeEmbedConfig {
@@ -89,71 +85,10 @@ fn resolve_api_key(api_key_env: Option<&str>) -> Result<Option<String>, CodeErro
     let Some(raw_name) = api_key_env.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let lower = raw_name.to_ascii_lowercase();
-    if lower.starts_with("sk-")
-        || lower.starts_with("pa-")
-        || lower.starts_with("bearer ")
-        || raw_name.contains(char::is_whitespace)
-    {
-        return Err(CodeError::InvalidInput(
-            "api_key_env must be an environment variable name (e.g. VOYAGE_API_KEY), never a raw secret"
-                .into(),
-        ));
-    }
+    validate_api_key_env_name(raw_name, "code_embed.api_key_env")
+        .map_err(CodeError::InvalidInput)?;
     let val = env::var(raw_name).ok().filter(|s| !s.trim().is_empty());
     Ok(val)
-}
-
-fn parse_http_url(url: &str) -> Result<(String, u16, String), CodeError> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| CodeError::InvalidInput("expected http:// URL".into()))?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = if let Some(bracket_end) = host_port.find(']') {
-        if host_port.starts_with('[') {
-            let h = host_port[1..bracket_end].to_owned();
-            let p = host_port[bracket_end + 1..]
-                .strip_prefix(':')
-                .and_then(|s| s.parse::<u16>().ok())
-                .unwrap_or(80);
-            (h, p)
-        } else {
-            return Err(CodeError::InvalidInput("malformed host".into()));
-        }
-    } else if let Some((h, p)) = host_port.rsplit_once(':') {
-        let port = p
-            .parse::<u16>()
-            .map_err(|_| CodeError::InvalidInput("invalid port".into()))?;
-        (h.to_owned(), port)
-    } else {
-        (host_port.to_owned(), 80)
-    };
-    Ok((host, port, path.to_owned()))
-}
-
-fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut idx = 0;
-    while idx < raw.len() {
-        let Some(rel_end) = raw[idx..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_line = String::from_utf8_lossy(&raw[idx..idx + rel_end]);
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
-            break;
-        };
-        idx += rel_end + 2;
-        if chunk_len == 0 || idx + chunk_len > raw.len() {
-            break;
-        }
-        out.extend_from_slice(&raw[idx..idx + chunk_len]);
-        idx += chunk_len + 2;
-    }
-    out
 }
 
 fn post_json_raw(
@@ -163,156 +98,25 @@ fn post_json_raw(
     timeout: Duration,
 ) -> Result<Value, CodeError> {
     validate_endpoint(endpoint)?;
-    if endpoint.starts_with("https://") {
-        let mut cfg = format!(
-            "silent\nshow-error\nfail-with-body\nproto =https\nproto-redir =https\nmax-time = {}\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\nurl = \"{}\"\n",
-            timeout.as_secs().max(5),
-            endpoint.replace('\\', "\\\\").replace('"', "\\\"")
-        );
-        if let Some(tok) = bearer {
-            if tok.chars().any(char::is_control) {
-                return Err(CodeError::InvalidInput("invalid API key characters".into()));
-            }
-            cfg.push_str(&format!(
-                "header = \"Authorization: Bearer {}\"\n",
-                tok.replace('\\', "\\\\").replace('"', "\\\"")
-            ));
-        }
-        // Write payload to a short-lived tempfile inside temp_dir so neither payload nor token
-        // enters argv.
-        let mut tmp_path = env::temp_dir();
-        tmp_path.push(format!(
-            "stet-code-embed-{}-{}.json",
-            std::process::id(),
-            now_ms()
-        ));
-        std::fs::write(&tmp_path, body_bytes)?;
-        cfg.push_str(&format!(
-            "data-binary = \"@{}\"\n",
-            tmp_path
-                .to_string_lossy()
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-        ));
-        let mut child = Command::new("curl")
-            .args(["--config", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| CodeError::Embed(format!("failed to spawn curl: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(cfg.as_bytes());
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| CodeError::Embed(format!("curl wait failed: {e}")))?;
-        let _ = std::fs::remove_file(&tmp_path);
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(CodeError::Embed(format!(
-                "HTTPS embed request failed ({}): {}",
-                output.status,
-                err.trim()
-            )));
-        }
-        return serde_json::from_slice(&output.stdout)
-            .map_err(|e| CodeError::Embed(format!("invalid embed JSON: {e}")));
-    }
-
-    // `http://` or `unix://` via stdlib socket.
-    let (host_header, path, mut stream_box): (String, String, Box<dyn ReadWrite>) =
-        if let Some(rest) = endpoint.strip_prefix("unix://") {
-            let (sock_path, req_path) = match rest.find(':') {
-                Some(idx) => (&rest[..idx], &rest[idx + 1..]),
-                None => (rest, "/v1/embeddings"),
-            };
-            let s = UnixStream::connect(sock_path)
-                .map_err(|e| CodeError::Embed(format!("unix connect failed: {e}")))?;
-            let _ = s.set_read_timeout(Some(timeout));
-            let _ = s.set_write_timeout(Some(timeout));
-            ("localhost".to_owned(), req_path.to_owned(), Box::new(s))
-        } else {
-            let (host, port, path) = parse_http_url(endpoint)?;
-            let addr = format!("{host}:{port}");
-            let s = TcpStream::connect(&addr)
-                .map_err(|e| CodeError::Embed(format!("HTTP connect to {addr} failed: {e}")))?;
-            let _ = s.set_read_timeout(Some(timeout));
-            let _ = s.set_write_timeout(Some(timeout));
-            let host_hdr = if host.contains(':') {
-                format!("[{host}]:{port}")
-            } else {
-                format!("{host}:{port}")
-            };
-            (host_hdr, path, Box::new(s))
-        };
-
-    let mut req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body_bytes.len()
-    );
-    if let Some(tok) = bearer {
-        if tok.chars().any(char::is_control) {
-            return Err(CodeError::InvalidInput("invalid API key characters".into()));
-        }
-        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
-    }
-    req.push_str("\r\n");
-    let mut full_req = req.into_bytes();
-    full_req.extend_from_slice(body_bytes);
-    stream_box
-        .write_all(&full_req)
-        .and_then(|_| stream_box.flush())
-        .map_err(|e| CodeError::Embed(format!("HTTP write failed: {e}")))?;
-
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match stream_box.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if raw.len() + n > MAX_HTTP_RESPONSE_BYTES {
-                    return Err(CodeError::Embed("embed response exceeded 32 MiB".into()));
-                }
-                raw.extend_from_slice(&buf[..n]);
-            }
-            Err(e) => return Err(CodeError::Embed(format!("HTTP read failed: {e}"))),
-        }
-    }
-    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err(CodeError::Embed("malformed HTTP response".into()));
-    };
-    let head = String::from_utf8_lossy(&raw[..split_pos]);
-    let status_code = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body_raw = &raw[split_pos + 4..];
-    let body_vec;
-    let body_slice = if head
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        body_vec = decode_chunked_body(body_raw);
-        body_vec.as_slice()
-    } else {
-        body_raw
-    };
+    let (status_code, body_text) = post_json_endpoint(
+        endpoint,
+        bearer,
+        body_bytes,
+        HttpPostOptions {
+            timeout,
+            ..HttpPostOptions::default()
+        },
+    )
+    .map_err(CodeError::Embed)?;
     if !(200..300).contains(&status_code) {
         return Err(CodeError::Embed(format!(
             "embed endpoint returned HTTP {status_code}: {}",
-            String::from_utf8_lossy(body_slice).trim()
+            body_text.trim()
         )));
     }
-    serde_json::from_slice(body_slice)
+    serde_json::from_str(&body_text)
         .map_err(|e| CodeError::Embed(format!("invalid embed response JSON: {e}")))
 }
-
-trait ReadWrite: Read + Write {}
-impl ReadWrite for TcpStream {}
-impl ReadWrite for UnixStream {}
 
 /// Request normalized embeddings for `texts` from an OpenAI/Voyage/Ollama-compatible endpoint.
 pub fn fetch_embeddings(

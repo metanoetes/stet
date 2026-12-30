@@ -49,9 +49,9 @@ use super::retrieval::{
 use super::routing::{call_chat_completion, load_model_routing_in_conn, HttpChatEndpoint};
 use super::schema::sha256_hex;
 use super::stances::{
-    escape_xml_delimiters, extract_json_payload, parse_delimited_json, table_exists,
-    truncate_utf8_chars,
+    escape_xml_delimiters, extract_json_payload, parse_delimited_json, truncate_utf8_chars,
 };
+use super::util::{round4, table_exists};
 use super::{endpoint_is_non_vault_only_in, now_ms, stored_err, Vault};
 
 /// Subconscious crawler species name for the Automatic Hasse Theme-Promoter.
@@ -261,10 +261,6 @@ enum ClusterCommitResult {
     AnchorCapped,
     Deduplicated,
     SkippedUnavailable,
-}
-
-fn round4(value: f64) -> f64 {
-    (value * 10_000.0).round() / 10_000.0
 }
 
 fn resolve_node_host(meta: Option<&Value>) -> Option<String> {

@@ -468,16 +468,36 @@ def fetch_gene_graph_fast(
     now: int,
 ) -> wen.MemomeGraph:
     """
-    Fast discovery of crawler gene nodes via filtered `search_field` + single `walk_arrows`.
-    Avoids calling `get_node_subgraph` on unrelated search hits.
+    Fast discovery of crawler gene nodes via targeted `search_field` + bounded incident-arrow
+    hydration (`get_readable_nodes_by_ids` with fallback to `get_nodes_by_ids` / `get_node_subgraph`).
+    Preserves both `#crawler-gene` `tagged_with` discovery (including pure-JSON tagged nodes) and
+    `supersedes` lineage arrows between co-discovered gene editions.
     """
     flags = state.local_flags(now) + wen.load_daemon_flags(client, now, species=None)
     raw_nodes: Dict[str, Dict[str, Any]] = {}
     raw_arrows: Dict[str, Dict[str, Any]] = {}
-    gene_or_hub_ids: List[str] = []
+    hub_ids: Set[str] = set()
+    frontier: List[str] = []
+    seen_frontier: Set[str] = set()
 
-    for query in ("stet-crawler-gene", GENE_MEME_LABEL):
-        sr = client.try_call("search_field", {"query": query, "limit": 15, "min_score": 0.05})
+    def _is_gene_hub(node_obj: Dict[str, Any]) -> bool:
+        return (
+            node_obj.get("kind") == "meme"
+            and wen.collapse_ws(str(node_obj.get("content", ""))).lower().lstrip("#") == GENE_MEME_LABEL
+        )
+
+    def _enqueue(nid: str) -> None:
+        if nid and nid not in seen_frontier:
+            seen_frontier.add(nid)
+            frontier.append(nid)
+
+    search_queries: List[Dict[str, Any]] = [
+        {"query": GENE_MEME_LABEL, "kinds": ["meme"], "limit": 10, "min_score": 0.01},
+        {"query": "stet-crawler-gene", "limit": 25, "min_score": 0.05},
+        {"query": GENE_SCHEMA, "limit": 25, "min_score": 0.05},
+    ]
+    for params in search_queries:
+        sr = client.try_call("search_field", params)
         if not isinstance(sr, dict):
             continue
         for item in sr.get("items") or []:
@@ -485,29 +505,94 @@ def fetch_gene_graph_fast(
             if not isinstance(node_obj, dict) or not node_obj.get("id"):
                 continue
             nid = str(node_obj["id"])
-            is_hub = (
-                node_obj.get("kind") == "meme"
-                and wen.collapse_ws(str(node_obj.get("content", ""))).lower().lstrip("#") == GENE_MEME_LABEL
-            )
-            if is_hub or is_candidate_gene_node(node_obj, set()):
+            if _is_gene_hub(node_obj):
                 raw_nodes[nid] = node_obj
-                if nid not in gene_or_hub_ids:
-                    gene_or_hub_ids.append(nid)
+                hub_ids.add(nid)
+                _enqueue(nid)
+            elif is_candidate_gene_node(node_obj, set()):
+                raw_nodes[nid] = node_obj
+                _enqueue(nid)
 
-    if gene_or_hub_ids:
-        # One batched walk pulls all `tagged_with` genes & `supersedes` lineage arrows in one RPC
-        walk = client.try_call(
-            "walk_arrows",
-            {"seed_ids": gene_or_hub_ids[:16], "limit": 60, "min_score": 0.001, "lens": "lineage"},
-        )
-        if isinstance(walk, dict):
-            for wn in walk.get("nodes") or []:
-                nobj = wn.get("node") if isinstance(wn, dict) and isinstance(wn.get("node"), dict) else wn
+    def _hydrate_batch(batch: List[str]) -> bool:
+        res = client.try_call("get_readable_nodes_by_ids", {"ids": batch, "include_arrows": True})
+        if not isinstance(res, dict):
+            res = client.try_call("get_nodes_by_ids", {"ids": batch, "include_arrows": True})
+        if isinstance(res, dict):
+            vis_map = res.get("effective_visibility_by_id")
+            if not isinstance(vis_map, dict):
+                vis_map = {}
+            blocked_ids = {k for k, v in vis_map.items() if v == "vault_only"}
+            for nobj in res.get("nodes") or []:
                 if isinstance(nobj, dict) and nobj.get("id"):
-                    raw_nodes[str(nobj["id"])] = nobj
-            for a in walk.get("arrows") or []:
-                if isinstance(a, dict) and a.get("id"):
-                    raw_arrows[str(a["id"])] = a
+                    nid = str(nobj["id"])
+                    if nid in blocked_ids:
+                        continue
+                    raw_nodes[nid] = nobj
+                    if _is_gene_hub(nobj):
+                        hub_ids.add(nid)
+            for aobj in res.get("arrows") or []:
+                if isinstance(aobj, dict) and aobj.get("id"):
+                    src = str(aobj.get("source_id", ""))
+                    dst = str(aobj.get("target_id", ""))
+                    if src in blocked_ids or dst in blocked_ids:
+                        continue
+                    raw_arrows[str(aobj["id"])] = aobj
+            return True
+        # Fallback for older daemons: hydrate incident arrows per ID via `get_node_subgraph`
+        any_ok = False
+        for nid in batch:
+            sub = client.try_call("get_node_subgraph", {"content_node_id": nid})
+            if not isinstance(sub, dict):
+                continue
+            any_ok = True
+            nobj = sub.get("node")
+            if isinstance(nobj, dict) and nobj.get("id"):
+                snid = str(nobj["id"])
+                raw_nodes[snid] = nobj
+                if _is_gene_hub(nobj):
+                    hub_ids.add(snid)
+            for sa in sub.get("arrows") or []:
+                aobj = sa.get("arrow") if isinstance(sa, dict) and isinstance(sa.get("arrow"), dict) else sa
+                if isinstance(aobj, dict) and aobj.get("id"):
+                    raw_arrows[str(aobj["id"])] = aobj
+        return any_ok
+
+    hydrated: Set[str] = set()
+    for _hop in range(4):
+        pending = [nid for nid in frontier if nid not in hydrated]
+        if not pending:
+            break
+        frontier = []
+        for idx in range(0, len(pending), 50):
+            batch = pending[idx : idx + 50]
+            _hydrate_batch(batch)
+            hydrated.update(batch)
+
+        # Follow newly discovered `#crawler-gene`-tagged nodes and `supersedes` lineage endpoints.
+        tagged_as_gene_ids: Set[str] = set()
+        for a in raw_arrows.values():
+            if a.get("status") == "pruned" or a.get("valid_until") is not None:
+                continue
+            src = str(a.get("source_id", ""))
+            dst = str(a.get("target_id", ""))
+            atype = str(a.get("type", ""))
+            if atype == "tagged_with" and dst in hub_ids and src:
+                tagged_as_gene_ids.add(src)
+                if src not in hydrated:
+                    _enqueue(src)
+            elif atype == "tagged_with" and src in hydrated and dst in raw_nodes and _is_gene_hub(raw_nodes[dst]):
+                hub_ids.add(dst)
+                if dst not in hydrated:
+                    _enqueue(dst)
+            elif atype == "supersedes" and (src in hydrated or dst in hydrated):
+                if src and src not in hydrated:
+                    _enqueue(src)
+                if dst and dst not in hydrated:
+                    _enqueue(dst)
+
+        for nid, nobj in raw_nodes.items():
+            if nid not in hydrated and is_candidate_gene_node(nobj, tagged_as_gene_ids):
+                _enqueue(nid)
 
     return wen.build_memome_graph(list(raw_nodes.values()), list(raw_arrows.values()), flags, now)
 
@@ -728,7 +813,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_genes = sub.add_parser("genes", help="Discover and audit crawler genes living in your memome")
     p_genes.add_argument("--all-versions", action="store_true", help="Include superseded historical gene versions")
-    p_genes.add_argument("--full-scan", action="store_true", help="Scan full field_state instead of fast search_field lookup")
+    p_genes.add_argument("--full-scan", action="store_true", help="Scan bounded console field_state instead of fast search_field lookup")
 
     p_plant = sub.add_parser("plant", help="Plant a human-signed declarative crawler gene node into your memome")
     p_plant.add_argument("--species", type=str, default="wen", help="Built-in template species (default: wen)")
@@ -895,17 +980,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.cmd == "actuate":
-        if args.topic:
-            # Fast path: discover genes via fast lookup AND load topic subgraph separately
-            gene_graph = fetch_gene_graph_fast(client, default_state, now)
-            crawl_graph, topic_seeds = wen.fetch_graph_from_daemon(
-                client, default_state, now, topic=args.topic, load_all_species_flags=True
-            )
-        else:
-            crawl_graph, topic_seeds = wen.fetch_graph_from_daemon(
-                client, default_state, now, topic=None, load_all_species_flags=True
-            )
-            gene_graph = crawl_graph
+        # Always discover crawler genes via fast search_field + walk_arrows so bounded crawl graphs
+        # never crowd out root-signed `#crawler-gene` nodes on large vaults.
+        gene_graph = fetch_gene_graph_fast(client, default_state, now)
+        crawl_graph, topic_seeds = wen.fetch_graph_from_daemon(
+            client, default_state, now, topic=args.topic, load_all_species_flags=True
+        )
 
         genes = discover_crawler_genes(gene_graph, root_pubkey)
         target_genes = [g for g in genes if g.is_active_terminal and g.trust_status == "trusted_root" and g.spec]

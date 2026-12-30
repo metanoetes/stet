@@ -17,13 +17,51 @@
 //! populated from the existing projection in the same transaction. Nothing reads the index before
 //! [`verify_schema`] has passed.
 
+use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction};
 
 use super::error::StoreError;
 use super::key::Key;
-use super::search;
+
+const V7_SEARCH_INDEX_DDL: &str = "CREATE VIRTUAL TABLE post_nodes_fts USING fts5( \
+     post_id UNINDEXED, \
+     node_id UNINDEXED, \
+     kind UNINDEXED, \
+     text, \
+     tokenize = 'unicode61 remove_diacritics 2' \
+   )";
+
+fn fts5_available(conn: &Connection) -> Result<bool, StoreError> {
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM pragma_compile_options WHERE compile_options LIKE 'ENABLE_FTS5%'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+fn rebuild_v7_fts_in_tx(tx: &Transaction<'_>) -> Result<usize, StoreError> {
+    tx.execute("DELETE FROM post_nodes_fts", [])?;
+    let indexed = tx.execute(
+        "INSERT INTO post_nodes_fts (post_id, node_id, kind, text) \
+         SELECT post_id, node_id, kind, text FROM post_nodes ORDER BY post_id, ordinal, node_id",
+        [],
+    )?;
+    Ok(indexed)
+}
+
+/// Open and initialize a real encrypted SQLCipher v7 database for v7→v8 migration integration tests.
+#[doc(hidden)]
+pub fn open_v7_fixture_conn(path: &Path, key: Key) -> Result<Connection, StoreError> {
+    let mut conn = Connection::open(path)?;
+    set_busy_timeout(&conn)?;
+    unlock(&conn, &key)?;
+    apply_pragmas(&conn, true)?;
+    setup_schema(&mut conn)?;
+    Ok(conn)
+}
 
 /// The schema version written to `PRAGMA user_version`.
 ///
@@ -284,7 +322,7 @@ BEGIN
   SELECT RAISE(ABORT, 'post_changes is append-only');
 END;
 
--- PULSE_SCHEMA §5: persisted burst rows are immutable.
+-- docs/TRACE_SCHEMA.md §5: persisted burst rows are immutable.
 CREATE TRIGGER bursts_no_update
 BEFORE UPDATE ON bursts
 BEGIN
@@ -660,7 +698,7 @@ pub(crate) fn apply_pragmas(conn: &Connection, file_backed: bool) -> Result<(), 
 /// Set a writer-friendly busy timeout. The queue is the only writer by contract; this only makes
 /// an external reader's brief write lock a wait rather than an immediate SQLITE_BUSY error.
 pub(crate) fn set_busy_timeout(conn: &Connection) -> Result<(), StoreError> {
-    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.busy_timeout(Duration::from_secs(30))?;
     Ok(())
 }
 
@@ -669,7 +707,7 @@ pub(crate) fn set_busy_timeout(conn: &Connection) -> Result<(), StoreError> {
 pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
     // The v7 index is a hard requirement of this build; refuse before touching the file when the
     // linked SQLite cannot create it (a plain "no such module: fts5" would be far less clear).
-    if !search::fts5_available(conn)? {
+    if !fts5_available(conn)? {
         return Err(StoreError::FtsUnavailable);
     }
 
@@ -703,8 +741,8 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
             tx.execute_batch(ARROW_GRAPH_DDL)?;
         }
         if version <= 6 {
-            tx.execute_batch(search::SEARCH_INDEX_DDL)?;
-            search::rebuild_in_tx(&tx)?;
+            tx.execute_batch(V7_SEARCH_INDEX_DDL)?;
+            rebuild_v7_fts_in_tx(&tx)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         verify_schema(&tx)?;
@@ -737,7 +775,7 @@ pub(crate) fn setup_schema(conn: &mut Connection) -> Result<(), StoreError> {
     tx.execute_batch(MARGIN_DDL)?;
     tx.execute_batch(ARROW_STATS_DDL)?;
     tx.execute_batch(ARROW_GRAPH_DDL)?;
-    tx.execute_batch(search::SEARCH_INDEX_DDL)?;
+    tx.execute_batch(V7_SEARCH_INDEX_DDL)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
 
@@ -875,18 +913,4 @@ pub struct PragmaState {
     pub foreign_keys: bool,
     /// `PRAGMA user_version`.
     pub user_version: i64,
-}
-
-/// Read the pragma state from the writer connection.
-pub(crate) fn read_pragma_state(conn: &Connection) -> Result<PragmaState, StoreError> {
-    let journal_mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-    let synchronous: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
-    let foreign_keys: i64 = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
-    let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    Ok(PragmaState {
-        journal_mode,
-        synchronous,
-        foreign_keys: foreign_keys != 0,
-        user_version,
-    })
 }

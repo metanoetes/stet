@@ -1019,11 +1019,6 @@ export function createV8OntologyCompiler({
 
   const resolveHostCall = () => (typeof getHostCall === 'function' ? getHostCall() : null)
 
-  function rememberWorkingRoute() {
-    // Retained as a harmless no-op for caller compatibility; background ontology & gloss tasks
-    // never hijack the user's foreground chat model (`resolveRoleRoute` enforces explicit slots).
-  }
-
   function resolveRoute(role = 'compile') {
     const llm = typeof getLlm === 'function' ? getLlm() : null
     const agentDefaultModel = typeof getAgentDefaultModel === 'function' ? getAgentDefaultModel() : null
@@ -1226,11 +1221,8 @@ export function createV8OntologyCompiler({
     turn,
     promptText,
     responseText,
-    provider,
-    model,
     engagedDocIds = [],
   }) {
-    rememberWorkingRoute(provider, model)
     const refDocs = [
       ...new Set([
         ...(Array.isArray(engagedDocIds) ? engagedDocIds : []),
@@ -1763,7 +1755,6 @@ export function createV8OntologyCompiler({
   }
 
   return {
-    rememberWorkingRoute,
     resolveRoute,
     getCollisionsPromptText() {
       return latestCollisionsText
@@ -2330,294 +2321,28 @@ export function createStetFieldTool({ getHostCall, getActiveDocId }) {
   }
 }
 
-/* --------------------- Stet-Backed Turn & Directory Meme Bridge for Web UI */
-
-/**
- * Exposes `stet-vaultd` `meme` hubs and `associative.tagged_with` arrows in the exact shape
- * needed by BOTH chat turns (`@local/dsh-turn-threads`) and the Composition Workbench.
- */
-export function createStetMemeBridge({ getHostCall }) {
-  const resolveHostCall = () => (typeof getHostCall === 'function' ? getHostCall() : null)
-
-  function extractTurnPromptMap(state, sessionId) {
-    const byTurn = new Map()
-    for (const node of state?.nodes || []) {
-      if (!node || node.kind !== 'turn_user') continue
-      const meta = parseJsonObject(node.meta_json)
-      if (meta?.dsh?.session_id === sessionId && Number.isInteger(meta?.dsh?.turn)) {
-        byTurn.set(meta.dsh.turn, node)
-      }
-    }
-    return byTurn
-  }
-
-  function memesForNode(state, nodeIds, nodesById) {
-    const ids = new Set(Array.isArray(nodeIds) ? nodeIds.filter(Boolean) : [nodeIds].filter(Boolean))
-    const tags = []
-    const seenLabels = new Set()
-    for (const arrow of state?.arrows || []) {
-      if (!arrow || arrow.status === 'pruned' || arrow.valid_until) continue
-      if (arrow.role !== 'associative' || arrow.type !== 'tagged_with') continue
-      if (!ids.has(arrow.source_id)) continue
-      const meme = nodesById.get(arrow.target_id)
-      if (!meme || meme.kind !== 'meme') continue
-      if (parseJsonObject(meme.local_meta_json).ui_state === 'pruned') continue
-      if (seenLabels.has(meme.content)) continue
-      seenLabels.add(meme.content)
-      tags.push({
-        label: meme.content,
-        source: arrow.status === 'canon' ? 'user' : 'auto',
-        status: arrow.status,
-        arrowId: arrow.id,
-        memeId: meme.id,
-      })
-    }
-    return tags
-  }
-
-  return {
-    async getNodeMemes(nodeId) {
-      const hostCall = resolveHostCall()
-      if (typeof hostCall !== 'function' || !nodeId) return []
-      const bounded = await tryBoundedRpc(hostCall, 'get_nodes_by_ids', {
-        ids: [nodeId],
-        include_children: true,
-        include_arrows: true,
-        include_live_projections: false,
-      })
-      const state = bounded.supported ? bounded.value : unwrapOk(await hostCall('field_state', {}))
-      if (!state) return []
-      const nodesById = new Map((state.nodes || []).map((n) => [n.id, n]))
-      // Include memes attached either to `nodeId` directly OR to its settled child blocks!
-      const familyIds = [nodeId]
-      for (const n of state.nodes || []) {
-        if (n && n.parent_id === nodeId && (n.kind === 'block' || n.kind === 'turn_assistant')) {
-          familyIds.push(n.id)
-        }
-      }
-      return memesForNode(state, familyIds, nodesById)
-    },
-
-    async attachMemeToNode({ nodeId, label, byHuman = true }) {
-      const hostCall = resolveHostCall()
-      if (typeof hostCall !== 'function') throw new Error('Stet vault is unavailable')
-      const norm = normalizeMemeLabel(label) || String(label ?? '').trim().replace(/^#+/, '').toLowerCase()
-      if (!norm) throw new Error('Enter a valid concept label.')
-      const ensured = unwrapOk(await hostCall('ensure_meme', { label: norm, by_human: Boolean(byHuman) }))
-      if (!ensured?.node?.id) throw new Error('Could not create meme node in stet-vaultd.')
-      if (byHuman) {
-        unwrapOk(await hostCall('create_arrow', {
-          source_id: nodeId,
-          target_id: ensured.node.id,
-          role: 'associative',
-          type: 'tagged_with',
-          rationale: `Tagged with #${ensured.node.content}`,
-        }))
-      } else {
-        unwrapOk(await hostCall('propose_arrow', {
-          source_id: nodeId,
-          target_id: ensured.node.id,
-          role: 'associative',
-          type: 'tagged_with',
-          rationale: `Tagged with #${ensured.node.content}`,
-        }))
-      }
-      return this.getNodeMemes(nodeId)
-    },
-
-    async getTurnTagsByTurn(sessionId) {
-      const hostCall = resolveHostCall()
-      if (typeof hostCall !== 'function' || !sessionId) return new Map()
-      const bounded = await tryBoundedRpc(hostCall, 'get_session_turns', {
-        session_id: sessionId,
-        limit: 200,
-      })
-      const state = bounded.supported ? bounded.value : unwrapOk(await hostCall('field_state', {}))
-      if (!state) return new Map()
-      const nodesById = new Map((state.nodes || []).map((n) => [n.id, n]))
-      const promptByTurn = extractTurnPromptMap(state, sessionId)
-      const assistantByPrompt = new Map()
-      for (const n of state.nodes || []) {
-        if (n && n.kind === 'turn_assistant' && n.parent_id) {
-          assistantByPrompt.set(n.parent_id, n.id)
-        }
-      }
-      const out = new Map()
-      for (const [turnNum, promptNode] of promptByTurn.entries()) {
-        const respId = assistantByPrompt.get(promptNode.id)
-        out.set(turnNum, memesForNode(state, [promptNode.id, respId], nodesById))
-      }
-      return out
-    },
-
-    async addTurnTag({ sessionId, turn, label, manifest }) {
-      const hostCall = resolveHostCall()
-      if (typeof hostCall !== 'function') return null
-      const fetchSessionState = async () => {
-        const bounded = await tryBoundedRpc(hostCall, 'get_session_turns', {
-          session_id: sessionId,
-          limit: 200,
-        })
-        return bounded.supported ? bounded.value : unwrapOk(await hostCall('field_state', {}))
-      }
-      let state = await fetchSessionState()
-      let promptNode = extractTurnPromptMap(state, sessionId).get(turn)
-      if (!promptNode && manifest) {
-        const imported = unwrapOk(await hostCall('importDshTurn', {
-          session_id: sessionId,
-          turn,
-          prompt_text: manifest.userText || '(prompt)',
-          response_text: manifest.assistantText || '(reply)',
-          started_at_ms: Date.now() - 1000,
-          ended_at_ms: Date.now(),
-          outcome: manifest.outcome || 'completed',
-          prompt_event_seqs: [],
-          response_event_seqs: [],
-          prompt_message_ids: [],
-          response_message_ids: [],
-        }))
-        if (imported?.prompt_node_id) {
-          state = await fetchSessionState()
-          promptNode = extractTurnPromptMap(state, sessionId).get(turn)
-        }
-      }
-      if (!promptNode) return null
-      return this.attachMemeToNode({ nodeId: promptNode.id, label, byHuman: true })
-    },
-
-    async removeTurnTag({ sessionId, turn, label }) {
-      const hostCall = resolveHostCall()
-      if (typeof hostCall !== 'function') return false
-      const norm = normalizeMemeLabel(label) || String(label ?? '').trim().replace(/^#+/, '').replace(/_/g, ' ').toLowerCase()
-      const tags = (await this.getTurnTagsByTurn(sessionId)).get(turn) || []
-      const match = tags.find((t) => (normalizeMemeLabel(t.label) || t.label.toLowerCase()) === norm)
-      if (!match?.arrowId) return false
-      unwrapOk(await hostCall('attest_arrow', {
-        arrow_id: match.arrowId,
-        standing: 'pruned',
-      }))
-      return true
-    },
-
-    async canonizeTagArrow(arrowId) {
-      const hostCall = resolveHostCall()
-      if (typeof hostCall !== 'function' || !arrowId) return false
-      const res = unwrapOk(await hostCall('attest_arrow', {
-        arrow_id: arrowId,
-        standing: 'canon',
-      }))
-      return Boolean(res)
-    },
-
-    /**
-     * Cross-vault Stet Meme Directory uniting chat turns, committed essay blocks, compositions,
-     * and burst glosses that collide on shared `#meme` ontology hubs!
-     */
-    async listFieldMemeEntries({ sessionTitles = new Map() } = {}) {
-      const hostCall = resolveHostCall()
-      if (typeof hostCall !== 'function') return []
-      let state = null
-      const boundedTop = await tryBoundedRpc(hostCall, 'list_top_memes', { limit: 120 })
-      if (boundedTop.supported) {
-        if (!boundedTop.ok || !boundedTop.value) return []
-        const memeIds = (boundedTop.value.memes || [])
-          .map((m) => m?.meme_id)
-          .filter((id) => typeof id === 'string' && id)
-        if (memeIds.length === 0) return []
-        const boundedNodes = await tryBoundedRpc(hostCall, 'get_nodes_by_ids', {
-          ids: memeIds,
-          include_children: false,
-          include_arrows: true,
-          include_live_projections: false,
-        })
-        if (!boundedNodes.ok || !boundedNodes.value) return []
-        state = boundedNodes.value
-      } else {
-        state = unwrapOk(await hostCall('field_state', {}))
-      }
-      if (!state || !Array.isArray(state.nodes)) return []
-      const visById = state.effective_visibility_by_id || {}
-      const nodesById = new Map(state.nodes.map((n) => [n.id, n]))
-
-      // Group every tagged node (turns, essay blocks, motifs, glosses) into unified directory rows!
-      const rows = []
-      const seenNodeIds = new Set()
-      for (const arrow of state.arrows || []) {
-        if (!arrow || arrow.status === 'pruned' || arrow.valid_until) continue
-        if (arrow.role !== 'associative' || arrow.type !== 'tagged_with') continue
-        const source = nodesById.get(arrow.source_id)
-        const meme = nodesById.get(arrow.target_id)
-        if (!source || !meme || meme.kind !== 'meme') continue
-        if (isEffectiveVaultOnly(source.id, source, visById, nodesById, state.arrows)) continue
-        if (isEffectiveVaultOnly(meme.id, meme, visById, nodesById, state.arrows)) continue
-        if (seenNodeIds.has(source.id)) continue
-        seenNodeIds.add(source.id)
-
-        const tags = memesForNode(state, [source.id], nodesById).map((t) => t.label)
-        if (tags.length === 0) continue
-
-        const meta = parseJsonObject(source.meta_json)
-        const local = parseJsonObject(source.local_meta_json)
-        if (source.kind === 'turn_user' || source.kind === 'turn_assistant') {
-          const sessId = meta?.dsh?.session_id || 'stet-chat'
-          const turnNum = Number.isInteger(meta?.dsh?.turn) ? meta.dsh.turn : 1
-          const replyNode = (state.nodes || []).find((n) => n.parent_id === source.id && n.kind === 'turn_assistant')
-          rows.push({
-            sessionId: sessId,
-            sessionTitle: sessionTitles.get(sessId) || `Chat (${sessId.slice(0, 8)})`,
-            turn: turnNum,
-            userPreview: compactSnippet(source.content, 180),
-            assistantPreview: replyNode ? compactSnippet(replyNode.content, 180) : '',
-            outcome: meta?.dsh?.outcome || 'completed',
-            updatedAt: Number(source.created_at) || 0,
-            tags,
-          })
-        } else {
-          // Essay motif, committed essay block, or burst trace_gloss — collides right alongside chat turns!
-          const parentDoc = source.parent_id ? nodesById.get(source.parent_id) : null
-          const parentLocal = parentDoc ? parseJsonObject(parentDoc.local_meta_json) : {}
-          const docTitle = local.title || parentLocal.title || compactSnippet(source.content, 48)
-          const editionNum = Number(meta?.settled_from?.edition) || 1
-          rows.push({
-            sessionId: `stet:${source.parent_id || source.id}`,
-            sessionTitle: source.kind === 'trace_gloss'
-              ? `⚡ Burst Gloss · ${docTitle}`
-              : `✎ Essay · ${docTitle}`,
-            turn: editionNum,
-            userPreview: compactSnippet(source.content, 180),
-            assistantPreview: source.kind === 'trace_gloss'
-              ? `Burst shift (${meta.gloss_kind || 'revision'})`
-              : `Committed ${source.kind} in Stet Field`,
-            outcome: 'settled',
-            updatedAt: Number(source.created_at) || 0,
-            tags,
-          })
-        }
-      }
-      return rows
-    },
-  }
-}
-
 /* ------------------------------------------- Cordis Host Wiring */
 
 function extractLatestUserPromptFromPreStep(payload) {
   const msgs = Array.isArray(payload?.messages) ? payload.messages : []
-  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+  let promptText = ''
+  let userMsgCount = 0
+  for (let i = 0; i < msgs.length; i += 1) {
     const m = msgs[i]
     if (!m || m.role !== 'user') continue
+    userMsgCount += 1
     if (Array.isArray(m.content)) {
       const text = m.content
         .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
         .map((b) => b.text)
         .join('\n')
         .trim()
-      if (text) return text
+      if (text) promptText = text
     } else if (typeof m.content === 'string' && m.content.trim()) {
-      return m.content.trim()
+      promptText = m.content.trim()
     }
   }
-  return ''
+  return { promptText, userMsgCount }
 }
 
 export function registerOntologyAgentIntegration(ctx, {
@@ -2661,17 +2386,17 @@ export function registerOntologyAgentIntegration(ctx, {
     ctx.on(
       'agent/pre-step',
       async (payload, next) => {
-        const promptText = extractLatestUserPromptFromPreStep(payload)
+        const { promptText, userMsgCount } = extractLatestUserPromptFromPreStep(payload)
         const sessionId = payload?.agent?.session?.id ?? null
-        // Track the user's live model selection in this session so background compilation always uses a working route!
-        const sel = payload?.modelSelection
-        if (sel && sel.provider && sel.model) {
-          ontologyCompiler.rememberWorkingRoute(sel.provider, sel.model)
-        }
+        const activeDocId = resolveActiveDocId()
+        const cacheKey = promptText
+          ? `${sessionId || ''}\u0000${userMsgCount}\u0000${promptText}\u0000${activeDocId || ''}`
+          : null
         await ontologyCompiler.refreshPreStepCollisions({
           promptText,
-          activeDocId: resolveActiveDocId(),
+          activeDocId,
           sessionId,
+          cacheKey,
         })
         return next()
       },

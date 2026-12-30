@@ -594,3 +594,117 @@ test('core, host & client: renaming threads or editing rename inputs never trigg
     }),
   }), null)
 })
+
+test('host: apply() unwraps stetHost.hostCall envelopes for search_field, set_memome_flag errors, and health', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-focus-hostcall-'))
+  const queuePath = join(dir, 'focus_flags_queue.jsonl')
+  let routeHandler = null
+  let flagFails = false
+  let healthOffline = false
+  const planted = []
+
+  const ctx = {
+    get(key) {
+      if (key === 'stetHost') {
+        return {
+          hostCall: async (method, params) => {
+            if (method === 'health') {
+              return healthOffline
+                ? { ok: false, error: { code: 'vault_unavailable', message: 'daemon offline' } }
+                : { ok: true, value: { schema_version: 8 } }
+            }
+            if (method === 'search_field') {
+              return {
+                ok: true,
+                value: {
+                  items: [
+                    { score: 0.91, node: { id: 'meme-envelope', kind: 'meme', content: 'epigenetic recall' } },
+                  ],
+                },
+              }
+            }
+            if (method === 'set_memome_flag') {
+              if (flagFails) {
+                return { ok: false, error: { code: 'vault_unavailable', message: 'temporarily unavailable' } }
+              }
+              planted.push(params)
+              return { ok: true, value: { id: 'flag_1' } }
+            }
+            return { ok: false, error: { code: 'unknown_method', message: method } }
+          },
+        }
+      }
+      if (key === 'webServer') {
+        return {
+          register(spec) {
+            routeHandler = spec.handler
+            return () => {}
+          },
+        }
+      }
+      return undefined
+    },
+    effect(fn) { return fn() },
+  }
+
+  try {
+    applyHost(ctx, { queuePath })
+    assert.equal(typeof routeHandler, 'function')
+
+    const callRoute = async (method, body) => {
+      let statusCode = 0
+      let rawOut = ''
+      await routeHandler(
+        {
+          method,
+          headers: { host: '127.0.0.1:8787', origin: 'http://127.0.0.1:8787' },
+          async *[Symbol.asyncIterator]() {
+            if (body !== undefined) yield Buffer.from(JSON.stringify(body))
+          },
+        },
+        {
+          set statusCode(c) { statusCode = c },
+          get statusCode() { return statusCode },
+          setHeader() {},
+          end(buf) { rawOut = Buffer.from(buf).toString('utf8') },
+        },
+        { principal: { kind: 'owner' } },
+      )
+      return { statusCode, json: JSON.parse(rawOut) }
+    }
+
+    // 1. Live search_field + set_memome_flag through { ok: true, value } envelope must match & apply flags.
+    const live = await callRoute('POST', {
+      action: 'attention',
+      surface: 'reader',
+      trigger: 'highlight',
+      text: 'Epigenetic recall should match through unwrapped stetHost.hostCall envelopes',
+    })
+    assert.equal(live.statusCode, 200)
+    assert.equal(live.json.ok, true)
+    assert.equal(live.json.value.appliedCount, 3)
+    assert.equal(planted.length, 3)
+
+    // 2. { ok: false, error } from stetHost.hostCall must reject so flags queue instead of silently dropping.
+    flagFails = true
+    applyHost(ctx, { queuePath })
+    const queued = await callRoute('POST', {
+      action: 'attention',
+      surface: 'reader',
+      trigger: 'highlight',
+      text: 'Second passage while set_memome_flag returns an error envelope must queue flags',
+    })
+    assert.equal(queued.statusCode, 200)
+    assert.equal(queued.json.value.appliedCount, 0)
+    assert.equal(queued.json.value.queuedCount, 3)
+    assert.equal(queued.json.value.queueDepth, 3)
+
+    // 3. { ok: false, error } from health must report vaultReachable: false (never true).
+    healthOffline = true
+    const status = await callRoute('GET')
+    assert.equal(status.statusCode, 200)
+    assert.equal(status.json.value.vaultReachable, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -2,9 +2,7 @@
 // without renaming.
 
 export const TRACE_BATCH_SCHEMA = 'stet.trace.batch.v1' as const
-/** Legacy v7 sidecar batch schema alias (`v8Field: false`). */
-export const PULSE_BATCH_SCHEMA = 'stet.pulse.batch.v1' as const
-export type TraceBatchSchema = typeof TRACE_BATCH_SCHEMA | typeof PULSE_BATCH_SCHEMA
+export type TraceBatchSchema = typeof TRACE_BATCH_SCHEMA | 'stet.pulse.batch.v1'
 
 export type ClockSource = 'event_timeStamp' | 'performance_fallback'
 
@@ -30,7 +28,6 @@ export interface SelectionRange {
 export type TraceModality = 'keyboard' | 'dictation' | 'external_file_diff' | 'quoted_source'
 
 export type TraceAdapter = 'codemirror6' | 'textarea' | 'dsh-slot' | 'tauri-webview'
-export type PulseAdapter = TraceAdapter
 
 export type TraceEventKind =
   | 'keydown'
@@ -115,9 +112,7 @@ export interface TracePayloadMap {
   compositionend: CompositionPayload
 }
 
-export type PulseEventKind = TraceEventKind
 export type TracePayload = TracePayloadMap[TraceEventKind]
-export type PulsePayload = TracePayload
 
 export interface TraceEvent<K extends TraceEventKind = TraceEventKind> {
   session_id: string
@@ -129,17 +124,14 @@ export interface TraceEvent<K extends TraceEventKind = TraceEventKind> {
   payload: TracePayloadMap[K]
   modality?: TraceModality
 }
-export type PulseEvent<K extends TraceEventKind = TraceEventKind> = TraceEvent<K>
 
 export interface TraceDroppedRange {
   from_seq: number
   to_seq: number
   count: number
 }
-export type PulseDroppedRange = TraceDroppedRange
 
 export type TraceCloseReason = 'threshold' | 'interval' | 'blur' | 'manual' | 'detach'
-export type PulseCloseReason = TraceCloseReason
 
 export interface TraceBatch {
   schema: TraceBatchSchema
@@ -153,8 +145,6 @@ export interface TraceBatch {
   dropped: TraceDroppedRange[]
   modality?: TraceModality
 }
-export type PulseBatch = TraceBatch
 
 /** `false` means backpressure: the sensor retains the batch and retries later. */
 export type TraceSink = (batch: TraceBatch) => boolean | void
-export type PulseSink = TraceSink

@@ -29,7 +29,10 @@ use serde_json::{json, Value};
 use crate::store::StoreError;
 
 use super::model::{ArrowRole, ArrowStatus, ArrowType, AttestationStanding, AuthorRole, NewArrow};
-use super::posture::{derived_bot_label, normalize_optional_model_id};
+use super::posture::{
+    derived_bot_label, ensure_dpo_model_columns, extract_llm_stance_confidence,
+    model_for_actor_in, normalize_model_id, normalize_optional_model_id, HIGH_CONF_STANCE_THRESHOLD,
+};
 use super::protocol::{
     insert_root_attestation_in_tx, upsert_witness_if_source_node_in_tx, utc_session_day,
 };
@@ -59,6 +62,9 @@ const MAX_ASSISTANT_EXCERPT_CHARS: usize = 1_200;
 const MAX_USER_EXCERPT_CHARS: usize = 600;
 const MAX_RATIONALE_CHARS: usize = 200;
 const MIN_STANCE_CONFIDENCE: f64 = 0.70;
+const MAX_CHAT_DPO_TEXT_CHARS: usize = 600;
+const MAX_CHAT_DPO_CONTEXT_CHARS: usize = 280;
+const MIN_CHAT_DPO_ASSISTANT_CHARS: usize = 30;
 
 const STANCE_META_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS v8_stance_meta (
@@ -156,12 +162,11 @@ struct StanceCandidatePair {
     assistant_node_id: String,
     user_content: String,
     assistant_content: String,
+    user_created_at: i64,
     content_hash: String,
 }
 
-fn round4(value: f64) -> f64 {
-    (value * 10_000.0).round() / 10_000.0
-}
+use super::util::{round4, table_exists};
 
 fn pair_content_hash(user_content: &str, assistant_content: &str) -> String {
     let mut bytes = Vec::with_capacity(user_content.len() + 1 + assistant_content.len());
@@ -404,15 +409,6 @@ fn build_stance_user_prompt(batch: &[StanceCandidatePair]) -> String {
     out
 }
 
-pub(crate) fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, StoreError> {
-    let exists: i64 = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        params![table_name],
-        |row| row.get(0),
-    )?;
-    Ok(exists != 0)
-}
-
 #[derive(Clone, Debug)]
 struct ActiveStanceArrow {
     id: String,
@@ -480,6 +476,292 @@ fn list_active_stance_arrows_in(
     Ok(out)
 }
 
+fn extract_model_from_node_meta_json(meta_json: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(meta_json).ok()?;
+    for raw in [
+        parsed
+            .get("dsh")
+            .and_then(|d| d.get("model"))
+            .and_then(Value::as_str),
+        parsed
+            .get("settled_from")
+            .and_then(|sf| sf.get("model"))
+            .and_then(Value::as_str),
+        parsed.get("model").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(norm) = normalize_model_id(raw) {
+            if norm != "default" {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
+fn chat_dpo_id(user_node_id: &str, assistant_node_id: &str, signal_source: &str) -> String {
+    let mut bytes = Vec::with_capacity(
+        24 + user_node_id.len() + assistant_node_id.len() + signal_source.len(),
+    );
+    bytes.extend_from_slice(b"stet.dpo.chat_stance.v1\0");
+    bytes.extend_from_slice(user_node_id.as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(assistant_node_id.as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(signal_source.as_bytes());
+    format!("dpo_stance_{}", &sha256_hex(&bytes)[..24])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_chat_stance_dpo_in_tx(
+    tx: &Transaction<'_>,
+    arrow_id: &str,
+    user_node_id: &str,
+    assistant_node_id: &str,
+    user_content: &str,
+    assistant_content: &str,
+    signal_source: &str,
+    confidence_opt: Option<f64>,
+    rationale_opt: Option<&str>,
+    is_canon: bool,
+    created_at: i64,
+) -> Result<bool, StoreError> {
+    if !matches!(signal_source, "chat_rejection" | "chat_refinement") {
+        return Ok(false);
+    }
+    if !is_canon && !confidence_opt.is_some_and(|c| c >= HIGH_CONF_STANCE_THRESHOLD) {
+        return Ok(false);
+    }
+    let pref = truncate_utf8_chars(user_content.trim(), MAX_CHAT_DPO_TEXT_CHARS);
+    let rej = truncate_utf8_chars(assistant_content.trim(), MAX_CHAT_DPO_TEXT_CHARS);
+    if pref.chars().count() < MIN_USER_CHARS
+        || rej.chars().count() < MIN_CHAT_DPO_ASSISTANT_CHARS
+        || pref == rej
+    {
+        return Ok(false);
+    }
+    if !endpoint_is_non_vault_only_in(tx, user_node_id, true)?
+        || !endpoint_is_non_vault_only_in(tx, assistant_node_id, true)?
+    {
+        return Ok(false);
+    }
+
+    let asst_info: Option<(String, String)> = tx
+        .query_row(
+            "SELECT author_pubkey, meta_json FROM nodes WHERE id = ?1",
+            params![assistant_node_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (proposer_pubkey, model_id) = match asst_info {
+        Some((pk, meta_json)) => {
+            let model = model_for_actor_in(tx, &pk)?
+                .or_else(|| extract_model_from_node_meta_json(&meta_json));
+            (Some(pk), model)
+        }
+        None => (None, None),
+    };
+
+    ensure_dpo_model_columns(tx)?;
+
+    let weight = if is_canon {
+        if signal_source == "chat_rejection" {
+            0.90
+        } else {
+            0.85
+        }
+    } else {
+        let conf = confidence_opt.unwrap_or(HIGH_CONF_STANCE_THRESHOLD);
+        round4((conf * 0.75).clamp(0.50, 0.80))
+    };
+    let tag = if is_canon {
+        "canon".to_owned()
+    } else {
+        format!("proposed conf={:.2}", confidence_opt.unwrap_or(0.80))
+    };
+    let raw_ctx = match rationale_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => format!("[{signal_source} {tag}] {r}"),
+        None => format!("[{signal_source} {tag}]"),
+    };
+    let prompt_context = truncate_utf8_chars(&raw_ctx, MAX_CHAT_DPO_CONTEXT_CHARS);
+    let dpo_id = chat_dpo_id(user_node_id, assistant_node_id, signal_source);
+
+    let changed = tx.execute(
+        "INSERT INTO dpo_pairs( \
+           id, meme_or_node_id, prompt_context, preferred_text, rejected_text, \
+           signal_source, weight, created_at, proposer_pubkey, model_id, stance_arrow_id \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         ON CONFLICT(id) DO UPDATE SET \
+           weight = max(weight, excluded.weight), \
+           stance_arrow_id = excluded.stance_arrow_id, \
+           prompt_context = CASE \
+             WHEN excluded.weight >= weight THEN excluded.prompt_context \
+             ELSE prompt_context \
+           END, \
+           proposer_pubkey = COALESCE(excluded.proposer_pubkey, proposer_pubkey), \
+           model_id = COALESCE(excluded.model_id, model_id)",
+        params![
+            dpo_id,
+            user_node_id,
+            prompt_context,
+            pref,
+            rej,
+            signal_source,
+            weight,
+            created_at.max(0),
+            proposer_pubkey,
+            model_id,
+            arrow_id,
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+fn delete_chat_stance_dpo_for_arrow_in_tx(
+    tx: &Transaction<'_>,
+    arrow_id: &str,
+) -> Result<usize, StoreError> {
+    if !table_exists(tx, "dpo_pairs")? {
+        return Ok(0);
+    }
+    let has_stance_col: i64 = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('dpo_pairs') WHERE name = 'stance_arrow_id')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_stance_col == 0 {
+        return Ok(0);
+    }
+    Ok(tx.execute(
+        "DELETE FROM dpo_pairs \
+         WHERE stance_arrow_id = ?1 \
+           AND signal_source IN ('chat_rejection', 'chat_refinement')",
+        params![arrow_id],
+    )?)
+}
+
+/// Idempotently harvest chat-derived negative-space `dpo_pairs` (`chat_rejection` /
+/// `chat_refinement`) from all active readable `(TurnUser, TurnAssistant)` `rejects` and
+/// `stet:refines` stance arrows (human `canon` OR LLM-classified `proposed` with
+/// `confidence >= 0.80`), strictly respecting `vault_only` / OTR / shredded / pruned boundaries
+/// and never touching human DSH margin-card or burst `dpo_pairs`.
+pub(crate) fn harvest_chat_stance_dpo_pairs_in_tx(tx: &Transaction<'_>) -> Result<usize, StoreError> {
+    ensure_dpo_model_columns(tx)?;
+    let sql = format!(
+        "SELECT a.id, a.role, a.type, a.status, a.meta_json, a.created_at, act.author_role, \
+                EXISTS ( \
+                  SELECT 1 FROM attestations att \
+                  JOIN actors att_act ON att_act.pubkey = att.author_pubkey \
+                  WHERE att.target_id = a.id \
+                    AND att.standing = 'canon' \
+                    AND att.valid_until IS NULL \
+                    AND att_act.author_role = 'human' \
+                ) AS has_human_canon_att, \
+                u.id, u.content, u.created_at, \
+                asst.id, asst.content \
+         FROM arrows a \
+         JOIN actors act ON act.pubkey = a.author_pubkey \
+         JOIN nodes u ON u.id = a.source_id \
+         JOIN nodes asst ON asst.id = a.target_id \
+         WHERE ( \
+             (a.role = 'preference' AND a.type = 'rejects') \
+             OR (a.role = 'associative' AND a.type = ?1) \
+           ) \
+           AND a.status IN ('canon', 'proposed') \
+           AND a.valid_until IS NULL \
+           AND u.kind = 'turn_user' \
+           AND u.author_role = 'human' \
+           AND length(trim(u.content)) >= {MIN_USER_CHARS} \
+           AND asst.kind = 'turn_assistant' \
+           AND length(trim(asst.content)) >= {MIN_CHAT_DPO_ASSISTANT_CHARS} \
+           AND EXISTS ( \
+             SELECT 1 FROM nodes n \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.id = u.id AND {READABLE_PREDICATE} \
+           ) \
+           AND EXISTS ( \
+             SELECT 1 FROM nodes n \
+             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+             WHERE n.id = asst.id AND {READABLE_PREDICATE} \
+           ) \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM dpo_pairs d WHERE d.stance_arrow_id = a.id \
+           ) \
+         ORDER BY u.created_at DESC, a.id ASC"
+    );
+    let mut stmt = tx.prepare(&sql)?;
+    let rows: Vec<_> = stmt
+        .query_map(params![PRED_REFINES], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)? != 0,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    let mut written = 0usize;
+    for (
+        arrow_id,
+        role_str,
+        type_str,
+        status_str,
+        meta_json,
+        _arrow_created_at,
+        author_role,
+        has_human_canon_att,
+        user_node_id,
+        user_content,
+        turn_created_at,
+        assistant_node_id,
+        assistant_content,
+    ) in rows
+    {
+        let signal_source = match (role_str.as_str(), type_str.as_str()) {
+            ("preference", "rejects") => "chat_rejection",
+            ("associative", t) if t == PRED_REFINES => "chat_refinement",
+            _ => continue,
+        };
+        let is_human_canon =
+            status_str == "canon" && (author_role == "human" || has_human_canon_att);
+        let llm_conf = extract_llm_stance_confidence(&meta_json);
+        if !is_human_canon && !llm_conf.is_some_and(|c| c >= HIGH_CONF_STANCE_THRESHOLD) {
+            continue;
+        }
+        let (_, _, rationale) = extract_arrow_stance_meta(&meta_json);
+        let effective_ts = turn_created_at.max(0);
+        if upsert_chat_stance_dpo_in_tx(
+            tx,
+            &arrow_id,
+            &user_node_id,
+            &assistant_node_id,
+            &user_content,
+            &assistant_content,
+            signal_source,
+            llm_conf,
+            rationale.as_deref(),
+            is_human_canon,
+            effective_ts,
+        )? {
+            written += 1;
+        }
+    }
+    Ok(written)
+}
+
 fn prune_proposed_arrow_in_tx(tx: &Transaction<'_>, arrow_id: &str) -> Result<usize, StoreError> {
     let updated = tx.execute(
         "UPDATE arrows SET status = 'pruned', weight = -1.0 \
@@ -491,6 +773,7 @@ fn prune_proposed_arrow_in_tx(tx: &Transaction<'_>, arrow_id: &str) -> Result<us
             "UPDATE arrow_witnesses SET survived = 0 WHERE arrow_id = ?1",
             params![arrow_id],
         )?;
+        delete_chat_stance_dpo_for_arrow_in_tx(tx, arrow_id)?;
     }
     Ok(updated)
 }
@@ -596,7 +879,7 @@ fn scan_pending_stance_pairs_in(
     let mut seen_pairs = BTreeSet::new();
     let mut candidates = Vec::new();
     for row in rows {
-        let (u_id, u_content, _u_created_at, asst_id, asst_content) = row?;
+        let (u_id, u_content, u_created_at, asst_id, asst_content) = row?;
         if !seen_pairs.insert((u_id.clone(), asst_id.clone())) {
             continue;
         }
@@ -628,6 +911,7 @@ fn scan_pending_stance_pairs_in(
             assistant_node_id: asst_id,
             user_content: u_content,
             assistant_content: asst_content,
+            user_created_at: u_created_at,
             content_hash,
         });
     }
@@ -780,8 +1064,42 @@ fn commit_stance_batch_in_tx(
                     upsert_witness_if_source_node_in_tx(tx, &cand.user_node_id, &aid, true, now)?;
                     match dec.stance {
                         StanceLabel::Endorse => stats.proposed_prefers += 1,
-                        StanceLabel::Reject => stats.proposed_rejects += 1,
-                        StanceLabel::Refine => stats.proposed_refines += 1,
+                        StanceLabel::Reject => {
+                            stats.proposed_rejects += 1;
+                            if clean_conf >= HIGH_CONF_STANCE_THRESHOLD {
+                                let _ = upsert_chat_stance_dpo_in_tx(
+                                    tx,
+                                    &aid,
+                                    &cand.user_node_id,
+                                    &cand.assistant_node_id,
+                                    &cand.user_content,
+                                    &cand.assistant_content,
+                                    "chat_rejection",
+                                    Some(clean_conf),
+                                    Some(&rationale),
+                                    false,
+                                    cand.user_created_at,
+                                )?;
+                            }
+                        }
+                        StanceLabel::Refine => {
+                            stats.proposed_refines += 1;
+                            if clean_conf >= HIGH_CONF_STANCE_THRESHOLD {
+                                let _ = upsert_chat_stance_dpo_in_tx(
+                                    tx,
+                                    &aid,
+                                    &cand.user_node_id,
+                                    &cand.assistant_node_id,
+                                    &cand.user_content,
+                                    &cand.assistant_content,
+                                    "chat_refinement",
+                                    Some(clean_conf),
+                                    Some(&rationale),
+                                    false,
+                                    cand.user_created_at,
+                                )?;
+                            }
+                        }
                         StanceLabel::None => {}
                     }
                 }
@@ -900,6 +1218,10 @@ impl Vault {
         };
 
         if pending_all.is_empty() {
+            // Backfill chat-derived negative-space `dpo_pairs` for any previously compiled
+            // high-confidence (`>= 0.80`) `rejects` / `stet:refines` arrows (zero LLM calls).
+            self.writer
+                .write_value(harvest_chat_stance_dpo_pairs_in_tx)?;
             return Ok(outcome);
         }
 
@@ -940,6 +1262,11 @@ impl Vault {
             outcome.proposed_refines += stats.proposed_refines;
             outcome.skipped_none += stats.skipped_none;
         }
+
+        // Idempotently ensure all active high-confidence (`>= 0.80`) `rejects` / `stet:refines`
+        // stance arrows have corresponding chat-derived negative-space `dpo_pairs`.
+        self.writer
+            .write_value(harvest_chat_stance_dpo_pairs_in_tx)?;
 
         Ok(outcome)
     }
@@ -1228,7 +1555,51 @@ fn root_prune_stance_arrow_in_tx(
         params![arrow_id],
     )?;
     upsert_witness_if_source_node_in_tx(tx, source_id, arrow_id, false, now)?;
+    delete_chat_stance_dpo_for_arrow_in_tx(tx, arrow_id)?;
     Ok(att)
+}
+
+fn sync_canon_stance_dpo_in_tx(
+    tx: &Transaction<'_>,
+    arrow_id: &str,
+    user_node_id: &str,
+    assistant_node_id: &str,
+    target_role: ArrowRole,
+    target_type: &ArrowType,
+    rationale: Option<&str>,
+) -> Result<(), StoreError> {
+    let signal_source = match (target_role, target_type) {
+        (ArrowRole::Preference, ArrowType::Rejects) => "chat_rejection",
+        (ArrowRole::Associative, ArrowType::Namespaced(name)) if name == PRED_REFINES => {
+            "chat_refinement"
+        }
+        _ => return Ok(()),
+    };
+    let pair_text: Option<(String, String, i64)> = tx
+        .query_row(
+            "SELECT u.content, asst.content, u.created_at \
+             FROM nodes u JOIN nodes asst ON asst.id = ?2 \
+             WHERE u.id = ?1",
+            params![user_node_id, assistant_node_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((u_content, a_content, u_created_at)) = pair_text {
+        let _ = upsert_chat_stance_dpo_in_tx(
+            tx,
+            arrow_id,
+            user_node_id,
+            assistant_node_id,
+            &u_content,
+            &a_content,
+            signal_source,
+            None,
+            rationale,
+            true,
+            u_created_at.max(0),
+        )?;
+    }
+    Ok(())
 }
 
 fn establish_canon_stance_in_tx(
@@ -1313,6 +1684,16 @@ fn establish_canon_stance_in_tx(
                 pruned_arrow_ids.push(stale.id.clone());
             }
         }
+        let (_, _, existing_rationale) = extract_arrow_stance_meta(&existing.meta_json);
+        sync_canon_stance_dpo_in_tx(
+            tx,
+            &existing.id,
+            &existing.source_id,
+            &existing.target_id,
+            target_role,
+            &target_type,
+            existing_rationale.as_deref(),
+        )?;
 
         return Ok(ReclassifyStanceOutcome {
             original_arrow_id: existing.id.clone(),
@@ -1394,6 +1775,15 @@ fn establish_canon_stance_in_tx(
     let canon_arrow_id = canon_arrow_id.ok_or_else(|| {
         StoreError::Internal("failed to allocate unique reclassified stance arrow id".into())
     })?;
+    sync_canon_stance_dpo_in_tx(
+        tx,
+        &canon_arrow_id,
+        &existing.source_id,
+        &existing.target_id,
+        target_role,
+        &target_type,
+        Some(&rationale),
+    )?;
 
     Ok(ReclassifyStanceOutcome {
         original_arrow_id: existing.id,
@@ -1805,6 +2195,7 @@ mod tests {
             assistant_node_id: "a_adv".into(),
             user_content: adversarial_user.into(),
             assistant_content: adversarial_asst.into(),
+            user_created_at: 1_768_000_000_000,
             content_hash: pair_content_hash(adversarial_user, adversarial_asst),
         };
         let prompt = build_stance_user_prompt(&[pair]);
@@ -1947,6 +2338,7 @@ mod tests {
                 assistant_node_id: "hc_pref_a".into(),
                 user_content: "Yes, lock that design invariant in place right now.".into(),
                 assistant_content: asst_text.into(),
+                user_created_at: base + 100,
                 content_hash: pair_content_hash(
                     "Yes, lock that design invariant in place right now.",
                     asst_text,
@@ -1957,6 +2349,7 @@ mod tests {
                 assistant_node_id: "hc_att_a".into(),
                 user_content: "Yes, lock that design invariant in place right now.".into(),
                 assistant_content: asst_text.into(),
+                user_created_at: base + 10_100,
                 content_hash: pair_content_hash(
                     "Yes, lock that design invariant in place right now.",
                     asst_text,

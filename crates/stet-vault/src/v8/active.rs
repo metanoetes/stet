@@ -55,14 +55,7 @@ fn mint_v8_id(prefix: &str, seed_str: &str) -> String {
     format!("{prefix}_{}", &hex::encode(hasher.finalize())[..20])
 }
 
-fn table_exists(conn: &Connection, name: &str) -> Result<bool, StoreError> {
-    let n: i64 = conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-        params![name],
-        |row| row.get(0),
-    )?;
-    Ok(n > 0)
-}
+use super::util::{read_agent_blocks_from_local_meta, table_exists};
 
 const V8_TASTE_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS taste_rules (
@@ -379,31 +372,6 @@ fn normalize_taste_scope(
     }
 }
 
-fn read_agent_block_set(local_meta_json: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(local_meta_json) else {
-        return out;
-    };
-    match map.get("agent_blocks") {
-        Some(Value::Array(arr)) => {
-            for item in arr {
-                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    out.insert(s.to_owned());
-                }
-            }
-        }
-        Some(Value::Object(obj)) => {
-            for (k, v) in obj {
-                if v.as_bool() == Some(true) && !k.trim().is_empty() {
-                    out.insert(k.trim().to_owned());
-                }
-            }
-        }
-        _ => {}
-    }
-    out
-}
-
 fn doc_board_from_meta(meta_json: &str, local_meta_json: &str) -> String {
     for raw in [local_meta_json, meta_json] {
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
@@ -524,7 +492,7 @@ fn collect_v8_taste_corpus(
                 continue;
             };
             docs_with_live.insert(doc_id.clone());
-            let agent_blocks = read_agent_block_set(local_meta_json);
+            let agent_blocks = read_agent_blocks_from_local_meta(local_meta_json);
             let quoted_blocks =
                 super::protocol::read_quoted_blocks_from_local_meta(local_meta_json);
             if agent_blocks.contains(&block_id)
@@ -698,8 +666,8 @@ fn collect_v8_taste_corpus(
                 continue;
             }
             let (kind, polarity, origin) = match signal_source.as_str() {
-                "ai_rejection" => ("rejection", "negative", "ai"),
-                "human_edit_of_ai" => ("revision", "positive", "human"),
+                "ai_rejection" | "chat_rejection" => ("rejection", "negative", "ai"),
+                "human_edit_of_ai" | "chat_refinement" => ("revision", "positive", "human"),
                 "branch_prune" => ("revision", "negative", "human"),
                 _ => ("revision", "positive", "human"),
             };
@@ -1606,17 +1574,6 @@ impl Vault {
                 "outcome": active_outcome_json(&outcome),
             })),
         }
-    }
-
-    /// Phase 1 (manual summon): evaluate all recipes regardless of profile gating / post mute on
-    /// `doc_id` (and optional `block_id` / `burst_id`).
-    pub fn active_prepare_manual(
-        &self,
-        doc_id: &str,
-        block_id: Option<&str>,
-        burst_id: Option<i64>,
-    ) -> Result<Value, StoreError> {
-        self.active_prepare_manual_for_model(doc_id, block_id, burst_id, None)
     }
 
     /// Phase 1 (manual summon) with optional per-model posture policy & model-scoped `dpo_pairs` hints.

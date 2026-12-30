@@ -1,7 +1,7 @@
 //! Shared v8 vault daemon RPC dispatcher, auto-key/path bootstrap, and Unix-socket server loop.
 //!
 //! Used by standalone `stet-vaultd`, unified `stet daemon`, and `stet serve` so every client
-//! surface (`@stet/dsh-plugin-stet`, `Stet.app`, `stet-mcp`, and `stet serve`) speaks one exact
+//! surface (`@stet/dsh-core` and sibling DSH plugins, `stet-mcp`, and `stet serve`) speaks one exact
 //! JSON-RPC contract against one writer-owned SQLCipher connection.
 
 use std::env;
@@ -31,7 +31,6 @@ use super::crawler::{CrawlRequest, MemomeStrandsRequest};
 use super::credo_prompts::{ChronologyFindingsRequest, MemeWebQueryRequest};
 use super::densify::DensifyGraphRequest;
 use super::doctor::DoctorRequest;
-use super::embedding::EmbedderConfig;
 use super::mcp_tools::{
     CognitiveProfileRequest, FrictionRequest, LineageRequest, MarginCardAction, McpToolError,
     NewMarginCardProposal, ProfileScope, ResolveMarginCardRequest, SuperpositionRequest,
@@ -153,16 +152,12 @@ impl From<StoreError> for RpcError {
             StoreError::VaultOnly(_)
             | StoreError::PostNotFound(_)
             | StoreError::EdgeNotFound(_)
-            | StoreError::ActorNotFound(_)
-            | StoreError::ChangeNotFound(_) => "not_found",
+            | StoreError::ActorNotFound(_) => "not_found",
             StoreError::EdgeConflict(_) => "edge_conflict",
             StoreError::BotEdgeStatusForbidden { .. }
             | StoreError::BotCannotChangeEdgeStatus
-            | StoreError::ReparentRequiresHuman
             | StoreError::VisibilityRequiresHuman
-            | StoreError::BotCannotAuthorChange
-            | StoreError::BotSnapshotRequiresBot
-            | StoreError::BotSnapshotAuthorMismatch(_) => "authorship_forbidden",
+            | StoreError::BotCannotAuthorChange => "authorship_forbidden",
             StoreError::WrongKey | StoreError::NotSqlcipher => "vault_unavailable",
             StoreError::QueueClosed | StoreError::WriterPanicked => "vault_unavailable",
             _ => "internal",
@@ -194,40 +189,7 @@ pub struct VaultRuntimeConfig {
 
 /// Resolve the default `vault.db` path when no CLI `--vault` override is given.
 pub fn resolve_default_vault_db_path() -> PathBuf {
-    if let Ok(value) = env::var("STET_VAULT_DB") {
-        if !value.trim().is_empty() {
-            return PathBuf::from(value.trim());
-        }
-    }
-    if let Ok(profile) = env::var("DSH_PROFILE_DIR").or_else(|_| env::var("DSH_HOME")) {
-        if !profile.trim().is_empty() {
-            return PathBuf::from(profile.trim()).join("stet").join("vault.db");
-        }
-    }
-    if let Ok(stet_home) = env::var("STET_HOME") {
-        if !stet_home.trim().is_empty() {
-            return PathBuf::from(stet_home.trim()).join("vault.db");
-        }
-    }
-    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
-    let home_path = PathBuf::from(home);
-    let standalone_db = home_path.join(".stet").join("vault.db");
-    let dsh_web_db = home_path
-        .join(".dsh")
-        .join("profiles")
-        .join("web")
-        .join("stet")
-        .join("vault.db");
-    let dsh_db = home_path.join(".dsh").join("stet").join("vault.db");
-    if !standalone_db.exists() {
-        if dsh_web_db.exists() {
-            return dsh_web_db;
-        }
-        if dsh_db.exists() {
-            return dsh_db;
-        }
-    }
-    standalone_db
+    stet_ipc::paths::resolve_default_vault_db_path()
 }
 
 /// Read an existing 64-hex key from `key_file`, or atomically generate a new `0o600` 32-byte key
@@ -814,6 +776,10 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                     .get("include_bursts")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let readable_only = params
+                    .get("readable_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let node_limit = params
                     .get("node_limit")
                     .and_then(Value::as_u64)
@@ -827,22 +793,39 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                 let (nodes, arrows, counts) = vault.list_console_graph(
                     include_dsh_turns,
                     include_bursts,
+                    readable_only,
                     node_limit,
                     arrow_limit,
                 )?;
+                let live_projections = if readable_only {
+                    Vec::new()
+                } else {
+                    vault.list_live_projections()?
+                };
+                let margin_cards = if readable_only {
+                    Vec::new()
+                } else {
+                    vault.list_margin_cards()?
+                };
+                let dpo_pairs = if readable_only {
+                    Vec::new()
+                } else {
+                    vault.list_dpo_pairs()?
+                };
                 Ok(json!({
                     "author_pubkey": root.pubkey,
                     "schema_version": vault.schema_version()?,
                     "active_profile": vault.active_profile().as_str(),
                     "scoped": "console",
+                    "readable_only": readable_only,
                     "counts": counts,
                     "nodes": nodes,
                     "arrows": arrows,
-                    "live_projections": vault.list_live_projections()?,
-                    "margin_cards": vault.list_margin_cards()?,
+                    "live_projections": live_projections,
+                    "margin_cards": margin_cards,
                     "delegations": vault.list_delegations()?,
                     "attestations": [],
-                    "dpo_pairs": vault.list_dpo_pairs()?,
+                    "dpo_pairs": dpo_pairs,
                     "model_posture": vault.get_model_posture_policies()?,
                     "model_routing": vault.get_model_routing()?,
                 }))
@@ -1093,16 +1076,6 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             let request: ListUnembeddedNodesRequest = parse_params(params)?;
             let outcome = vault.list_unembedded_nodes(request)?;
             to_rpc_json(outcome, "unembedded nodes")
-        }
-        "configure_embedder" => {
-            let cfg: EmbedderConfig = parse_params(params)?;
-            let active_model = vault.configure_embedder(&cfg)?;
-            let space = vault.active_embedding_space()?;
-            Ok(json!({
-                "ok": true,
-                "configured_model": active_model,
-                "active_embedding_space": space,
-            }))
         }
         "backfill_semantic_embeddings" => {
             let limit = params
@@ -1746,18 +1719,6 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             };
             let inbox = vault.list_subconscious_inbox(req)?;
             to_rpc_json(inbox, "subconscious inbox")
-        }
-        "mark_inbox_surfaced" => {
-            let ids: Vec<String> = params
-                .get("arrow_ids")
-                .and_then(Value::as_array)
-                .ok_or_else(|| RpcError::new("invalid_params", "arrow_ids must be an array"))?
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect();
-            let updated = vault.mark_inbox_surfaced(ids)?;
-            Ok(json!({ "updated": updated }))
         }
         "resolve_inbox_item" => {
             let req: ResolveInboxItemRequest = parse_params(params)?;

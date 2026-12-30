@@ -20,7 +20,10 @@ use crate::lineage::ActiveProfile;
 use crate::store::StoreError;
 
 use super::mcp_tools::readable_nodes;
-use super::model::{Arrow, ArrowStatus, AuthorRole, DpoPair, Node, NodeKind, Visibility};
+use super::model::{
+    Arrow, ArrowRole, ArrowStatus, ArrowType, AuthorRole, DpoPair, Node, NodeKind, Visibility,
+};
+use super::stances::PRED_REFINES;
 use super::{now_ms, Vault, ARROW_COLUMNS};
 
 const MAX_MODEL_ID_CHARS: usize = 128;
@@ -30,6 +33,10 @@ const AUTO_ADAPT_MIN_SAMPLES: usize = 3;
 const SKEPTICAL_THRESHOLD: f64 = 0.25;
 const DELEGATOR_THRESHOLD: f64 = -0.25;
 const SKEPTICAL_COOLDOWN_MS: i64 = 180_000;
+/// Minimum LLM classifier confidence required for a bot-`proposed` conversational stance arrow
+/// (`prefers`, `rejects`, `stet:refines`) to participate in posture, friction, tentative brief
+/// decisions, or chat-derived negative-space `dpo_pairs` without mutating arrow status to `canon`.
+pub(crate) const HIGH_CONF_STANCE_THRESHOLD: f64 = 0.80;
 
 const MODEL_POSTURE_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS model_posture_policies (
@@ -62,6 +69,18 @@ pub struct ModelAiPosture {
     pub dpo_rejections: usize,
     pub dpo_human_edits: usize,
     pub turns_or_blocks: usize,
+    #[serde(default)]
+    pub stance_endorsed: usize,
+    #[serde(default)]
+    pub stance_rejected: usize,
+    #[serde(default)]
+    pub stance_refined: usize,
+    #[serde(default)]
+    pub proposed_stance_endorsed: usize,
+    #[serde(default)]
+    pub proposed_stance_rejected: usize,
+    #[serde(default)]
+    pub proposed_stance_refined: usize,
     pub cited_nodes: Vec<String>,
     pub cited_arrows: Vec<String>,
 }
@@ -132,9 +151,7 @@ pub struct ModelPostureOverview {
     pub models: Vec<EffectiveModelPolicy>,
 }
 
-fn round4(value: f64) -> f64 {
-    (value * 10_000.0).round() / 10_000.0
-}
+use super::util::{round4, table_exists};
 
 fn cite(ids: impl Iterator<Item = String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
@@ -156,15 +173,6 @@ fn bound_chars(text: &str, max_chars: usize) -> String {
     } else {
         text.chars().take(max_chars).collect()
     }
-}
-
-fn table_exists(conn: &Connection, name: &str) -> Result<bool, StoreError> {
-    let n: i64 = conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-        params![name],
-        |row| row.get(0),
-    )?;
-    Ok(n > 0)
 }
 
 fn table_columns(conn: &Connection, table: &str) -> Result<BTreeSet<String>, StoreError> {
@@ -219,7 +227,8 @@ pub fn derived_bot_label(prefix: &str, model: Option<&str>) -> Result<String, St
 }
 
 /// Extract a canonical model ID from a derived child actor label (`dsh:<model>`, `active:<model>`,
-/// `stet-mcp:<model>`, `mcp:<model>`, `stet:composition:<model>`, `model:<model>`).
+/// `stet-mcp:<model>`, `stet-ingest:<model>`, `ingest:<model>`, `mcp:<model>`,
+/// `stet:composition:<model>`, `model:<model>`).
 ///
 /// Internal non-model actor labels (`stet-mcp`, `stet:ontology`, `stet-ingest`, `stet:composition`,
 /// `dsh:default`) return `None`.
@@ -227,6 +236,8 @@ pub fn extract_model_from_actor_label(display_name: &str) -> Option<String> {
     let trimmed = display_name.trim();
     let raw_model = trimmed
         .strip_prefix("stet:composition:")
+        .or_else(|| trimmed.strip_prefix("stet-ingest:"))
+        .or_else(|| trimmed.strip_prefix("ingest:"))
         .or_else(|| trimmed.strip_prefix("stet-mcp:"))
         .or_else(|| trimmed.strip_prefix("active:"))
         .or_else(|| trimmed.strip_prefix("dsh:"))
@@ -262,13 +273,75 @@ pub fn ensure_model_posture_tables(conn: &Connection) -> Result<(), StoreError> 
     Ok(())
 }
 
-/// Idempotently add `card_id`, `proposer_pubkey`, and `model_id` columns to `dpo_pairs` before
-/// recording model-attributed DPO pairs.
+/// Idempotently upgrade `dpo_pairs` to accept chat-derived signal sources (`chat_rejection`,
+/// `chat_refinement`) and carry `card_id`, `proposer_pubkey`, `model_id`, and `stance_arrow_id`
+/// columns before recording model- or stance-attributed DPO pairs.
 pub fn ensure_dpo_model_columns(conn: &Connection) -> Result<(), StoreError> {
     if !table_exists(conn, "dpo_pairs")? {
         return Ok(());
     }
+    let table_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'dpo_pairs'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
     let cols = table_columns(conn, "dpo_pairs")?;
+    if !table_sql
+        .as_deref()
+        .is_some_and(|s| s.contains("'chat_rejection'") && s.contains("'chat_refinement'"))
+    {
+        let card_expr = if cols.contains("card_id") {
+            "card_id"
+        } else {
+            "NULL"
+        };
+        let prop_expr = if cols.contains("proposer_pubkey") {
+            "proposer_pubkey"
+        } else {
+            "NULL"
+        };
+        let model_expr = if cols.contains("model_id") {
+            "model_id"
+        } else {
+            "NULL"
+        };
+        let stance_expr = if cols.contains("stance_arrow_id") {
+            "stance_arrow_id"
+        } else {
+            "NULL"
+        };
+        conn.execute_batch(&format!(
+            "CREATE TABLE _v8_dpo_pairs (
+               id              TEXT PRIMARY KEY CHECK (length(id) > 0),
+               meme_or_node_id TEXT NOT NULL CHECK (length(meme_or_node_id) > 0),
+               prompt_context  TEXT NOT NULL,
+               preferred_text  TEXT NOT NULL,
+               rejected_text   TEXT NOT NULL,
+               signal_source   TEXT NOT NULL CHECK (signal_source IN
+                                 ('burst_rewrite','ai_rejection','human_edit_of_ai','branch_prune','chat_rejection','chat_refinement')),
+               weight          REAL NOT NULL DEFAULT 1.0,
+               created_at      INTEGER NOT NULL CHECK (created_at >= 0),
+               card_id         TEXT,
+               proposer_pubkey TEXT,
+               model_id        TEXT,
+               stance_arrow_id TEXT,
+               CHECK (preferred_text <> rejected_text)
+             ) STRICT;
+             INSERT INTO _v8_dpo_pairs(
+               id, meme_or_node_id, prompt_context, preferred_text, rejected_text,
+               signal_source, weight, created_at, card_id, proposer_pubkey, model_id, stance_arrow_id
+             )
+             SELECT id, meme_or_node_id, prompt_context, preferred_text, rejected_text,
+                    signal_source, weight, created_at, {card_expr}, {prop_expr}, {model_expr}, {stance_expr}
+             FROM dpo_pairs;
+             DROP TABLE dpo_pairs;
+             ALTER TABLE _v8_dpo_pairs RENAME TO dpo_pairs;
+             CREATE INDEX IF NOT EXISTS idx_dpo_subject ON dpo_pairs(meme_or_node_id, created_at);"
+        ))?;
+        return Ok(());
+    }
     if !cols.contains("card_id") {
         conn.execute_batch("ALTER TABLE dpo_pairs ADD COLUMN card_id TEXT;")?;
     }
@@ -277,6 +350,9 @@ pub fn ensure_dpo_model_columns(conn: &Connection) -> Result<(), StoreError> {
     }
     if !cols.contains("model_id") {
         conn.execute_batch("ALTER TABLE dpo_pairs ADD COLUMN model_id TEXT;")?;
+    }
+    if !cols.contains("stance_arrow_id") {
+        conn.execute_batch("ALTER TABLE dpo_pairs ADD COLUMN stance_arrow_id TEXT;")?;
     }
     Ok(())
 }
@@ -394,6 +470,208 @@ pub(crate) fn matching_bot_actor_pubkeys_in(
     Ok(pubkeys.into_iter().collect())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConversationalStanceKind {
+    Endorsed,
+    Rejected,
+    Refined,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedConversationalStance {
+    pub arrow_id: String,
+    pub assistant_node_id: String,
+    pub assistant_author_pubkey: String,
+    pub kind: ConversationalStanceKind,
+    pub is_proposed: bool,
+}
+
+/// True when `arrow` is a conversational stance (`prefers`, `rejects`, or `stet:refines`)
+/// connecting a visible human `TurnUser` to a visible `TurnAssistant`.
+pub(crate) fn is_conversational_stance_arrow(
+    arrow: &Arrow,
+    visible: &BTreeMap<String, Node>,
+) -> bool {
+    let stance_type = matches!(
+        (arrow.role, &arrow.arrow_type),
+        (
+            ArrowRole::Preference,
+            ArrowType::Prefers | ArrowType::Rejects
+        )
+    ) || (arrow.role == ArrowRole::Associative && arrow.arrow_type.as_str() == PRED_REFINES);
+    if !stance_type {
+        return false;
+    }
+    let Some(src) = visible.get(&arrow.source_id) else {
+        return false;
+    };
+    let Some(dst) = visible.get(&arrow.target_id) else {
+        return false;
+    };
+    src.kind == NodeKind::TurnUser
+        && src.author_role == AuthorRole::Human
+        && dst.kind == NodeKind::TurnAssistant
+}
+
+/// Extract the validated LLM stance classifier confidence from `arrow.meta_json` ONLY when
+/// `meta.stance_classifier == "llm"`. Untrusted MCP `propose_arrow` calls do not carry this tag
+/// and therefore cannot self-dilute empirical posture.
+pub(crate) fn extract_llm_stance_confidence(meta_json: &str) -> Option<f64> {
+    let parsed: Value = serde_json::from_str(meta_json).ok()?;
+    if parsed.get("stance_classifier").and_then(Value::as_str) != Some("llm") {
+        return None;
+    }
+    let conf = parsed.get("confidence").and_then(Value::as_f64)?;
+    if !conf.is_finite() {
+        return None;
+    }
+    Some(conf.clamp(0.0, 1.0))
+}
+
+fn conversational_stance_kind_for(arrow: &Arrow) -> Option<ConversationalStanceKind> {
+    match (arrow.role, &arrow.arrow_type) {
+        (ArrowRole::Preference, ArrowType::Prefers) => Some(ConversationalStanceKind::Endorsed),
+        (ArrowRole::Preference, ArrowType::Rejects) => Some(ConversationalStanceKind::Rejected),
+        (ArrowRole::Associative, ArrowType::Namespaced(name)) if name == PRED_REFINES => {
+            Some(ConversationalStanceKind::Refined)
+        }
+        _ => None,
+    }
+}
+
+/// Collect active visible conversational stance arrows (`TurnUser -> TurnAssistant`) deduplicated
+/// to at most ONE decision per `(user_node_id, assistant_node_id)` pair:
+/// - Human-authored or human-attested `canon` stances always take strict precedence.
+/// - Otherwise, LLM-classified `proposed` stances with `confidence >= 0.80` are surfaced
+///   transparently (`is_proposed = true`) without ever mutating arrow status to `canon`.
+pub(crate) fn collect_conversational_stances_in(
+    conn: &Connection,
+    all_arrows: &[Arrow],
+    visible: &BTreeMap<String, Node>,
+    all_node_ids: &BTreeSet<String>,
+    arrow_endpoints: &BTreeMap<String, (String, String)>,
+    required_user_author: Option<&str>,
+    allowed_assistant_authors: Option<&BTreeSet<String>>,
+) -> Result<Vec<ResolvedConversationalStance>, StoreError> {
+    let human_actors: BTreeSet<String> = {
+        let mut stmt = conn.prepare("SELECT pubkey FROM actors WHERE author_role = 'human'")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let human_canon_attested: BTreeSet<String> = if table_exists(conn, "attestations")? {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT att.target_id \
+             FROM attestations att \
+             JOIN actors act ON act.pubkey = att.author_pubkey \
+             WHERE att.standing = 'canon' \
+               AND att.valid_until IS NULL \
+               AND act.author_role = 'human'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    } else {
+        BTreeSet::new()
+    };
+
+    type BestStanceEntry = (bool, i64, i64, String, ResolvedConversationalStance);
+    let mut arrow_vis_memo: BTreeMap<&str, bool> = BTreeMap::new();
+    // Map `(user_id, asst_id)` -> `(is_canon, conf_bps, created_at, arrow_id, ResolvedConversationalStance)`
+    let mut best_by_pair: BTreeMap<(String, String), BestStanceEntry> = BTreeMap::new();
+
+    for arrow in all_arrows {
+        if arrow.status == ArrowStatus::Pruned || arrow.valid_until.is_some() {
+            continue;
+        }
+        let Some(kind) = conversational_stance_kind_for(arrow) else {
+            continue;
+        };
+        let Some(src) = visible.get(&arrow.source_id) else {
+            continue;
+        };
+        let Some(dst) = visible.get(&arrow.target_id) else {
+            continue;
+        };
+        if src.kind != NodeKind::TurnUser
+            || src.author_role != AuthorRole::Human
+            || dst.kind != NodeKind::TurnAssistant
+        {
+            continue;
+        }
+        if let Some(req_user) = required_user_author {
+            if src.author_pubkey != req_user {
+                continue;
+            }
+        }
+        if let Some(allowed_asst) = allowed_assistant_authors {
+            if !allowed_asst.contains(&dst.author_pubkey) {
+                continue;
+            }
+        }
+        if !super::mcp_tools::arrow_endpoints_visible(
+            &arrow.id,
+            &arrow.source_id,
+            &arrow.target_id,
+            visible,
+            all_node_ids,
+            arrow_endpoints,
+            &mut arrow_vis_memo,
+        ) {
+            continue;
+        }
+
+        let is_human_canon = arrow.status == ArrowStatus::Canon
+            && (human_actors.contains(&arrow.author_pubkey)
+                || human_canon_attested.contains(&arrow.id));
+        let (is_proposed, conf_bps) = if is_human_canon {
+            (false, 10_000i64)
+        } else if arrow.status == ArrowStatus::Proposed {
+            let Some(conf) = extract_llm_stance_confidence(&arrow.meta_json) else {
+                continue;
+            };
+            if conf < HIGH_CONF_STANCE_THRESHOLD {
+                continue;
+            }
+            (true, (conf * 10_000.0).round() as i64)
+        } else {
+            continue;
+        };
+
+        let key = (arrow.source_id.clone(), arrow.target_id.clone());
+        let cand_rank = (!is_proposed, conf_bps, arrow.created_at);
+        let replace = match best_by_pair.get(&key) {
+            None => true,
+            Some((prev_canon, prev_conf, prev_ts, prev_id, _)) => {
+                cand_rank > (*prev_canon, *prev_conf, *prev_ts)
+                    || (cand_rank == (*prev_canon, *prev_conf, *prev_ts)
+                        && arrow.id.as_str() < prev_id.as_str())
+            }
+        };
+        if replace {
+            best_by_pair.insert(
+                key,
+                (
+                    !is_proposed,
+                    conf_bps,
+                    arrow.created_at,
+                    arrow.id.clone(),
+                    ResolvedConversationalStance {
+                        arrow_id: arrow.id.clone(),
+                        assistant_node_id: arrow.target_id.clone(),
+                        assistant_author_pubkey: dst.author_pubkey.clone(),
+                        kind,
+                        is_proposed,
+                    },
+                ),
+            );
+        }
+    }
+
+    Ok(best_by_pair
+        .into_values()
+        .map(|(_, _, _, _, st)| st)
+        .collect())
+}
+
 #[derive(Default)]
 struct ModelBucket {
     actor_pubkeys: BTreeSet<String>,
@@ -408,11 +686,17 @@ struct ModelBucket {
     dpo_human_edits: usize,
     unlinked_dpo_overrides: usize,
     turns_or_blocks: usize,
+    stance_endorsed: usize,
+    stance_rejected: usize,
+    stance_refined: usize,
+    proposed_stance_endorsed: usize,
+    proposed_stance_rejected: usize,
+    proposed_stance_refined: usize,
     cited_nodes: Vec<String>,
     cited_arrows: Vec<String>,
 }
 
-fn extract_node_model(node: &Node) -> Option<String> {
+pub(crate) fn extract_node_model(node: &Node) -> Option<String> {
     let parsed: Value = serde_json::from_str(&node.meta_json).ok()?;
     if let Some(m) = parsed
         .get("dsh")
@@ -444,6 +728,41 @@ fn extract_node_model(node: &Node) -> Option<String> {
         }
     }
     None
+}
+
+/// Return `true` when `node` represents a genuine human-adopted AI prose `Block` (such as a
+/// DSH-settled `HumanAcceptedAi` composition block) rather than:
+/// - unendorsed `TurnAssistant` chat turns (counted only via explicit stances / margin cards),
+/// - `ProxySim` unverified bulk markdown/Twitter imports (`provenance_source = "unverified_import"`),
+/// - bulk file-import paragraph splits (`provenance_source = "cli_override"`, where a single
+///   imported `.md` file explodes into dozens of `Block` nodes), or
+/// - unreviewed `stet-mcp` / `Visibility::Staged` bot proposals.
+fn is_adopted_ai_block_for_posture(node: &Node) -> bool {
+    if node.kind != NodeKind::Block {
+        return false;
+    }
+    if node.author_role == AuthorRole::ProxySim {
+        return false;
+    }
+    let parsed_meta = serde_json::from_str::<Value>(&node.meta_json).ok();
+    if let Some(prov_src) = parsed_meta
+        .as_ref()
+        .and_then(|v| v.get("provenance_source").and_then(Value::as_str))
+    {
+        if matches!(prov_src, "unverified_import" | "cli_override") {
+            return false;
+        }
+    }
+    if node.author_role == AuthorRole::Bot {
+        let is_mcp_origin = parsed_meta
+            .as_ref()
+            .and_then(|v| v.get("origin").and_then(Value::as_str))
+            == Some("stet-mcp");
+        if is_mcp_origin || node.visibility == Visibility::Staged {
+            return false;
+        }
+    }
+    true
 }
 
 /// Compute witness-cited empirical `ModelAiPosture` entries for `operator_pubkey` over strictly
@@ -504,8 +823,10 @@ pub(crate) fn compute_ai_posture_by_model_in(
 
     let mut buckets: BTreeMap<String, ModelBucket> = BTreeMap::new();
 
-    // 2. Visible nodes authored by model-attributed child actors (or carrying explicit model meta
-    //    under an actor owned by `operator_pubkey`).
+    // 2. Visible adopted AI `Block` nodes authored by model-attributed child actors.
+    //    Unendorsed `TurnAssistant` chat turns are NOT counted as passive delegation: chat turns
+    //    participate only via explicit conversational stances (`prefers` / `rejects` /
+    //    `stet:refines`), margin-card resolutions, or DPO contrasts.
     let owned_non_human_actors: BTreeSet<String> = {
         let mut stmt = conn.prepare(
             "SELECT pubkey FROM actors \
@@ -519,19 +840,8 @@ pub(crate) fn compute_ai_posture_by_model_in(
         if !owned_non_human_actors.contains(&node.author_pubkey) {
             continue;
         }
-        // Exclude unreviewed `stet-mcp` bot proposals (nodes with `author_role == Bot` that are
-        // `Visibility::Staged` or carry `meta.origin == "stet-mcp"`) so a skeptical/throttled
-        // model cannot dilute its own posture score by calling `propose_node`.
-        if node.author_role == AuthorRole::Bot {
-            let parsed_meta = serde_json::from_str::<Value>(&node.meta_json).ok();
-            let is_mcp_origin = parsed_meta
-                .as_ref()
-                .and_then(|v| v.get("origin").and_then(Value::as_str))
-                == Some("stet-mcp");
-            let is_turn_assistant = node.kind == NodeKind::TurnAssistant && !is_mcp_origin;
-            if is_mcp_origin || (node.visibility == Visibility::Staged && !is_turn_assistant) {
-                continue;
-            }
+        if !is_adopted_ai_block_for_posture(node) {
+            continue;
         }
         let Some(model) = actor_to_model
             .get(&node.author_pubkey)
@@ -566,6 +876,7 @@ pub(crate) fn compute_ai_posture_by_model_in(
         let has_card_id = cols.contains("card_id");
         let has_proposer = cols.contains("proposer_pubkey");
         let has_model = cols.contains("model_id");
+        let has_stance_arrow = cols.contains("stance_arrow_id");
         let card_expr = if has_card_id { "card_id" } else { "NULL" };
         let prop_expr = if has_proposer {
             "proposer_pubkey"
@@ -573,8 +884,13 @@ pub(crate) fn compute_ai_posture_by_model_in(
             "NULL"
         };
         let model_expr = if has_model { "model_id" } else { "NULL" };
+        let stance_expr = if has_stance_arrow {
+            "stance_arrow_id"
+        } else {
+            "NULL"
+        };
         let sql = format!(
-            "SELECT id, meme_or_node_id, signal_source, {card_expr}, {prop_expr}, {model_expr} \
+            "SELECT id, meme_or_node_id, signal_source, {card_expr}, {prop_expr}, {model_expr}, {stance_expr} \
              FROM dpo_pairs ORDER BY created_at, id"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -586,10 +902,12 @@ pub(crate) fn compute_ai_posture_by_model_in(
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
             ))
         })?;
         for row in rows {
-            let (dpo_id, node_id, signal_source, card_id, proposer_pk, model_col) = row?;
+            let (dpo_id, node_id, signal_source, card_id, proposer_pk, model_col, stance_arrow_id) =
+                row?;
             if let Some(ref cid) = card_id {
                 if signal_source == "human_edit_of_ai" {
                     modified_card_ids.insert(cid.clone());
@@ -599,7 +917,10 @@ pub(crate) fn compute_ai_posture_by_model_in(
             if !visible.contains_key(&node_id) {
                 continue;
             }
-            if signal_source != "ai_rejection" && signal_source != "human_edit_of_ai" {
+            if !matches!(
+                signal_source.as_str(),
+                "ai_rejection" | "human_edit_of_ai" | "chat_rejection" | "chat_refinement"
+            ) {
                 continue;
             }
             let resolved_model = model_col
@@ -622,12 +943,15 @@ pub(crate) fn compute_ai_posture_by_model_in(
             if let Some(pk) = proposer_pk {
                 bucket.actor_pubkeys.insert(pk);
             }
-            if signal_source == "ai_rejection" {
+            if matches!(signal_source.as_str(), "ai_rejection" | "chat_rejection") {
                 bucket.dpo_rejections += 1;
             } else {
                 bucket.dpo_human_edits += 1;
             }
-            if !card_linked_dpo_ids.contains(&dpo_id) {
+            let stance_linked = stance_arrow_id.is_some()
+                || dpo_id.starts_with("dpo_stance_")
+                || matches!(signal_source.as_str(), "chat_rejection" | "chat_refinement");
+            if !card_linked_dpo_ids.contains(&dpo_id) && !stance_linked {
                 bucket.unlinked_dpo_overrides += 1;
             }
             bucket.cited_nodes.push(node_id);
@@ -680,7 +1004,10 @@ pub(crate) fn compute_ai_posture_by_model_in(
         }
     }
 
-    // 5. `arrows` authored by model-attributed child actors whose transitive endpoints are visible.
+    // 5. Non-stance `arrows` authored by model-attributed child actors whose transitive endpoints
+    //    are visible, PLUS conversational stance arrows (`prefers` / `rejects` / `stet:refines`)
+    //    attributed to the target `TurnAssistant`'s model (never counting bot stance classifier
+    //    arrows as `arrows_canon` delegation toward the classifier model).
     {
         let mut stmt = conn.prepare(&format!(
             "SELECT {ARROW_COLUMNS} FROM arrows ORDER BY created_at, id"
@@ -692,7 +1019,10 @@ pub(crate) fn compute_ai_posture_by_model_in(
             .map(|a| (a.id.clone(), (a.source_id.clone(), a.target_id.clone())))
             .collect();
         let mut arrow_vis_memo: BTreeMap<&str, bool> = BTreeMap::new();
-        for arrow in all_arrows {
+        for arrow in &all_arrows {
+            if is_conversational_stance_arrow(arrow, visible) {
+                continue;
+            }
             let Some(model) = actor_to_model.get(&arrow.author_pubkey).cloned() else {
                 continue;
             };
@@ -714,7 +1044,55 @@ pub(crate) fn compute_ai_posture_by_model_in(
                 ArrowStatus::Proposed => bucket.arrows_proposed += 1,
                 ArrowStatus::Pruned => bucket.arrows_pruned += 1,
             }
-            bucket.cited_arrows.push(arrow.id);
+            bucket.cited_arrows.push(arrow.id.clone());
+        }
+
+        let conv_stances = collect_conversational_stances_in(
+            conn,
+            &all_arrows,
+            visible,
+            all_node_ids,
+            &arrow_endpoints,
+            None,
+            Some(&owned_non_human_actors),
+        )?;
+        for st in conv_stances {
+            let Some(asst_node) = visible.get(&st.assistant_node_id) else {
+                continue;
+            };
+            let Some(model) = actor_to_model
+                .get(&st.assistant_author_pubkey)
+                .cloned()
+                .or_else(|| extract_node_model(asst_node))
+            else {
+                continue;
+            };
+            let bucket = buckets.entry(model).or_default();
+            bucket
+                .actor_pubkeys
+                .insert(st.assistant_author_pubkey.clone());
+            match st.kind {
+                ConversationalStanceKind::Endorsed => {
+                    bucket.stance_endorsed += 1;
+                    if st.is_proposed {
+                        bucket.proposed_stance_endorsed += 1;
+                    }
+                }
+                ConversationalStanceKind::Rejected => {
+                    bucket.stance_rejected += 1;
+                    if st.is_proposed {
+                        bucket.proposed_stance_rejected += 1;
+                    }
+                }
+                ConversationalStanceKind::Refined => {
+                    bucket.stance_refined += 1;
+                    if st.is_proposed {
+                        bucket.proposed_stance_refined += 1;
+                    }
+                }
+            }
+            bucket.cited_nodes.push(st.assistant_node_id);
+            bucket.cited_arrows.push(st.arrow_id);
         }
     }
 
@@ -729,12 +1107,16 @@ pub(crate) fn compute_ai_posture_by_model_in(
         let sovereign_signals = bucket.cards_dismissed
             + bucket.cards_modified
             + bucket.arrows_pruned
-            + bucket.unlinked_dpo_overrides;
-        // Unreviewed `arrows_proposed` (like `cards_open`) must not count as positive human
-        // delegation signals, otherwise a throttled/skeptical bot could self-dilute its own
-        // skepticism score simply by emitting additional unreviewed proposals.
-        let delegation_signals =
-            bucket.cards_accepted + bucket.arrows_canon + bucket.turns_or_blocks;
+            + bucket.unlinked_dpo_overrides
+            + bucket.stance_rejected
+            + bucket.stance_refined;
+        // Unreviewed `arrows_proposed` (like `cards_open`) and unendorsed `TurnAssistant` rows
+        // must not count as positive human delegation signals, otherwise a throttled/skeptical bot
+        // could self-dilute its own skepticism score simply by emitting unreviewed output.
+        let delegation_signals = bucket.cards_accepted
+            + bucket.arrows_canon
+            + bucket.turns_or_blocks
+            + bucket.stance_endorsed;
         let sample_size = sovereign_signals + delegation_signals;
         if sample_size == 0 && normalized_filter.is_none() {
             continue;
@@ -755,13 +1137,19 @@ pub(crate) fn compute_ai_posture_by_model_in(
             "calibrated_operator"
         };
         let summary = format!(
-            "{sovereign_signals} override/rejection signal(s) ({} dismissed, {} modified, {} pruned) vs {delegation_signals} delegation/adoption signal(s) ({} accepted, {} canon arrows, {} turns/blocks)",
+            "{sovereign_signals} override/rejection signal(s) ({} dismissed, {} modified, {} pruned, {} chat rejects [{} proposed>=0.80], {} chat refines [{} proposed>=0.80]) vs {delegation_signals} delegation/adoption signal(s) ({} accepted, {} canon arrows, {} ai blocks, {} chat endorses [{} proposed>=0.80])",
             bucket.cards_dismissed,
             bucket.cards_modified,
             bucket.arrows_pruned,
+            bucket.stance_rejected,
+            bucket.proposed_stance_rejected,
+            bucket.stance_refined,
+            bucket.proposed_stance_refined,
             bucket.cards_accepted,
             bucket.arrows_canon,
             bucket.turns_or_blocks,
+            bucket.stance_endorsed,
+            bucket.proposed_stance_endorsed,
         );
         out.insert(
             model.clone(),
@@ -782,6 +1170,12 @@ pub(crate) fn compute_ai_posture_by_model_in(
                 dpo_rejections: bucket.dpo_rejections,
                 dpo_human_edits: bucket.dpo_human_edits,
                 turns_or_blocks: bucket.turns_or_blocks,
+                stance_endorsed: bucket.stance_endorsed,
+                stance_rejected: bucket.stance_rejected,
+                stance_refined: bucket.stance_refined,
+                proposed_stance_endorsed: bucket.proposed_stance_endorsed,
+                proposed_stance_rejected: bucket.proposed_stance_rejected,
+                proposed_stance_refined: bucket.proposed_stance_refined,
                 cited_nodes: cite(bucket.cited_nodes.into_iter()),
                 cited_arrows: cite(bucket.cited_arrows.into_iter()),
             },
@@ -794,7 +1188,8 @@ pub(crate) fn compute_ai_posture_by_model_in(
 /// Aggregate witness-cited `ai_posture` counts across all derived non-human child actors of
 /// `operator_pubkey` (including unlabeled actors such as `stet-mcp` or `active`, not just
 /// model-attributed ones). Mirrors [`compute_ai_posture_by_model_in`] so aggregate `ai_posture`
-/// never counts human `turn_user` prompts as AI overrides, never lets unreviewed proposals dilute
+/// never counts human `turn_user` prompts as AI overrides, never counts unendorsed
+/// `turn_assistant` replies as passive delegation, never lets unreviewed proposals dilute
 /// skepticism, and never leaks `vault_only` rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AggregateAiPostureCounts {
@@ -805,6 +1200,12 @@ pub(crate) struct AggregateAiPostureCounts {
     pub arrows_pruned: usize,
     pub unlinked_dpo_overrides: usize,
     pub turns_or_blocks: usize,
+    pub stance_endorsed: usize,
+    pub stance_rejected: usize,
+    pub stance_refined: usize,
+    pub proposed_stance_endorsed: usize,
+    pub proposed_stance_rejected: usize,
+    pub proposed_stance_refined: usize,
     pub cited_nodes: Vec<String>,
     pub cited_arrows: Vec<String>,
 }
@@ -827,32 +1228,22 @@ pub(crate) fn compute_aggregate_ai_posture_in(
 
     let mut out = AggregateAiPostureCounts::default();
 
-    // 1. Visible AI turns/blocks authored by owned non-human actors (excluding unreviewed
-    //    `stet-mcp` staged proposals and system ontology nodes like `Motif`/`Meme`).
+    // 1. Visible adopted AI `Block` nodes authored by owned non-human actors (excluding unreviewed
+    //    `stet-mcp` staged proposals, `ProxySim` unverified bulk imports, bulk `cli_override`
+    //    markdown paragraph chunks, and unendorsed `TurnAssistant` chat turns).
     for node in visible.values() {
         if !owned_non_human_actors.contains(&node.author_pubkey) {
             continue;
         }
-        if !matches!(node.kind, NodeKind::TurnAssistant | NodeKind::Block) {
+        if !is_adopted_ai_block_for_posture(node) {
             continue;
-        }
-        if node.author_role == AuthorRole::Bot {
-            let parsed_meta = serde_json::from_str::<Value>(&node.meta_json).ok();
-            let is_mcp_origin = parsed_meta
-                .as_ref()
-                .and_then(|v| v.get("origin").and_then(Value::as_str))
-                == Some("stet-mcp");
-            let is_turn_assistant = node.kind == NodeKind::TurnAssistant && !is_mcp_origin;
-            if is_mcp_origin || (node.visibility == Visibility::Staged && !is_turn_assistant) {
-                continue;
-            }
         }
         out.turns_or_blocks += 1;
         out.cited_nodes.push(node.id.clone());
     }
 
-    // 2. Track modified cards and card-linked DPO pairs so accepted-with-edits and DPO overrides
-    //    are never double-counted.
+    // 2. Track modified cards and card-/stance-linked DPO pairs so accepted-with-edits and
+    //    conversational stance DPO contrasts are never double-counted.
     let mut modified_card_ids: BTreeSet<String> = BTreeSet::new();
     let mut card_linked_dpo_ids: BTreeSet<String> = BTreeSet::new();
     if table_exists(conn, "taste_evidence")? {
@@ -869,14 +1260,20 @@ pub(crate) fn compute_aggregate_ai_posture_in(
         let cols = table_columns(conn, "dpo_pairs")?;
         let has_card_id = cols.contains("card_id");
         let has_proposer = cols.contains("proposer_pubkey");
+        let has_stance_arrow = cols.contains("stance_arrow_id");
         let card_expr = if has_card_id { "card_id" } else { "NULL" };
         let prop_expr = if has_proposer {
             "proposer_pubkey"
         } else {
             "NULL"
         };
+        let stance_expr = if has_stance_arrow {
+            "stance_arrow_id"
+        } else {
+            "NULL"
+        };
         let sql = format!(
-            "SELECT id, meme_or_node_id, signal_source, {card_expr}, {prop_expr} \
+            "SELECT id, meme_or_node_id, signal_source, {card_expr}, {prop_expr}, {stance_expr} \
              FROM dpo_pairs ORDER BY created_at, id"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -887,10 +1284,11 @@ pub(crate) fn compute_aggregate_ai_posture_in(
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })?;
         for row in rows {
-            let (dpo_id, node_id, signal_source, card_id, proposer_pk) = row?;
+            let (dpo_id, node_id, signal_source, card_id, proposer_pk, stance_arrow_id) = row?;
             if let Some(ref cid) = card_id {
                 if signal_source == "human_edit_of_ai" {
                     modified_card_ids.insert(cid.clone());
@@ -900,7 +1298,10 @@ pub(crate) fn compute_aggregate_ai_posture_in(
             let Some(node) = visible.get(&node_id) else {
                 continue;
             };
-            if signal_source != "ai_rejection" && signal_source != "human_edit_of_ai" {
+            if !matches!(signal_source.as_str(), "ai_rejection" | "human_edit_of_ai") {
+                continue;
+            }
+            if stance_arrow_id.is_some() || dpo_id.starts_with("dpo_stance_") {
                 continue;
             }
             let belongs = match proposer_pk.as_deref() {
@@ -960,8 +1361,9 @@ pub(crate) fn compute_aggregate_ai_posture_in(
         }
     }
 
-    // 4. Reviewed (`canon` or `pruned`) arrows authored by owned non-human actors with visible
-    //    endpoints. Unreviewed `proposed` arrows are excluded to prevent self-dilution.
+    // 4. Reviewed (`canon` or `pruned`) non-stance arrows authored by owned non-human actors with
+    //    visible endpoints, PLUS conversational stance arrows (`canon` + high-confidence >= 0.80
+    //    `proposed`) targeting owned non-human `TurnAssistant` nodes.
     if !owned_non_human_actors.is_empty() {
         let mut stmt = conn.prepare(&format!(
             "SELECT {ARROW_COLUMNS} FROM arrows ORDER BY created_at, id"
@@ -973,7 +1375,10 @@ pub(crate) fn compute_aggregate_ai_posture_in(
             .map(|a| (a.id.clone(), (a.source_id.clone(), a.target_id.clone())))
             .collect();
         let mut arrow_vis_memo: BTreeMap<&str, bool> = BTreeMap::new();
-        for arrow in all_arrows {
+        for arrow in &all_arrows {
+            if is_conversational_stance_arrow(arrow, visible) {
+                continue;
+            }
             if !owned_non_human_actors.contains(&arrow.author_pubkey) {
                 continue;
             }
@@ -996,7 +1401,46 @@ pub(crate) fn compute_aggregate_ai_posture_in(
                 ArrowStatus::Pruned => out.arrows_pruned += 1,
                 ArrowStatus::Proposed => {}
             }
-            out.cited_arrows.push(arrow.id);
+            out.cited_arrows.push(arrow.id.clone());
+        }
+
+        let required_user = if operator_is_human {
+            Some(operator_pubkey)
+        } else {
+            None
+        };
+        let conv_stances = collect_conversational_stances_in(
+            conn,
+            &all_arrows,
+            visible,
+            all_node_ids,
+            &arrow_endpoints,
+            required_user,
+            Some(&owned_non_human_actors),
+        )?;
+        for st in conv_stances {
+            match st.kind {
+                ConversationalStanceKind::Endorsed => {
+                    out.stance_endorsed += 1;
+                    if st.is_proposed {
+                        out.proposed_stance_endorsed += 1;
+                    }
+                }
+                ConversationalStanceKind::Rejected => {
+                    out.stance_rejected += 1;
+                    if st.is_proposed {
+                        out.proposed_stance_rejected += 1;
+                    }
+                }
+                ConversationalStanceKind::Refined => {
+                    out.stance_refined += 1;
+                    if st.is_proposed {
+                        out.proposed_stance_refined += 1;
+                    }
+                }
+            }
+            out.cited_nodes.push(st.assistant_node_id);
+            out.cited_arrows.push(st.arrow_id);
         }
     }
 
@@ -1119,6 +1563,12 @@ fn merge_matching_postures(model: &str, matches: &[&ModelAiPosture]) -> ModelAiP
     let mut dpo_rejections = 0usize;
     let mut dpo_human_edits = 0usize;
     let mut turns_or_blocks = 0usize;
+    let mut stance_endorsed = 0usize;
+    let mut stance_rejected = 0usize;
+    let mut stance_refined = 0usize;
+    let mut proposed_stance_endorsed = 0usize;
+    let mut proposed_stance_rejected = 0usize;
+    let mut proposed_stance_refined = 0usize;
     let mut sovereign_signals = 0usize;
     let mut delegation_signals = 0usize;
 
@@ -1136,7 +1586,13 @@ fn merge_matching_postures(model: &str, matches: &[&ModelAiPosture]) -> ModelAiP
         dpo_rejections += p.dpo_rejections;
         dpo_human_edits += p.dpo_human_edits;
         turns_or_blocks += p.turns_or_blocks;
-        let del = p.cards_accepted + p.arrows_canon + p.turns_or_blocks;
+        stance_endorsed += p.stance_endorsed;
+        stance_rejected += p.stance_rejected;
+        stance_refined += p.stance_refined;
+        proposed_stance_endorsed += p.proposed_stance_endorsed;
+        proposed_stance_rejected += p.proposed_stance_rejected;
+        proposed_stance_refined += p.proposed_stance_refined;
+        let del = p.cards_accepted + p.arrows_canon + p.turns_or_blocks + p.stance_endorsed;
         let sov = p.sample_size.saturating_sub(del);
         delegation_signals += del;
         sovereign_signals += sov;
@@ -1159,7 +1615,7 @@ fn merge_matching_postures(model: &str, matches: &[&ModelAiPosture]) -> ModelAiP
         "calibrated_operator"
     };
     let summary = format!(
-        "{sovereign_signals} override/rejection signal(s) ({cards_dismissed} dismissed, {cards_modified} modified, {arrows_pruned} pruned) vs {delegation_signals} delegation/adoption signal(s) ({cards_accepted} accepted, {arrows_canon} canon arrows, {turns_or_blocks} turns/blocks)"
+        "{sovereign_signals} override/rejection signal(s) ({cards_dismissed} dismissed, {cards_modified} modified, {arrows_pruned} pruned, {stance_rejected} chat rejects [{proposed_stance_rejected} proposed>=0.80], {stance_refined} chat refines [{proposed_stance_refined} proposed>=0.80]) vs {delegation_signals} delegation/adoption signal(s) ({cards_accepted} accepted, {arrows_canon} canon arrows, {turns_or_blocks} ai blocks, {stance_endorsed} chat endorses [{proposed_stance_endorsed} proposed>=0.80])"
     );
     ModelAiPosture {
         model: model.to_owned(),
@@ -1178,6 +1634,12 @@ fn merge_matching_postures(model: &str, matches: &[&ModelAiPosture]) -> ModelAiP
         dpo_rejections,
         dpo_human_edits,
         turns_or_blocks,
+        stance_endorsed,
+        stance_rejected,
+        stance_refined,
+        proposed_stance_endorsed,
+        proposed_stance_rejected,
+        proposed_stance_refined,
         cited_nodes: cited_nodes.into_iter().take(MAX_CITED_IDS).collect(),
         cited_arrows: cited_arrows.into_iter().take(MAX_CITED_IDS).collect(),
     }
@@ -1415,7 +1877,10 @@ pub(crate) fn load_model_dpo_hints_in(
 
     let mut matched = Vec::new();
     for pair in pairs {
-        if pair.signal_source != "ai_rejection" && pair.signal_source != "human_edit_of_ai" {
+        if !matches!(
+            pair.signal_source.as_str(),
+            "ai_rejection" | "human_edit_of_ai" | "chat_rejection" | "chat_refinement"
+        ) {
             continue;
         }
         if !visible.contains_key(&pair.meme_or_node_id) {

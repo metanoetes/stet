@@ -1,0 +1,13 @@
+[package]
+name = "stet-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Shared zero-SQLCipher IPC, path discovery, and hardened HTTP/curl transport primitives for Stet."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+serde_json = "1"

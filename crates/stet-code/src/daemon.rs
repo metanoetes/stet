@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -409,7 +409,6 @@ fn parse_json<T: serde::de::DeserializeOwned>(val: Value) -> Result<T, (&'static
 fn map_err(err: CodeError) -> (&'static str, String) {
     match err {
         CodeError::InvalidInput(msg) => ("invalid_params", msg),
-        CodeError::NotIndexed(msg) => ("not_found", msg),
         CodeError::Embed(msg) => ("embed_error", msg),
         CodeError::Scip(msg) => ("scip_error", msg),
         other => ("internal", other.to_string()),
@@ -471,31 +470,45 @@ pub fn run_code_daemon(
         .map_err(|e| format!("set_nonblocking failed: {e}"))?;
 
     let state = Arc::new(CodeDaemonState::new(registry, embed_config));
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let active_clients = Arc::new(AtomicUsize::new(0));
     let last_activity_ms = Arc::new(AtomicU64::new(now_ms().max(0) as u64));
     let started = Instant::now();
 
     loop {
-        if shutdown.load(Ordering::Acquire) {
-            break;
-        }
         match listener.accept() {
             Ok((stream, _)) => {
                 last_activity_ms.store(now_ms().max(0) as u64, Ordering::Release);
+                active_clients.fetch_add(1, Ordering::AcqRel);
                 let st = Arc::clone(&state);
                 let act = Arc::clone(&last_activity_ms);
+                let active = Arc::clone(&active_clients);
                 thread::spawn(move || {
+                    struct ActiveGuard {
+                        active: Arc<AtomicUsize>,
+                        last_activity: Arc<AtomicU64>,
+                    }
+                    impl Drop for ActiveGuard {
+                        fn drop(&mut self) {
+                            self.last_activity
+                                .store(now_ms().max(0) as u64, Ordering::Release);
+                            self.active.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _guard = ActiveGuard {
+                        active,
+                        last_activity: Arc::clone(&act),
+                    };
                     handle_client(stream, &st, &act);
                 });
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 if let Some(timeout) = idle_timeout {
-                    let now_u = now_ms().max(0) as u64;
-                    let last = last_activity_ms.load(Ordering::Acquire);
-                    if started.elapsed() >= timeout
-                        && now_u.saturating_sub(last) >= timeout.as_millis() as u64
-                    {
-                        break;
+                    if active_clients.load(Ordering::Acquire) == 0 && started.elapsed() >= timeout {
+                        let now_u = now_ms().max(0) as u64;
+                        let last = last_activity_ms.load(Ordering::Acquire);
+                        if now_u.saturating_sub(last) >= timeout.as_millis() as u64 {
+                            break;
+                        }
                     }
                 }
                 thread::sleep(Duration::from_millis(25));
@@ -536,8 +549,12 @@ fn handle_client(stream: UnixStream, state: &CodeDaemonState, last_activity: &At
                 let method = req.get("method").and_then(Value::as_str).unwrap_or("");
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
                 match state.dispatch(method, params) {
-                    Ok(value) => json!({"id": id, "ok": true, "value": value}),
+                    Ok(value) => {
+                        last_activity.store(now_ms().max(0) as u64, Ordering::Release);
+                        json!({"id": id, "ok": true, "value": value})
+                    }
                     Err((code, message)) => {
+                        last_activity.store(now_ms().max(0) as u64, Ordering::Release);
                         json!({"id": id, "ok": false, "error": {"code": code, "message": message}})
                     }
                 }

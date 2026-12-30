@@ -1739,3 +1739,70 @@ fn doctor_stats_separates_actionable_spine_and_intentionally_dark_matter() {
         report.issues
     );
 }
+
+#[test]
+fn crawler_ignore_inbox_cap_allows_opt_in_override_while_default_still_pauses_at_25() {
+    let vault = open_mem([0x89; 32]);
+    let root = vault.root_actor().unwrap().pubkey;
+    let base = 1_798_500_000_000i64;
+
+    // Seed 28 distinct readable anchors so per-anchor cap (3) never trips before species cap (25).
+    for i in 0..28 {
+        add_node(
+            &vault,
+            &format!("cap-anc-{i}"),
+            NodeKind::Block,
+            &root,
+            None,
+            &format!("Substantive anchor block #{i} exploring semantic geometry and invariance."),
+            Visibility::Public,
+            base + i as i64 * 100,
+        );
+    }
+    // Fill `pioneer` inbox to exact MAX_UNREAD_PER_SPECIES (25).
+    for i in 0..v8::MAX_UNREAD_PER_SPECIES {
+        let res = vault
+            .emit_crawler_finding(v8::EmitCrawlerFindingRequest {
+                species: "pioneer".into(),
+                finding_kind: FindingKind::ForgottenThread,
+                salience: 0.72,
+                summary: format!("Seeded unread finding #{i}"),
+                anchor_ids: vec![format!("cap-anc-{i}")],
+                walk_path: vec![format!("cap-anc-{i}")],
+                suggested_edge: None,
+                evidence_hash: format!("cap-seed-hash-{i}"),
+                peer_slice_id: None,
+                model: None,
+                extra_meta: None,
+            })
+            .unwrap();
+        assert!(res.emitted);
+    }
+
+    // Default (`ignore_inbox_cap: false`) MUST pause with zero steps.
+    let paused = vault
+        .run_crawler(CrawlRequest {
+            species: Some("pioneer".into()),
+            steps: Some(2),
+            max_findings: Some(2),
+            use_llm: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(paused.species_reports[0].paused_inbox_full);
+    assert_eq!(paused.species_reports[0].steps_executed, 0);
+
+    // Explicit opt-in (`ignore_inbox_cap: true`) walks cleanly without pausing!
+    let overridden = vault
+        .run_crawler(CrawlRequest {
+            species: Some("pioneer".into()),
+            steps: Some(2),
+            max_findings: Some(2),
+            use_llm: Some(false),
+            ignore_inbox_cap: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!overridden.species_reports[0].paused_inbox_full);
+    assert!(overridden.species_reports[0].steps_executed >= 1);
+}

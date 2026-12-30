@@ -13,7 +13,6 @@
 //!   (`stet-code`) via `project_decisions_for_code` without storing a single AST node in `vault.db`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -175,150 +174,18 @@ impl SliceScope {
 
 /// Normalize and validate a project slug (`[a-z0-9][a-z0-9._-]{0,127}`).
 pub fn normalize_project_slug(raw: &str) -> Result<String, StoreError> {
-    let clean = raw.trim().to_ascii_lowercase();
-    if clean.is_empty() || clean.len() > 128 {
-        return Err(StoreError::InvalidInput(
-            "project slug must be 1..=128 ASCII characters ([a-z0-9._-])".into(),
-        ));
-    }
-    let bytes = clean.as_bytes();
-    if !bytes[0].is_ascii_alphanumeric() {
-        return Err(StoreError::InvalidInput(format!(
-            "project slug `{clean}` must start with an ASCII letter or digit"
-        )));
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(StoreError::InvalidInput(format!(
-            "project slug `{clean}` may contain only [a-z0-9._-]"
-        )));
-    }
-    if clean.contains("..") {
-        return Err(StoreError::InvalidInput(format!(
-            "project slug `{clean}` must not contain `..`"
-        )));
-    }
-    Ok(clean)
+    stet_ipc::paths::normalize_project_slug(raw).map_err(StoreError::InvalidInput)
 }
 
 /// Best-effort slug sanitization from arbitrary directory or git-remote names.
 pub fn sanitize_slug_candidate(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches(".git");
-    let tail = trimmed
-        .rsplit(['/', ':'])
-        .next()
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase();
-    let mut out = String::with_capacity(tail.len());
-    for ch in tail.chars() {
-        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '_' | '-') {
-            out.push(ch);
-        } else if !out.is_empty() && !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let out = out
-        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
-        .replace("..", "-");
-    let truncated: String = out.chars().take(128).collect();
-    normalize_project_slug(&truncated).ok()
+    stet_ipc::paths::sanitize_slug_candidate(raw)
 }
 
 /// Discover the pinned `.stet-project` slug walking upward from `start_dir`, falling back to
 /// `.git/config` `origin` URL repo name or the git/directory basename.
 pub fn discover_project_slug_from_dir(start_dir: &Path) -> Option<String> {
-    let mut cur = if start_dir.is_file() {
-        start_dir.parent()?
-    } else {
-        start_dir
-    };
-    let mut git_root: Option<&Path> = None;
-    loop {
-        let pin = cur.join(".stet-project");
-        if pin.is_file() {
-            if let Ok(text) = fs::read_to_string(&pin) {
-                if let Some(first) = text
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty() && !l.starts_with('#'))
-                {
-                    if let Ok(slug) = normalize_project_slug(first) {
-                        return Some(slug);
-                    }
-                }
-            }
-        }
-        if git_root.is_none() && cur.join(".git").exists() {
-            git_root = Some(cur);
-        }
-        match cur.parent() {
-            Some(parent) if parent != cur => cur = parent,
-            _ => break,
-        }
-    }
-
-    if let Some(root) = git_root {
-        let git_path = root.join(".git");
-        let git_config = if git_path.is_dir() {
-            Some(git_path.join("config"))
-        } else if git_path.is_file() {
-            // Worktree `.git` file: `gitdir: /path/to/.git/worktrees/<name>` -> commondir/config
-            fs::read_to_string(&git_path).ok().and_then(|s| {
-                let gd = s.trim().strip_prefix("gitdir:")?.trim();
-                let resolved = if Path::new(gd).is_absolute() {
-                    std::path::PathBuf::from(gd)
-                } else {
-                    root.join(gd)
-                };
-                let direct = resolved.join("config");
-                if direct.is_file() {
-                    return Some(direct);
-                }
-                let commondir = resolved.join("commondir");
-                if let Ok(rel) = fs::read_to_string(&commondir) {
-                    let common = resolved.join(rel.trim());
-                    let cfg = common.join("config");
-                    if cfg.is_file() {
-                        return Some(cfg);
-                    }
-                }
-                None
-            })
-        } else {
-            None
-        };
-        if let Some(cfg_path) = git_config {
-            if let Ok(cfg) = fs::read_to_string(&cfg_path) {
-                let mut in_origin = false;
-                for line in cfg.lines() {
-                    let t = line.trim();
-                    if t.starts_with('[') {
-                        in_origin = t.eq_ignore_ascii_case("[remote \"origin\"]");
-                    } else if in_origin {
-                        if let Some(url) = t.strip_prefix("url") {
-                            if let Some((_, val)) = url.split_once('=') {
-                                if let Some(slug) = sanitize_slug_candidate(val) {
-                                    return Some(slug);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
-            if let Some(slug) = sanitize_slug_candidate(name) {
-                return Some(slug);
-            }
-        }
-    }
-
-    start_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(sanitize_slug_candidate)
+    stet_ipc::paths::discover_project_slug_from_dir(start_dir)
 }
 
 // ---- Data models & DTOs -------------------------------------------------------------------

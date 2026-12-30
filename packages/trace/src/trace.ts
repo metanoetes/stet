@@ -6,17 +6,17 @@ import type {
   KeyDownPayload,
   KeyUpPayload,
   ModifierState,
-  PulseAdapter,
-  PulseBatch,
-  PulseCloseReason,
-  PulseDroppedRange,
-  PulseEvent,
-  PulseEventKind,
-  TracePayloadMap as PulsePayloadMap,
-  PulseSink,
   SelectionChangePayload,
   SelectionRange,
+  TraceAdapter,
+  TraceBatch,
   TraceBatchSchema,
+  TraceCloseReason,
+  TraceDroppedRange,
+  TraceEvent,
+  TraceEventKind,
+  TracePayloadMap,
+  TraceSink,
   TransferPayload,
 } from './types.ts'
 import { TRACE_BATCH_SCHEMA } from './types.ts'
@@ -26,7 +26,6 @@ export const TRACE_DEFAULTS = {
   flush_threshold: 128,
   flush_interval_us: 250_000,
 } as const
-export const PULSE_DEFAULTS = TRACE_DEFAULTS
 
 export interface KeyboardLike {
   timeStamp?: number
@@ -57,10 +56,10 @@ export interface CompositionLike {
   data?: string
 }
 
-export interface PulseOptions {
+export interface TraceOptions {
   docId: string
-  adapter: PulseAdapter
-  sink?: PulseSink
+  adapter: TraceAdapter
+  sink?: TraceSink
   /** Reads the live Automerge anchor range. Called on every capture, never cached. */
   getRange?: () => SelectionRange | null
   /** Optional selected-text fallback for cut events when the clipboard is empty. */
@@ -78,10 +77,9 @@ export interface PulseOptions {
   cancelScheduler?: (handle: unknown) => void
   /** CM6 owns explicit history signals; its DOM adapter disables this generic fallback. */
   historyFromBeforeInput?: boolean
-  /** Wire batch schema (`stet.trace.batch.v1` by default; `stet.pulse.batch.v1` for legacy v7). */
+  /** Wire batch schema (`stet.trace.batch.v1` by default). */
   batchSchema?: TraceBatchSchema
 }
-export type TraceOptions = PulseOptions
 
 interface ClockValue {
   tsUs: number
@@ -89,14 +87,14 @@ interface ClockValue {
 }
 
 interface TypingDown {
-  event: PulseEvent<'keydown'>
+  event: TraceEvent<'keydown'>
   code: string
   tsUs: number
   keyupUs: number | null
 }
 
 interface PendingFlight {
-  target: PulseEvent<'keydown'>
+  target: TraceEvent<'keydown'>
   previous: TypingDown
 }
 
@@ -183,10 +181,10 @@ function keyEventNodeId(range: SelectionRange | null): string | null {
 export class TraceSession {
   readonly sessionId: string
   readonly docId: string
-  readonly adapter: PulseAdapter
+  readonly adapter: TraceAdapter
 
   private readonly batchSchema: TraceBatchSchema
-  private readonly sink: PulseSink
+  private readonly sink: TraceSink
   private readonly getRange: () => SelectionRange | null
   private readonly getSelectedText: (() => string) | undefined
   private readonly captureClipboardText: boolean
@@ -200,8 +198,8 @@ export class TraceSession {
 
   private seq = 0
   private batchSeq = 0
-  private buffer: PulseEvent[] = []
-  private dropped: PulseDroppedRange[] = []
+  private buffer: TraceEvent[] = []
+  private dropped: TraceDroppedRange[] = []
   private active = true
   private attachedTarget: EventTarget | null = null
   private attachedDocument: Document | null = null
@@ -211,7 +209,7 @@ export class TraceSession {
   private pendingFlights: PendingFlight[] = []
   private flightBreak = true
 
-  constructor(options: PulseOptions) {
+  constructor(options: TraceOptions) {
     if (typeof options.docId !== 'string' || options.docId.length === 0) {
       throw new TypeError('TraceOptions.docId must be a non-empty string.')
     }
@@ -223,9 +221,9 @@ export class TraceSession {
     this.getRange = options.getRange ?? (() => null)
     this.getSelectedText = options.getSelectedText
     this.captureClipboardText = options.captureClipboardText === true
-    this.ringCapacity = positiveInteger('ringCapacity', options.ringCapacity ?? PULSE_DEFAULTS.ring_capacity)
-    this.flushThreshold = positiveInteger('flushThreshold', options.flushThreshold ?? PULSE_DEFAULTS.flush_threshold)
-    this.flushIntervalUs = positiveInteger('flushIntervalUs', options.flushIntervalUs ?? PULSE_DEFAULTS.flush_interval_us)
+    this.ringCapacity = positiveInteger('ringCapacity', options.ringCapacity ?? TRACE_DEFAULTS.ring_capacity)
+    this.flushThreshold = positiveInteger('flushThreshold', options.flushThreshold ?? TRACE_DEFAULTS.flush_threshold)
+    this.flushIntervalUs = positiveInteger('flushIntervalUs', options.flushIntervalUs ?? TRACE_DEFAULTS.flush_interval_us)
     this.nowMs = options.nowMs ?? performanceNowMs
     this.scheduler = options.scheduler ?? ((callback, delayMs) => setTimeout(callback, delayMs))
     this.cancelScheduler = options.cancelScheduler ?? (handle => clearTimeout(handle as ReturnType<typeof setTimeout>))
@@ -238,7 +236,7 @@ export class TraceSession {
   }
 
   /** Deliver and clear the current batch. `false` means the sink applied backpressure. */
-  flush(reason: PulseCloseReason = 'manual'): boolean {
+  flush(reason: TraceCloseReason = 'manual'): boolean {
     return this.tryFlush(reason)
   }
 
@@ -247,8 +245,8 @@ export class TraceSession {
    * that surface stops being the active composer. The session may be attached once.
    */
   attach(target: EventTarget): this {
-    if (!this.active) throw new Error('Cannot attach a detached PulseSession; create a new session.')
-    if (this.attachedTarget) throw new Error('This PulseSession is already attached.')
+    if (!this.active) throw new Error('Cannot attach a detached TraceSession; create a new session.')
+    if (this.attachedTarget) throw new Error('This TraceSession is already attached.')
     this.attachedTarget = target
     this.attachedDocument = ownerDocumentOf(target)
 
@@ -552,18 +550,18 @@ export class TraceSession {
     return this.getRange() ?? null
   }
 
-  private push<K extends PulseEventKind>(
+  private push<K extends TraceEventKind>(
     kind: K,
-    payload: PulsePayloadMap[K],
+    payload: TracePayloadMap[K],
     nodeId: string | null,
     clock: ClockValue,
-  ): PulseEvent<K> {
+  ): TraceEvent<K> {
     if (this.buffer.length >= this.ringCapacity) {
       const accepted = this.tryFlush('threshold')
       if (!accepted) this.evictOldest()
     }
     this.seq += 1
-    const event: PulseEvent<K> = {
+    const event: TraceEvent<K> = {
       session_id: this.sessionId,
       doc_id: this.docId,
       node_id: nodeId,
@@ -572,15 +570,15 @@ export class TraceSession {
       kind,
       payload,
     }
-    this.buffer.push(event as unknown as PulseEvent)
+    this.buffer.push(event as unknown as TraceEvent)
     if (this.buffer.length >= this.flushThreshold) this.tryFlush('threshold')
     this.armInterval()
     return event
   }
 
-  private tryFlush(reason: PulseCloseReason): boolean {
+  private tryFlush(reason: TraceCloseReason): boolean {
     if (this.buffer.length === 0 && this.dropped.length === 0) return true
-    const batch: PulseBatch = {
+    const batch: TraceBatch = {
       schema: this.batchSchema,
       session_id: this.sessionId,
       doc_id: this.docId,
@@ -681,10 +679,6 @@ export class TraceSession {
   }
 }
 
-export { TraceSession as PulseSession }
-
 export function attachTrace(target: EventTarget, options: TraceOptions): TraceSession {
   return new TraceSession(options).attach(target)
 }
-
-export const attachPulse = attachTrace

@@ -3,6 +3,7 @@
 
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 
@@ -10,7 +11,6 @@ import {
   STET_FIELD_TOOL_NAME,
   computeFieldCollisions,
   createStetFieldTool,
-  createStetMemeBridge,
   createV8OntologyCompiler,
   isNodeVaultOnly,
   isTrivialMechanicalTurn,
@@ -373,27 +373,14 @@ test('v8 Ontological Compiler links turns, committed essay blocks, and high-fric
   assert.ok(hit.memes.includes('epistemic sovereignty'))
   assert.match(compiler.getCollisionsPromptText(), /#epistemic sovereignty/)
 
-  // 6. Meme UI bridge lists BOTH the chat turn and the committed essay block under `#epistemic sovereignty`,
-  //    and supports canonizing (`✓`) and pruning (`×`)!
-  const memeBridge = createStetMemeBridge({ getHostCall: () => hostCall })
-  const turnTags = (await memeBridge.getTurnTagsByTurn('sess_older')).get(1)
-  assert.equal(turnTags.length, 2)
-  assert.equal(turnTags[0].status, 'proposed')
-
-  await memeBridge.canonizeTagArrow(turnTags[0].arrowId)
-  const afterCanon = (await memeBridge.getTurnTagsByTurn('sess_older')).get(1)
-  assert.equal(afterCanon.find((t) => t.arrowId === turnTags[0].arrowId)?.status, 'canon')
-  assert.equal(afterCanon.find((t) => t.arrowId === turnTags[0].arrowId)?.source, 'user')
-
-  const dirRows = await memeBridge.listFieldMemeEntries()
-  assert.ok(dirRows.some((r) => r.sessionId === 'sess_older'), 'chat turn appears in Stet meme directory')
-  assert.ok(dirRows.some((r) => r.sessionId === 'stet:essay_1'), 'committed essay collides in the same Stet meme directory')
-
   await compiler.dispose()
 })
 
 test('stet_field tool passes real @deepseek-ai/dsh-tools schema & output validation', async (t) => {
-  const dshToolsPath = '/Users/peterwei/.nvm/versions/node/v24.24.0/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-tools/lib/index.js'
+  const dshToolsPath = resolve(
+    dirname(process.execPath),
+    '../lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-tools/lib/index.js',
+  )
   if (!existsSync(dshToolsPath)) {
     t.skip('@deepseek-ai/dsh-tools not installed')
     return

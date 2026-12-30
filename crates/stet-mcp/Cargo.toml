@@ -14,7 +14,7 @@ name = "stet-mcp"
 path = "src/main.rs"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
+stet-ipc = { path = "../stet-ipc" }
 serde_json = "1"
 
 [dev-dependencies]

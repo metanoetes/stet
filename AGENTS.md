@@ -1,6 +1,6 @@
 # Stet — Agent & Code-Intelligence Guide
 
-Stet (`/Users/peterwei/wokshop/stet`) is a local-first 3-plane memory and writing instrument (`@stet/trace` L0 browser trace → `stet-vault` L1 SQLCipher store / L2 burst / L3 lineage + Plane 2 isolated project memory + `stet-code` Plane 3 disposable code engine + `stet-mcp` + `stet-cli` → 6 modular DSH plugins under `plugins/dsh-{core,draft,console,focus-monitor,cjk,brand}`). Read `SPEC.md`, `docs/STATUS.md`, `docs/PROTOCOL.md`, `docs/TASTE.md`, and `docs/SECURITY.md` before changing protocol, schema, security boundaries, or authorship rules.
+Stet is a local-first 3-plane memory and writing instrument (`@stet/trace` L0 browser trace → `stet-vault` L1 SQLCipher store / L2 burst / L3 lineage + Plane 2 isolated project memory + `stet-code` Plane 3 disposable code engine + `stet-ipc` shared transport + `stet-mcp` + `stet-cli` → 6 modular DSH plugins under `plugins/dsh-{core,draft,console,focus-monitor,cjk,brand}`). Read `SPEC.md`, `docs/STATUS.md`, `docs/PROTOCOL.md`, `docs/TASTE.md`, and `docs/SECURITY.md` before changing protocol, schema, security boundaries, or authorship rules.
 
 ## Verification Before Shipping
 
@@ -12,10 +12,10 @@ This worktree is indexed in Stet Plane 3 (`~/.stet/code/`, served over `code.soc
 
 Prefer `stet` MCP tools when:
 - **"Where is X handled?" / semantic or identifier-split code lookup:**
-  Use `code_search` (pass `path: "/Users/peterwei/wokshop/stet"` when running outside this repo).
+  Use `code_search` (pass `path` when running outside this repo).
 - **"Where is symbol Y defined?" / callers / callees / blast radius + linked decisions:**
   Use `code_context` (joins Plane 3 definitions/callers/callees + Plane 2 project decisions in one call) or `code_symbol` (`view`: `def` | `refs` | `callers` | `callees` | `blast` | `summary`).
 - **"What did we decide previously on `stet`?" / engineering decisions, plans, invariants:**
   Use `get_topic_brief` or `search_field` with `slice_id: "project:stet"` (pass `include_human_prompts: true` when you also want repo-tagged human prompts). Only call `record_project_note` when asked to record a durable decision, invariant, or postmortem.
 
-Use exact grep/ripgrep for known literal strings, regexes, multiline patterns, and file globs. After edits or commits, refresh the worktree index with `code_sync` (MCP) or `/Users/peterwei/.stet/bin/stet code sync /Users/peterwei/wokshop/stet --project stet`.
+Use exact grep/ripgrep for known literal strings, regexes, multiline patterns, and file globs. After edits or commits, refresh the worktree index with `code_sync` (MCP) or `~/.stet/bin/stet code sync . --project stet`.
