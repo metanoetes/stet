@@ -183,9 +183,9 @@ pub use routing::{
 };
 pub use schema::{MigrationReport, SCHEMA_VERSION_V7, SCHEMA_VERSION_V8};
 pub use sensor_trace::{
-    evaluate_sensor_burst, normalize_sensor_host_app, sensor_host_matches, ConsumedSensorTrace,
-    SensorKeyEvent, SensorKeyKind, StageSensorBurstOutcome, StageSensorBurstRequest,
-    BURST_PAUSE_US,
+    evaluate_sensor_burst, normalize_sensor_host_app, resolve_sensor_host_app, sensor_host_matches,
+    ConsumedSensorTrace, SensorBiometricSummary, SensorBurstBiometrics, SensorKeyEvent,
+    SensorKeyKind, StageSensorBurstOutcome, StageSensorBurstRequest, BURST_PAUSE_US,
 };
 pub use settle_gate::{
     evaluate_pinned_rule_on_block, is_rule_deterministically_lintable, CanonCollisionWarning,

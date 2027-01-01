@@ -66,9 +66,15 @@ struct TurnRecord {
     invocation_num: Option<u64>,
     #[serde(default, rename = "hookEventName")]
     hook_event_name_camel: Option<String>,
-    // Native Hermes shell hook fields (`pre_llm_call` / `post_llm_call`)
+    // Native Hermes / Codex / Claude Code / Cursor shell hook fields
     #[serde(default)]
     hook_event_name: Option<String>,
+    #[serde(default, rename = "conversation_id")]
+    conversation_id_snake: Option<String>,
+    #[serde(default)]
+    last_assistant_message: Option<String>,
+    #[serde(default)]
+    agent_id: Option<String>,
     #[serde(default)]
     extra: Option<Value>,
     // Antigravity transcript.jsonl entry fields
@@ -159,6 +165,42 @@ pub(super) fn parse_flexible_timestamp_ms(val: Option<&Value>) -> Option<i64> {
         return parse_iso8601_ms(s);
     }
     None
+}
+
+/// Strip optional Codex IDE / clipboard context wrappers so live `UserPromptSubmit` hook text
+/// matches `sync_all.py`'s `harvest_codex` normalization and keeps keystroke effort ratios exact.
+fn extract_codex_user_prompt(raw: &str) -> Option<String> {
+    let mut txt = raw.trim();
+    if txt.is_empty() {
+        return None;
+    }
+    for hdr in ["## My request for Codex:", "## My request:"] {
+        if let Some((_, tail)) = txt.split_once(hdr) {
+            txt = tail.trim();
+            break;
+        }
+    }
+    if txt.starts_with("# Files mentioned by the user:") && txt.contains("\n\n") {
+        let kept: Vec<&str> = txt
+            .split("\n\n")
+            .filter(|p| {
+                !p.starts_with("# Files mentioned by the user:")
+                    && !p.starts_with("## codex-clipboard-")
+            })
+            .collect();
+        let joined = kept.join("\n\n");
+        let trimmed = joined.trim();
+        return if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+    }
+    if txt.is_empty() {
+        None
+    } else {
+        Some(txt.to_owned())
+    }
 }
 
 pub(super) fn is_substantive_prompt(text: &str, min_chars: usize) -> bool {
@@ -288,55 +330,133 @@ pub(super) fn parse_turns_with_options(
             continue;
         }
 
-        // 2. Native Hermes shell hook JSON payload (`pre_llm_call` / `post_llm_call`)
-        if rec.hook_event_name.is_some() {
+        // 2. Native shell hook JSON payloads with snake_case `hook_event_name`:
+        //    - Codex / Claude Code (`UserPromptSubmit`, `Stop`, plus ignored lifecycle events)
+        //    - Cursor (`beforeSubmitPrompt`)
+        //    - Hermes (`pre_llm_call` / `post_llm_call`)
+        if let Some(ref event_name) = rec.hook_event_name {
             let sess = rec
-                .session_id
+                .conversation_id_snake
                 .as_deref()
+                .or(rec.session_id.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(default_session)
                 .to_owned();
-            let user_msg = rec
-                .extra
-                .as_ref()
-                .and_then(|e| e.get("user_message").and_then(Value::as_str))
+            let ev_low = event_name.trim().to_ascii_lowercase();
+            let is_subagent = rec
+                .agent_id
+                .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let assistant_resp = rec
-                .extra
-                .as_ref()
-                .and_then(|e| e.get("assistant_response").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let hook_model = rec_model.or_else(|| {
-                rec.extra
+                .is_some_and(|s| !s.is_empty());
+
+            if matches!(
+                ev_low.as_str(),
+                "userpromptsubmit"
+                    | "user_prompt_submit"
+                    | "beforesubmitprompt"
+                    | "before_submit_prompt"
+            ) {
+                if !is_subagent {
+                    if let Some(prompt) = rec
+                        .prompt
+                        .as_deref()
+                        .and_then(extract_codex_user_prompt)
+                        .or_else(|| {
+                            rec.extra
+                                .as_ref()
+                                .and_then(|e| e.get("user_message").and_then(Value::as_str))
+                                .and_then(extract_codex_user_prompt)
+                        })
+                    {
+                        let idx = rec.turn_index.unwrap_or(auto_idx);
+                        auto_idx = idx + 1;
+                        out.push(NormalizedTurn {
+                            session_id: sess,
+                            turn_index: idx,
+                            prompt: Some(prompt),
+                            response: None,
+                            timestamp_ms: Some(ts_ms.unwrap_or_else(now_ms)),
+                            response_timestamp_ms: None,
+                            host: rec.host,
+                            modality: norm_modality,
+                            model: None,
+                        });
+                    }
+                }
+                continue;
+            }
+
+            if ev_low == "stop" {
+                if !is_subagent {
+                    if let Some(reply) = rec
+                        .last_assistant_message
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                    {
+                        let idx = rec.turn_index.unwrap_or(auto_idx);
+                        auto_idx = idx + 1;
+                        let now_ts = ts_ms.unwrap_or_else(now_ms);
+                        out.push(NormalizedTurn {
+                            session_id: sess,
+                            turn_index: idx,
+                            prompt: None,
+                            response: Some(reply),
+                            timestamp_ms: Some(now_ts),
+                            response_timestamp_ms: Some(resp_ts_ms.unwrap_or(now_ts)),
+                            host: rec.host,
+                            modality: norm_modality,
+                            model: rec_model,
+                        });
+                    }
+                }
+                continue;
+            }
+
+            if matches!(ev_low.as_str(), "pre_llm_call" | "post_llm_call") || rec.extra.is_some() {
+                let user_msg = rec
+                    .extra
                     .as_ref()
-                    .and_then(|e| e.get("model").and_then(Value::as_str))
-                    .and_then(|m| normalize_model_id(m).ok())
-                    .filter(|m| m != "default")
-            });
-            if user_msg.is_some() || assistant_resp.is_some() {
-                let idx = rec.turn_index.unwrap_or(auto_idx);
-                auto_idx = idx + 1;
-                let effective_resp_ts = if assistant_resp.is_some() {
-                    resp_ts_ms
-                } else {
-                    None
-                };
-                out.push(NormalizedTurn {
-                    session_id: sess,
-                    turn_index: idx,
-                    prompt: user_msg,
-                    response: assistant_resp,
-                    timestamp_ms: Some(ts_ms.unwrap_or_else(now_ms)),
-                    response_timestamp_ms: effective_resp_ts,
-                    host: Some("hermes".to_owned()),
-                    modality: norm_modality,
-                    model: hook_model,
+                    .and_then(|e| e.get("user_message").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let assistant_resp = rec
+                    .extra
+                    .as_ref()
+                    .and_then(|e| e.get("assistant_response").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let hook_model = rec_model.or_else(|| {
+                    rec.extra
+                        .as_ref()
+                        .and_then(|e| e.get("model").and_then(Value::as_str))
+                        .and_then(|m| normalize_model_id(m).ok())
+                        .filter(|m| m != "default")
                 });
+                if user_msg.is_some() || assistant_resp.is_some() {
+                    let idx = rec.turn_index.unwrap_or(auto_idx);
+                    auto_idx = idx + 1;
+                    let effective_resp_ts = if assistant_resp.is_some() {
+                        resp_ts_ms
+                    } else {
+                        None
+                    };
+                    out.push(NormalizedTurn {
+                        session_id: sess,
+                        turn_index: idx,
+                        prompt: user_msg,
+                        response: assistant_resp,
+                        timestamp_ms: Some(ts_ms.unwrap_or_else(now_ms)),
+                        response_timestamp_ms: effective_resp_ts,
+                        host: Some("hermes".to_owned()),
+                        modality: norm_modality,
+                        model: hook_model,
+                    });
+                }
             }
             continue;
         }

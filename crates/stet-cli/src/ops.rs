@@ -199,21 +199,20 @@ pub(crate) fn run_ingest_cmd(
 
     // Zero-vault fast-exit for hook mode reading turns from stdin: parse stdin BEFORE touching
     // SQLCipher or Keychain so Antigravity follow-up `PreInvocation` calls (`invocationNum > 0`)
-    // and empty payloads exit in <1 ms with `{}`.
-    let preparsed_hook = if hook_mode
+    // and empty payloads exit in <1 ms with `{}` (or `{"continue":true}` for Cursor).
+    let (preparsed_hook, hook_ack_json) = if hook_mode
         && source_kind.is_none()
         && matches!(format, None | Some(IngestFormat::Turns))
         && matches!(positional.as_deref(), None | Some("-"))
     {
-        match preflight_hook_turns_from_stdin(source_ref.as_deref())? {
-            None => {
-                println!("{{}}");
-                return Ok(());
-            }
-            Some(preparsed) => Some(preparsed),
+        let preflight = preflight_hook_turns_from_stdin(source_ref.as_deref())?;
+        if preflight.preparsed.is_none() {
+            println!("{}", preflight.ack_json);
+            return Ok(());
         }
+        (preflight.preparsed, preflight.ack_json)
     } else {
-        None
+        (None, "{}")
     };
 
     let cfg = resolve_vault_runtime_config(vault_override, None, true)?;
@@ -233,8 +232,9 @@ pub(crate) fn run_ingest_cmd(
     vault.close().map_err(|e| e.to_string())?;
 
     if hook_mode {
-        // Strict protojson / Hermes shell-hook no-op response on stdout.
-        println!("{{}}");
+        // Host-appropriate allow/no-op response on stdout (`{"continue":true}` for Cursor
+        // `beforeSubmitPrompt`, `{}` for Antigravity protojson, Hermes, Codex, and Claude Code).
+        println!("{hook_ack_json}");
     } else if json_out {
         emit_json(&report)?;
     } else {

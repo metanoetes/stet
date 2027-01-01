@@ -394,6 +394,151 @@ fn merge_hook_config(existing: Option<&str>, path: &Path, hook_cmd: &str) -> Res
     Ok(root)
 }
 
+fn merge_codex_hook_config(
+    existing: Option<&str>,
+    path: &Path,
+    hook_cmd: &str,
+) -> Result<Value, String> {
+    let mut root = parse_existing_json_object(existing, path)?;
+    let root_obj = root.as_object_mut().expect("object");
+    if !root_obj.get("hooks").is_some_and(Value::is_object) {
+        if let Some(prev) = root_obj.get("hooks") {
+            if !prev.is_null() {
+                return Err(format!(
+                    "refusing to overwrite non-JSON or malformed config file {}: `hooks` is not a JSON object",
+                    path.display()
+                ));
+            }
+        }
+        root_obj.insert("hooks".to_owned(), json!({}));
+    }
+    let hooks = root_obj
+        .get_mut("hooks")
+        .and_then(Value::as_object_mut)
+        .expect("hooks object");
+
+    // Clean out any legacy Stet `Stop` hook entries while preserving user-defined `Stop` hooks.
+    if let Some(stop_val) = hooks.get_mut("Stop") {
+        if let Some(arr) = stop_val.as_array_mut() {
+            arr.retain_mut(retain_non_stet_stop_entry);
+            if arr.is_empty() {
+                hooks.remove("Stop");
+            }
+        }
+    }
+
+    let mut prompt_entries: Vec<Value> = match hooks.get("UserPromptSubmit") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(_) => {
+            return Err(format!(
+                "refusing to overwrite non-JSON or malformed config file {}: `hooks.UserPromptSubmit` is not a JSON array",
+                path.display()
+            ));
+        }
+    };
+    prompt_entries.retain_mut(retain_non_stet_stop_entry);
+    prompt_entries.push(json!({
+        "hooks": [{
+            "type": "command",
+            "command": hook_cmd,
+            "timeout": 10,
+        }]
+    }));
+    hooks.insert("UserPromptSubmit".to_owned(), Value::Array(prompt_entries));
+    Ok(root)
+}
+
+fn merge_claude_hook_config(
+    existing: Option<&str>,
+    path: &Path,
+    stop_cmd: &str,
+    prompt_cmd: &str,
+) -> Result<Value, String> {
+    let mut root = merge_hook_config(existing, path, stop_cmd)?;
+    let hooks = root
+        .as_object_mut()
+        .expect("object")
+        .get_mut("hooks")
+        .and_then(Value::as_object_mut)
+        .expect("hooks object");
+    let mut prompt_entries: Vec<Value> = match hooks.get("UserPromptSubmit") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(_) => {
+            return Err(format!(
+                "refusing to overwrite non-JSON or malformed config file {}: `hooks.UserPromptSubmit` is not a JSON array",
+                path.display()
+            ));
+        }
+    };
+    prompt_entries.retain_mut(retain_non_stet_stop_entry);
+    prompt_entries.push(json!({
+        "matcher": "",
+        "hooks": [{
+            "type": "command",
+            "command": prompt_cmd,
+            "timeout": 10,
+        }]
+    }));
+    hooks.insert("UserPromptSubmit".to_owned(), Value::Array(prompt_entries));
+    Ok(root)
+}
+
+fn merge_cursor_hook_config(
+    existing: Option<&str>,
+    path: &Path,
+    hook_cmd: &str,
+) -> Result<Value, String> {
+    let mut root = parse_existing_json_object(existing, path)?;
+    let root_obj = root.as_object_mut().expect("object");
+    if !root_obj.contains_key("version") {
+        root_obj.insert("version".to_owned(), json!(1));
+    }
+    if !root_obj.get("hooks").is_some_and(Value::is_object) {
+        if let Some(prev) = root_obj.get("hooks") {
+            if !prev.is_null() {
+                return Err(format!(
+                    "refusing to overwrite non-JSON or malformed config file {}: `hooks` is not a JSON object",
+                    path.display()
+                ));
+            }
+        }
+        root_obj.insert("hooks".to_owned(), json!({}));
+    }
+    let hooks = root_obj
+        .get_mut("hooks")
+        .and_then(Value::as_object_mut)
+        .expect("hooks object");
+    if let Some(stop_val) = hooks.get_mut("Stop") {
+        if let Some(arr) = stop_val.as_array_mut() {
+            arr.retain_mut(retain_non_stet_stop_entry);
+            if arr.is_empty() {
+                hooks.remove("Stop");
+            }
+        }
+    }
+    let mut prompt_entries: Vec<Value> = match hooks.get("beforeSubmitPrompt") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(_) => {
+            return Err(format!(
+                "refusing to overwrite non-JSON or malformed config file {}: `hooks.beforeSubmitPrompt` is not a JSON array",
+                path.display()
+            ));
+        }
+    };
+    prompt_entries.retain_mut(retain_non_stet_stop_entry);
+    prompt_entries.push(json!({
+        "command": hook_cmd,
+    }));
+    hooks.insert(
+        "beforeSubmitPrompt".to_owned(),
+        Value::Array(prompt_entries),
+    );
+    Ok(root)
+}
+
 pub fn execute_setup_with_options(
     runtime: &VaultRuntimeConfig,
     hosts: &[McpHost],
@@ -453,13 +598,27 @@ pub fn execute_setup_with_options(
             if let Some(hpath) = host.hook_target_path(target_dir) {
                 let is_agy = host == McpHost::Antigravity;
                 let is_hermes = host == McpHost::Hermes;
-                let hook_cmd =
-                    build_hook_ingest_cmd(&stet_exe, runtime, host.as_str(), is_agy || is_hermes);
+                let is_codex = host == McpHost::Codex;
+                let is_cursor = host == McpHost::Cursor;
+                let is_claude = host == McpHost::ClaudeCode;
+                let hook_cmd = build_hook_ingest_cmd(
+                    &stet_exe,
+                    runtime,
+                    host.as_str(),
+                    is_agy || is_hermes || is_codex || is_cursor,
+                );
                 let prev = read_existing_config(&hpath)?;
                 let merged_hook = if is_agy {
                     merge_antigravity_hook_config(prev.as_deref(), &hpath, &hook_cmd)?
                 } else if is_hermes {
                     merge_hermes_hook_config(prev.as_deref(), &hpath, &hook_cmd)?
+                } else if is_codex {
+                    merge_codex_hook_config(prev.as_deref(), &hpath, &hook_cmd)?
+                } else if is_cursor {
+                    merge_cursor_hook_config(prev.as_deref(), &hpath, &hook_cmd)?
+                } else if is_claude {
+                    let prompt_cmd = build_hook_ingest_cmd(&stet_exe, runtime, host.as_str(), true);
+                    merge_claude_hook_config(prev.as_deref(), &hpath, &hook_cmd, &prompt_cmd)?
                 } else {
                     merge_hook_config(prev.as_deref(), &hpath, &hook_cmd)?
                 };
@@ -533,7 +692,8 @@ pub fn execute_setup_with_options(
 #[cfg(test)]
 mod tests {
     use super::{
-        merge_antigravity_hook_config, merge_hook_config, merge_mcp_config, shell_single_quote,
+        merge_antigravity_hook_config, merge_claude_hook_config, merge_codex_hook_config,
+        merge_cursor_hook_config, merge_hook_config, merge_mcp_config, shell_single_quote,
     };
     use serde_json::json;
     use std::path::Path;
@@ -583,5 +743,74 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("/new/stet"));
+    }
+
+    #[test]
+    fn merge_codex_hook_config_writes_user_prompt_submit_and_preserves_other_hooks() {
+        let p = Path::new("/tmp/hooks.json");
+        let existing = r#"{
+            "hooks": {
+                "Stop": [
+                    {"hooks": [{"type": "command", "command": "notify-done"}]},
+                    {"matcher": "*", "hooks": [{"type": "command", "command": "STET_VAULT_KEY_FILE='/old' '/old/stet' ingest --format turns -"}]}
+                ],
+                "UserPromptSubmit": [
+                    {"hooks": [{"type": "command", "command": "lint-prompt"}]}
+                ]
+            }
+        }"#;
+        let merged = merge_codex_hook_config(
+            Some(existing),
+            p,
+            "STET_VAULT_KEY_FILE='/new' '/new/stet' --vault '/v.db' ingest --format turns --prompts-only --hook --source-ref 'codex' -",
+        )
+        .unwrap();
+        let stop = merged["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 1);
+        assert_eq!(stop[0]["hooks"][0]["command"], "notify-done");
+        let ups = merged["hooks"]["UserPromptSubmit"].as_array().unwrap();
+        assert_eq!(ups.len(), 2);
+        assert_eq!(ups[0]["hooks"][0]["command"], "lint-prompt");
+        let cmd = ups[1]["hooks"][0]["command"].as_str().unwrap();
+        assert!(cmd.contains("--prompts-only --hook --source-ref 'codex'"));
+        assert_eq!(ups[1]["hooks"][0]["timeout"], 10);
+    }
+
+    #[test]
+    fn merge_cursor_and_claude_hooks_write_live_prompt_submit_handlers() {
+        let cursor_path = Path::new("/tmp/cursor_hooks.json");
+        let cursor_merged = merge_cursor_hook_config(
+            None,
+            cursor_path,
+            "STET_VAULT_KEY_FILE='/k' '/stet' --vault '/v.db' ingest --format turns --prompts-only --hook --source-ref 'cursor' -",
+        )
+        .unwrap();
+        assert_eq!(cursor_merged["version"], 1);
+        let bsp = cursor_merged["hooks"]["beforeSubmitPrompt"]
+            .as_array()
+            .unwrap();
+        assert_eq!(bsp.len(), 1);
+        assert!(bsp[0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--prompts-only --hook --source-ref 'cursor'"));
+
+        let claude_path = Path::new("/tmp/settings.json");
+        let claude_merged = merge_claude_hook_config(
+            None,
+            claude_path,
+            "STET_VAULT_KEY_FILE='/k' '/stet' --vault '/v.db' ingest --format turns --source-ref 'claude-code' -",
+            "STET_VAULT_KEY_FILE='/k' '/stet' --vault '/v.db' ingest --format turns --prompts-only --hook --source-ref 'claude-code' -",
+        )
+        .unwrap();
+        assert_eq!(claude_merged["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        let ups = claude_merged["hooks"]["UserPromptSubmit"]
+            .as_array()
+            .unwrap();
+        assert_eq!(ups.len(), 1);
+        assert!(ups[0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--prompts-only --hook --source-ref 'claude-code'"));
     }
 }

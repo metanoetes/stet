@@ -29,12 +29,16 @@ use stet_vault::v8::{
 
 const DEFAULT_ALLOWLIST: &[&str] = &[
     "antigravity",
-    "hermes",
-    "terminal",
-    "cursor",
     "claude-code",
+    "codex",
+    "cursor",
     "dsh",
+    "gemini",
+    "grok",
+    "hermes",
     "obsidian",
+    "terminal",
+    "z.ai",
 ];
 
 const MAX_BUFFER_EVENTS: usize = 4096;
@@ -66,6 +70,10 @@ pub struct SensorStatusReport {
     pub secure_input_active: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frontmost_app: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frontmost_bundle_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frontmost_host: Option<String>,
     pub allowlisted_apps: Vec<String>,
     pub vault_db: String,
     pub ipc_socket: String,
@@ -197,6 +205,23 @@ impl SensorAccumulator {
             }
             let host = self.effective_host(&norm_app);
             return Some(self.drain_batch(host));
+        }
+        // Stray key-ups before any active typing or from a different app never start a burst.
+        if ev.kind == SensorKeyKind::KeyUp {
+            if self.buffer.is_empty() {
+                return None;
+            }
+            if !self.current_app.is_empty()
+                && self.current_app != "any"
+                && norm_app != "any"
+                && self.current_app != norm_app
+            {
+                return None;
+            }
+            if self.buffer.len() < MAX_BUFFER_EVENTS {
+                self.buffer.push(ev);
+            }
+            return None;
         }
 
         // Switching to a different allowlisted app flushes any dirty draft from the previous app
@@ -397,7 +422,7 @@ fn run_stdin_sensor(
 
 #[cfg(target_os = "macos")]
 mod macos_backend {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashMap};
     use std::ffi::{c_char, c_void, CStr};
     use std::sync::mpsc;
     use std::thread;
@@ -405,7 +430,7 @@ mod macos_backend {
 
     use stet_vault::v8::daemon::VaultRuntimeConfig;
     use stet_vault::v8::{
-        normalize_sensor_host_app, now_ms, SensorKeyEvent, SensorKeyKind, StageSensorBurstRequest,
+        now_ms, resolve_sensor_host_app, SensorKeyEvent, SensorKeyKind, StageSensorBurstRequest,
     };
 
     use super::{stage_burst_to_vault, SensorAccumulator, StagedBurstBatch};
@@ -428,9 +453,12 @@ mod macos_backend {
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
     const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
     const K_CG_EVENT_KEY_DOWN: u32 = 10;
+    const K_CG_EVENT_KEY_UP: u32 = 11;
     const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
     const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+    const K_CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
     const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+    const MAX_HELD_SLOTS: u8 = 32;
 
     const FLAG_SHIFT: u64 = 0x0002_0000;
     const FLAG_CONTROL: u64 = 0x0004_0000;
@@ -496,39 +524,55 @@ mod macos_backend {
         unsafe { IsSecureEventInputEnabled() != 0 }
     }
 
-    /// Read the focused macOS application's localized name via `NSWorkspace` without spawning any
-    /// subprocess.
-    pub fn frontmost_app_name() -> Option<String> {
+    unsafe fn nsstring_to_rust(ns_str: *mut c_void) -> Option<String> {
+        if ns_str.is_null() {
+            return None;
+        }
+        let send_cstr: extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
+            std::mem::transmute(objc_msgSend as *const ());
+        let cstr = send_cstr(ns_str, sel_registerName(c"UTF8String".as_ptr()));
+        if cstr.is_null() {
+            return None;
+        }
+        let s = CStr::from_ptr(cstr).to_string_lossy().into_owned();
+        if s.trim().is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    /// Read the focused macOS application's localized display name and bundle identifier via
+    /// `NSWorkspace` without spawning any subprocess.
+    pub fn frontmost_app_identity() -> (Option<String>, Option<String>) {
         unsafe {
             let pool = objc_autoreleasePoolPush();
             let send_obj: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
                 std::mem::transmute(objc_msgSend as *const ());
-            let send_cstr: extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
-                std::mem::transmute(objc_msgSend as *const ());
 
             let cls = objc_getClass(c"NSWorkspace".as_ptr());
-            let mut result = None;
+            let mut app_name = None;
+            let mut bundle_id = None;
             if !cls.is_null() {
                 let ws = send_obj(cls, sel_registerName(c"sharedWorkspace".as_ptr()));
                 if !ws.is_null() {
                     let app = send_obj(ws, sel_registerName(c"frontmostApplication".as_ptr()));
                     if !app.is_null() {
-                        let name = send_obj(app, sel_registerName(c"localizedName".as_ptr()));
-                        if !name.is_null() {
-                            let cstr = send_cstr(name, sel_registerName(c"UTF8String".as_ptr()));
-                            if !cstr.is_null() {
-                                let s = CStr::from_ptr(cstr).to_string_lossy().into_owned();
-                                if !s.trim().is_empty() {
-                                    result = Some(s);
-                                }
-                            }
-                        }
+                        let name_obj = send_obj(app, sel_registerName(c"localizedName".as_ptr()));
+                        app_name = nsstring_to_rust(name_obj);
+                        let bid_obj = send_obj(app, sel_registerName(c"bundleIdentifier".as_ptr()));
+                        bundle_id = nsstring_to_rust(bid_obj);
                     }
                 }
             }
             objc_autoreleasePoolPop(pool);
-            result
+            (app_name, bundle_id)
         }
+    }
+
+    pub fn frontmost_host_tag() -> Option<String> {
+        let (name, bundle_id) = frontmost_app_identity();
+        resolve_sensor_host_app(name.as_deref(), bundle_id.as_deref())
     }
 
     /// Map a macOS virtual keycode + modifier flags strictly to an anonymous timing category.
@@ -546,9 +590,13 @@ mod macos_backend {
         if cmd && keycode == 9 {
             return Some((SensorKeyKind::Paste, 32));
         }
-        // Cmd+Z (keycode 6) -> Undo
+        // Cmd+Shift+Z (keycode 6 + shift) -> Redo; Cmd+Z -> Undo
         if cmd && keycode == 6 {
-            return Some((SensorKeyKind::Undo, 1));
+            return if shift {
+                Some((SensorKeyKind::Redo, 1))
+            } else {
+                Some((SensorKeyKind::Undo, 1))
+            };
         }
         // Return (36) or Keypad Enter (76) without Shift -> Submit
         if (keycode == 36 || keycode == 76) && !shift && !cmd && !ctrl {
@@ -577,6 +625,19 @@ mod macos_backend {
         tx: mpsc::SyncSender<TapMessage>,
         last_app_check: Instant,
         cached_app: String,
+        /// Ephemeral in-RAM map of currently physically depressed keycode -> anonymous slot
+        /// (`0..32`). Never persisted or serialized; cleared on Secure Input, app switch, or Submit.
+        held_slots: HashMap<i64, u8>,
+    }
+
+    fn alloc_anonymous_slot(held: &HashMap<i64, u8>) -> Option<u8> {
+        let mut used = 0u32;
+        for &slot in held.values() {
+            if slot < MAX_HELD_SLOTS {
+                used |= 1u32 << slot;
+            }
+        }
+        (0..MAX_HELD_SLOTS).find(|&s| (used & (1u32 << s)) == 0)
     }
 
     extern "C" fn tap_callback(
@@ -598,39 +659,85 @@ mod macos_backend {
             }
             return event;
         }
-        if event_type != K_CG_EVENT_KEY_DOWN {
+        if event_type != K_CG_EVENT_KEY_DOWN && event_type != K_CG_EVENT_KEY_UP {
             return event;
         }
 
         // Hard privacy gate: NEVER time events while macOS Secure Input (password/sudo/Keychain)
-        // is active, and reset any partial prompt buffer immediately.
+        // is active, and reset any partial prompt buffer + held key slots immediately.
         if secure_input_enabled() {
+            ctx.held_slots.clear();
             let _ = ctx.tx.try_send(TapMessage::SecureInputReset);
             return event;
         }
 
         let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
+        let t_us = unsafe { CGEventGetTimestamp(event) } / 1_000;
+
+        if event_type == K_CG_EVENT_KEY_UP {
+            if let Some(slot) = ctx.held_slots.remove(&keycode) {
+                if !ctx.cached_app.is_empty() {
+                    let _ = ctx.tx.try_send(TapMessage::Event(SensorKeyEvent {
+                        t_us,
+                        kind: SensorKeyKind::KeyUp,
+                        chars: 0,
+                        app: ctx.cached_app.clone(),
+                        slot: Some(slot),
+                    }));
+                }
+            }
+            return event;
+        }
+
+        let is_autorepeat =
+            unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_AUTOREPEAT) } != 0;
         let flags = unsafe { CGEventGetFlags(event) };
         let Some((kind, chars)) = classify_macos_key(keycode, flags) else {
             return event;
         };
 
+        // Ignore OS key auto-repeats on typing inserts for dwell/flight integrity (TRACE_SCHEMA §4).
+        if is_autorepeat && kind == SensorKeyKind::Insert {
+            return event;
+        }
+
         if ctx.last_app_check.elapsed().as_millis() >= 200 || ctx.cached_app.is_empty() {
-            ctx.cached_app = frontmost_app_name()
-                .map(|n| normalize_sensor_host_app(&n))
-                .unwrap_or_default();
+            let next_app = frontmost_host_tag().unwrap_or_default();
+            if next_app != ctx.cached_app {
+                ctx.held_slots.clear();
+                ctx.cached_app = next_app;
+            }
             ctx.last_app_check = Instant::now();
         }
         if ctx.cached_app.is_empty() {
             return event;
         }
 
-        let t_us = unsafe { CGEventGetTimestamp(event) } / 1_000;
+        let slot = if kind == SensorKeyKind::Insert {
+            if ctx.held_slots.len() >= usize::from(MAX_HELD_SLOTS) {
+                ctx.held_slots.clear();
+            }
+            if let Some(&existing) = ctx.held_slots.get(&keycode) {
+                Some(existing)
+            } else if let Some(fresh) = alloc_anonymous_slot(&ctx.held_slots) {
+                ctx.held_slots.insert(keycode, fresh);
+                Some(fresh)
+            } else {
+                None
+            }
+        } else {
+            if kind == SensorKeyKind::Submit {
+                ctx.held_slots.clear();
+            }
+            None
+        };
+
         let _ = ctx.tx.try_send(TapMessage::Event(SensorKeyEvent {
             t_us,
             kind,
             chars,
             app: ctx.cached_app.clone(),
+            slot,
         }));
         event
     }
@@ -675,13 +782,40 @@ mod macos_backend {
                             .as_ref()
                             .map(|c| &c.trace_root_hash[..12])
                             .unwrap_or("-");
-                        eprintln!(
-                            "[stet-sensor] staged human_traced burst ({host_app}): typed={} del={} bursts={} friction={} hash={hash_short}…",
-                            out.typed_chars,
-                            out.deleted_chars,
-                            out.burst_count,
-                            out.high_friction_bursts
-                        );
+                        if let Some(ref bio) = out.biometrics {
+                            let dwell_ms = bio
+                                .dwell
+                                .p50_us
+                                .map(|us| format!("{}ms", us / 1_000))
+                                .unwrap_or_else(|| "-".to_owned());
+                            let flight_ms = bio
+                                .flight
+                                .p50_us
+                                .map(|us| format!("{}ms", us / 1_000))
+                                .unwrap_or_else(|| "-".to_owned());
+                            let rollover_pct = bio
+                                .rollover_rate
+                                .map(|r| format!("{:.0}%", r * 100.0))
+                                .unwrap_or_else(|| "-".to_owned());
+                            eprintln!(
+                                "[stet-sensor] staged {} burst ({host_app}): typed={} del={} bursts={} dwell_p50={dwell_ms} flight_p50={flight_ms} rollover={rollover_pct} rbreaks={} stalls={} posture={} hash={hash_short}…",
+                                bio.biometric_level,
+                                out.typed_chars,
+                                out.deleted_chars,
+                                out.burst_count,
+                                bio.rhythm_breaks,
+                                bio.stall_gaps,
+                                bio.posture,
+                            );
+                        } else {
+                            eprintln!(
+                                "[stet-sensor] staged human_traced burst ({host_app}): typed={} del={} bursts={} friction={} hash={hash_short}…",
+                                out.typed_chars,
+                                out.deleted_chars,
+                                out.burst_count,
+                                out.high_friction_bursts
+                            );
+                        }
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -728,13 +862,12 @@ mod macos_backend {
             tap: std::ptr::null_mut(),
             tx,
             last_app_check: Instant::now(),
-            cached_app: frontmost_app_name()
-                .map(|n| normalize_sensor_host_app(&n))
-                .unwrap_or_default(),
+            cached_app: frontmost_host_tag().unwrap_or_default(),
+            held_slots: HashMap::new(),
         });
         let ctx_ptr = Box::into_raw(ctx_box);
 
-        let mask = 1u64 << K_CG_EVENT_KEY_DOWN;
+        let mask = (1u64 << K_CG_EVENT_KEY_DOWN) | (1u64 << K_CG_EVENT_KEY_UP);
         let tap = unsafe {
             CGEventTapCreate(
                 K_CG_SESSION_EVENT_TAP,
@@ -761,7 +894,7 @@ mod macos_backend {
             CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
             CGEventTapEnable(tap, true);
             eprintln!(
-                "stet sensor listening (macOS CGEventTap, listen-only, secure-input guarded, apps=[{}]) — Ctrl+C to stop",
+                "stet sensor listening (macOS CGEventTap keyDown+keyUp L0 biometrics, listen-only, secure-input guarded, apps=[{}]) — Ctrl+C to stop",
                 allow_display.join(", ")
             );
             CFRunLoopRun();
@@ -790,7 +923,7 @@ pub fn run_sensor_cmd(
                      [--apps <comma,separated,apps>] [--request-permission] [--flush-on-eof]\n\n\
                      Privacy-first prompt keystroke-timing sensor (`stet.trace.v1`). Never records typed\n\
                      characters; hard-disabled on password fields; stages short-TTL Merkle commitments\n\
-                     in SQLCipher consumed automatically by Antigravity & Hermes prompt hooks."
+                     in SQLCipher consumed automatically by Antigravity, Hermes & Codex prompt hooks."
                 );
                 return Ok(());
             }
@@ -837,14 +970,21 @@ pub fn run_sensor_cmd(
         let _ = vault.close();
 
         #[cfg(target_os = "macos")]
-        let (native_avail, granted, secure, frontmost) = (
-            true,
-            Some(macos_backend::input_monitoring_granted()),
-            Some(macos_backend::secure_input_enabled()),
-            macos_backend::frontmost_app_name(),
-        );
+        let (native_avail, granted, secure, frontmost, frontmost_bundle, frontmost_host) = {
+            let (name, bid) = macos_backend::frontmost_app_identity();
+            let host = stet_vault::v8::resolve_sensor_host_app(name.as_deref(), bid.as_deref());
+            (
+                true,
+                Some(macos_backend::input_monitoring_granted()),
+                Some(macos_backend::secure_input_enabled()),
+                name,
+                bid,
+                host,
+            )
+        };
         #[cfg(not(target_os = "macos"))]
-        let (native_avail, granted, secure, frontmost) = (false, None, None, None);
+        let (native_avail, granted, secure, frontmost, frontmost_bundle, frontmost_host) =
+            (false, None, None, None, None, None);
 
         let report = SensorStatusReport {
             platform: std::env::consts::OS,
@@ -853,6 +993,8 @@ pub fn run_sensor_cmd(
             input_monitoring_granted: granted,
             secure_input_active: secure,
             frontmost_app: frontmost,
+            frontmost_bundle_id: frontmost_bundle,
+            frontmost_host,
             allowlisted_apps: allowlist.into_iter().collect(),
             vault_db: cfg.db_path.display().to_string(),
             ipc_socket: cfg.socket_path.display().to_string(),
@@ -865,12 +1007,14 @@ pub fn run_sensor_cmd(
             );
         } else {
             println!(
-                "platform={} native_backend={} stdin_backend=true input_monitoring={:?} secure_input={:?} frontmost={:?} staged_pending={}",
+                "platform={} native_backend={} stdin_backend=true input_monitoring={:?} secure_input={:?} frontmost={:?} bundle={:?} host={:?} staged_pending={}",
                 report.platform,
                 report.native_backend_available,
                 report.input_monitoring_granted,
                 report.secure_input_active,
                 report.frontmost_app,
+                report.frontmost_bundle_id,
+                report.frontmost_host,
                 report.staged_traces_pending
             );
             println!("allowlisted_apps={}", report.allowlisted_apps.join(", "));
@@ -905,8 +1049,9 @@ mod tests {
         SensorKeyEvent {
             t_us,
             kind,
-            chars: 1,
+            chars: if kind == SensorKeyKind::KeyUp { 0 } else { 1 },
             app: app.to_owned(),
+            slot: None,
         }
     }
 
@@ -1004,5 +1149,82 @@ mod tests {
             .flush_if_burst_idle(4_000_000 + BURST_PAUSE_US * 2)
             .is_none());
         assert!(acc.flush_remaining().is_none());
+    }
+
+    #[test]
+    fn default_allowlist_includes_all_harnesses_and_stages_codex_and_keyup_bursts() {
+        let allow = parse_allowlist(None);
+        for host in [
+            "antigravity",
+            "claude-code",
+            "codex",
+            "cursor",
+            "dsh",
+            "gemini",
+            "grok",
+            "hermes",
+            "obsidian",
+            "terminal",
+            "z.ai",
+        ] {
+            assert!(
+                allow.contains(host),
+                "missing default allowlist host {host}"
+            );
+        }
+        let mut acc = SensorAccumulator::new(allow);
+        // Stray key_up before any typing is safely ignored.
+        assert!(acc
+            .push(SensorKeyEvent {
+                t_us: 900_000,
+                kind: SensorKeyKind::KeyUp,
+                chars: 0,
+                app: "com.openai.codex".into(),
+                slot: Some(0),
+            })
+            .is_none());
+        assert!(!acc.has_dirty_pending());
+
+        assert!(acc
+            .push(SensorKeyEvent {
+                t_us: 1_000_000,
+                kind: SensorKeyKind::Insert,
+                chars: 1,
+                app: "com.openai.codex".into(),
+                slot: Some(0),
+            })
+            .is_none());
+        assert!(acc
+            .push(SensorKeyEvent {
+                t_us: 1_070_000,
+                kind: SensorKeyKind::KeyUp,
+                chars: 0,
+                app: "com.openai.codex".into(),
+                slot: Some(0),
+            })
+            .is_none());
+        assert!(acc
+            .push(SensorKeyEvent {
+                t_us: 1_120_000,
+                kind: SensorKeyKind::Insert,
+                chars: 1,
+                app: "com.openai.codex".into(),
+                slot: Some(0),
+            })
+            .is_none());
+        assert!(acc
+            .push(SensorKeyEvent {
+                t_us: 1_195_000,
+                kind: SensorKeyKind::KeyUp,
+                chars: 0,
+                app: "com.openai.codex".into(),
+                slot: Some(0),
+            })
+            .is_none());
+        let batch = acc
+            .push(key_ev(1_250_000, SensorKeyKind::Submit, "com.openai.codex"))
+            .expect("codex burst must emit on submit");
+        assert_eq!(batch.host_app, "codex");
+        assert_eq!(batch.events.len(), 4);
     }
 }

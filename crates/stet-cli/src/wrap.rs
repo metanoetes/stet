@@ -171,6 +171,7 @@ impl PtyKeyParser {
             kind,
             chars: chars.max(1),
             app: self.host_app.clone(),
+            slot: None,
         })
     }
 
@@ -941,6 +942,8 @@ mod tests {
                         SensorKeyKind::Delete => "delete",
                         SensorKeyKind::Paste => "paste",
                         SensorKeyKind::Undo => "undo",
+                        SensorKeyKind::Redo => "redo",
+                        SensorKeyKind::KeyUp => "key_up",
                         SensorKeyKind::Submit => "submit",
                     };
                     (k, ev.chars)

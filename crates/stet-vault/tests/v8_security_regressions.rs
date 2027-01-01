@@ -1367,24 +1367,28 @@ fn paste_ratio_enforced_across_all_branches_in_prompt_and_sensor_trace() {
                 kind: SensorKeyKind::Insert,
                 chars: 20,
                 app: "Antigravity".into(),
+                slot: None,
             },
             SensorKeyEvent {
                 t_us: 1_100_000,
                 kind: SensorKeyKind::Paste,
                 chars: 60,
                 app: "Antigravity".into(),
+                slot: None,
             },
             SensorKeyEvent {
                 t_us: 1_200_000,
                 kind: SensorKeyKind::Delete,
                 chars: 10,
                 app: "Antigravity".into(),
+                slot: None,
             },
             SensorKeyEvent {
                 t_us: 1_300_000,
                 kind: SensorKeyKind::Undo,
                 chars: 1,
                 app: "Antigravity".into(),
+                slot: None,
             },
         ],
     )
@@ -1406,12 +1410,14 @@ fn paste_ratio_enforced_across_all_branches_in_prompt_and_sensor_trace() {
                 kind: SensorKeyKind::Insert,
                 chars: 30,
                 app: "Antigravity".into(),
+                slot: None,
             },
             SensorKeyEvent {
                 t_us: 1_150_000,
                 kind: SensorKeyKind::Paste,
                 chars: 10,
                 app: "Antigravity".into(),
+                slot: None,
             },
         ],
     )

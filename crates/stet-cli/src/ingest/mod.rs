@@ -260,23 +260,54 @@ pub struct PreparsedHookTurns {
     turns: Vec<NormalizedTurn>,
 }
 
+/// Result of hook stdin preflight, including the host-specific allow acknowledgement JSON
+/// (`{"continue":true}` for Cursor `beforeSubmitPrompt`; `{}` for Antigravity/Hermes/Codex/Claude).
+pub struct HookPreflightResult {
+    pub preparsed: Option<PreparsedHookTurns>,
+    pub ack_json: &'static str,
+}
+
+fn hook_ack_json_for_payload(raw: &str) -> &'static str {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
+        if val
+            .get("hook_event_name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|ev| {
+                matches!(
+                    ev.trim().to_ascii_lowercase().as_str(),
+                    "beforesubmitprompt" | "before_submit_prompt"
+                )
+            })
+        {
+            return r#"{"continue":true}"#;
+        }
+    }
+    "{}"
+}
+
 /// Fast-path preflight for `stet ingest --hook` reading turns from stdin.
 ///
 /// Parses the hook payload *before* unlocking SQLCipher so follow-up Antigravity `PreInvocation`
 /// calls (`invocationNum > 0`), empty payloads, or non-capturable system events exit in <1 ms
-/// with `{}` and zero database/keychain I/O.
+/// with the host's allow ack and zero database/keychain I/O.
 pub fn preflight_hook_turns_from_stdin(
     explicit_source_ref: Option<&str>,
-) -> Result<Option<PreparsedHookTurns>, String> {
+) -> Result<HookPreflightResult, String> {
     let (inferred_source, content) = read_input_text(Some("-"))?;
+    let ack_json = hook_ack_json_for_payload(&content);
     let source_ref = explicit_source_ref
         .unwrap_or(inferred_source.as_str())
         .to_owned();
     let turns = parse_turns(&content, &source_ref, true)?;
-    if turns.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(PreparsedHookTurns { source_ref, turns }))
+    let preparsed = if turns.is_empty() {
+        None
+    } else {
+        Some(PreparsedHookTurns { source_ref, turns })
+    };
+    Ok(HookPreflightResult {
+        preparsed,
+        ack_json,
+    })
 }
 
 /// Ingest turns already parsed by [`preflight_hook_turns_from_stdin`] without re-reading stdin.

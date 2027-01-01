@@ -1297,3 +1297,69 @@ fn antigravity_planner_response_and_hermes_attribute_model_to_derived_bot_actor_
     let _ = std::fs::remove_dir_all(&dir);
     vault.close().unwrap();
 }
+
+#[test]
+fn parses_codex_user_prompt_submit_hook_unwraps_ide_context_and_skips_subagents() {
+    let payload = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "01a2c80a-51a3-7b00-bb51-905470342f73",
+        "turn_id": "01a2c80a-52dc-7ef1-95b7-8f1c2d12c649",
+        "cwd": "/Users/example/repo",
+        "model": "gpt-5.4",
+        "permission_mode": "default",
+        "transcript_path": "/Users/example/.codex/sessions/2026/12/31/rollout.jsonl",
+        "prompt": "# Context from my IDE setup:\n\n## Active file: src/lib.rs\n\n## My request for Codex:\nKeep the sensor allowlist strict and never log typed letters."
+    })
+    .to_string();
+    let turns = parse_turns(&payload, "codex", true).unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].session_id, "01a2c80a-51a3-7b00-bb51-905470342f73");
+    assert_eq!(
+        turns[0].prompt.as_deref(),
+        Some("Keep the sensor allowlist strict and never log typed letters.")
+    );
+    assert!(turns[0].response.is_none());
+    assert!(turns[0].host.is_none(), "defers to --source-ref fallback");
+    assert!(
+        turns[0].model.is_none(),
+        "prompt-only hook must not trigger bot actor creation"
+    );
+
+    // Clipboard/file manifest prefix is also stripped consistently with sync_all.py.
+    let manifest_payload = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "sess-codex-2",
+        "prompt": "# Files mentioned by the user:\n- foo.rs\n\nExplain why this lock happens."
+    })
+    .to_string();
+    let turns2 = parse_turns(&manifest_payload, "codex", true).unwrap();
+    assert_eq!(turns2.len(), 1);
+    assert_eq!(
+        turns2[0].prompt.as_deref(),
+        Some("Explain why this lock happens.")
+    );
+
+    // Subagent turns carry `agent_id` and MUST be skipped in hook mode so they never pollute human
+    // prompts or consume staged keystroke traces.
+    let subagent_payload = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "sess-sub",
+        "agent_id": "subagent-1",
+        "agent_type": "explorer",
+        "prompt": "Internal explorer task"
+    })
+    .to_string();
+    assert!(parse_turns(&subagent_payload, "codex", true)
+        .unwrap()
+        .is_empty());
+
+    // Non-prompt lifecycle events return empty cleanly.
+    let session_start = json!({
+        "hook_event_name": "SessionStart",
+        "session_id": "sess-start"
+    })
+    .to_string();
+    assert!(parse_turns(&session_start, "codex", true)
+        .unwrap()
+        .is_empty());
+}

@@ -1215,12 +1215,12 @@ fn taste_in(conn: &Connection) -> Result<TasteProfile, StoreError> {
             ) {
                 let directive_hit = is_editorial_taste_directive(&preferred_text)
                     || is_editorial_taste_directive(&prompt_context);
-                let polarity = if matches!(signal_source.as_str(), "chat_rejection" | "ai_rejection")
-                {
-                    "avoid"
-                } else {
-                    "prefer"
-                };
+                let polarity =
+                    if matches!(signal_source.as_str(), "chat_rejection" | "ai_rejection") {
+                        "avoid"
+                    } else {
+                        "prefer"
+                    };
                 let instruction = bound_taste_instruction(&preferred_text, 180);
                 if instruction.chars().count() >= 12 {
                     candidate_pool.push((
@@ -1485,6 +1485,34 @@ fn build_five_cognitive_axes(
                         .unwrap_or(false);
                     if hf || rev {
                         friction_nodes.push(node.id.clone());
+                    }
+                }
+            }
+            NodeKind::TurnUser => {
+                let meta = parse_json_object(&node.meta_json);
+                if let Some(ts) = meta.get("trace_stats").and_then(Value::as_object) {
+                    let bursts = ts
+                        .get("burst_count")
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            meta.get("trace")
+                                .and_then(|t| t.get("burst_count"))
+                                .and_then(Value::as_u64)
+                        })
+                        .unwrap_or(0);
+                    let typed = ts.get("typed_chars").and_then(Value::as_u64).unwrap_or(0);
+                    if bursts > 0 || typed > 0 {
+                        burst_units += 1;
+                        let hf = ts
+                            .get("high_friction_bursts")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let del = ts.get("deleted_chars").and_then(Value::as_u64).unwrap_or(0);
+                        let rbreaks = ts.get("rhythm_breaks").and_then(Value::as_u64).unwrap_or(0);
+                        let stalls = ts.get("stall_gaps").and_then(Value::as_u64).unwrap_or(0);
+                        if hf >= 1 || del >= 6 || rbreaks >= 3 || stalls >= 2 {
+                            friction_nodes.push(node.id.clone());
+                        }
                     }
                 }
             }

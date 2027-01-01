@@ -2826,12 +2826,14 @@ fn milestone_1b_portable_sensor_trace_staging_binds_prompt_hooks_and_blocks_past
                     kind: SensorKeyKind::Paste,
                     chars: 120,
                     app: "Antigravity".into(),
+                    slot: None,
                 },
                 SensorKeyEvent {
                     t_us: 1_100_000,
                     kind: SensorKeyKind::Insert,
                     chars: 2,
                     app: "Antigravity".into(),
+                    slot: None,
                 },
             ],
             session_id: None,
@@ -2849,6 +2851,7 @@ fn milestone_1b_portable_sensor_trace_staging_binds_prompt_hooks_and_blocks_past
             kind: SensorKeyKind::Insert,
             chars: 1,
             app: "Antigravity".into(),
+            slot: None,
         });
     }
     for i in 0..5u64 {
@@ -2857,6 +2860,7 @@ fn milestone_1b_portable_sensor_trace_staging_binds_prompt_hooks_and_blocks_past
             kind: SensorKeyKind::Delete,
             chars: 1,
             app: "Antigravity".into(),
+            slot: None,
         });
     }
     // >8.2s pause starts a second burst
@@ -2866,6 +2870,7 @@ fn milestone_1b_portable_sensor_trace_staging_binds_prompt_hooks_and_blocks_past
             kind: SensorKeyKind::Insert,
             chars: 1,
             app: "Antigravity".into(),
+            slot: None,
         });
     }
     let staged = vault
@@ -2985,12 +2990,14 @@ fn milestone_1b_portable_sensor_trace_staging_binds_prompt_hooks_and_blocks_past
                     kind: SensorKeyKind::Insert,
                     chars: 1,
                     app: "Antigravity".into(),
+                    slot: None,
                 },
                 SensorKeyEvent {
                     t_us: 1_080_000,
                     kind: SensorKeyKind::Insert,
                     chars: 1,
                     app: "Antigravity".into(),
+                    slot: None,
                 },
             ],
             session_id: Some("p-test-42".into()),
@@ -3012,24 +3019,28 @@ fn milestone_1b_portable_sensor_trace_staging_binds_prompt_hooks_and_blocks_past
                     kind: SensorKeyKind::Insert,
                     chars: 1,
                     app: "Antigravity".into(),
+                    slot: None,
                 },
                 SensorKeyEvent {
                     t_us: 1_080_000,
                     kind: SensorKeyKind::Insert,
                     chars: 1,
                     app: "Antigravity".into(),
+                    slot: None,
                 },
                 SensorKeyEvent {
                     t_us: 10_200_000,
                     kind: SensorKeyKind::Delete,
                     chars: 1,
                     app: "Antigravity".into(),
+                    slot: None,
                 },
                 SensorKeyEvent {
                     t_us: 10_300_000,
                     kind: SensorKeyKind::Insert,
                     chars: 1,
                     app: "Antigravity".into(),
+                    slot: None,
                 },
             ],
             session_id: Some("p-test-42".into()),

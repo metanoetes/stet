@@ -1185,6 +1185,15 @@ fn hook_fast_exit_skips_vault_on_followup_invocations_and_setup_writes_portable_
     assert!(hermes_hooks.contains("pre_llm_call"));
     assert!(!hermes_hooks.contains(&raw_key_hex));
 
+    let codex_hooks: Value =
+        serde_json::from_str(&fs::read_to_string(target_dir.join(".codex/hooks.json")).unwrap())
+            .unwrap();
+    let codex_ups_cmd = codex_hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+        .as_str()
+        .expect("Codex UserPromptSubmit hook command");
+    assert!(codex_ups_cmd.contains("--prompts-only --hook --source-ref 'codex'"));
+    assert!(!codex_ups_cmd.contains(&raw_key_hex));
+
     for rel in [
         ".gemini/skills/stet-topic-brief/SKILL.md",
         ".codex/skills/stet-project-memory/SKILL.md",
@@ -1197,6 +1206,445 @@ fn hook_fast_exit_skips_vault_on_followup_invocations_and_setup_writes_portable_
         assert!(body.starts_with("---\nname: stet-"), "{rel} frontmatter");
         assert!(!body.contains(&raw_key_hex), "{rel} must never leak key");
     }
+}
+
+#[test]
+fn codex_sensor_stdin_and_user_prompt_submit_hook_bind_human_traced() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_dir = dir.path().join("codex-trace-vault");
+    let vault_db = vault_dir.join("vault.db");
+
+    // 1. Default sensor allowlist includes `codex`.
+    let status_before = run_stet(&vault_dir, &["sensor", "--status"]);
+    let allow = status_before["allowlisted_apps"]
+        .as_array()
+        .expect("allowlisted_apps array");
+    assert!(
+        allow.iter().any(|v| v.as_str() == Some("codex")),
+        "default sensor allowlist must include codex: {allow:?}"
+    );
+    assert_eq!(status_before["staged_traces_pending"], 0);
+
+    // 2. Stage a genuine typing burst for Codex (`com.openai.codex`) via `--backend stdin`.
+    let mut sensor_jsonl = String::new();
+    for i in 0..32u64 {
+        sensor_jsonl.push_str(&format!(
+            "{{\"t_us\":{},\"kind\":\"insert\",\"chars\":1,\"app\":\"com.openai.codex\"}}\n",
+            1_000_000 + i * 85_000
+        ));
+    }
+    sensor_jsonl.push_str(
+        "{\"t_us\":4000000,\"kind\":\"delete\",\"chars\":2,\"app\":\"com.openai.codex\"}\n",
+    );
+    sensor_jsonl.push_str(
+        "{\"t_us\":4200000,\"kind\":\"submit\",\"chars\":1,\"app\":\"com.openai.codex\"}\n",
+    );
+
+    let mut sensor_child = Command::new(stet_bin())
+        .arg("--vault")
+        .arg(&vault_db)
+        .arg("--json")
+        .args(["sensor", "--backend", "stdin"])
+        .env_remove("STET_VAULT_DB")
+        .env_remove("STET_VAULT_KEY_HEX")
+        .env_remove("STET_VAULT_KEY_FILE")
+        .env_remove("STET_IPC_SOCKET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn stet sensor --backend stdin");
+    sensor_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(sensor_jsonl.as_bytes())
+        .unwrap();
+    let sensor_out = sensor_child.wait_with_output().unwrap();
+    assert!(
+        sensor_out.status.success(),
+        "stet sensor --backend stdin failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&sensor_out.stdout),
+        String::from_utf8_lossy(&sensor_out.stderr)
+    );
+    let sensor_summary: Value = serde_json::from_slice(&sensor_out.stdout).unwrap();
+    assert_eq!(sensor_summary["bursts_staged"], 1);
+    assert_eq!(sensor_summary["outcomes"][0]["host_app"], "codex");
+
+    // 3. Fire a native Codex `UserPromptSubmit` hook payload on stdin.
+    let hook_payload = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "01a2-codex-e2e-session",
+        "turn_id": "01a2-codex-turn-1",
+        "cwd": "/Users/example/stet",
+        "model": "gpt-5.4",
+        "permission_mode": "default",
+        "transcript_path": null,
+        "prompt": "Track Codex keystrokes cleanly without logging letters."
+    })
+    .to_string();
+    let mut hook_child = Command::new(stet_bin())
+        .arg("--vault")
+        .arg(&vault_db)
+        .args([
+            "ingest",
+            "--format",
+            "turns",
+            "--prompts-only",
+            "--hook",
+            "--source-ref",
+            "codex",
+            "-",
+        ])
+        .env_remove("STET_VAULT_DB")
+        .env_remove("STET_VAULT_KEY_HEX")
+        .env_remove("STET_VAULT_KEY_FILE")
+        .env_remove("STET_IPC_SOCKET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn stet ingest --hook");
+    hook_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(hook_payload.as_bytes())
+        .unwrap();
+    let hook_out = hook_child.wait_with_output().unwrap();
+    assert!(
+        hook_out.status.success(),
+        "stet ingest --hook failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&hook_out.stdout),
+        String::from_utf8_lossy(&hook_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&hook_out.stdout).trim(), "{}");
+
+    // 4. Staged burst was consumed one-time and bound as `stet.trace.v1` on the Codex TurnUser node.
+    let status_after = run_stet(&vault_dir, &["sensor", "--status"]);
+    assert_eq!(status_after["staged_traces_pending"], 0);
+
+    let cfg =
+        stet_vault::v8::daemon::resolve_vault_runtime_config(Some(&vault_db), None, false).unwrap();
+    let vault = stet_vault::v8::daemon::open_configured_vault(&cfg).unwrap();
+    let nodes = vault.list_nodes().unwrap();
+    assert_eq!(nodes.len(), 1, "expected 1 TurnUser node: {nodes:?}");
+    assert_eq!(
+        nodes[0].content,
+        "Track Codex keystrokes cleanly without logging letters."
+    );
+    let meta: Value = serde_json::from_str(&nodes[0].meta_json).unwrap();
+    assert_eq!(meta["host"], "codex");
+    assert_eq!(meta["session_id"], "01a2-codex-e2e-session");
+    assert_eq!(meta["trace"]["schema"], "stet.trace.v1");
+    assert_eq!(meta["trace_modality"], "os_timing_sensor");
+    assert_eq!(meta["trace_stats"]["host_app"], "codex");
+    assert!(meta["trace_root_hash"]
+        .as_str()
+        .is_some_and(|h| h.len() == 64));
+    vault.close().unwrap();
+
+    // 5. Subagent UserPromptSubmit hook exits cleanly with `{}` and does not write a node.
+    let subagent_payload = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "01a2-codex-subagent",
+        "agent_id": "agent-sub-1",
+        "prompt": "Subagent internal prompt"
+    })
+    .to_string();
+    let mut sub_child = Command::new(stet_bin())
+        .arg("--vault")
+        .arg(&vault_db)
+        .args([
+            "ingest",
+            "--format",
+            "turns",
+            "--prompts-only",
+            "--hook",
+            "--source-ref",
+            "codex",
+            "-",
+        ])
+        .env_remove("STET_VAULT_DB")
+        .env_remove("STET_VAULT_KEY_HEX")
+        .env_remove("STET_VAULT_KEY_FILE")
+        .env_remove("STET_IPC_SOCKET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn stet ingest --hook for subagent");
+    sub_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(subagent_payload.as_bytes())
+        .unwrap();
+    let sub_out = sub_child.wait_with_output().unwrap();
+    assert!(sub_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&sub_out.stdout).trim(), "{}");
+
+    let vault_after = stet_vault::v8::daemon::open_configured_vault(&cfg).unwrap();
+    assert_eq!(
+        vault_after.list_nodes().unwrap().len(),
+        1,
+        "subagent UserPromptSubmit must not ingest a node"
+    );
+    vault_after.close().unwrap();
+}
+
+#[test]
+fn l0_hardware_biometrics_prefer_keyup_persist_v8_bursts_and_support_cursor_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_dir = dir.path().join("biometric-all-harnesses");
+    let vault_db = vault_dir.join("vault.db");
+
+    // 1. Stage a hardware keyDown+keyUp burst with rollover + stall gap on Terminal, PLUS a
+    //    slightly newer timing-only PTY burst for Codex (simulating `stet sensor` + `stet wrap`
+    //    running together). Hardware `l0_hardware` MUST win and clean up the sibling trace!
+    let hw_jsonl = concat!(
+        "{\"t_us\":1000000,\"kind\":\"insert\",\"chars\":1,\"app\":\"Terminal\",\"slot\":0}\n",
+        "{\"t_us\":1055000,\"kind\":\"insert\",\"chars\":1,\"app\":\"Terminal\",\"slot\":1}\n",
+        "{\"t_us\":1080000,\"kind\":\"key_up\",\"chars\":0,\"app\":\"Terminal\",\"slot\":0}\n",
+        "{\"t_us\":1130000,\"kind\":\"key_up\",\"chars\":0,\"app\":\"Terminal\",\"slot\":1}\n",
+        "{\"t_us\":1220000,\"kind\":\"insert\",\"chars\":1,\"app\":\"Terminal\",\"slot\":0}\n",
+        "{\"t_us\":1295000,\"kind\":\"key_up\",\"chars\":0,\"app\":\"Terminal\",\"slot\":0}\n",
+        "{\"t_us\":2950000,\"kind\":\"insert\",\"chars\":1,\"app\":\"Terminal\",\"slot\":0}\n",
+        "{\"t_us\":3040000,\"kind\":\"key_up\",\"chars\":0,\"app\":\"Terminal\",\"slot\":0}\n",
+        "{\"t_us\":3100000,\"kind\":\"submit\",\"chars\":1,\"app\":\"Terminal\"}\n"
+    );
+    let mut hw_child = Command::new(stet_bin())
+        .arg("--vault")
+        .arg(&vault_db)
+        .arg("--json")
+        .args(["sensor", "--backend", "stdin"])
+        .env_remove("STET_VAULT_DB")
+        .env_remove("STET_VAULT_KEY_HEX")
+        .env_remove("STET_VAULT_KEY_FILE")
+        .env_remove("STET_IPC_SOCKET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hardware stdin sensor");
+    hw_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(hw_jsonl.as_bytes())
+        .unwrap();
+    let hw_out = hw_child.wait_with_output().unwrap();
+    assert!(
+        hw_out.status.success(),
+        "hardware stdin sensor failed: {} {}",
+        String::from_utf8_lossy(&hw_out.stdout),
+        String::from_utf8_lossy(&hw_out.stderr)
+    );
+    let hw_summary: Value = serde_json::from_slice(&hw_out.stdout).unwrap();
+    assert_eq!(
+        hw_summary["outcomes"][0]["biometrics"]["biometric_level"],
+        "l0_hardware"
+    );
+    assert_eq!(hw_summary["outcomes"][0]["biometrics"]["rollover_count"], 1);
+
+    // Timing-only sibling staged right after (like `stet wrap -- codex`).
+    let pty_jsonl = concat!(
+        "{\"t_us\":1000000,\"kind\":\"insert\",\"chars\":1,\"app\":\"codex\"}\n",
+        "{\"t_us\":1090000,\"kind\":\"insert\",\"chars\":1,\"app\":\"codex\"}\n",
+        "{\"t_us\":1180000,\"kind\":\"insert\",\"chars\":1,\"app\":\"codex\"}\n",
+        "{\"t_us\":1270000,\"kind\":\"insert\",\"chars\":1,\"app\":\"codex\"}\n",
+        "{\"t_us\":1350000,\"kind\":\"submit\",\"chars\":1,\"app\":\"codex\"}\n"
+    );
+    let mut pty_child = Command::new(stet_bin())
+        .arg("--vault")
+        .arg(&vault_db)
+        .arg("--json")
+        .args(["sensor", "--backend", "stdin"])
+        .env_remove("STET_VAULT_DB")
+        .env_remove("STET_VAULT_KEY_HEX")
+        .env_remove("STET_VAULT_KEY_FILE")
+        .env_remove("STET_IPC_SOCKET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn timing-only stdin sensor");
+    pty_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(pty_jsonl.as_bytes())
+        .unwrap();
+    assert!(pty_child.wait_with_output().unwrap().status.success());
+
+    assert_eq!(
+        run_stet(&vault_dir, &["sensor", "--status"])["staged_traces_pending"],
+        2
+    );
+
+    // 2. Fire Codex UserPromptSubmit hook -> hardware biometrics win AND sibling PTY row clears!
+    let codex_hook = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "codex-bio-sess-1",
+        "prompt": "Full hardware biometrics test."
+    })
+    .to_string();
+    let mut hook_child = Command::new(stet_bin())
+        .arg("--vault")
+        .arg(&vault_db)
+        .args([
+            "ingest",
+            "--format",
+            "turns",
+            "--prompts-only",
+            "--hook",
+            "--source-ref",
+            "codex",
+            "-",
+        ])
+        .env_remove("STET_VAULT_DB")
+        .env_remove("STET_VAULT_KEY_HEX")
+        .env_remove("STET_VAULT_KEY_FILE")
+        .env_remove("STET_IPC_SOCKET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn codex hook");
+    hook_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(codex_hook.as_bytes())
+        .unwrap();
+    let hook_out = hook_child.wait_with_output().unwrap();
+    assert!(hook_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&hook_out.stdout).trim(), "{}");
+    assert_eq!(
+        run_stet(&vault_dir, &["sensor", "--status"])["staged_traces_pending"],
+        0,
+        "consuming hardware trace must retire redundant sibling PTY trace"
+    );
+
+    // Verify signed TurnUser meta_json.trace_stats AND persisted v8_bursts via FrictionRequest!
+    let cfg =
+        stet_vault::v8::daemon::resolve_vault_runtime_config(Some(&vault_db), None, false).unwrap();
+    let vault = stet_vault::v8::daemon::open_configured_vault(&cfg).unwrap();
+    let nodes = vault.list_nodes().unwrap();
+    assert_eq!(nodes.len(), 1);
+    let turn_id = nodes[0].id.clone();
+    let meta: Value = serde_json::from_str(&nodes[0].meta_json).unwrap();
+    let ts = &meta["trace_stats"];
+    assert_eq!(ts["has_keyup_biometrics"], true);
+    assert_eq!(ts["biometric_level"], "l0_hardware");
+    assert_eq!(ts["dwell"]["n"], 4);
+    assert_eq!(ts["rollover_count"], 1);
+    assert!(ts["flight"]["min_us"].as_i64().unwrap() < 0);
+    assert_eq!(ts["stall_gaps"], 1);
+    assert_eq!(ts["rhythm_breaks"], 1);
+
+    let friction = vault
+        .get_recent_friction_events(stet_vault::v8::FrictionRequest {
+            doc_id: turn_id,
+            limit: Some(10),
+        })
+        .unwrap();
+    assert!(friction.available);
+    assert_eq!(friction.events.len(), 1);
+    assert_eq!(friction.events[0].snapshot["schema"], "stet.burst.v1");
+    assert_eq!(
+        friction.events[0].snapshot["biometric_level"],
+        "l0_hardware"
+    );
+    assert_eq!(friction.events[0].snapshot["rollover_count"], 1);
+    vault.close().unwrap();
+
+    // 3. Cursor `beforeSubmitPrompt` hook + macOS bundle ID (`com.todesktop.230313mzl4w4u92`):
+    //    must emit `{"continue":true}` and bind hardware biometrics cleanly!
+    let cursor_hw = concat!(
+        "{\"t_us\":5000000,\"kind\":\"insert\",\"chars\":1,\"app\":\"com.todesktop.230313mzl4w4u92\",\"slot\":0}\n",
+        "{\"t_us\":5075000,\"kind\":\"key_up\",\"chars\":0,\"app\":\"com.todesktop.230313mzl4w4u92\",\"slot\":0}\n",
+        "{\"t_us\":5150000,\"kind\":\"insert\",\"chars\":1,\"app\":\"com.todesktop.230313mzl4w4u92\",\"slot\":0}\n",
+        "{\"t_us\":5220000,\"kind\":\"key_up\",\"chars\":0,\"app\":\"com.todesktop.230313mzl4w4u92\",\"slot\":0}\n",
+        "{\"t_us\":5300000,\"kind\":\"submit\",\"chars\":1,\"app\":\"com.todesktop.230313mzl4w4u92\"}\n"
+    );
+    let mut c_sensor = Command::new(stet_bin())
+        .arg("--vault")
+        .arg(&vault_db)
+        .arg("--json")
+        .args(["sensor", "--backend", "stdin"])
+        .env_remove("STET_VAULT_DB")
+        .env_remove("STET_VAULT_KEY_HEX")
+        .env_remove("STET_VAULT_KEY_FILE")
+        .env_remove("STET_IPC_SOCKET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cursor stdin sensor");
+    c_sensor
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(cursor_hw.as_bytes())
+        .unwrap();
+    assert!(c_sensor.wait_with_output().unwrap().status.success());
+
+    let cursor_hook = json!({
+        "hook_event_name": "beforeSubmitPrompt",
+        "conversation_id": "cursor-conv-99",
+        "prompt": "Cursor biometric check"
+    })
+    .to_string();
+    let mut c_hook = Command::new(stet_bin())
+        .arg("--vault")
+        .arg(&vault_db)
+        .args([
+            "ingest",
+            "--format",
+            "turns",
+            "--prompts-only",
+            "--hook",
+            "--source-ref",
+            "cursor",
+            "-",
+        ])
+        .env_remove("STET_VAULT_DB")
+        .env_remove("STET_VAULT_KEY_HEX")
+        .env_remove("STET_VAULT_KEY_FILE")
+        .env_remove("STET_IPC_SOCKET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cursor hook");
+    c_hook
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(cursor_hook.as_bytes())
+        .unwrap();
+    let c_hook_out = c_hook.wait_with_output().unwrap();
+    assert!(c_hook_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&c_hook_out.stdout).trim(),
+        r#"{"continue":true}"#,
+        "Cursor beforeSubmitPrompt hook MUST emit continue=true"
+    );
+
+    let vault2 = stet_vault::v8::daemon::open_configured_vault(&cfg).unwrap();
+    let cursor_node = vault2
+        .list_nodes()
+        .unwrap()
+        .into_iter()
+        .find(|n| n.content == "Cursor biometric check")
+        .expect("cursor turn_user node");
+    let cmeta: Value = serde_json::from_str(&cursor_node.meta_json).unwrap();
+    assert_eq!(cmeta["host"], "cursor");
+    assert_eq!(cmeta["session_id"], "cursor-conv-99");
+    assert_eq!(cmeta["trace_stats"]["biometric_level"], "l0_hardware");
+    assert_eq!(cmeta["trace_stats"]["dwell"]["n"], 2);
+    vault2.close().unwrap();
 }
 
 #[test]
