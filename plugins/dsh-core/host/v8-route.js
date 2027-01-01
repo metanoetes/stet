@@ -70,6 +70,8 @@ export const STET_V8_METHODS = Object.freeze([
   'delete_model_posture_policy',
   'get_model_routing',
   'set_model_routing',
+  'list_available_models',
+  'compile_meme_graph',
   'reanalyze_taste',
   'add_taste_rule',
   'set_taste_rule_active',
@@ -114,6 +116,7 @@ const READ_ONLY_V8_METHODS = new Set([
   'getModelPosturePolicies',
   'get_model_routing',
   'getModelRouting',
+  'list_available_models',
   'get_taste_profile',
   'get_cognitive_profile',
   'compute_superposition',
@@ -727,6 +730,8 @@ export function createStetV8Route({
   getCompositionBridge = null,
   ontologyCompiler = null,
   activeOrchestrator = null,
+  getLlm = null,
+  getAgentDefaultModel = null,
   onVaultActivity = null,
   onModelRoutingChanged = null,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
@@ -880,6 +885,80 @@ export function createStetV8Route({
         : { active_doc_id: docId || null, bound_doc_id: docId || null, pinned_chat_doc_id: null, agent_revision: 0, session_bindings: {} }
     }
 
+    if (method === 'list_available_models') {
+      const llm = typeof getLlm === 'function' ? getLlm() : null
+      const defaultModelSvc = typeof getAgentDefaultModel === 'function' ? getAgentDefaultModel() : null
+      const providers = []
+      const models = []
+      if (llm && typeof llm.listProviders === 'function') {
+        let rawProviders = []
+        try {
+          const list = llm.listProviders()
+          if (list && typeof list[Symbol.iterator] === 'function') rawProviders = [...list]
+        } catch { /* ignore */ }
+        await Promise.all(rawProviders.map(async (entry) => {
+          const pid = typeof entry === 'string' ? entry : (entry && typeof entry.id === 'string' ? entry.id : '')
+          if (!pid) return
+          const pname = (entry && typeof entry === 'object' && typeof entry.name === 'string' && entry.name.trim())
+            ? entry.name.trim()
+            : pid
+          let pModels = []
+          if (typeof llm.listModels === 'function') {
+            try {
+              const rawModels = await llm.listModels(pid)
+              if (Array.isArray(rawModels)) {
+                pModels = rawModels
+                  .map((m) => {
+                    const mid = typeof m === 'string' ? m : (m && typeof m.id === 'string' ? m.id : '')
+                    if (!mid) return null
+                    const mname = (m && typeof m === 'object' && typeof m.name === 'string' && m.name.trim())
+                      ? m.name.trim()
+                      : mid
+                    return { id: mid, name: mname, provider: pid, route: `${pid}/${mid}` }
+                  })
+                  .filter(Boolean)
+              }
+            } catch { /* ignore per-provider catalog failure */ }
+          }
+          providers.push({ id: pid, name: pname, models: pModels })
+          for (const m of pModels) models.push(m)
+        }))
+        providers.sort((a, b) => a.name.localeCompare(b.name))
+      }
+      let agentDefaultRoute = null
+      try {
+        const def = typeof defaultModelSvc?.get === 'function'
+          ? defaultModelSvc.get()
+          : (typeof defaultModelSvc === 'object' ? defaultModelSvc : null)
+        if (def && typeof def.provider === 'string' && typeof def.model === 'string' && def.provider && def.model) {
+          agentDefaultRoute = `${def.provider}/${def.model}`
+        }
+      } catch { /* ignore */ }
+      let modelRouting = null
+      try {
+        modelRouting = await baseRequest('get_model_routing', {})
+        if (typeof onModelRoutingChanged === 'function' && modelRouting && typeof modelRouting === 'object') {
+          try { onModelRoutingChanged(modelRouting) } catch { /* ignore */ }
+        }
+      } catch { /* ignore */ }
+      return {
+        providers,
+        models,
+        agent_default_model: agentDefaultRoute,
+        model_routing: modelRouting,
+      }
+    }
+
+    if (method === 'compile_meme_graph') {
+      if (!ontologyCompiler || typeof ontologyCompiler.compileMemeGraphNow !== 'function') {
+        return { action: 'NO_OP', reason: 'compiler_unavailable', wrote: 0 }
+      }
+      const docId = typeof params?.doc_id === 'string' && params.doc_id.trim() ? params.doc_id.trim() : null
+      const sessionId = typeof params?.session_id === 'string' && params.session_id.trim() ? params.session_id.trim() : null
+      const force = params?.force !== false
+      return ontologyCompiler.compileMemeGraphNow({ docId, sessionId, force })
+    }
+
     if (method === 'set_model_routing') {
       validateModelRoutingParams(params)
     }
@@ -944,6 +1023,9 @@ export function createStetV8Route({
     }
     if (ontologyCompiler) {
       if (method === 'settle_edition' && params?.doc_id) {
+        if (typeof ontologyCompiler.flushDraftEpisode === 'function') {
+          void ontologyCompiler.flushDraftEpisode({ docId: params.doc_id, force: false })
+        }
         void ontologyCompiler.enqueueCommittedEdition({
           docId: params.doc_id,
           edition: result?.edition ?? 1,
@@ -956,7 +1038,12 @@ export function createStetV8Route({
           const mintedBurstIds = Array.isArray(result?.minted_burst_node_ids)
             ? result.minted_burst_node_ids
             : []
-          if (mintedBurstIds.length > 0 && typeof ontologyCompiler.enqueueMintedBursts === 'function') {
+          if (mintedBurstIds.length > 0 && typeof ontologyCompiler.scheduleBurstEpisode === 'function') {
+            ontologyCompiler.scheduleBurstEpisode({
+              docId: pulseDocId,
+              burstNodeIds: mintedBurstIds,
+            })
+          } else if (mintedBurstIds.length > 0 && typeof ontologyCompiler.enqueueMintedBursts === 'function') {
             void ontologyCompiler.enqueueMintedBursts({
               docId: pulseDocId,
               burstNodeIds: mintedBurstIds,

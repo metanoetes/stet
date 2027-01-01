@@ -584,3 +584,52 @@ test('v8 route projects scope:console fallback cleanly, strips turns/bursts, bou
   assert.equal(withTurns.nodes.some((n) => n.id === 'turn_cli'), true)
   assert.equal(withTurns.nodes.some((n) => n.id === 'burst_1'), false)
 })
+
+test('v8 route exposes list_available_models from DSH llm service and compile_meme_graph manual trigger', async () => {
+  const compileCalls = []
+  const fakeLlm = {
+    listProviders: () => [
+      { id: 'deepseek', name: 'DeepSeek' },
+      { id: 'google', name: 'Google Gemini' },
+    ],
+    listModels: async (provider) => (
+      provider === 'deepseek'
+        ? [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }]
+        : [{ id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash' }]
+    ),
+  }
+  const route = createStetV8Route({
+    ...settings(),
+    getLlm: () => fakeLlm,
+    getAgentDefaultModel: () => ({ provider: 'deepseek', model: 'deepseek-reasoner' }),
+    ontologyCompiler: {
+      compileMemeGraphNow: async (opts) => {
+        compileCalls.push(opts)
+        return { action: 'COMPILE', wrote: 3, model: 'deepseek/deepseek-chat' }
+      },
+    },
+    request: async (method) => {
+      if (method === 'get_model_routing') {
+        return {
+          config: { compile: { route: 'deepseek/deepseek-chat', enabled: true } },
+          effective: { compile: { role: 'compile', route: 'deepseek/deepseek-chat', enabled: true, source: 'vault' } },
+        }
+      }
+      return { ok: true }
+    },
+  })
+
+  const listed = await route.call('list_available_models', {})
+  assert.equal(listed.ok, true)
+  assert.equal(listed.value.providers.length, 2)
+  assert.ok(listed.value.models.some((m) => m.route === 'deepseek/deepseek-chat'))
+  assert.ok(listed.value.models.some((m) => m.route === 'google/gemini-2.5-flash'))
+  assert.equal(listed.value.agent_default_model, 'deepseek/deepseek-reasoner')
+  assert.equal(listed.value.model_routing.effective.compile.route, 'deepseek/deepseek-chat')
+
+  const compiled = await route.call('compile_meme_graph', { doc_id: 'doc_1', session_id: 'sess_1' })
+  assert.equal(compiled.ok, true)
+  assert.equal(compiled.value.action, 'COMPILE')
+  assert.equal(compiled.value.wrote, 3)
+  assert.deepEqual(compileCalls, [{ docId: 'doc_1', sessionId: 'sess_1', force: true }])
+})

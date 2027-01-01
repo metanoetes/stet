@@ -123,6 +123,8 @@ function mountCoreWebRoutes(
     getCompositionBridge,
     ontologyCompiler,
     activeOrchestrator: orchestrator,
+    getLlm: () => ctx.get?.('llm') ?? null,
+    getAgentDefaultModel: () => ctx.get?.('agentDefaultModel') ?? null,
     onVaultActivity: ensureV8TasteLoop,
     onModelRoutingChanged,
   })
@@ -264,7 +266,7 @@ export function apply(ctx, config = {}) {
         onModelRoutingChanged: updateModelRouting,
       })
     })
-    return stetHostService
+    return
   }
 
   const webServer = ctx.get?.('webServer')
@@ -277,5 +279,4 @@ export function apply(ctx, config = {}) {
       onModelRoutingChanged: updateModelRouting,
     })
   }
-  return stetHostService
 }

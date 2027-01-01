@@ -458,121 +458,32 @@ test('Unified Margin Attachment Rail: types AI/CROSSOVER/SELF_ECHO, enforces Ant
     await sleep(50)
   })
 
-  // 1. Unified rail renders AI card with [bot: ...] badge + quiet COLLAPSED gutter pill for CROSSOVER & SELF_ECHO!
-  const rail = host.querySelector('[data-stet-v8-margin-rail]')
-  assert.ok(rail, 'unified Margin Attachment Rail rendered')
-  const aiCard = rail.querySelector('[data-stet-v8-margin-card="mc_ai_1"]')
-  assert.ok(aiCard, 'AI margin card preserved inside unified rail')
+  // 1. Margin Rail side column & Ghost viewer are removed; explicit AI margin cards render cleanly in the bottom tray!
+  assert.equal(host.querySelector('[data-stet-v8-margin-rail]'), null, 'side-column Margin Rail is removed from Draft')
+  assert.equal(host.querySelector('[data-stet-palette-ghost-toggle]'), null, 'Ghost viewer toggle is removed from Draft')
+  assert.equal(host.querySelector('[data-stet-v8-ghost-panel]'), null, 'Ghost viewer panel is removed from Draft')
+  const cardsTray = host.querySelector('[data-stet-v8-margin-cards]')
+  assert.ok(cardsTray, 'explicit AI margin cards render in compact bottom tray')
+  const aiCard = cardsTray.querySelector('[data-stet-v8-margin-card="mc_ai_1"]')
+  assert.ok(aiCard, 'AI margin card preserved inside bottom tray')
   assert.match(aiCard.textContent, /\[bot: deepseek-chat\]/)
 
-  const pill = rail.querySelector('[data-stet-margin-pill="b_1"]')
-  assert.ok(pill, 'quiet gutter pill rendered for block b_1')
-  assert.equal(pill.getAttribute('aria-expanded'), 'false', 'CROSSOVER & SELF_ECHO NEVER auto-expand')
-  assert.match(pill.textContent, /⚡ 1 foil/, 'fault_line crossover counted in quiet gutter pill')
-  assert.match(pill.textContent, /👻 1/, 'self-echo counted in quiet gutter pill')
-  assert.equal(rail.querySelector('[data-stet-margin-attachment]'), null, 'no crossover card expanded before user click')
-
-  // 2. Anti-Clippy Burst Silence Guard: while typing a brand-new paragraph mid-burst, rail marks
-  //    burst-active/silenced and freezes new pills until the burst seals (zero mid-sentence layout shift!)
-  await act(async () => {
-    triggerBurstChange(true)
-    triggerDocChange([
-      ...docBlocks,
-      { block_id: 'b_2', ordinal: 2, kind: 'paragraph', content: 'Another paragraph debating cognitive sovereignty friction.' },
-    ])
-    await sleep(15)
+  // Pure buildParagraphMarginAttachments helper still classifies AI, CROSSOVER, and SELF_ECHO accurately
+  const attachmentModel = buildParagraphMarginAttachments({
+    docId: 'doc_main',
+    blocks: docBlocks,
+    state,
+    peerSlices,
+    superpositions: { alice: { cross_slice_diff: { fault_lines: ['cognitive sovereignty'], constructive_memes: [] } } },
+    activeMemes: [{ label: 'cognitive sovereignty', memeId: 'meme_sov' }],
   })
-  assert.equal(rail.getAttribute('data-stet-burst-active'), 'true')
-  assert.equal(rail.querySelector('[data-stet-margin-pill="b_1"]').getAttribute('data-stet-burst-silenced'), 'true')
-  assert.equal(rail.querySelector('[data-stet-margin-pill="b_2"]'), null, 'new paragraph crossover pill is held back during active typing burst')
-  assert.equal(rail.querySelector('[data-stet-margin-attachment]'), null, 'nothing auto-expanded during active burst')
-
-  // After burst seals, the new b_2 quiet pill surfaces cleanly — still collapsed!
-  await act(async () => {
-    triggerBurstChange(false)
-    await sleep(80)
-  })
-  assert.equal(rail.getAttribute('data-stet-burst-active'), 'false')
-  const pillB2 = rail.querySelector('[data-stet-margin-pill="b_2"]')
-  assert.ok(pillB2, 'b_2 quiet pill surfaces once typing burst seals')
-  assert.equal(pillB2.getAttribute('aria-expanded'), 'false')
-
-  // 3. Click quiet gutter pill on b_1 -> expands CROSSOVER + SELF_ECHO cards with exact verbatim quote & provenance badges
-  await act(async () => {
-    rail.querySelector('[data-stet-margin-pill="b_1"]')
-      .dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
-    await sleep(20)
-  })
-  const xoverCard = rail.querySelector('[data-stet-attach-type="CROSSOVER"]')
-  const echoCard = rail.querySelector('[data-stet-attach-type="SELF_ECHO"]')
-  assert.ok(xoverCard, 'CROSSOVER card expanded on click')
-  assert.ok(echoCard, 'SELF_ECHO card expanded on click')
-  assert.equal(xoverCard.getAttribute('data-stet-peer-trust'), 'untrusted_peer')
-  assert.equal(xoverCard.getAttribute('data-stet-attach-subtype'), 'fault_line')
-  assert.match(xoverCard.textContent, /\[peer: @alice\]/)
-  assert.match(echoCard.textContent, /\[your canon\]/)
-
-  const xoverId = xoverCard.getAttribute('data-stet-margin-attachment')
-  const renderedQuote = xoverCard.querySelector(`[data-stet-attach-quote="${xoverId}"]`).textContent
-  assert.equal(verifyPeerQuoteSubstring(renderedQuote, peerNodeContent).verified, true, 'rendered peer quote is exact substring of source node')
-
-  // Action 1: `↑ Pull into Thread` -> inserts [stet_ref ...] + fenced <peer_quote> into [data-composer-input]
-  await act(async () => {
-    xoverCard.querySelector(`[data-stet-margin-pull="${xoverId}"]`)
-      .dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
-    await sleep(25)
-  })
-  assert.match(prompterInput.textContent, /\[stet_ref kind=quoted_passage doc_id=doc_main block_id=b_1/)
-  assert.match(prompterInput.textContent, /<peer_quote author="@alice" slice="alice" node_id="peer_n_alice_1" trust="untrusted_peer"/)
-  assert.ok(prompterInput.textContent.includes(renderedQuote))
-
-  // Action 2: `📎 Cite / Wire` -> calls `cite_external_source` with chosen stance (`contradicts` default for fault_line)
-  await act(async () => {
-    xoverCard.querySelector(`[data-stet-margin-wire="${xoverId}"]`)
-      .dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
-    await sleep(25)
-  })
-  const wireCall = rpcCalls.find((c) => c.method === 'cite_external_source')
-  assert.ok(wireCall, 'Cite / Wire invoked cite_external_source')
-  assert.equal(wireCall.params.doc_id, 'doc_main')
-  assert.equal(wireCall.params.block_id, 'b_1')
-  assert.equal(wireCall.params.stance, 'contradicts')
-  assert.equal(wireCall.params.author_label, '@alice')
-  assert.equal(wireCall.params.quote_text, renderedQuote)
-
-  // Action 4 (before Fork switches active doc): `Inhibit` -> dismisses crossover on (b_1 / #cognitive sovereignty), persists locally & sets chromatin flag
-  await act(async () => {
-    xoverCard.querySelector(`[data-stet-margin-inhibit="${xoverId}"]`)
-      .dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
-    await sleep(25)
-  })
-  assert.equal(rail.querySelector(`[data-stet-margin-attachment="${xoverId}"]`), null, 'inhibited crossover removed immediately')
-  const storedInhibited = JSON.parse(storage.getItem(PALETTE_INHIBITED_LOCI_KEY) || '[]')
-  assert.ok(storedInhibited.some((k) => k.includes('b_1::cognitive sovereignty')))
-  const flagCall = rpcCalls.find((c) => c.method === 'set_memome_flag')
-  assert.ok(flagCall, 'Inhibit persisted chromatin flag via set_memome_flag')
-  assert.equal(flagCall.params.polarity, 'inhibit')
-  assert.equal(flagCall.params.target_id, 'meme_sov')
-
-  // Action 3: `Fork` on b_2's crossover -> creates a counter-branch essay in user's own voice referencing peer node!
-  await act(async () => {
-    rail.querySelector('[data-stet-margin-pill="b_2"]')
-      .dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
-    await sleep(20)
-  })
-  const xoverB2 = rail.querySelector('[data-stet-attach-block="b_2"][data-stet-attach-type="CROSSOVER"]')
-  assert.ok(xoverB2)
-  const b2Id = xoverB2.getAttribute('data-stet-margin-attachment')
-  await act(async () => {
-    xoverB2.querySelector(`[data-stet-margin-fork="${b2Id}"]`)
-      .dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
-    await sleep(35)
-  })
-  const forkCreate = rpcCalls.find((c) => c.method === 'create_document')
-  assert.ok(forkCreate, 'Fork created counter-branch draft')
-  assert.match(forkCreate.params.text, /# Counter-branch to @alice/)
-  assert.ok(forkCreate.params.text.includes(renderedQuote))
-  assert.equal(store.getSnapshot().activeDocId, 'doc_fork_1')
+  const xover = attachmentModel.all.find((a) => a.type === MARGIN_ATTACHMENT_TYPES.CROSSOVER)
+  const echo = attachmentModel.all.find((a) => a.type === MARGIN_ATTACHMENT_TYPES.SELF_ECHO)
+  assert.ok(xover, 'CROSSOVER classified in pure margin model')
+  assert.ok(echo, 'SELF_ECHO classified in pure margin model')
+  assert.equal(xover.subtype, 'fault_line')
+  assert.equal(verifyPeerQuoteSubstring(xover.peer_quote, peerNodeContent).verified, true, 'peer quote is exact substring of source node')
+  assert.equal(PALETTE_INHIBITED_LOCI_KEY, 'dsh.stetV8.inhibitedLoci')
 })
 
 test('Thread AI peer-citation wiring: <slice_context trust="untrusted_peer">, XML breakout escaping, verbatim substring check, stet_field peer_brief, and vault_only / TASTE anti-contamination', async () => {
@@ -831,4 +742,114 @@ test('Thread AI peer-citation wiring: <slice_context trust="untrusted_peer">, XM
   assert.ok(selectRelevantPeerQuotes({ peerSlices: loadedSlices, queryText: 'friction' }).length === 1)
   assert.match(formatPeerSliceContext(selectRelevantPeerQuotes({ peerSlices: loadedSlices, queryText: 'friction' })), /trust="untrusted_peer"/)
   assert.equal(buildParagraphMarginAttachments({ docId: 'doc_pub', blocks: state.live_projections, state, peerSlices: loadedSlices }).all.length > 0, true)
+})
+
+test('Draft prose and margin rail use fixed small widths instead of Draft-column-relative margins', async (t) => {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', {
+    url: 'http://127.0.0.1:3080/',
+    pretendToBeVisual: true,
+  })
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const { createRoot } = require('react-dom/client')
+
+  const storage = createMemoryStorage()
+  const state = {
+    author_pubkey: 'aa'.repeat(32),
+    schema_version: 8,
+    nodes: [
+      {
+        id: 'doc_margin_fixed',
+        kind: 'motif',
+        author_pubkey: 'aa'.repeat(32),
+        author_role: 'human',
+        parent_id: null,
+        content: '# Compact Margin\n\nLocal SQLCipher vaults preserve rough thought.',
+        visibility: 'private',
+        meta_json: '{}',
+        local_meta_json: JSON.stringify({ essay: true, title: 'Compact Margin' }),
+        created_at: 1000,
+      },
+      {
+        id: 'n_echo_prev',
+        kind: 'block',
+        author_pubkey: 'aa'.repeat(32),
+        author_role: 'human',
+        parent_id: 'doc_margin_fixed',
+        content: 'Earlier edition: Local SQLCipher vaults keep rough thoughts private and searchable.',
+        visibility: 'private',
+        meta_json: JSON.stringify({ settled_from: { block_id: 'b_1', edition: 1 } }),
+        local_meta_json: '{}',
+        created_at: 900,
+      },
+    ],
+    arrows: [],
+    live_projections: [
+      { doc_id: 'doc_margin_fixed', block_id: 'b_0', ordinal: 0, kind: 'heading', content: '# Compact Margin', head_hash: 'h0', updated_at: 1000 },
+      { doc_id: 'doc_margin_fixed', block_id: 'b_1', ordinal: 1, kind: 'paragraph', content: 'Local SQLCipher vaults preserve rough thought.', head_hash: 'h0', updated_at: 1000 },
+    ],
+    margin_cards: [],
+  }
+
+  const fetchImpl = async (_url, init) => {
+    const { method } = JSON.parse(init.body)
+    if (method === 'field_state') return { ok: true, status: 200, json: async () => ({ ok: true, value: state }) }
+    if (method === 'list_peer_slices') return { ok: true, status: 200, json: async () => ({ ok: true, value: { slices: [] } }) }
+    if (method === 'list_memome_flags') return { ok: true, status: 200, json: async () => ({ ok: true, value: [] }) }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+  }
+
+  const store = createPaletteStore({ storage })
+  const { EssayWorkbench } = createV8Palette(React, {
+    paletteStore: store,
+    storage,
+    fetchImpl,
+    mountEditor: async () => ({
+      getText: () => state.nodes[0].content,
+      getBlocks: () => state.live_projections,
+      getAutomergeSnapshot: () => null,
+      getBlockMoves: () => ({}),
+      getGhostHistory: () => ({ frames: [], deletedPassages: [{ nodeId: 'b_1', text: 'Local SQLCipher vaults preserve rough thought.' }] }),
+      flushPulse: async () => true,
+      dispose: () => {},
+    }),
+    syncPollMs: 0,
+  })
+
+  const host = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    dom.window.close()
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+  })
+
+  await act(async () => {
+    root.render(React.createElement(EssayWorkbench, { sidebarTab: true }))
+    await sleep(40)
+  })
+
+  const wb = host.querySelector('[data-stet-v8-workbench]')
+  const css = wb.querySelector('style')?.textContent || ''
+
+  // Prose margins are fixed small pixel values, not relative to viewport or column width (`vw` / `68ch` + `margin: 0 auto`)
+  assert.match(css, /\.stet-wb--sidebarTab \.stet-wb-cmHost \.cm-scroller \{ padding: 12px 14px; \}/)
+  assert.match(css, /\.stet-wb--sidebarTab \.stet-wb-cmHost \.cm-content \{ max-width: none; width: 100%; margin: 0;/)
+  assert.match(css, /\.stet-wb--writingFocus \.stet-wb-cmHost \.cm-scroller \{ padding: 12px 14px; \}/)
+  assert.match(css, /\.stet-wb--writingFocus \.stet-wb-cmHost \.cm-content \{ max-width: none; width: 100%; margin: 0; \}/)
+  assert.match(css, /\.stet-wb-lazySheet \{[^}]*padding: 12px 36px 12px 14px; max-width: none; margin: 0; \}/)
+  assert.match(css, /\.stet-wb-cmHost \.cm-line \{ padding: 0; \}/)
+  assert.equal(/\b(2\.6vw|3vw|68ch)\b/.test(css), false, 'Draft prose CSS must not use vw or 68ch centering margins')
+
+  // Ghost viewer and Margin Rail side column are completely absent from Draft UI & CSS
+  assert.equal(/\.stet-wb-marginRail/.test(css), false, 'margin rail CSS is removed')
+  assert.equal(/\.stet-wb-ghost/.test(css), false, 'ghost viewer CSS is removed')
+  assert.equal(host.querySelector('[data-stet-v8-margin-rail]'), null, 'no margin rail side column rendered')
+  assert.equal(host.querySelector('[data-stet-palette-ghost-toggle]'), null, 'no ghost viewer toggle rendered')
+  assert.equal(host.querySelector('[data-stet-v8-ghost-panel]'), null, 'no ghost viewer panel rendered')
 })

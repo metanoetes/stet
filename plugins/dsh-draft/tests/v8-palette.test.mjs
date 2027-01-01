@@ -17,15 +17,18 @@
 
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 
 import {
   HEAD_PROMPTER_GUARDRAIL,
   PALETTE_AUTO_OPENED_KEY,
+  STET_BURST_MAP_TAB_ID,
+  STET_BURST_MAP_TAB_KIND,
   STET_DRAFT_TAB_ID,
   STET_DRAFT_TAB_KIND,
   buildEssayGhostModel,
@@ -967,7 +970,7 @@ test('streamlined title header omits tab strip and switches essays via the butto
   assert.match(vault.state.nodes[1].content, /# Second Essay/, 'switching essays flushes unsaved edits first')
 })
 
-test('cold-boot Automerge hydration and inline Ghost Replay Scrubber + One-Click Resurrect', async (t) => {
+test('cold-boot Automerge hydration preserves CRDT history without rendering Ghost Replay UI', async (t) => {
   const app = await mountV8Bundle({ withWorkbenchHost: true })
   t.after(() => app.cleanup())
   const { vault, plugin, workbenchHost, click, flush, waitFor } = app
@@ -1009,30 +1012,14 @@ test('cold-boot Automerge hydration and inline Ghost Replay Scrubber + One-Click
   await waitFor(() => plugin.__test.getActiveComposer()?.docId === docId)
   assert.ok(vault.calls.some((c) => c.method === 'load_essay_automerge' && c.params.doc_id === docId))
 
-  // Toggle inline Ghost Replay panel from ⋯ menu -> shows deleted negative-space cut survived across Automerge reload!
+  // Ghost Replay UI is removed from Draft header and overflow menu, while Automerge CRDT still hydrates cleanly
   click(workbenchHost.querySelector('[data-stet-palette-more-toggle]'))
-  await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-palette-ghost-toggle]')))
-  const ghostBtn = workbenchHost.querySelector('[data-stet-palette-ghost-toggle]')
-  assert.ok(ghostBtn, 'Ghost Replay button renders in Essay Palette overflow menu')
-  click(ghostBtn)
-  await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-v8-ghost-panel]')))
-  await waitFor(() => Boolean(workbenchHost.querySelector('[data-stet-ghost-resurrect="0"]')))
-
-  const cutRowText = workbenchHost.querySelector('[data-stet-ghost-cut-item="0"]')?.textContent || ''
-  assert.match(cutRowText, /Deleted negative-space insight we want back\./)
-
-  // Step backward one checkpoint in Ghost Replay -> diff preview renders, and clicking Resurrect restores the cut!
-  const prevBtn = workbenchHost.querySelector('[data-stet-ghost-prev]')
-  if (prevBtn && !prevBtn.disabled) {
-    click(prevBtn)
-    await flush()
-    assert.ok(workbenchHost.querySelector('[data-stet-ghost-preview]'), 'inline ghost diff preview renders')
-  }
-
-  click(workbenchHost.querySelector('[data-stet-ghost-resurrect="0"]'))
-  await flush(40)
-  const restoredText = plugin.__test.getActiveComposer().editor.view.state.doc.toString()
-  assert.match(restoredText, /Deleted negative-space insight we want back\./)
+  await flush(20)
+  assert.equal(workbenchHost.querySelector('[data-stet-palette-ghost-toggle]'), null, 'Ghost Replay button is removed from Draft')
+  assert.equal(workbenchHost.querySelector('[data-stet-v8-ghost-panel]'), null, 'Ghost Replay viewer panel is removed from Draft')
+  const hydratedDoc = plugin.__test.getActiveComposer().editor.doc
+  assert.ok(hydratedDoc && typeof hydratedDoc === 'object', 'Automerge CRDT doc hydrated after cold reload')
+  assert.equal(plugin.__test.getActiveComposer().editor.view.state.doc.toString(), '# Ghost Essay\n\nSurviving argument.')
 })
 
 test('+ Cite drawer inserts formatted blockquote and calls cite_external_source with epistemic stance', async (t) => {
@@ -1632,16 +1619,29 @@ test('native sidebarRight Draft tab: registers keepMounted tab without legacy po
     },
   }, { v8Field: true })
 
-  assert.equal(registeredTabTypes.length, 1)
-  assert.equal(registeredTabTypes[0].id, STET_DRAFT_TAB_ID)
-  assert.equal(registeredTabTypes[0].kind, STET_DRAFT_TAB_KIND)
-  assert.equal(registeredTabTypes[0].multiple, true)
-  assert.equal(registeredTabTypes[0].keepMounted, true)
-  assert.equal(registeredTabTypes[0].title('sidebar://stet-draft'), 'Draft')
-  assert.equal(registeredTabTypes[0].guide?.[0]?.order, 5)
+  assert.equal(registeredTabTypes.length, 2)
+  const draftTabType = registeredTabTypes.find((t) => t.id === STET_DRAFT_TAB_ID)
+  const burstMapTabType = registeredTabTypes.find((t) => t.id === STET_BURST_MAP_TAB_ID)
+  assert.ok(draftTabType, 'Draft right-sidebar tab type is registered')
+  assert.equal(draftTabType.kind, STET_DRAFT_TAB_KIND)
+  assert.equal(draftTabType.multiple, true)
+  assert.equal(draftTabType.keepMounted, true)
+  assert.equal(draftTabType.title('sidebar://stet-draft'), 'Draft')
+  assert.equal(draftTabType.guide?.[0]?.order, 5)
+
+  assert.ok(burstMapTabType, 'Meme Graph right-sidebar tab type is registered')
+  assert.equal(burstMapTabType.kind, STET_BURST_MAP_TAB_KIND)
+  assert.equal(burstMapTabType.multiple, false)
+  assert.equal(burstMapTabType.keepMounted, true)
+  assert.equal(burstMapTabType.title('sidebar://stet-burst-map'), 'Meme Graph')
+  assert.equal(burstMapTabType.guide?.[0]?.order, 6)
+  assert.equal(burstMapTabType.guide?.[0]?.title(), 'Meme Graph')
+
   assert.equal(typeof closeHandlers.get(STET_DRAFT_TAB_KIND), 'function')
   assert.ok(registeredSlots.some((s) => s.name === 'sidebar.right.pane.tab' && s.entry.spec.key === STET_DRAFT_TAB_ID))
   assert.ok(registeredSlots.some((s) => s.name === 'sidebar.right.pane.tab.title' && s.entry.spec.key === STET_DRAFT_TAB_ID))
+  assert.ok(registeredSlots.some((s) => s.name === 'sidebar.right.pane.tab' && s.entry.spec.key === STET_BURST_MAP_TAB_ID))
+  assert.ok(registeredSlots.some((s) => s.name === 'sidebar.right.pane.tab.title' && s.entry.spec.key === STET_BURST_MAP_TAB_ID))
   assert.ok(registeredSlots.some((s) => s.name === 'conversation.session.header.actions' && s.entry.spec.id === 'stet-draft-coordinator'))
   assert.equal(registeredSlots.some((s) => s.name === 'conversation.chat.aside'), false)
   assert.equal(registeredSlots.some((s) => s.name === 'conversation.input.left'), false)
@@ -1766,8 +1766,39 @@ test('native sidebarRight Draft tab: registers keepMounted tab without legacy po
   assert.ok(hostMock.calls.some((c) => c.method === 'set_active_composition' && c.params?.session_id === 'sess_1' && c.params?.doc_id === mintedDocId))
   assert.match(titleContainer.textContent, /Induction Notes/)
   assert.equal(bodyContainer.querySelector('.stet-wb-title'), null, 'populated Draft tab keeps title exclusively in the tab chip')
-  assert.ok(bodyContainer.querySelector('[data-stet-palette-ghost-toggle]'), 'Ghost sub-toggle appears once populated')
+  assert.equal(bodyContainer.querySelector('[data-stet-palette-ghost-toggle]'), null, 'Ghost viewer button stays absent in Draft tab')
   assert.ok(bodyContainer.querySelector('[data-stet-palette-burst-map-toggle]'), 'Map sub-toggle appears once populated')
+
+  // Clicking ◈ Map when native right-sidebar handler is wired opens the native Burst & Meme Map panel (not overlay drawer)
+  const burstMapOpened = []
+  const detachBurstHandler = palette.setOpenBurstMapHandler((req) => { burstMapOpened.push(req) })
+  await act(async () => {
+    bodyContainer.querySelector('[data-stet-palette-burst-map-toggle]').click()
+    await sleep(15)
+  })
+  assert.deepEqual(burstMapOpened, [{ sessionId: 'sess_1', docId: mintedDocId }])
+  assert.equal(bodyContainer.querySelector('[data-stet-v8-graph-drawer]'), null, 'native panel mode avoids overlay drawer')
+  detachBurstHandler()
+
+  // Native BurstMapTabBody & BurstMapTabTitle render full panel with BurstSemanticMap
+  const mapContainer = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(mapContainer)
+  const mapRoot = createRoot(mapContainer)
+  t.after(() => act(() => mapRoot.unmount()))
+  await act(async () => {
+    mapRoot.render(React.createElement(React.Fragment, null,
+      React.createElement(palette.BurstMapTabTitle),
+      React.createElement(palette.BurstMapTabBody, {
+        sessionId: 'sess_1',
+        useTabInfo: () => ({ tab: { visible: true, id: 'tab_map_1', navigation: { params: { docId: mintedDocId } } } }),
+      })))
+    await sleep(30)
+  })
+  assert.ok(mapContainer.querySelector('[data-stet-burst-map-tab-title]'))
+  assert.ok(mapContainer.querySelector('[data-stet-burst-map-panel]'))
+  assert.ok(mapContainer.querySelector('[data-stet-v8-burst-map]'))
+  assert.ok(mapContainer.querySelector('[data-stet-bmap-resize-bar]'), 'BurstMapTabBody renders horizontal resize bar')
+
   assert.equal(bodyContainer.querySelector('[data-stet-palette-attach]'), null, 'Attach draft button is removed (thread reads Draft live)')
   assert.equal(bodyContainer.querySelector('[data-stet-palette-quote]'), null, 'Quote selection footer stays hidden with no selection')
 
@@ -1966,4 +1997,101 @@ test('Ghost Replay and Margin Rail strictly scope cuts and echoes to the active 
     ghostModel: freshGhost,
   })
   assert.equal(freshMargin.all.length, 0, 'brand-new draft Margin Rail shows ZERO ghosts from old or shredded drafts')
+})
+
+test('built @stet/dsh-draft client bundle activates cleanly in real @deepseek-ai/cordis without TypeError: Invalid effect', async (t) => {
+  const cordisPath = join(
+    dirname(dirname(process.execPath)),
+    'lib',
+    'node_modules',
+    '@deepseek-ai',
+    'dsh',
+    'node_modules',
+    '@deepseek-ai',
+    'cordis',
+    'lib',
+    'index.js',
+  )
+  if (!existsSync(cordisPath)) {
+    t.skip('@deepseek-ai/cordis not installed alongside active Node prefix')
+    return
+  }
+
+  const clientPath = fileURLToPath(new URL('../client.js', import.meta.url))
+  const bundleSource = readFileSync(clientPath, 'utf8')
+  let bundleEntry = null
+  const sandbox = {
+    window: { __ModuleLoader__: { load(entry) { bundleEntry = entry } } },
+    self: {},
+    globalThis: {},
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    atob,
+    btoa,
+    Uint8Array,
+    ArrayBuffer,
+    DataView,
+    WebAssembly,
+  }
+  sandbox.self = sandbox.window
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(bundleSource, sandbox, { filename: clientPath })
+  assert.equal(bundleEntry?.id, '@stet/dsh-draft')
+  const plugin = bundleEntry.factory((mod) => {
+    if (mod === 'react') return React
+    if (mod === 'react-dom') return ReactDOM
+    throw new Error(`unexpected require(${mod})`)
+  })
+
+  const { Context } = await import(pathToFileURL(cordisPath).href)
+  for (const deferSidebar of [false, true]) {
+    const root = new Context()
+    const loggedErrors = []
+    root.logger = {
+      error: (...args) => loggedErrors.push(args),
+      warn() {},
+      info() {},
+    }
+    const registeredTabs = []
+    const registeredSlots = []
+    root.provide('slots')
+    root.set('slots', {
+      inject(_name, cb) { return cb() },
+      register(spec) { registeredSlots.push(spec); return () => {} },
+    })
+    root.provide('layout')
+    root.set('layout', { selectPanel() {} })
+
+    if (!deferSidebar) {
+      root.provide('sidebarRight')
+      root.set('sidebarRight', { registerCloseHandler() { return () => {} } })
+      root.provide('sidebarRightTabs')
+      root.set('sidebarRightTabs', { register(def) { registeredTabs.push(def); return () => {} } })
+    }
+
+    const fiber = root.plugin(plugin)
+    await fiber.await()
+    assert.equal(fiber._error, undefined, `expected clean activation (deferSidebar=${deferSidebar})`)
+    assert.equal(loggedErrors.length, 0, `expected zero Cordis errors (deferSidebar=${deferSidebar})`)
+
+    if (deferSidebar) {
+      root.provide('sidebarRight')
+      root.set('sidebarRight', { registerCloseHandler() { return () => {} } })
+      root.provide('sidebarRightTabs')
+      root.set('sidebarRightTabs', { register(def) { registeredTabs.push(def); return () => {} } })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+
+    assert.ok(registeredTabs.some((d) => d.id === STET_DRAFT_TAB_ID && d.kind === STET_DRAFT_TAB_KIND))
+    assert.ok(registeredTabs.some((d) => d.id === STET_BURST_MAP_TAB_ID && d.kind === STET_BURST_MAP_TAB_KIND))
+    assert.ok(registeredSlots.some((s) => s.name === 'sidebar.right.pane.tab' && s.key === STET_DRAFT_TAB_ID))
+    assert.ok(registeredSlots.some((s) => s.name === 'sidebar.right.pane.tab' && s.key === STET_BURST_MAP_TAB_ID))
+    assert.ok(registeredSlots.some((s) => s.name === 'conversation.session.header.actions' && s.id === 'stet-draft-coordinator'))
+  }
 })

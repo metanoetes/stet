@@ -277,15 +277,22 @@ export function parseOntologyCompileJson(rawText, allowedTargetIds = new Set()) 
       const nodeId = typeof entry.node_id === 'string' ? entry.node_id.trim() : ''
       if (!nodeId) continue
       const { memes, formulas } = parseMemesWithFormulas(entry.memes)
+      const { memes: rawGhostMemes, formulas: ghostFormulas } = parseMemesWithFormulas(entry.ghost_memes)
+      const keptSet = new Set(memes)
+      const ghostMemes = rawGhostMemes.filter((g) => !keptSet.has(g))
+      const mergedFormulas = formulas || ghostFormulas
+        ? { ...(ghostFormulas || {}), ...(formulas || {}) }
+        : null
       const relations = sanitizeRelations(entry.relations)
       const memeRelations = sanitizeMemeRelations(entry.meme_relations)
-      if (memes.length > 0 || relations.length > 0 || memeRelations.length > 0) {
+      if (memes.length > 0 || ghostMemes.length > 0 || relations.length > 0 || memeRelations.length > 0) {
         blocks.push({
           node_id: nodeId,
           memes,
+          ...(ghostMemes.length > 0 ? { ghostMemes } : {}),
           relations,
           ...(memeRelations.length > 0 ? { memeRelations } : {}),
-          ...(formulas ? { memeFormulas: formulas } : {}),
+          ...(mergedFormulas ? { memeFormulas: mergedFormulas } : {}),
         })
       }
     }
@@ -293,15 +300,22 @@ export function parseOntologyCompileJson(rawText, allowedTargetIds = new Set()) 
   }
 
   const { memes, formulas } = parseMemesWithFormulas(obj.memes)
+  const { memes: rawGhostMemes, formulas: ghostFormulas } = parseMemesWithFormulas(obj.ghost_memes)
+  const keptSet = new Set(memes)
+  const ghostMemes = rawGhostMemes.filter((g) => !keptSet.has(g))
+  const mergedFormulas = formulas || ghostFormulas
+    ? { ...(ghostFormulas || {}), ...(formulas || {}) }
+    : null
   const relations = sanitizeRelations(obj.relations)
   const memeRelations = sanitizeMemeRelations(obj.meme_relations)
-  if (memes.length === 0 && relations.length === 0 && memeRelations.length === 0) return { action: 'NO_OP' }
+  if (memes.length === 0 && ghostMemes.length === 0 && relations.length === 0 && memeRelations.length === 0) return { action: 'NO_OP' }
   return {
     action: 'COMPILE',
     memes,
+    ...(ghostMemes.length > 0 ? { ghostMemes } : {}),
     relations,
     ...(memeRelations.length > 0 ? { memeRelations } : {}),
-    ...(formulas ? { memeFormulas: formulas } : {}),
+    ...(mergedFormulas ? { memeFormulas: mergedFormulas } : {}),
   }
 }
 
@@ -1003,12 +1017,16 @@ export function createV8OntologyCompiler({
   logger = console,
   callModel = callActiveModel,
   timeoutMs = COMPILER_TIMEOUT_MS,
+  episodeDebounceMs = 15_000,
   semanticEmbedder = null,
   onGraphChanged,
 } = {}) {
+  const MAX_EPISODE_BURSTS = 12
   let queueTail = Promise.resolve()
   let disposed = false
   const glossedBursts = new Set()
+  const pendingBurstEpisodes = new Map() // docId -> { burstIds: Set<string>, timer: any }
+  const compiledSessionTurnIds = new Set()
   let latestCollisionsText = '<stet_collisions count="0" />'
   let lastPreStepCacheKey = null
   let lastPreStepCollisions = []
@@ -1128,6 +1146,7 @@ export function createV8OntologyCompiler({
     model = null,
     memeFormulas = null,
     memeRelations = null,
+    ghostMemes = null,
   ) {
     let wrote = 0
     const cleanModel = typeof model === 'string' && model.trim() ? model.trim() : null
@@ -1146,13 +1165,55 @@ export function createV8OntologyCompiler({
         target_id: ensured.node.id,
         role: 'associative',
         type: 'tagged_with',
+        survived: true,
         rationale: `${rationalePrefix}: #${ensured.node.content}`,
         ...(cleanModel ? { model: cleanModel } : {}),
       }))
       if (arrow) wrote += 1
     }
-    if (Array.isArray(memeRelations)) {
-      for (const mr of memeRelations) {
+    const cleanGhosts = Array.isArray(ghostMemes) ? ghostMemes : []
+    for (const label of cleanGhosts) {
+      const formula = memeFormulas && typeof memeFormulas[label] === 'string' ? memeFormulas[label] : undefined
+      const ensured = unwrapOk(await hostCall('ensure_meme', {
+        label,
+        by_human: false,
+        ...(formula ? { formula } : {}),
+      }))
+      if (!ensured?.node?.id) continue
+      memeIdByLabel.set(label, ensured.node.id)
+      const arrow = unwrapOk(await hostCall('propose_arrow', {
+        source_id: sourceTagNodeId,
+        target_id: ensured.node.id,
+        role: 'associative',
+        type: 'tagged_with',
+        survived: false,
+        rationale: `${rationalePrefix} (negative-space ghost cut): #${ensured.node.content}`,
+        ...(cleanModel ? { model: cleanModel } : {}),
+      }))
+      if (arrow) wrote += 1
+    }
+    const effectiveMemeRelations = Array.isArray(memeRelations) ? [...memeRelations] : []
+    if (cleanGhosts.length > 0 && memes.length > 0) {
+      const existingSupTargets = new Set(
+        effectiveMemeRelations
+          .filter((mr) => mr && mr.type === 'supersedes')
+          .map((mr) => mr.target),
+      )
+      for (let gi = 0; gi < cleanGhosts.length; gi += 1) {
+        const gLabel = cleanGhosts[gi]
+        if (existingSupTargets.has(gLabel)) continue
+        const kLabel = memes[Math.min(gi, memes.length - 1)]
+        if (!kLabel || kLabel === gLabel) continue
+        effectiveMemeRelations.push({
+          source: kLabel,
+          target: gLabel,
+          type: 'supersedes',
+          rationale: `kept #${kLabel} superseded deleted #${gLabel}`,
+        })
+      }
+    }
+    if (effectiveMemeRelations.length > 0) {
+      for (const mr of effectiveMemeRelations) {
         let srcId = memeIdByLabel.get(mr.source)
         if (!srcId) {
           const ens = unwrapOk(await hostCall('ensure_meme', { label: mr.source, by_human: false }))
@@ -1606,7 +1667,7 @@ export function createV8OntologyCompiler({
 
   const compiledBurstNodeIds = new Set()
 
-  async function compileMintedBurstsNow({ docId, burstNodeIds = [] }) {
+  async function compileMintedBurstsNow({ docId, burstNodeIds = [], force = false }) {
     const hostCall = resolveHostCall()
     const llm = typeof getLlm === 'function' ? getLlm() : null
     const route = resolveRoute('compile')
@@ -1620,7 +1681,7 @@ export function createV8OntologyCompiler({
       ids: [docId, ...(hasExplicitBursts ? burstNodeIds : [])].filter(Boolean),
       include_children: !hasExplicitBursts,
       include_arrows: false,
-      include_live_projections: false,
+      include_live_projections: true,
     })
     if (boundedBursts.supported && (!boundedBursts.ok || !boundedBursts.value)) {
       return { skipped: 'vault_unavailable' }
@@ -1633,60 +1694,97 @@ export function createV8OntologyCompiler({
       return { skipped: 'vault_only' }
     }
 
-    const targetIds = (hasExplicitBursts
+    const rawTargetIds = hasExplicitBursts
       ? burstNodeIds
       : state.nodes
         .filter((n) => n.parent_id === docId && n.kind === 'snapshot' && parseJsonObject(n.meta_json).snapshot_role === 'l2_burst')
+        .sort((a, b) => (Number(a.created_at) || 0) - (Number(b.created_at) || 0))
         .map((n) => n.id)
-    ).filter((id) => !compiledBurstNodeIds.has(id))
+    const targetIds = force ? rawTargetIds : rawTargetIds.filter((id) => !compiledBurstNodeIds.has(id))
 
     const candidates = []
     for (const id of targetIds) {
       const node = nodesById.get(id)
       if (!node || isEffectiveVaultOnly(node.id, node, visById, nodesById, state.arrows)) continue
-      compiledBurstNodeIds.add(id)
       const meta = parseJsonObject(node.meta_json)
       const burst = meta.burst || {}
-      const text = String(burst.inserted_text || burst.deleted_text || node.content || '').trim()
-      if (text.length >= 16 && !text.startsWith('[burst #')) {
-        candidates.push({ node, burst, text })
+      const inserted = String(burst.inserted_text || '').trim()
+      const deleted = String(burst.deleted_text || '').trim()
+      const text = String(inserted || deleted || node.content || '').trim()
+      if ((text.length >= 12 || deleted.length >= 10) && !text.startsWith('[burst #')) {
+        candidates.push({ node, burst, inserted, deleted, text })
       }
     }
-    if (candidates.length === 0) return { skipped: 'bursts_too_short' }
 
-    const slice = candidates.slice(-4)
+    const liveProjs = (Array.isArray(state.live_projections) ? state.live_projections : [])
+      .filter((p) => p && p.doc_id === docId && typeof p.content === 'string' && p.content.trim())
+      .sort((a, b) => (Number(a.ordinal) || 0) - (Number(b.ordinal) || 0))
+    const currentDraftText = liveProjs.length > 0
+      ? liveProjs.map((p) => p.content.trim()).join('\n\n')
+      : String(nodesById.get(docId)?.content || '').trim()
+
+    const totalBurstChars = candidates.reduce((sum, c) => sum + c.inserted.length + c.deleted.length, 0)
+    if (candidates.length === 0 && (!force || currentDraftText.length < 24)) {
+      return { skipped: 'bursts_too_short' }
+    }
+    if (!force && candidates.length === 1 && totalBurstChars < 16 && candidates[0].text.length < 16) {
+      return { skipped: 'bursts_too_short' }
+    }
+
+    const slice = candidates.slice(-MAX_EPISODE_BURSTS)
+    for (const c of slice) compiledBurstNodeIds.add(c.node.id)
+
     const excludeIds = new Set([docId, ...slice.map((c) => c.node.id)])
     for (const n of state.nodes) {
       if (n.parent_id === docId) excludeIds.add(n.id)
     }
-    const queryText = slice.map((c) => c.text).join('\n')
+    const queryText = [
+      currentDraftText.slice(0, 400),
+      ...slice.map((c) => `${c.inserted}\n${c.deleted}`.trim() || c.text),
+    ].filter(Boolean).join('\n')
     const { existingMemes, candidatePrior } = await gatherExistingOntology(hostCall, queryText, excludeIds, null)
     const allowedTargets = new Set(candidatePrior.map((c) => c.id))
     const validBurstIds = new Set(slice.map((c) => c.node.id))
+    const episodeAnchorId = slice.length > 0 ? slice[slice.length - 1].node.id : docId
 
     const system = [
-      'You are the Stet v8 Per-Burst Semantic Graph Compiler.',
-      'Every substantive typing burst (fluent, revision, or cut) forms a node in the writer\'s live thought-field graph.',
-      'For each burst with a meaningful domain concept or claim, attach 1 to 3 concise lowercase meme hubs (reusing existing meme hubs whenever applicable) and optional associative relations to candidate prior nodes.',
+      'You are the Stet v8 Batched Episode Meme Graph Compiler.',
+      'Given a coherent writing episode (current kept draft text plus chronological edit/deletion bursts), extract ONLY high-signal standalone lowercase #memes (real concepts, claims, or framings — never stopwords, generic filler, or random word pairs).',
+      'Reuse labels from Existing meme hubs whenever semantically equivalent.',
+      'Ghost memes: ONLY emit "ghost_memes" when deleted/replaced text expressed a distinct abandoned idea or framing that genuinely yields a #meme. Ignore typos, spelling corrections, partial-word backspaces, and minor phrasing tweaks.',
+      'When a kept concept replaces an abandoned ghost concept, connect them in "meme_relations" with {"source":"<kept meme>","target":"<deleted ghost meme>","type":"supersedes","rationale":"<one sentence>"} (meaning [deleted version] <-- supersedes -- [kept version]).',
       'Return raw JSON only (no markdown fences) in one of these shapes:',
       '{"action":"NO_OP","reason":"..."}',
-      '{"action":"COMPILE","blocks":[{"node_id":"<exact burst node_id>","memes":["concept"],"relations":[{"target_id":"<prior node id>","type":"supports"|"contradicts"|"synthesizes"|"abstracts"|"aliases","rationale":"<one sentence>"}]}]}',
+      '{"action":"COMPILE","memes":["kept concept"],"ghost_memes":["deleted concept"],"meme_relations":[{"source":"kept concept","target":"deleted concept","type":"supersedes"|"supports"|"contradicts"|"synthesizes"|"abstracts"|"aliases","rationale":"<one sentence>"}],"blocks":[{"node_id":"<exact burst node_id>","memes":["kept concept"],"ghost_memes":["deleted concept"],"meme_relations":[...],"relations":[{"target_id":"<prior node id>","type":"supports"|"contradicts"|"synthesizes"|"abstracts"|"aliases","rationale":"<one sentence>"}]}]}',
     ].join('\n')
 
-    const user = [
+    const userParts = [
       `Existing meme hubs: ${existingMemes.length > 0 ? existingMemes.join(', ') : '(none yet)'}`,
       candidatePrior.length > 0
         ? `Candidate prior nodes:\n${candidatePrior.map((c) => `- ${c.id} (${c.kind}): ${c.snippet}`).join('\n')}`
         : 'Candidate prior nodes: (none)',
-      `Closed writing bursts:\n${slice.map((c) => `[node_id=${c.node.id} posture=${c.burst.posture || 'fluent'}]\n${compactSnippet(c.node.content, 420)}`).join('\n\n')}`,
-      'Return raw JSON only.',
-    ].join('\n\n')
+    ]
+    if (currentDraftText) {
+      userParts.push(`Current kept draft text:\n${compactSnippet(currentDraftText, 1200)}`)
+    }
+    if (slice.length > 0) {
+      userParts.push(
+        `Writing episode bursts (${slice.length} chronological edit${slice.length === 1 ? '' : 's'}):\n${slice.map((c) => {
+          const parts = [`[node_id=${c.node.id} posture=${c.burst.posture || 'fluent'}]`]
+          if (c.inserted) parts.push(`Kept: ${compactSnippet(c.inserted, 360)}`)
+          if (c.deleted) parts.push(`Deleted (ghost): ${compactSnippet(c.deleted, 280)}`)
+          if (!c.inserted && !c.deleted) parts.push(compactSnippet(c.node.content, 420))
+          return parts.join('\n')
+        }).join('\n\n')}`,
+      )
+    }
+    userParts.push('Return raw JSON only.')
 
     const res = await callModel({
       llm,
       route,
-      prompt: { system, user },
-      maxTokens: COMPILER_MAX_TOKENS,
+      prompt: { system, user: userParts.join('\n\n') },
+      maxTokens: Math.max(COMPILER_MAX_TOKENS, 800),
       timeoutMs,
     })
     if (!res.ok) return { skipped: 'llm_failed', error: res.error }
@@ -1695,25 +1793,190 @@ export function createV8OntologyCompiler({
     let totalWrote = 0
     if (parsed.action === 'COMPILE' && Array.isArray(parsed.blocks)) {
       for (const entry of parsed.blocks) {
-        if (!validBurstIds.has(entry.node_id)) continue
+        const targetNodeId = validBurstIds.has(entry.node_id) ? entry.node_id : episodeAnchorId
         totalWrote += await applyCompiledAssertions(
           hostCall,
-          entry.node_id,
-          entry.node_id,
+          targetNodeId,
+          targetNodeId,
           entry.memes,
           entry.relations,
-          'Writing burst concept',
+          'Writing episode concept',
           routeModelTag,
           entry.memeFormulas || null,
+          entry.memeRelations || null,
+          entry.ghostMemes || null,
         )
       }
+    } else if (parsed.action === 'COMPILE') {
+      totalWrote += await applyCompiledAssertions(
+        hostCall,
+        episodeAnchorId,
+        episodeAnchorId,
+        parsed.memes || [],
+        parsed.relations || [],
+        'Writing episode concept',
+        routeModelTag,
+        parsed.memeFormulas || null,
+        parsed.memeRelations || null,
+        parsed.ghostMemes || null,
+      )
     }
 
-    // If any burst in this slice was high-friction or a revision, also run the lineage gloss pass.
+    // If any burst in this episode was high-friction or a revision, also run the lineage gloss pass.
     if (slice.some((c) => c.burst.high_friction === true || c.burst.is_revision === true)) {
       await compileFrictionBurstsNow({ docId }).catch(() => {})
     }
-    return { action: totalWrote > 0 ? 'COMPILE' : 'NO_OP', wrote: totalWrote }
+    return { action: totalWrote > 0 ? 'COMPILE' : 'NO_OP', wrote: totalWrote, model: routeModelTag, burstCount: slice.length }
+  }
+
+  async function compileSessionTurnsBatchNow({ sessionId, force = false }) {
+    const hostCall = resolveHostCall()
+    const llm = typeof getLlm === 'function' ? getLlm() : null
+    const route = resolveRoute('compile')
+    if (typeof hostCall !== 'function' || !llm || !route || !sessionId) {
+      return { skipped: !route ? 'no_compile_model_configured' : 'no_llm_or_vault' }
+    }
+    const routeModelTag = `${route.provider}/${route.model}`
+    const turnsRes = unwrapOk(await hostCall('get_session_turns', {
+      session_id: sessionId,
+      limit: 40,
+      include_assistant: true,
+      dedup: true,
+    }))
+    const rawTurns = Array.isArray(turnsRes?.nodes)
+      ? turnsRes.nodes.filter((n) => n && (n.kind === 'turn_user' || n.kind === 'turn_assistant') && String(n.content || '').trim().length >= 16)
+      : []
+    const uncompiled = force
+      ? rawTurns.slice(-8)
+      : rawTurns.filter((n) => !compiledSessionTurnIds.has(n.id)).slice(-8)
+    if (uncompiled.length === 0) return { skipped: 'no_substantive_turns' }
+
+    const anchorTurn = uncompiled.slice().reverse().find((n) => n.kind === 'turn_user') || uncompiled[uncompiled.length - 1]
+    const queryText = uncompiled.map((n) => compactSnippet(n.content, 240)).join('\n')
+    const excludeIds = new Set(uncompiled.map((n) => n.id))
+    const { existingMemes } = await gatherExistingOntology(hostCall, queryText, excludeIds, sessionId)
+
+    const system = [
+      'You are the Stet v8 Thread Meme Graph Compiler.',
+      'Given recent conversation turns from one thread, extract standalone lowercase #memes (kept ideas in "memes"; explicitly rejected or superseded ideas in "ghost_memes") and typed meme_relations (especially {"source":"<kept>","target":"<rejected/superseded>","type":"supersedes","rationale":"..."}).',
+      'Reuse Existing meme hubs whenever semantically equivalent. Ignore conversational filler.',
+      'Return raw JSON only:',
+      '{"action":"NO_OP","reason":"..."}',
+      '{"action":"COMPILE","memes":["kept concept"],"ghost_memes":["rejected concept"],"meme_relations":[{"source":"kept concept","target":"rejected concept","type":"supersedes"|"supports"|"contradicts"|"synthesizes"|"abstracts"|"aliases","rationale":"<one sentence>"}]}',
+    ].join('\n')
+    const user = [
+      `Existing meme hubs: ${existingMemes.length > 0 ? existingMemes.join(', ') : '(none yet)'}`,
+      `Conversation turns:\n${uncompiled.map((n) => `[${n.kind === 'turn_user' ? 'USER' : 'ASSISTANT'}]\n${compactSnippet(n.content, 400)}`).join('\n\n')}`,
+      'Return raw JSON only.',
+    ].join('\n\n')
+
+    const res = await callModel({ llm, route, prompt: { system, user }, maxTokens: 700, timeoutMs })
+    if (!res.ok) return { skipped: 'llm_failed', error: res.error }
+
+    for (const n of uncompiled) compiledSessionTurnIds.add(n.id)
+    const parsed = parseOntologyCompileJson(res.text, new Set())
+    if (parsed.action !== 'COMPILE') return { action: 'NO_OP', wrote: 0, model: routeModelTag }
+    const wrote = await applyCompiledAssertions(
+      hostCall,
+      anchorTurn.id,
+      anchorTurn.id,
+      parsed.memes || [],
+      [],
+      'Thread concept',
+      routeModelTag,
+      parsed.memeFormulas || null,
+      parsed.memeRelations || null,
+      parsed.ghostMemes || null,
+    )
+    return { action: wrote > 0 ? 'COMPILE' : 'NO_OP', wrote, model: routeModelTag }
+  }
+
+  function scheduleBurstEpisode({ docId, burstNodeIds = [] } = {}) {
+    if (disposed || !docId) return
+    let bucket = pendingBurstEpisodes.get(docId)
+    if (!bucket) {
+      bucket = { burstIds: new Set(), timer: null }
+      pendingBurstEpisodes.set(docId, bucket)
+    }
+    for (const id of Array.isArray(burstNodeIds) ? burstNodeIds : []) {
+      if (typeof id === 'string' && id) bucket.burstIds.add(id)
+    }
+    if (bucket.timer) {
+      clearTimeout(bucket.timer)
+      bucket.timer = null
+    }
+    const flushNow = () => {
+      const cur = pendingBurstEpisodes.get(docId)
+      if (!cur) return
+      if (cur.timer) {
+        clearTimeout(cur.timer)
+        cur.timer = null
+      }
+      const drained = [...cur.burstIds]
+      pendingBurstEpisodes.delete(docId)
+      if (drained.length === 0) return
+      invalidatePreStepCache()
+      void enqueueTask(async () => {
+        const out = await compileMintedBurstsNow({ docId, burstNodeIds: drained, force: false })
+        invalidatePreStepCache()
+        semanticEmbedder?.scheduleBackfill?.()
+        return out
+      })
+    }
+    if (episodeDebounceMs <= 0 || bucket.burstIds.size >= MAX_EPISODE_BURSTS) {
+      flushNow()
+      return
+    }
+    bucket.timer = setTimeout(flushNow, episodeDebounceMs)
+    if (typeof bucket.timer.unref === 'function') bucket.timer.unref()
+  }
+
+  function flushDraftEpisode({ docId, force = false } = {}) {
+    if (!docId) return Promise.resolve({ skipped: 'no_doc_id' })
+    const cur = pendingBurstEpisodes.get(docId)
+    let drained = []
+    if (cur) {
+      if (cur.timer) clearTimeout(cur.timer)
+      drained = [...cur.burstIds]
+      pendingBurstEpisodes.delete(docId)
+    }
+    invalidatePreStepCache()
+    return enqueueTask(async () => {
+      const out = await compileMintedBurstsNow({ docId, burstNodeIds: drained, force })
+      invalidatePreStepCache()
+      semanticEmbedder?.scheduleBackfill?.()
+      return out
+    })
+  }
+
+  async function compileMemeGraphNow({ docId = null, sessionId = null, force = true } = {}) {
+    const route = resolveRoute('compile')
+    if (!route) {
+      return { action: 'NO_MODEL', reason: 'no_compile_model_configured', wrote: 0 }
+    }
+    let totalWrote = 0
+    const results = {}
+    if (docId) {
+      const docOut = await flushDraftEpisode({ docId, force })
+      results.draft = docOut
+      totalWrote += Number(docOut?.wrote) || 0
+    }
+    if (sessionId) {
+      const turnOut = await enqueueTask(async () => {
+        const out = await compileSessionTurnsBatchNow({ sessionId, force })
+        invalidatePreStepCache()
+        semanticEmbedder?.scheduleBackfill?.()
+        return out
+      })
+      results.thread = turnOut
+      totalWrote += Number(turnOut?.wrote) || 0
+    }
+    return {
+      action: totalWrote > 0 ? 'COMPILE' : 'NO_OP',
+      wrote: totalWrote,
+      model: `${route.provider}/${route.model}`,
+      results,
+    }
   }
 
   async function refreshPreStepCollisions({
@@ -1781,6 +2044,9 @@ export function createV8OntologyCompiler({
         return out
       })
     },
+    scheduleBurstEpisode,
+    flushDraftEpisode,
+    compileMemeGraphNow,
     enqueueMintedBursts(payload) {
       invalidatePreStepCache()
       return enqueueTask(async () => {
@@ -1800,6 +2066,10 @@ export function createV8OntologyCompiler({
     },
     async dispose() {
       disposed = true
+      for (const bucket of pendingBurstEpisodes.values()) {
+        if (bucket.timer) clearTimeout(bucket.timer)
+      }
+      pendingBurstEpisodes.clear()
       await queueTail.catch(() => {})
     },
   }

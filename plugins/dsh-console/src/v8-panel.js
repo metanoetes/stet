@@ -1058,6 +1058,7 @@ export function createV8FieldPanel(React, panelOptions = {}) {
     const [postureOverview, setPostureOverview] = useState(() => state?.model_posture || null)
     const [routingOverview, setRoutingOverview] = useState(() => state?.model_routing || null)
     const [roleDrafts, setRoleDrafts] = useState(() => extractRoleDrafts(state?.model_routing || null))
+    const [availableProviders, setAvailableProviders] = useState([])
     const [routingSaving, setRoutingSaving] = useState(false)
     const [newPolicyModel, setNewPolicyModel] = useState('')
     const [newPolicyProfile, setNewPolicyProfile] = useState('')
@@ -1077,6 +1078,18 @@ export function createV8FieldPanel(React, panelOptions = {}) {
         setRoleDrafts(extractRoleDrafts(state.model_routing))
       }
     }, [state?.model_routing])
+
+    useEffect(() => {
+      let cancelled = false
+      void callV8('list_available_models', {})
+        .then((res) => {
+          if (!cancelled && Array.isArray(res?.providers)) {
+            setAvailableProviders(res.providers)
+          }
+        })
+        .catch(() => {})
+      return () => { cancelled = true }
+    }, [callV8])
 
     const updateRoleDraftField = (role, field, value) => {
       setRoleDrafts((prev) => ({
@@ -1315,6 +1328,24 @@ export function createV8FieldPanel(React, panelOptions = {}) {
           ),
           h('div', { style: { fontSize: '12px', opacity: 0.75, marginBottom: '6px' } }, spec.hint),
           h('div', { className: 'stet-v8-newDoc', style: { marginBottom: '6px', flexWrap: 'wrap' } },
+            availableProviders.some((p) => Array.isArray(p.models) && p.models.length > 0) ? h('select', {
+              className: 'stet-v8-select',
+              style: { flex: '1 1 200px' },
+              'aria-label': `Pick DSH model for ${spec.role}`,
+              'data-stet-v8-role-picker': spec.role,
+              value: availableProviders.some((p) => p.models?.some((m) => m.route === draftSlot.route)) ? draftSlot.route : '',
+              disabled: routingSaving || busy,
+              onChange: (ev) => {
+                if (ev.target.value) updateRoleDraftField(spec.role, 'route', ev.target.value)
+              },
+            },
+            h('option', { value: '' }, 'Pick configured DSH model…'),
+            availableProviders.map((p) => (
+              Array.isArray(p.models) && p.models.length > 0
+                ? h('optgroup', { key: p.id, label: p.name || p.id },
+                  p.models.map((m) => h('option', { key: m.route, value: m.route }, `${p.id}/${m.id}`)))
+                : null
+            ))) : null,
             h('input', {
               className: 'stet-v8-newDocInput',
               type: 'text',

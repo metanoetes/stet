@@ -719,3 +719,111 @@ test('Field & Arrows stays responsive on large vaults, caps pickers, paginates r
   assert.equal(renderedArrows[0].getAttribute('data-stet-v8-arrow-status'), 'proposed')
   assert.ok(container.querySelector('[data-stet-v8-arrows-show-more]'))
 })
+
+test('createConsolePlugin registers native DSH settings.section (Stet) with live model dropdown for Meme Extractor', async (t) => {
+  const { createConsolePlugin, STET_SETTINGS_SECTION_ID } = await import('../src/console-plugin.js')
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', {
+    url: 'http://127.0.0.1:3080/',
+    pretendToBeVisual: true,
+  })
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true })
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const { createRoot } = require('react-dom/client')
+
+  const savedCalls = []
+  let routing = {
+    config: { compile: null, gate: null, draft: null, embed: null, allow_chat_fallback_for_draft: true },
+    effective: {
+      compile: { role: 'compile', enabled: false, route: null, source: 'autowire_only' },
+      gate: { role: 'gate', enabled: false, route: null, source: 'disabled' },
+      draft: { role: 'draft', enabled: true, route: null, source: 'chat_fallback' },
+      embed: { role: 'embed', enabled: false, route: null, source: 'local_hash' },
+    },
+  }
+  const callV8 = async (method, params) => {
+    if (method === 'list_available_models') {
+      return {
+        providers: [
+          {
+            id: 'deepseek',
+            name: 'DeepSeek',
+            models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat', route: 'deepseek/deepseek-chat' }],
+          },
+          {
+            id: 'google',
+            name: 'Google',
+            models: [{ id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', route: 'google/gemini-2.5-flash' }],
+          },
+        ],
+        models: [
+          { id: 'deepseek-chat', route: 'deepseek/deepseek-chat' },
+          { id: 'gemini-2.5-flash', route: 'google/gemini-2.5-flash' },
+        ],
+        model_routing: routing,
+      }
+    }
+    if (method === 'set_model_routing') {
+      savedCalls.push(params)
+      if (params.compile?.route) {
+        routing = {
+          ...routing,
+          config: { ...routing.config, compile: params.compile },
+          effective: {
+            ...routing.effective,
+            compile: { role: 'compile', enabled: true, route: params.compile.route, source: 'vault' },
+          },
+        }
+      }
+      return routing
+    }
+    return routing
+  }
+
+  const registered = []
+  const fakeSlots = {
+    inject(name, factory) { factory() },
+    register(spec, component) {
+      registered.push({ spec, component })
+      return () => {}
+    },
+  }
+  const plugin = createConsolePlugin(React, { callV8 })
+  plugin.apply({ get: (k) => (k === 'slots' ? fakeSlots : undefined) })
+
+  const settingsReg = registered.find((r) => r.spec.name === 'settings.section' && r.spec.id === STET_SETTINGS_SECTION_ID)
+  const settingsIconReg = registered.find((r) => r.spec.name === 'settings.section.icon' && r.spec.id === STET_SETTINGS_SECTION_ID)
+  assert.ok(settingsReg, 'registers native settings.section entry for Stet')
+  assert.ok(settingsIconReg, 'registers native settings.section.icon entry for Stet')
+  assert.equal(settingsReg.spec.label(), 'Stet')
+
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    dom.window.close()
+  })
+
+  await act(async () => {
+    root.render(React.createElement(settingsReg.component, { close: () => {} }))
+    await sleep(30)
+  })
+
+  const select = container.querySelector('[data-stet-settings-model-select="compile"]')
+  assert.ok(select, 'compile model select dropdown renders in Settings -> Stet')
+  assert.ok(select.querySelector('option[value="deepseek/deepseek-chat"]'))
+  assert.ok(select.querySelector('option[value="google/gemini-2.5-flash"]'))
+
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set.call(select, 'google/gemini-2.5-flash')
+    select.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    await sleep(25)
+  })
+
+  assert.equal(savedCalls.length, 1)
+  assert.equal(savedCalls[0].compile.route, 'google/gemini-2.5-flash')
+  assert.equal(savedCalls[0].compile.enabled, true)
+  assert.match(container.querySelector('[data-stet-settings-active="compile"]').textContent, /google\/gemini-2\.5-flash/)
+})

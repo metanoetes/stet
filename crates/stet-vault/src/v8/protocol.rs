@@ -1589,6 +1589,112 @@ fn is_burst_stopword(word: &str) -> bool {
         || BURST_CONCEPT_STOPWORDS.binary_search(&word).is_ok()
 }
 
+fn burst_content_words(raw_text: &str) -> BTreeSet<String> {
+    let mut words = BTreeSet::new();
+    for raw_word in raw_text.split(|c: char| !(c.is_alphabetic() || c == '-')) {
+        let norm = raw_word.trim_matches('-').to_lowercase();
+        if (3..=32).contains(&norm.chars().count()) && !is_burst_stopword(&norm) {
+            words.insert(norm);
+        }
+    }
+    words
+}
+
+fn levenshtein_within(a: &str, b: &str, max_dist: usize) -> bool {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let alen = ac.len();
+    let blen = bc.len();
+    if alen.abs_diff(blen) > max_dist {
+        return false;
+    }
+    let mut prev: Vec<usize> = (0..=blen).collect();
+    let mut curr: Vec<usize> = vec![0; blen + 1];
+    for i in 1..=alen {
+        curr[0] = i;
+        let mut row_min = curr[0];
+        for j in 1..=blen {
+            let cost = usize::from(ac[i - 1] != bc[j - 1]);
+            curr[j] = (prev[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev[j - 1] + cost);
+            row_min = row_min.min(curr[j]);
+        }
+        if row_min > max_dist {
+            return false;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[blen] <= max_dist
+}
+
+/// True when a candidate ghost word is merely a mid-word prefix, truncation, or 1–2 char typo fix
+/// of a surviving word (e.g., `"sovreign"` -> `"sovereign"`, `"encryp"` -> `"encrypted"`).
+fn is_typo_or_prefix_of_surviving_word(word: &str, surviving_words: &BTreeSet<String>) -> bool {
+    let wlen = word.chars().count();
+    for sw in surviving_words {
+        if sw == word {
+            return true;
+        }
+        if wlen >= 4 && (sw.starts_with(word) || word.starts_with(sw.as_str())) {
+            return true;
+        }
+        let max_d = if wlen >= 7 { 2 } else if wlen >= 5 { 1 } else { 0 };
+        if max_d > 0 && levenshtein_within(word, sw, max_d) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Filter raw deleted-text concepts so only genuine abandoned concepts (not typo fixes or short
+/// keystroke backspace fragments) yield ghost `#meme` nodes.
+pub(crate) fn extract_substantive_ghost_concepts(
+    deleted_text: &str,
+    surviving_text: &str,
+    surviving_concepts: &BTreeSet<String>,
+    existing_meme_lookup: impl Fn(&str) -> bool,
+    max_concepts: usize,
+) -> Vec<String> {
+    if max_concepts == 0 || deleted_text.trim().is_empty() {
+        return Vec::new();
+    }
+    let deleted_words = burst_content_words(deleted_text);
+    let trimmed_len = deleted_text.trim().chars().count();
+    let is_substantive_span = trimmed_len >= 10 || deleted_words.len() >= 2;
+    let surviving_words = burst_content_words(surviving_text);
+
+    extract_burst_concepts(deleted_text, max_concepts.saturating_mul(2))
+        .into_iter()
+        .filter(|concept| {
+            if surviving_concepts.contains(concept) {
+                return false;
+            }
+            let parts: Vec<&str> = concept.split_whitespace().collect();
+            if parts.is_empty() {
+                return false;
+            }
+            // Drop typo/prefix edits of surviving words (e.g. "sovreign" -> "sovereign").
+            if parts
+                .iter()
+                .all(|p| is_typo_or_prefix_of_surviving_word(p, &surviving_words))
+            {
+                return false;
+            }
+            // A ghost must either match an existing vault #meme, be a multi-word concept phrase,
+            // or come from a substantive deleted span (>= 10 chars or >= 2 content words, >= 6-char word).
+            if existing_meme_lookup(concept) {
+                return true;
+            }
+            if parts.len() >= 2 {
+                return true;
+            }
+            is_substantive_span && parts[0].chars().count() >= 6
+        })
+        .take(max_concepts)
+        .collect()
+}
+
 /// Deterministic, zero-LLM concept/bigram extractor run on every sealed burst's text delta so
 /// fluent bursts and negative-space cuts immediately populate per-burst `#meme` subgraphs.
 pub(crate) fn extract_burst_concepts(raw_text: &str, max_concepts: usize) -> Vec<String> {
@@ -1737,13 +1843,7 @@ pub(crate) struct CompiledBurstsSummary {
     pub(crate) meme_node_ids: Vec<String>,
 }
 
-fn ensure_scoped_meme_in_tx(
-    tx: &Transaction<'_>,
-    raw_label: &str,
-    visibility: Visibility,
-    author_pubkey: &str,
-    now: i64,
-) -> Result<Option<String>, StoreError> {
+fn normalize_scoped_meme_label(raw_label: &str) -> Option<String> {
     let collapsed = raw_label
         .trim()
         .trim_start_matches('#')
@@ -1755,9 +1855,21 @@ fn ensure_scoped_meme_in_tx(
         .trim()
         .to_lowercase();
     if normalized.len() < 2 || normalized.chars().count() > 64 {
-        return Ok(None);
+        return None;
     }
+    Some(normalized)
+}
 
+/// Read-only lookup of an already-existing non-pruned `#meme` hub (respecting `vault_only`
+/// visibility isolation). Never mints new `#meme` nodes from raw keystroke bigrams.
+fn lookup_existing_scoped_meme_in_tx(
+    tx: &Transaction<'_>,
+    raw_label: &str,
+    visibility: Visibility,
+) -> Result<Option<String>, StoreError> {
+    let Some(normalized) = normalize_scoped_meme_label(raw_label) else {
+        return Ok(None);
+    };
     let existing_id: Option<String> = if visibility == Visibility::VaultOnly {
         tx.query_row(
             "SELECT id FROM nodes \
@@ -1783,7 +1895,20 @@ fn ensure_scoped_meme_in_tx(
         )
         .optional()?
     };
-    if let Some(id) = existing_id {
+    Ok(existing_id)
+}
+
+fn ensure_scoped_meme_in_tx(
+    tx: &Transaction<'_>,
+    raw_label: &str,
+    visibility: Visibility,
+    author_pubkey: &str,
+    now: i64,
+) -> Result<Option<String>, StoreError> {
+    let Some(normalized) = normalize_scoped_meme_label(raw_label) else {
+        return Ok(None);
+    };
+    if let Some(id) = lookup_existing_scoped_meme_in_tx(tx, &normalized, visibility)? {
         return Ok(Some(id));
     }
 
@@ -1884,6 +2009,64 @@ fn attach_burst_meme_witness_in_tx(
         )?;
     }
     Ok(arrow_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_meme_supersedes_in_tx(
+    tx: &Transaction<'_>,
+    kept_meme_id: &str,
+    deleted_meme_id: &str,
+    bot_pubkey: &str,
+    block_id: &str,
+    burst_ord: usize,
+    kept_label: &str,
+    deleted_label: &str,
+    now: i64,
+) -> Result<Option<String>, StoreError> {
+    if kept_meme_id.is_empty() || deleted_meme_id.is_empty() || kept_meme_id == deleted_meme_id {
+        return Ok(None);
+    }
+    let existing_arrow_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM arrows \
+             WHERE source_id = ?1 AND target_id = ?2 \
+               AND role = 'associative' AND type = 'supersedes' \
+               AND status <> 'pruned' AND valid_until IS NULL \
+             LIMIT 1",
+            params![kept_meme_id, deleted_meme_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing_arrow_id {
+        return Ok(Some(id));
+    }
+
+    let meta_str = json!({
+        "origin": "burst_rewrite_supersedes",
+        "block_id": block_id,
+        "burst_ord": burst_ord,
+    })
+    .to_string();
+    let arrow_id = insert_arrow_returning_id_in_tx(
+        tx,
+        &NewArrow {
+            id: String::new(),
+            source_id: kept_meme_id.to_owned(),
+            target_id: deleted_meme_id.to_owned(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Supersedes,
+            author_pubkey: bot_pubkey.to_owned(),
+            status: ArrowStatus::Proposed,
+            rationale: Some(format!(
+                "kept #{kept_label} superseded deleted #{deleted_label}"
+            )),
+            meta_json: Some(meta_str),
+            valid_from: now,
+            valid_until: None,
+            created_at: now,
+        },
+    )?;
+    Ok(Some(arrow_id))
 }
 
 pub(crate) fn rebuild_bursts_and_trace_in_tx(
@@ -2185,6 +2368,7 @@ pub(crate) fn rebuild_bursts_and_trace_in_tx(
         let mut bot_pubkey_opt: Option<String> = None;
         let mut prev_burst_node_id: Option<String> = None;
         let mut prev_block_burst: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut pending_block_ghosts: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
 
         for idx in 0..sealed_len {
             let draft = &drafts[idx];
@@ -2208,11 +2392,40 @@ pub(crate) fn rebuild_bursts_and_trace_in_tx(
 
             if let Some(existing_id) = existing_burst_id {
                 prev_burst_node_id = Some(existing_id.clone());
-                if !block_id.is_empty() && !slice.after_block_text.is_empty() {
-                    prev_block_burst.insert(
-                        block_id,
-                        (existing_id.clone(), slice.after_block_text.clone()),
-                    );
+                if !block_id.is_empty() {
+                    if draft.chars_inserted == 0 && draft.chars_deleted > 0 {
+                        let mut gstmt = tx.prepare(
+                            "SELECT m.id, m.content FROM arrows a \
+                             JOIN nodes m ON m.id = a.target_id \
+                             WHERE a.source_id = ?1 AND a.role = 'associative' \
+                               AND a.type = 'tagged_with' AND a.status <> 'pruned' \
+                               AND a.valid_until IS NULL AND a.ghost_hits > 0 AND a.canon_hits = 0 \
+                               AND m.kind = 'meme' \
+                             ORDER BY a.created_at, a.id LIMIT 3",
+                        )?;
+                        let rows = gstmt.query_map(params![&existing_id], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })?;
+                        let entry = pending_block_ghosts.entry(block_id.clone()).or_default();
+                        for row in rows {
+                            let pair = row?;
+                            if !entry.iter().any(|(gid, _)| gid == &pair.0) {
+                                entry.push(pair);
+                            }
+                        }
+                        if entry.len() > 3 {
+                            let keep_from = entry.len() - 3;
+                            entry.drain(0..keep_from);
+                        }
+                    } else if draft.chars_inserted > 0 {
+                        pending_block_ghosts.remove(&block_id);
+                    }
+                    if !slice.after_block_text.is_empty() {
+                        prev_block_burst.insert(
+                            block_id,
+                            (existing_id.clone(), slice.after_block_text.clone()),
+                        );
+                    }
                 }
                 burst_ids.push((idx + 1) as i64);
                 burst_node_ids.push(existing_id);
@@ -2421,23 +2634,101 @@ pub(crate) fn rebuild_bursts_and_trace_in_tx(
                 }
             }
 
-            // 3. Deterministic per-burst semantic `#meme` subgraph (for EVERY burst with words:
-            //    surviving text -> `canon_hits`, deleted negative-space text -> `ghost_hits`)
+            // 3. Zero-cost existing-#meme matching on sealed bursts:
+            //    NEVER mint brand-new `#meme` nodes out of raw regex bigrams; only match
+            //    already-existing `#meme` hubs in the vault (created by the batched LLM compiler
+            //    or human), wiring kept vs ghost witnesses and `[kept] --supersedes--> [deleted]`.
             let surviving_source = if !slice.inserted_text.trim().is_empty() {
                 slice.inserted_text.as_str()
+            } else if draft.chars_deleted > 0 && draft.chars_inserted == 0 {
+                ""
             } else {
                 slice.after_block_text.as_str()
             };
-            let surviving_concepts = extract_burst_concepts(surviving_source, 3);
+            let surviving_concepts = extract_burst_concepts(surviving_source, 4);
             let surviving_set: BTreeSet<String> = surviving_concepts.iter().cloned().collect();
-            let ghost_concepts: Vec<String> = extract_burst_concepts(&slice.deleted_text, 2)
-                .into_iter()
-                .filter(|c| !surviving_set.contains(c))
-                .collect();
+            let mut after_concept_set: BTreeSet<String> =
+                extract_burst_concepts(&slice.after_block_text, 6)
+                    .into_iter()
+                    .collect();
+            for c in &surviving_concepts {
+                after_concept_set.insert(c.clone());
+            }
+            let surviving_context = format!("{surviving_source}\n{}", slice.after_block_text);
+            let meme_exists = |label: &str| -> bool {
+                lookup_existing_scoped_meme_in_tx(tx, label, burst_visibility)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            };
+            let mut ghost_concepts: Vec<String> = extract_substantive_ghost_concepts(
+                &slice.deleted_text,
+                &surviving_context,
+                &surviving_set,
+                meme_exists,
+                3,
+            );
+            if !block_id.is_empty() && (is_rev || draft.chars_deleted >= 6) {
+                if let Some((_, prev_blk_text)) = prev_block_burst.get(&block_id) {
+                    if !prev_blk_text.trim().is_empty()
+                        && !slice.after_block_text.trim().is_empty()
+                        && prev_blk_text.trim() != slice.after_block_text.trim()
+                    {
+                        for prev_c in extract_substantive_ghost_concepts(
+                            prev_blk_text,
+                            &slice.after_block_text,
+                            &after_concept_set,
+                            meme_exists,
+                            3,
+                        ) {
+                            if ghost_concepts.len() >= 3 {
+                                break;
+                            }
+                            if !ghost_concepts.contains(&prev_c) {
+                                ghost_concepts.push(prev_c);
+                            }
+                        }
+                    }
+                }
+            }
+            ghost_concepts.truncate(3);
 
-            if burst_visibility != Visibility::VaultOnly
-                && (!surviving_concepts.is_empty() || !ghost_concepts.is_empty())
+            // Match ONLY already-existing vault `#meme` hubs; leave all new meme extraction to the LLM batcher.
+            let matched_kept: Vec<(String, String)> = if burst_visibility != Visibility::VaultOnly {
+                let mut out = Vec::new();
+                for label in &surviving_concepts {
+                    if let Some(meme_id) =
+                        lookup_existing_scoped_meme_in_tx(tx, label, burst_visibility)?
+                    {
+                        if !out.iter().any(|(id, _)| id == &meme_id) {
+                            out.push((meme_id, label.clone()));
+                        }
+                    }
+                }
+                out
+            } else {
+                Vec::new()
+            };
+            let matched_ghosts: Vec<(String, String)> = if burst_visibility != Visibility::VaultOnly
             {
+                let mut out = Vec::new();
+                for label in &ghost_concepts {
+                    if let Some(meme_id) =
+                        lookup_existing_scoped_meme_in_tx(tx, label, burst_visibility)?
+                    {
+                        if !matched_kept.iter().any(|(id, _)| id == &meme_id)
+                            && !out.iter().any(|(id, _)| id == &meme_id)
+                        {
+                            out.push((meme_id, label.clone()));
+                        }
+                    }
+                }
+                out
+            } else {
+                Vec::new()
+            };
+
+            if !matched_kept.is_empty() || !matched_ghosts.is_empty() {
                 let bot_pubkey = match bot_pubkey_opt {
                     Some(ref pk) => pk.clone(),
                     None => {
@@ -2448,45 +2739,84 @@ pub(crate) fn rebuild_bursts_and_trace_in_tx(
                     }
                 };
 
-                for label in &surviving_concepts {
-                    if let Some(meme_id) = ensure_scoped_meme_in_tx(
+                for (meme_id, label) in &matched_kept {
+                    attach_burst_meme_witness_in_tx(
                         tx,
-                        label,
-                        burst_visibility,
+                        &burst_node_id,
+                        meme_id,
                         &bot_pubkey,
+                        true,
+                        &format!("burst #{} matched existing #{label}", idx + 1),
                         burst_ts,
-                    )? {
-                        attach_burst_meme_witness_in_tx(
-                            tx,
-                            &burst_node_id,
-                            &meme_id,
-                            &bot_pubkey,
-                            true,
-                            &format!("burst #{} concept: #{label}", idx + 1),
-                            burst_ts,
-                        )?;
-                        meme_id_set.insert(meme_id);
-                    }
+                    )?;
+                    meme_id_set.insert(meme_id.clone());
                 }
 
-                for label in &ghost_concepts {
-                    if let Some(meme_id) = ensure_scoped_meme_in_tx(
+                for (meme_id, label) in &matched_ghosts {
+                    attach_burst_meme_witness_in_tx(
                         tx,
-                        label,
-                        burst_visibility,
+                        &burst_node_id,
+                        meme_id,
                         &bot_pubkey,
+                        false,
+                        &format!("burst #{} cut existing #{label}", idx + 1),
                         burst_ts,
-                    )? {
-                        attach_burst_meme_witness_in_tx(
+                    )?;
+                    meme_id_set.insert(meme_id.clone());
+                }
+
+                // Wire `[kept meme] --supersedes--> [deleted/ghost meme]` for matched existing hubs.
+                if !matched_kept.is_empty() && !matched_ghosts.is_empty() {
+                    for (g_idx, (ghost_id, ghost_label)) in
+                        matched_ghosts.iter().enumerate().take(3)
+                    {
+                        let (kept_id, kept_label) =
+                            &matched_kept[g_idx.min(matched_kept.len() - 1)];
+                        attach_meme_supersedes_in_tx(
                             tx,
-                            &burst_node_id,
-                            &meme_id,
+                            kept_id,
+                            ghost_id,
                             &bot_pubkey,
-                            false,
-                            &format!("burst #{} negative-space cut: #{label}", idx + 1),
-                            burst_ts,
+                            &block_id,
+                            idx,
+                            kept_label,
+                            ghost_label,
+                            burst_ts + 2,
                         )?;
-                        meme_id_set.insert(meme_id);
+                    }
+                }
+                if matched_kept.is_empty() && !matched_ghosts.is_empty() {
+                    if !block_id.is_empty() {
+                        let entry = pending_block_ghosts.entry(block_id.clone()).or_default();
+                        for pair in matched_ghosts {
+                            if !entry.iter().any(|(gid, _)| gid == &pair.0) {
+                                entry.push(pair);
+                            }
+                        }
+                        if entry.len() > 3 {
+                            let keep_from = entry.len() - 3;
+                            entry.drain(0..keep_from);
+                        }
+                    }
+                } else if !matched_kept.is_empty() && !block_id.is_empty() {
+                    if let Some(pending_ghosts) = pending_block_ghosts.remove(&block_id) {
+                        for (g_idx, (ghost_id, ghost_label)) in
+                            pending_ghosts.into_iter().enumerate().take(3)
+                        {
+                            let (kept_id, kept_label) =
+                                &matched_kept[g_idx.min(matched_kept.len() - 1)];
+                            attach_meme_supersedes_in_tx(
+                                tx,
+                                kept_id,
+                                &ghost_id,
+                                &bot_pubkey,
+                                &block_id,
+                                idx,
+                                kept_label,
+                                &ghost_label,
+                                burst_ts + 2,
+                            )?;
+                        }
                     }
                 }
             }
@@ -3670,8 +4000,9 @@ impl Vault {
             };
 
             let mut arrows: Vec<Arrow> = all_arrows
-                .into_iter()
+                .iter()
                 .filter(|a| focal_ids.contains(&a.source_id) || focal_ids.contains(&a.target_id))
+                .cloned()
                 .collect();
 
             let mut connected_ids: BTreeSet<String> = BTreeSet::new();
@@ -3710,6 +4041,60 @@ impl Vault {
                     !hidden_connected.contains(&a.source_id)
                         && !hidden_connected.contains(&a.target_id)
                 });
+            }
+
+            // Include `#meme -> #meme` semantic/supersession arrows between memes in scope,
+            // plus 1-hop readable `#meme` endpoints connected via `supersedes` so ghost/deleted
+            // versions replaced by a kept meme always ride along into the graph.
+            let mut meme_id_set: BTreeSet<String> = meme_nodes
+                .iter()
+                .filter(|n| n.kind == NodeKind::Meme)
+                .map(|n| n.id.clone())
+                .collect();
+            let mut loaded_node_ids: BTreeSet<String> =
+                meme_nodes.iter().map(|n| n.id.clone()).collect();
+            let mut extra_meme_ids: BTreeSet<String> = BTreeSet::new();
+            for a in &all_arrows {
+                if a.valid_until.is_some() || a.arrow_type != ArrowType::Supersedes {
+                    continue;
+                }
+                let src_in = meme_id_set.contains(&a.source_id);
+                let dst_in = meme_id_set.contains(&a.target_id);
+                if src_in && !dst_in && !loaded_node_ids.contains(&a.target_id) {
+                    extra_meme_ids.insert(a.target_id.clone());
+                } else if dst_in && !src_in && !loaded_node_ids.contains(&a.source_id) {
+                    extra_meme_ids.insert(a.source_id.clone());
+                }
+            }
+            for mid in extra_meme_ids {
+                if let Some(node) = conn
+                    .query_row(
+                        &format!(
+                            "SELECT {N_COLS} FROM nodes n \
+                             JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                             WHERE n.id = ?1 AND n.kind = 'meme' AND {READABLE_PRED}"
+                        ),
+                        params![mid],
+                        row_to_node,
+                    )
+                    .optional()?
+                {
+                    meme_id_set.insert(node.id.clone());
+                    loaded_node_ids.insert(node.id.clone());
+                    meme_nodes.push(node);
+                }
+            }
+
+            let mut seen_arrow_ids: BTreeSet<String> =
+                arrows.iter().map(|a| a.id.clone()).collect();
+            for a in &all_arrows {
+                if a.valid_until.is_some() || seen_arrow_ids.contains(&a.id) {
+                    continue;
+                }
+                if meme_id_set.contains(&a.source_id) && meme_id_set.contains(&a.target_id) {
+                    seen_arrow_ids.insert(a.id.clone());
+                    arrows.push(a.clone());
+                }
             }
 
             let mut meme_prompt_hits: BTreeMap<String, usize> = BTreeMap::new();
@@ -4652,6 +5037,18 @@ impl Vault {
         request: ProposeArrowRequest,
         model: Option<&str>,
     ) -> Result<Arrow, StoreError> {
+        self.propose_arrow_for_model_with_witness(request, model, None)
+    }
+
+    /// Create a proposal-only `Arrow` with optional `survived` witness semantics (`Some(false)`
+    /// records a negative-space ghost cut witness and `ghost_hits += 1`; `Some(true)` records a
+    /// surviving witness and `canon_hits += 1`).
+    pub fn propose_arrow_for_model_with_witness(
+        &self,
+        request: ProposeArrowRequest,
+        model: Option<&str>,
+        survived: Option<bool>,
+    ) -> Result<Arrow, StoreError> {
         const MAX_PROPOSED_BOT_ARROWS_PER_HOUR: usize = 32;
         const MAX_OPEN_PROPOSED_ARROWS_PER_NODE: usize = 32;
         const ONE_HOUR_MS: i64 = 3_600_000;
@@ -4828,23 +5225,48 @@ impl Vault {
                 }
             }
 
+            let meta_json = match (request.arrow_type == ArrowType::TaggedWith, survived) {
+                (true, Some(false)) => {
+                    Some(r#"{"origin":"negative_space_cut","survived":false}"#.to_owned())
+                }
+                (true, Some(true)) => {
+                    Some(r#"{"origin":"llm_compile","survived":true}"#.to_owned())
+                }
+                _ => None,
+            };
             let arrow_id = insert_arrow_returning_id_in_tx(
                 tx,
                 &NewArrow {
                     id: String::new(),
-                    source_id,
+                    source_id: source_id.clone(),
                     target_id,
                     role: request.role,
-                    arrow_type: request.arrow_type,
+                    arrow_type: request.arrow_type.clone(),
                     author_pubkey: bot.pubkey,
                     status: ArrowStatus::Proposed,
                     rationale: Some(rationale),
-                    meta_json: None,
+                    meta_json,
                     valid_from: now,
                     valid_until: None,
                     created_at: now,
                 },
             )?;
+            if request.arrow_type == ArrowType::TaggedWith {
+                if let Some(is_survived) = survived {
+                    upsert_witness_if_source_node_in_tx(tx, &source_id, &arrow_id, is_survived, now)?;
+                    if is_survived {
+                        tx.execute(
+                            "UPDATE arrows SET canon_hits = canon_hits + 1 WHERE id = ?1",
+                            params![arrow_id],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "UPDATE arrows SET ghost_hits = ghost_hits + 1 WHERE id = ?1",
+                            params![arrow_id],
+                        )?;
+                    }
+                }
+            }
             arrow_in_tx(tx, &arrow_id)?
                 .ok_or_else(|| StoreError::Internal("proposed arrow vanished".into()))
         })

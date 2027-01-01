@@ -1258,6 +1258,16 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             let type_text = string_param(&params, "type")?;
             let rationale = string_param(&params, "rationale")?;
             let model = optional_model_param(&params)?;
+            let survived = match params.get("survived") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => {
+                    return Err(RpcError::new(
+                        "invalid_params",
+                        "params.survived must be a boolean",
+                    ))
+                }
+            };
             let role = ArrowRole::parse(&role_text).ok_or_else(|| {
                 RpcError::new(
                     "invalid_params",
@@ -1271,7 +1281,7 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                 )
             })?;
             let arrow = vault
-                .propose_arrow_for_model(
+                .propose_arrow_for_model_with_witness(
                     ProposeArrowRequest {
                         source_id,
                         target_id,
@@ -1280,6 +1290,7 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
                         rationale,
                     },
                     model.as_deref(),
+                    survived,
                 )
                 .map_err(|err| match err {
                     StoreError::InvalidInput(msg)

@@ -196,10 +196,6 @@ body:not([data-ds-dark-theme]) {
   color: var(--dsw-alias-label-primary) !important;
   background: var(--dsw-alias-state-business-tertiary) !important;
 }
-/* Subtle black & gold polish for Stet Essay Workbench margin rail */
-body[data-ds-dark-theme] .stet-wb-marginRail {
-  background: rgba(12, 12, 11, 0.82);
-}
 `.trim()
 
     function normalizeDocumentTitle(rawTitle) {

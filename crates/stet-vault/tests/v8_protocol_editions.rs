@@ -1508,8 +1508,8 @@ fn every_burst_compiles_into_dag_nodes_with_canon_and_ghost_memes_dpo_pairs_and_
     );
     assert_eq!(pulse.minted_burst_node_ids.len(), 2);
     assert!(
-        !pulse.meme_node_ids.is_empty(),
-        "substantive bursts must deterministically extract #meme concept nodes"
+        pulse.meme_node_ids.is_empty(),
+        "raw keystroke bursts must NOT mint naive regex bigram #meme nodes without an LLM or existing hub"
     );
 
     let bg = vault
@@ -1547,23 +1547,92 @@ fn every_burst_compiles_into_dag_nodes_with_canon_and_ghost_memes_dpo_pairs_and_
         "Centralized cloud platforms mediate memory."
     );
 
-    // Burst 1 (fluent!) has surviving canon meme witnesses (`survived == true`, `canon_hits >= 1`),
-    // while Burst 2 also records negative-space ghost witnesses (`survived == false`, `ghost_hits >= 1`)
-    // for the deleted "centralized cloud" / "cloud platforms" phrasing!
-    assert!(bg
-        .witnesses
-        .iter()
-        .any(|w| w.content_node_id == *b1_id && w.survived));
-    assert!(bg
+    // LLM episode compiler ensures real semantic #memes and attaches kept (`survived=true`) +
+    // ghost (`survived=false`) witnesses plus `[kept meme] --supersedes--> [deleted ghost meme]`!
+    let kept_meme = vault
+        .ensure_meme(stet_vault::v8::EnsureMemeRequest {
+            label: "epistemic sovereignty".into(),
+            by_human: false,
+            formula: None,
+        })
+        .unwrap();
+    let ghost_meme = vault
+        .ensure_meme(stet_vault::v8::EnsureMemeRequest {
+            label: "centralized cloud".into(),
+            by_human: false,
+            formula: None,
+        })
+        .unwrap();
+    vault
+        .propose_arrow_for_model_with_witness(
+            ProposeArrowRequest {
+                source_id: b2_id.clone(),
+                target_id: kept_meme.node.id.clone(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::TaggedWith,
+                rationale: "kept concept".into(),
+            },
+            Some("deepseek/deepseek-chat"),
+            Some(true),
+        )
+        .unwrap();
+    vault
+        .propose_arrow_for_model_with_witness(
+            ProposeArrowRequest {
+                source_id: b2_id.clone(),
+                target_id: ghost_meme.node.id.clone(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::TaggedWith,
+                rationale: "negative-space ghost cut".into(),
+            },
+            Some("deepseek/deepseek-chat"),
+            Some(false),
+        )
+        .unwrap();
+    vault
+        .propose_arrow_for_model(
+            ProposeArrowRequest {
+                source_id: kept_meme.node.id.clone(),
+                target_id: ghost_meme.node.id.clone(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::Supersedes,
+                rationale: "kept #epistemic sovereignty superseded deleted #centralized cloud".into(),
+            },
+            Some("deepseek/deepseek-chat"),
+        )
+        .unwrap();
+
+    let bg_compiled = vault
+        .burst_graph(BurstGraphRequest {
+            doc_id: Some(doc.id.clone()),
+        })
+        .unwrap();
+    assert!(bg_compiled
         .witnesses
         .iter()
         .any(|w| w.content_node_id == *b2_id && w.survived));
-    assert!(bg
+    assert!(bg_compiled
         .witnesses
         .iter()
         .any(|w| w.content_node_id == *b2_id && !w.survived));
-    assert!(bg.arrows.iter().any(|a| a.canon_hits >= 1));
-    assert!(bg.arrows.iter().any(|a| a.ghost_hits >= 1));
+    assert!(bg_compiled.arrows.iter().any(|a| a.canon_hits >= 1));
+    assert!(bg_compiled.arrows.iter().any(|a| a.ghost_hits >= 1));
+
+    let meme_ids: std::collections::BTreeSet<&str> = bg_compiled
+        .meme_nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Meme)
+        .map(|n| n.id.as_str())
+        .collect();
+    assert!(
+        bg_compiled.arrows.iter().any(|a| {
+            a.role == ArrowRole::Associative
+                && a.arrow_type == ArrowType::Supersedes
+                && meme_ids.contains(a.source_id.as_str())
+                && meme_ids.contains(a.target_id.as_str())
+        }),
+        "burst_graph must include persisted `[kept meme] --supersedes--> [deleted ghost meme]` arrows"
+    );
 
     // Settle Edition 1 -> settled block links back to BOTH L2 burst nodes via `compilation.compiles_from`,
     // while `.stet.jsonl` public export still never leaks raw `staged` keystroke burst snapshots!
@@ -1596,6 +1665,152 @@ fn every_burst_compiles_into_dag_nodes_with_canon_and_ghost_memes_dpo_pairs_and_
     let exported = vault.export_jsonl().unwrap();
     assert!(!exported.jsonl.contains(b1_id));
     assert!(!exported.jsonl.contains(b2_id));
+}
+
+#[test]
+fn ghost_memes_ignore_typo_noise_and_wire_supersedes_across_cut_then_replace() {
+    use std::collections::BTreeMap;
+    use stet_vault::v8::BurstGraphRequest;
+    let vault = open_vault();
+    let doc = vault
+        .create_document(CreateDocumentRequest {
+            text: "# Ghost Filter Test".into(),
+            kind: Some(NodeKind::Motif),
+            visibility: Some(Visibility::Public),
+            meta: None,
+            local_meta: Some(json!({ "essay": true })),
+        })
+        .unwrap();
+
+    // 1. Typo & prefix deletions ("sovreign" -> "sovereign", "encryp" -> "encrypted", short "th")
+    //    must NOT yield ghost #meme nodes — only real abandoned concepts count as ghosts.
+    vault
+        .ingest_v8_pulse(json!({
+            "batch": {
+                "schema": "stet.pulse.batch.v1",
+                "session_id": "sess_typo_filter",
+                "doc_id": doc.id,
+                "batch_seq": 1,
+                "close_reason": "manual",
+                "events": [
+                    {
+                        "seq": 1,
+                        "node_id": "b_typo",
+                        "hw_ts_us": 1_000_000,
+                        "edit": {
+                            "inserted": "Local encrypted sovereign vaults.",
+                            "deleted": "sovreign encryp th"
+                        },
+                        "block_text": "Local encrypted sovereign vaults."
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+    let bg_typo = vault
+        .burst_graph(BurstGraphRequest {
+            doc_id: Some(doc.id.clone()),
+        })
+        .unwrap();
+    let ghost_arrows_typo: Vec<_> = bg_typo
+        .arrows
+        .iter()
+        .filter(|a| a.arrow_type == ArrowType::TaggedWith && a.ghost_hits > 0 && a.canon_hits == 0)
+        .collect();
+    assert!(
+        ghost_arrows_typo.is_empty(),
+        "typo/prefix backspaces must not create ghost #meme nodes, got: {ghost_arrows_typo:?}"
+    );
+
+    // 2. Seed two known vault `#meme` hubs; a pure-cut burst deleting one ("centralized cloud")
+    //    followed on the same block by a replacement mentioning the other ("local cryptography")
+    //    matches existing hubs at $0 and links `[kept meme] --supersedes--> [deleted ghost meme]`.
+    vault
+        .ensure_meme(stet_vault::v8::EnsureMemeRequest {
+            label: "centralized cloud".into(),
+            by_human: false,
+            formula: None,
+        })
+        .unwrap();
+    vault
+        .ensure_meme(stet_vault::v8::EnsureMemeRequest {
+            label: "local cryptography".into(),
+            by_human: false,
+            formula: None,
+        })
+        .unwrap();
+    vault
+        .ingest_v8_pulse(json!({
+            "batch": {
+                "schema": "stet.pulse.batch.v1",
+                "session_id": "sess_typo_filter",
+                "doc_id": doc.id,
+                "batch_seq": 2,
+                "close_reason": "manual",
+                "events": [
+                    {
+                        "seq": 2,
+                        "node_id": "b_cut",
+                        "hw_ts_us": 20_000_000,
+                        "edit": {
+                            "inserted": "",
+                            "deleted": "Centralized cloud brokers"
+                        },
+                        "block_text": ""
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+    vault
+        .ingest_v8_pulse(json!({
+            "batch": {
+                "schema": "stet.pulse.batch.v1",
+                "session_id": "sess_typo_filter",
+                "doc_id": doc.id,
+                "batch_seq": 3,
+                "close_reason": "manual",
+                "events": [
+                    {
+                        "seq": 3,
+                        "node_id": "b_cut",
+                        "hw_ts_us": 35_000_000,
+                        "edit": {
+                            "inserted": "Federated local cryptography",
+                            "deleted": ""
+                        },
+                        "block_text": "Federated local cryptography"
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+    let bg_cut = vault
+        .burst_graph(BurstGraphRequest {
+            doc_id: Some(doc.id.clone()),
+        })
+        .unwrap();
+    let meme_by_id: BTreeMap<&str, &str> = bg_cut
+        .meme_nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Meme)
+        .map(|n| (n.id.as_str(), n.content.as_str()))
+        .collect();
+    let has_cross_burst_supersedes = bg_cut.arrows.iter().any(|a| {
+        if a.role != ArrowRole::Associative || a.arrow_type != ArrowType::Supersedes {
+            return false;
+        }
+        let src_lbl = meme_by_id.get(a.source_id.as_str()).copied().unwrap_or("");
+        let dst_lbl = meme_by_id.get(a.target_id.as_str()).copied().unwrap_or("");
+        (src_lbl.contains("federated") || src_lbl.contains("cryptography"))
+            && (dst_lbl.contains("centralized") || dst_lbl.contains("brokers") || dst_lbl.contains("cloud"))
+    });
+    assert!(
+        has_cross_burst_supersedes,
+        "pure cut followed by replacement on the same block must wire `[kept meme] --supersedes--> [deleted ghost meme]`"
+    );
 }
 
 #[test]

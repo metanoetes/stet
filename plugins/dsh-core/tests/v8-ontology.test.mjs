@@ -482,6 +482,167 @@ test('enqueueMintedBursts compiles fluent zero-friction bursts into #meme hubs a
     ),
     'fluent zero-friction burst node is wired directly into cross-text semantic relations',
   )
+
+  // Revision burst with both kept and deleted (ghost) text extracts ghost_memes + `[kept] --supersedes--> [deleted]`
+  state.nodes.push({
+    id: 'burst_rewrite_2',
+    kind: 'snapshot',
+    parent_id: 'essay_fluent',
+    content: '+ Local encryption guarantees autonomy.  (− Cloud custody scales fast.)',
+    visibility: 'staged',
+    meta_json: JSON.stringify({
+      snapshot_role: 'l2_burst',
+      burst: {
+        burst_ord: 1,
+        block_id: 'b_0',
+        high_friction: false,
+        is_revision: true,
+        posture: 'revision',
+        inserted_text: 'Local encryption guarantees autonomy.',
+        deleted_text: 'Cloud custody scales fast.',
+      },
+    }),
+    local_meta_json: '{"board":"burst"}',
+    created_at: 1700000000300,
+  })
+
+  const compilerGhost = createV8OntologyCompiler({
+    getHostCall: () => hostCall,
+    getLlm: () => fakeLlm,
+    config: { ontology: { model: { provider: 'deepseek', model: 'deepseek-chat' } } },
+    callModel: async ({ prompt }) => {
+      assert.match(prompt.user, /Deleted \(ghost\): Cloud custody scales fast\./)
+      return {
+        ok: true,
+        text: JSON.stringify({
+          action: 'COMPILE',
+          blocks: [
+            {
+              node_id: 'burst_rewrite_2',
+              memes: ['local encryption'],
+              ghost_memes: ['cloud custody'],
+              meme_relations: [
+                {
+                  source: 'local encryption',
+                  target: 'cloud custody',
+                  type: 'supersedes',
+                  rationale: 'Local encryption replaced abandoned cloud custody framing.',
+                },
+              ],
+            },
+          ],
+        }),
+      }
+    },
+  })
+
+  const resGhost = await compilerGhost.enqueueMintedBursts({
+    docId: 'essay_fluent',
+    burstNodeIds: ['burst_rewrite_2'],
+  })
+  assert.equal(resGhost.action, 'COMPILE')
+  const keptNode = state.nodes.find((n) => n.kind === 'meme' && n.content === 'local encryption')
+  const ghostNode = state.nodes.find((n) => n.kind === 'meme' && n.content === 'cloud custody')
+  assert.ok(keptNode && ghostNode, 'both kept and ghost #memes are ensured')
+  assert.ok(
+    state.arrows.some(
+      (a) => a.source_id === keptNode.id && a.target_id === ghostNode.id && a.type === 'supersedes',
+    ),
+    'kept meme supersedes deleted ghost meme in vault arrows',
+  )
+
+  // Debounced episode batching: 3 rapid bursts coalesce into ONE single LLM batch call
+  // passing current draft text + all 3 bursts, tagging kept (survived:true) & ghost (survived:false)!
+  state.nodes.push(
+    {
+      id: 'burst_ep_1',
+      kind: 'snapshot',
+      parent_id: 'essay_fluent',
+      content: 'First draft leans on centralized APIs.',
+      visibility: 'staged',
+      meta_json: JSON.stringify({
+        snapshot_role: 'l2_burst',
+        burst: { burst_ord: 2, block_id: 'b_1', posture: 'fluent', inserted_text: 'First draft leans on centralized APIs.', deleted_text: '' },
+      }),
+      local_meta_json: '{"board":"burst"}',
+      created_at: 1700000000400,
+    },
+    {
+      id: 'burst_ep_2',
+      kind: 'snapshot',
+      parent_id: 'essay_fluent',
+      content: '[cut] − centralized APIs',
+      visibility: 'staged',
+      meta_json: JSON.stringify({
+        snapshot_role: 'l2_burst',
+        burst: { burst_ord: 3, block_id: 'b_1', posture: 'cut', inserted_text: '', deleted_text: 'centralized APIs' },
+      }),
+      local_meta_json: '{"board":"burst"}',
+      created_at: 1700000000450,
+    },
+    {
+      id: 'burst_ep_3',
+      kind: 'snapshot',
+      parent_id: 'essay_fluent',
+      content: 'Local-first keys eliminate custody risk.',
+      visibility: 'staged',
+      meta_json: JSON.stringify({
+        snapshot_role: 'l2_burst',
+        burst: { burst_ord: 4, block_id: 'b_1', posture: 'fluent', inserted_text: 'Local-first keys eliminate custody risk.', deleted_text: '' },
+      }),
+      local_meta_json: '{"board":"burst"}',
+      created_at: 1700000000500,
+    },
+  )
+
+  let batchCallCount = 0
+  let batchPromptUser = ''
+  const proposedPayloads = []
+  const batchCompiler = createV8OntologyCompiler({
+    getHostCall: () => async (method, params) => {
+      if (method === 'propose_arrow') proposedPayloads.push(params)
+      return hostCall(method, params)
+    },
+    getLlm: () => fakeLlm,
+    episodeDebounceMs: 35,
+    config: { ontology: { model: { provider: 'deepseek', model: 'deepseek-chat' } } },
+    callModel: async ({ prompt }) => {
+      batchCallCount += 1
+      batchPromptUser = prompt.user
+      return {
+        ok: true,
+        text: JSON.stringify({
+          action: 'COMPILE',
+          memes: ['self-custody keys'],
+          ghost_memes: ['centralized api dependency'],
+          meme_relations: [
+            {
+              source: 'self-custody keys',
+              target: 'centralized api dependency',
+              type: 'supersedes',
+              rationale: 'Self-custody keys replaced abandoned centralized API dependency.',
+            },
+          ],
+        }),
+      }
+    },
+  })
+
+  batchCompiler.scheduleBurstEpisode({ docId: 'essay_fluent', burstNodeIds: ['burst_ep_1'] })
+  batchCompiler.scheduleBurstEpisode({ docId: 'essay_fluent', burstNodeIds: ['burst_ep_2'] })
+  batchCompiler.scheduleBurstEpisode({ docId: 'essay_fluent', burstNodeIds: ['burst_ep_3'] })
+  await new Promise((r) => setTimeout(r, 90))
+  await batchCompiler.dispose()
+
+  assert.equal(batchCallCount, 1, '3 rapid bursts must coalesce into ONE debounced LLM episode batch')
+  assert.match(batchPromptUser, /burst_ep_1/)
+  assert.match(batchPromptUser, /burst_ep_2/)
+  assert.match(batchPromptUser, /burst_ep_3/)
+  assert.ok(proposedPayloads.some((p) => p.type === 'tagged_with' && p.survived === true))
+  assert.ok(proposedPayloads.some((p) => p.type === 'tagged_with' && p.survived === false))
+  assert.ok(proposedPayloads.some((p) => p.type === 'supersedes'))
+
+  await compilerGhost.dispose()
   await compiler.dispose()
 })
 

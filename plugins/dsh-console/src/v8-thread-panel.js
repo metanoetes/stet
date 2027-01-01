@@ -1325,7 +1325,7 @@ export function createThreadBreakdownPanel(React, options = {}) {
                       className: 'stet-tp-btn',
                       'aria-pressed': showBurstMap ? 'true' : 'false',
                       onClick: () => setShowBurstMap((v) => !v),
-                    }, showBurstMap ? 'Hide Burst Map' : '◈ Burst Trajectory') : null)),
+                    }, showBurstMap ? 'Hide Meme Graph' : '◈ Meme Graph') : null)),
                 showBurstMap ? h(BurstSemanticMap, {
                   callV8,
                   activeDocId: model.draftSummary.docId,

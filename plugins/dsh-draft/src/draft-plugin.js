@@ -9,6 +9,8 @@ import { createHeadModeStore, HEAD_MODE_V8 } from '../../../packages/ui-shared/s
 import { registerDraftBridge } from '../../../packages/ui-shared/src/draft-bridge.js'
 import { attachPromptTrace, getActiveComposer, mountV8EssayEditor } from './composer.js'
 import {
+  STET_BURST_MAP_TAB_ID,
+  STET_BURST_MAP_TAB_KIND,
   STET_DRAFT_TAB_ID,
   STET_DRAFT_TAB_KIND,
   createV8Palette,
@@ -30,12 +32,16 @@ export function createDraftPlugin(React, runtimeOptions = {}) {
     inject: ['slots'],
     apply(ctx, config) {
       headMode.configure(config ?? { v8Field: true })
-      const has = (name) => ctx && typeof ctx.get === 'function' && ctx.get(name) !== undefined && ctx.get(name) !== null
-      const slots = has('slots') ? ctx.get('slots') : ctx.slots
-      const layout = has('layout') ? ctx.get('layout') : ctx.layout
-      const sidebarRight = has('sidebarRight') ? ctx.get('sidebarRight') : ctx.sidebarRight
-      const sidebarRightTabs = has('sidebarRightTabs') ? ctx.get('sidebarRightTabs') : ctx.sidebarRightTabs
-      if (!slots || typeof slots.inject !== 'function') return null
+      const readService = (targetCtx, name) => {
+        if (!targetCtx) return undefined
+        if (typeof targetCtx.get === 'function') return targetCtx.get(name)
+        return targetCtx[name]
+      }
+      const slots = readService(ctx, 'slots')
+      const layout = readService(ctx, 'layout')
+      const sidebarRight = readService(ctx, 'sidebarRight')
+      const sidebarRightTabs = readService(ctx, 'sidebarRightTabs')
+      if (!slots || typeof slots.inject !== 'function') return
 
       const legacyDisposers = []
       let nativeRegistered = false
@@ -51,8 +57,8 @@ export function createDraftPlugin(React, runtimeOptions = {}) {
         if (nativeRegistered || !sr || !srTabs || typeof srTabs.register !== 'function') return false
         nativeRegistered = true
         disposeLegacyPortals()
-        const srLayout = (srCtx && typeof srCtx.get === 'function' ? srCtx.get('layout') : srCtx?.layout) || layout
-        const srSlots = (srCtx && typeof srCtx.get === 'function' ? srCtx.get('slots') : srCtx?.slots) || slots
+        const srLayout = readService(srCtx, 'layout') || layout
+        const srSlots = readService(srCtx, 'slots') || slots
 
         const registerEffect = (fn, label) => {
           if (typeof srCtx?.effect === 'function') srCtx.effect(fn, label)
@@ -76,6 +82,22 @@ export function createDraftPlugin(React, runtimeOptions = {}) {
           }],
         }), 'stet-draft: sidebarRight draft tab type')
 
+        registerEffect(() => srTabs.register({
+          id: STET_BURST_MAP_TAB_ID,
+          kind: STET_BURST_MAP_TAB_KIND,
+          multiple: false,
+          priority: 'extension',
+          keepMounted: true,
+          title: () => 'Meme Graph',
+          guide: [{
+            id: 'burst-map',
+            order: 6,
+            title: () => 'Meme Graph',
+            description: () => 'Semantic #meme graph from kept text, ghost cuts, and supersedes chains',
+            icon: v8Palette.BurstMapTabIcon,
+          }],
+        }), 'stet-draft: sidebarRight burst-map tab type')
+
         if (typeof sr.registerCloseHandler === 'function') {
           registerEffect(() => sr.registerCloseHandler(STET_DRAFT_TAB_KIND, (sessionId, tab) => {
             v8Palette.handleDraftTabClosed({ sessionId, tab, sidebarRight: sr })
@@ -91,6 +113,16 @@ export function createDraftPlugin(React, runtimeOptions = {}) {
           name: 'sidebar.right.pane.tab.title',
           key: STET_DRAFT_TAB_ID,
         }, v8Palette.DraftTabTitle))
+
+        srSlots.inject('sidebar.right.pane.tab', () => srSlots.register({
+          name: 'sidebar.right.pane.tab',
+          key: STET_BURST_MAP_TAB_ID,
+        }, v8Palette.BurstMapTabBody))
+
+        srSlots.inject('sidebar.right.pane.tab.title', () => srSlots.register({
+          name: 'sidebar.right.pane.tab.title',
+          key: STET_BURST_MAP_TAB_ID,
+        }, v8Palette.BurstMapTabTitle))
 
         const DraftCoordinator = v8Palette.createDraftSessionCoordinator({
           sidebarRight: sr,
@@ -129,13 +161,54 @@ export function createDraftPlugin(React, runtimeOptions = {}) {
           }
         }
 
+        const openBurstMapPanel = ({ sessionId, docId } = {}) => {
+          const targetSessionId = (typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null)
+            || sr.mounted?.getSnapshot?.()
+            || v8Palette.paletteStore.getLastActiveSessionId?.()
+            || null
+          if (docId && targetSessionId) {
+            v8Palette.paletteStore.bindSession(targetSessionId, docId)
+          }
+          if (!targetSessionId) return
+          if (srLayout && typeof srLayout.selectPanel === 'function') {
+            try { srLayout.selectPanel(null) } catch { /* ignore */ }
+          }
+          const existingTabs = typeof sr.tabsIn === 'function' ? (sr.tabsIn(targetSessionId) || []) : []
+          const existingMapTab = existingTabs.find((t) => t && t.kind === STET_BURST_MAP_TAB_KIND)
+          if (existingMapTab) {
+            try {
+              if (typeof sr.isExpanded === 'function' && !sr.isExpanded()) sr.toggleExpanded?.()
+              sr.focus?.(existingMapTab.id)
+            } catch { /* ignore */ }
+            return
+          }
+          const soleGuide = existingTabs.length === 1 && existingTabs[0]?.kind === 'guide' ? existingTabs[0] : null
+          try {
+            if (typeof sr.openTabIn === 'function') {
+              sr.openTabIn(targetSessionId, STET_BURST_MAP_TAB_KIND, {
+                preferNewPane: true,
+                ...(soleGuide ? { replaceTab: soleGuide.id } : {}),
+                ...(docId ? { params: { docId } } : {}),
+              })
+            } else {
+              sr.openTab?.(STET_BURST_MAP_TAB_KIND, {
+                preferNewPane: true,
+                ...(soleGuide ? { replaceTab: soleGuide.id } : {}),
+                ...(docId ? { params: { docId } } : {}),
+              })
+            }
+          } catch { /* ignore */ }
+        }
+
+        registerEffect(() => v8Palette.setOpenBurstMapHandler(openBurstMapPanel), 'stet-draft: burst-map panel opener')
+        registerEffect(() => v8Palette.setOpenDraftDocHandler(openDraftDoc), 'stet-draft: draft doc opener')
         registerEffect(() => registerDraftBridge(openDraftDoc), 'stet-draft: cross-plugin draft bridge')
         return true
       }
 
       if (sidebarRight && sidebarRightTabs && typeof sidebarRightTabs.register === 'function') {
         mountNativeSidebarRight(ctx, sidebarRight, sidebarRightTabs)
-        return { mode: 'sidebar-right' }
+        return
       }
 
       if (typeof ctx.inject === 'function') {
@@ -166,9 +239,10 @@ export function createDraftPlugin(React, runtimeOptions = {}) {
           v8Palette.paletteStore.openEssay(docId)
         })
         legacyDisposers.push(disposeBridge)
+        if (typeof ctx.effect === 'function') {
+          ctx.effect(() => disposeLegacyPortals, 'stet-draft: legacy portals')
+        }
       }
-
-      return { mode: nativeRegistered ? 'sidebar-right' : 'fallback' }
     },
   }
 

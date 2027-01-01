@@ -4,8 +4,11 @@
 //    the scoped thread/prompt/draft breakdown and 1-2 hop context subgraph via bounded RPCs.
 
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
+import { pathToFileURL } from 'node:url'
 
 import { registerDraftBridge } from '../../../packages/ui-shared/src/draft-bridge.js'
 import {
@@ -297,8 +300,7 @@ test('createConsolePlugin registers BOTH entry points: left sidebar full console
 
   const plugin = createConsolePlugin(React)
   const applied = plugin.apply(fakeCtx)
-  assert.equal(applied.panelId, PANEL_ID)
-  assert.equal(applied.rightSidebarRegistered, true)
+  assert.equal(applied, undefined, 'Cordis apply() must return void/disposer, never a plain object')
 
   // Entry point #1: Left sidebar menu -> full console in main view.
   assert.ok(registeredSlots.some((s) => s.spec.name === 'sidebar.panellist' && s.spec.id === 'stet'))
@@ -441,5 +443,70 @@ test('ThreadBreakdownPanel uses ONLY bounded RPCs (0 field_state calls), switche
     globalThis.document = prevDoc
     globalThis.window = prevWin
     globalThis.CustomEvent = prevCustomEvent
+  }
+})
+
+test('createConsolePlugin activates cleanly in real @deepseek-ai/cordis without TypeError: Invalid effect', async (t) => {
+  const cordisPath = join(
+    dirname(dirname(process.execPath)),
+    'lib',
+    'node_modules',
+    '@deepseek-ai',
+    'dsh',
+    'node_modules',
+    '@deepseek-ai',
+    'cordis',
+    'lib',
+    'index.js',
+  )
+  if (!existsSync(cordisPath)) {
+    t.skip('@deepseek-ai/cordis not installed alongside active Node prefix')
+    return
+  }
+
+  const { Context } = await import(pathToFileURL(cordisPath).href)
+  for (const deferSidebar of [false, true]) {
+    const root = new Context()
+    const loggedErrors = []
+    root.logger = {
+      error: (...args) => loggedErrors.push(args),
+      warn() {},
+      info() {},
+    }
+    const registeredSlots = []
+    const registeredTabs = []
+    root.provide('slots')
+    root.set('slots', {
+      inject(_name, cb) { return cb() },
+      register(spec) { registeredSlots.push(spec); return () => {} },
+    })
+    root.provide('layout')
+    root.set('layout', { selectPanel() {} })
+    if (!deferSidebar) {
+      root.provide('sidebarRight')
+      root.set('sidebarRight', { tabsIn: () => [], openTabIn() {} })
+      root.provide('sidebarRightTabs')
+      root.set('sidebarRightTabs', {
+        register(def) { registeredTabs.push(def); return () => {} },
+      })
+    }
+
+    const fiber = root.plugin(createConsolePlugin(React))
+    await fiber.await()
+    assert.equal(fiber._error, undefined, `expected clean activation (deferSidebar=${deferSidebar})`)
+    assert.equal(loggedErrors.length, 0, `expected zero Cordis errors (deferSidebar=${deferSidebar})`)
+
+    if (deferSidebar) {
+      root.provide('sidebarRight')
+      root.set('sidebarRight', { tabsIn: () => [], openTabIn() {} })
+      root.provide('sidebarRightTabs')
+      root.set('sidebarRightTabs', {
+        register(def) { registeredTabs.push(def); return () => {} },
+      })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+
+    assert.ok(registeredSlots.some((s) => s.name === 'sidebar.panellist' && s.id === PANEL_ID))
+    assert.ok(registeredTabs.some((d) => d.id === STET_THREAD_TAB_ID && d.kind === STET_THREAD_TAB_KIND))
   }
 })
