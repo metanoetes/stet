@@ -1035,7 +1035,9 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             let value: SearchFieldResult =
                 vault.search_field_in_slice(request, slice_id.as_deref(), include_human_prompts)?;
             if compact {
-                let projected = CompactSearchFieldResult::from_result(value, since);
+                let projected = vault.annotate_compact_search_result(
+                    CompactSearchFieldResult::from_result(value, since),
+                )?;
                 to_rpc_json(projected, "compact search result")
             } else {
                 to_rpc_json(value, "search result")

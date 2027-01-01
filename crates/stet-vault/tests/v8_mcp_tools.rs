@@ -1779,8 +1779,16 @@ fn conversational_stances_drive_ai_posture_by_model_and_epistemic_friction_witho
     assert_eq!(after.axes.ai_posture.sample_size, 3);
     assert_eq!(after.axes.ai_posture.score, 0.3333);
     assert_eq!(after.axes.ai_posture.posture, "sovereign_skeptical");
-    assert!(after.axes.ai_posture.summary.contains("1 chat rejects [1 proposed>=0.80]"));
-    assert!(after.axes.ai_posture.summary.contains("1 chat refines [1 proposed>=0.80]"));
+    assert!(after
+        .axes
+        .ai_posture
+        .summary
+        .contains("1 chat rejects [1 proposed>=0.80]"));
+    assert!(after
+        .axes
+        .ai_posture
+        .summary
+        .contains("1 chat refines [1 proposed>=0.80]"));
 
     // Per-model attribution lands on `gemini-4-neon-xhigh`, NEVER on classifier `deepseek-chat`!
     let neon = after

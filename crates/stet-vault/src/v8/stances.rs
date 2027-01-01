@@ -30,8 +30,8 @@ use crate::store::StoreError;
 
 use super::model::{ArrowRole, ArrowStatus, ArrowType, AttestationStanding, AuthorRole, NewArrow};
 use super::posture::{
-    derived_bot_label, ensure_dpo_model_columns, extract_llm_stance_confidence,
-    model_for_actor_in, normalize_model_id, normalize_optional_model_id, HIGH_CONF_STANCE_THRESHOLD,
+    derived_bot_label, ensure_dpo_model_columns, extract_llm_stance_confidence, model_for_actor_in,
+    normalize_model_id, normalize_optional_model_id, HIGH_CONF_STANCE_THRESHOLD,
 };
 use super::protocol::{
     insert_root_attestation_in_tx, upsert_witness_if_source_node_in_tx, utc_session_day,
@@ -476,25 +476,35 @@ fn list_active_stance_arrows_in(
     Ok(out)
 }
 
-fn extract_model_from_node_meta_json(meta_json: &str) -> Option<String> {
-    let parsed: Value = serde_json::from_str(meta_json).ok()?;
-    for raw in [
-        parsed
-            .get("dsh")
-            .and_then(|d| d.get("model"))
-            .and_then(Value::as_str),
-        parsed
-            .get("settled_from")
-            .and_then(|sf| sf.get("model"))
-            .and_then(Value::as_str),
-        parsed.get("model").and_then(Value::as_str),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Ok(norm) = normalize_model_id(raw) {
-            if norm != "default" {
-                return Some(norm);
+fn extract_model_from_node_meta_json(meta_json: &str, local_meta_json: &str) -> Option<String> {
+    if let Ok(parsed) = serde_json::from_str::<Value>(meta_json) {
+        for raw in [
+            parsed
+                .get("dsh")
+                .and_then(|d| d.get("model"))
+                .and_then(Value::as_str),
+            parsed
+                .get("settled_from")
+                .and_then(|sf| sf.get("model"))
+                .and_then(Value::as_str),
+            parsed.get("model").and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(norm) = normalize_model_id(raw) {
+                if norm != "default" {
+                    return Some(norm);
+                }
+            }
+        }
+    }
+    if let Ok(local) = serde_json::from_str::<Value>(local_meta_json) {
+        if let Some(raw) = local.get("resolved_model").and_then(Value::as_str) {
+            if let Ok(norm) = normalize_model_id(raw) {
+                if norm != "default" {
+                    return Some(norm);
+                }
             }
         }
     }
@@ -502,9 +512,8 @@ fn extract_model_from_node_meta_json(meta_json: &str) -> Option<String> {
 }
 
 fn chat_dpo_id(user_node_id: &str, assistant_node_id: &str, signal_source: &str) -> String {
-    let mut bytes = Vec::with_capacity(
-        24 + user_node_id.len() + assistant_node_id.len() + signal_source.len(),
-    );
+    let mut bytes =
+        Vec::with_capacity(24 + user_node_id.len() + assistant_node_id.len() + signal_source.len());
     bytes.extend_from_slice(b"stet.dpo.chat_stance.v1\0");
     bytes.extend_from_slice(user_node_id.as_bytes());
     bytes.push(0);
@@ -548,17 +557,17 @@ fn upsert_chat_stance_dpo_in_tx(
         return Ok(false);
     }
 
-    let asst_info: Option<(String, String)> = tx
+    let asst_info: Option<(String, String, String)> = tx
         .query_row(
-            "SELECT author_pubkey, meta_json FROM nodes WHERE id = ?1",
+            "SELECT author_pubkey, meta_json, local_meta_json FROM nodes WHERE id = ?1",
             params![assistant_node_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
     let (proposer_pubkey, model_id) = match asst_info {
-        Some((pk, meta_json)) => {
+        Some((pk, meta_json, local_meta_json)) => {
             let model = model_for_actor_in(tx, &pk)?
-                .or_else(|| extract_model_from_node_meta_json(&meta_json));
+                .or_else(|| extract_model_from_node_meta_json(&meta_json, &local_meta_json));
             (Some(pk), model)
         }
         None => (None, None),
@@ -647,7 +656,9 @@ fn delete_chat_stance_dpo_for_arrow_in_tx(
 /// `stet:refines` stance arrows (human `canon` OR LLM-classified `proposed` with
 /// `confidence >= 0.80`), strictly respecting `vault_only` / OTR / shredded / pruned boundaries
 /// and never touching human DSH margin-card or burst `dpo_pairs`.
-pub(crate) fn harvest_chat_stance_dpo_pairs_in_tx(tx: &Transaction<'_>) -> Result<usize, StoreError> {
+pub(crate) fn harvest_chat_stance_dpo_pairs_in_tx(
+    tx: &Transaction<'_>,
+) -> Result<usize, StoreError> {
     ensure_dpo_model_columns(tx)?;
     let sql = format!(
         "SELECT a.id, a.role, a.type, a.status, a.meta_json, a.created_at, act.author_role, \
@@ -807,7 +818,8 @@ fn scan_pending_stance_pairs_in(
     let meta_exists = !force && model.is_some() && table_exists(conn, "v8_stance_meta")?;
 
     let sql = format!(
-        "SELECT DISTINCT u.id, u.content, u.created_at, asst.id, asst.content \
+        "SELECT DISTINCT u.id, u.content, u.created_at, asst.id, asst.content, \
+                asst.created_at, asst.meta_json, asst.local_meta_json \
          FROM arrows a \
          JOIN nodes u ON u.id = a.source_id \
          JOIN nodes asst ON asst.id = a.target_id \
@@ -853,7 +865,11 @@ fn scan_pending_stance_pairs_in(
                  ) \
                ) \
            ) \
-         ORDER BY u.created_at DESC, u.id ASC, asst.id ASC"
+         ORDER BY u.created_at DESC, u.id ASC, \
+                  (CASE WHEN json_extract(asst.meta_json, '$.model') IS NOT NULL \
+                             OR json_extract(asst.local_meta_json, '$.resolved_model') IS NOT NULL \
+                        THEN 0 ELSE 1 END) ASC, \
+                  length(asst.content) DESC, asst.id ASC"
     );
 
     let mut stmt = conn.prepare(&sql)?;
@@ -864,6 +880,9 @@ fn scan_pending_stance_pairs_in(
             row.get::<_, i64>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
         ))
     })?;
 
@@ -877,10 +896,18 @@ fn scan_pending_stance_pairs_in(
     };
 
     let mut seen_pairs = BTreeSet::new();
+    let mut seen_user_asst_ts: BTreeSet<(String, i64)> = BTreeSet::new();
     let mut candidates = Vec::new();
     for row in rows {
-        let (u_id, u_content, u_created_at, asst_id, asst_content) = row?;
+        let (u_id, u_content, u_created_at, asst_id, asst_content, asst_created_at, _am, _alm) =
+            row?;
         if !seen_pairs.insert((u_id.clone(), asst_id.clone())) {
+            continue;
+        }
+        // Collapse duplicate `TurnAssistant` copies at the exact same timestamp (`> 0`) for the
+        // same reacting `TurnUser` (keeping the model-attributed / longer copy ordered first) so
+        // the stance classifier never emits conflicting stances for the same exchange.
+        if asst_created_at > 0 && !seen_user_asst_ts.insert((u_id.clone(), asst_created_at)) {
             continue;
         }
         // Strict Unicode whitespace trim length guard (handles tabs/newlines beyond ASCII space).

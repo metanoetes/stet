@@ -7,8 +7,9 @@ use serde_json::{json, Value};
 use stet_vault::store::Key;
 use stet_vault::v8::signing::{verify_arrow_signature, verify_node_signature};
 use stet_vault::v8::{
-    ArrowRole, ArrowType, AuthorRole, MemeWebQueryRequest, NewNode, NodeKind, PreparedTurnNode,
-    RootEntropy, SetOffTheRecordRequest, TopicBriefRequest, Vault, Visibility,
+    ArrowRole, ArrowStatus, ArrowType, AuthorRole, MemeWebQueryRequest, NewArrow, NewNode,
+    NodeKind, PreparedTurnNode, RootEntropy, SessionTurnsRequest, SetOffTheRecordRequest,
+    TopicBriefRequest, Vault, Visibility,
 };
 
 const KEY: [u8; 32] = [0x63; 32];
@@ -2495,6 +2496,418 @@ fn turn_index_shift_reingest_dedups_exact_ms_turn_user_while_preserving_same_bat
         "shifted re-ingest must reuse existing replies_to arrow"
     );
     assert_eq!(dup_same_ts_re, 3);
+
+    vault.close().unwrap();
+}
+
+#[test]
+fn fuzzy_turn_assistant_dedup_propagates_model_and_get_session_turns_surfaces_stances_and_arrows() {
+    let vault = open_mem();
+    let root_pk = vault.root_actor().unwrap().pubkey;
+    let generic_bot = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-ingest")
+        .unwrap()
+        .pubkey;
+    let neon_bot = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-ingest:gemini-4-neon-xhigh")
+        .unwrap()
+        .pubkey;
+    let clf_bot = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-mcp:deepseek-chat")
+        .unwrap()
+        .pubkey;
+    let t0 = 1_776_480_000_000i64;
+
+    let base_prefix = "Here is the revised benchmark architecture comparing Split-K Triton decode kernels against FlashDecoding across batch sizes 1 through 16 with full memory bandwidth accounting.";
+    let extended_reply = format!(
+        "{base_prefix} Additional section after raising the compaction budget to 6,000 characters."
+    );
+
+    let asst_legacy = PreparedTurnNode {
+        node: NewNode {
+            id: String::new(),
+            kind: NodeKind::TurnAssistant,
+            author_pubkey: generic_bot.clone(),
+            parent_id: None,
+            span: None,
+            content: base_prefix.into(),
+            visibility: Visibility::Staged,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(
+                json!({
+                    "source_ref": "antigravity",
+                    "session_id": "s-asst-dedup",
+                    "turn_index": 0,
+                    "host": "antigravity",
+                    "provenance_role": "bot",
+                    "provenance_label": "stet-ingest",
+                    "provenance_source": "actor_signature",
+                })
+                .to_string(),
+            ),
+            created_at: t0 + 5_000,
+        },
+        local_meta_json: json!({
+            "ui_state": "canon",
+            "context_only": true,
+            "selective_capture_reason": "dialogue_context",
+        })
+        .to_string(),
+        replies_to_prev_in_session: true,
+        session_key: "s-asst-dedup".into(),
+    };
+
+    // 1. Initial ingest with generic bot and shorter excerpt.
+    let (_, n1, _, dup1, _, _) = vault
+        .ingest_turns_batch_atomic(vec![
+            make_prompt_turn(
+                &root_pk,
+                "s-asst-dedup",
+                0,
+                "antigravity",
+                "Compare Split-K Triton decode kernels vs FlashDecoding.",
+                Visibility::Staged,
+                t0,
+                "substantive",
+            ),
+            asst_legacy,
+            make_prompt_turn(
+                &root_pk,
+                "s-asst-dedup",
+                1,
+                "antigravity",
+                "looks great, go ahead with Split-K",
+                Visibility::Staged,
+                t0 + 10_000,
+                "substantive",
+            ),
+        ])
+        .unwrap();
+    assert_eq!(n1, 3);
+    assert_eq!(dup1, 0);
+    let sess1 = vault.get_session_turns("s-asst-dedup", 20).unwrap();
+    let sess1_nodes = sess1["nodes"].as_array().unwrap();
+    let u0_id = sess1_nodes
+        .iter()
+        .find(|n| {
+            n["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Compare Split-K")
+        })
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let asst0_id = sess1_nodes
+        .iter()
+        .find(|n| n["kind"] == "turn_assistant")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let u1_id = sess1_nodes
+        .iter()
+        .find(|n| n["content"].as_str().unwrap().starts_with("looks great"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Re-ingest the exact same turn with model-attributed bot (`gemini-4-neon-xhigh`) AND
+    //    longer compacted body (prefix match) + `turn_index` shift. Must fuzzy-dedup onto
+    //    `asst0_id`, propagate `resolved_model` into `local_meta_json`, and keep BIP-340 valid!
+    let asst_modeled_extended = PreparedTurnNode {
+        node: NewNode {
+            id: String::new(),
+            kind: NodeKind::TurnAssistant,
+            author_pubkey: neon_bot.clone(),
+            parent_id: None,
+            span: None,
+            content: extended_reply.clone(),
+            visibility: Visibility::Staged,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(
+                json!({
+                    "source_ref": "antigravity",
+                    "session_id": "s-asst-dedup",
+                    "turn_index": 2,
+                    "host": "antigravity",
+                    "model": "gemini-4-neon-xhigh",
+                    "provenance_role": "bot",
+                    "provenance_label": "stet-ingest:gemini-4-neon-xhigh",
+                    "provenance_source": "actor_signature",
+                })
+                .to_string(),
+            ),
+            created_at: t0 + 5_000,
+        },
+        local_meta_json: json!({
+            "ui_state": "canon",
+            "context_only": true,
+            "selective_capture_reason": "dialogue_context",
+        })
+        .to_string(),
+        replies_to_prev_in_session: true,
+        session_key: "s-asst-dedup".into(),
+    };
+    let (_, n2, _, dup2, _, _) = vault
+        .ingest_turns_batch_atomic(vec![
+            make_prompt_turn(
+                &root_pk,
+                "s-asst-dedup",
+                0,
+                "antigravity",
+                "Compare Split-K Triton decode kernels vs FlashDecoding.",
+                Visibility::Staged,
+                t0,
+                "substantive",
+            ),
+            asst_modeled_extended,
+            make_prompt_turn(
+                &root_pk,
+                "s-asst-dedup",
+                1,
+                "antigravity",
+                "looks great, go ahead with Split-K",
+                Visibility::Staged,
+                t0 + 10_000,
+                "substantive",
+            ),
+        ])
+        .unwrap();
+    assert_eq!(n2, 0, "re-ingest must not create duplicate TurnAssistant");
+    assert!(dup2 >= 3, "expected all 3 turns deduplicated: dup2={dup2}");
+    let sess2 = vault.get_session_turns("s-asst-dedup", 20).unwrap();
+    assert_eq!(
+        sess2["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["kind"] == "turn_assistant")
+            .count(),
+        1,
+        "must have exactly 1 TurnAssistant after fuzzy re-ingest"
+    );
+
+    let persisted_asst = vault.node(&asst0_id).unwrap().expect("asst0 exists");
+    assert!(verify_node_signature(&persisted_asst));
+    let lm: Value = serde_json::from_str(&persisted_asst.local_meta_json).unwrap();
+    assert_eq!(
+        lm["resolved_model"].as_str(),
+        Some("gemini-4-neon-xhigh"),
+        "fuzzy dedup must merge resolved_model into survivor local_meta_json"
+    );
+
+    // 3. Fail-closed privacy boundary: an identical `vault_only` assistant at the same timestamp
+    //    MUST NOT fuzzy-dedup against the `staged` assistant and must NEVER leak in session turns.
+    let asst_vo = PreparedTurnNode {
+        node: NewNode {
+            id: String::new(),
+            kind: NodeKind::TurnAssistant,
+            author_pubkey: neon_bot.clone(),
+            parent_id: None,
+            span: None,
+            content: format!("VAULT_ONLY_SECRET_PREFIX {base_prefix}"),
+            visibility: Visibility::VaultOnly,
+            publish_after: None,
+            heads: vec![],
+            meta_json: Some(
+                json!({
+                    "source_ref": "antigravity",
+                    "session_id": "s-asst-dedup",
+                    "turn_index": 0,
+                    "host": "antigravity",
+                    "model": "gemini-4-neon-xhigh",
+                    "provenance_role": "bot",
+                    "provenance_label": "stet-ingest:gemini-4-neon-xhigh",
+                    "provenance_source": "actor_signature",
+                })
+                .to_string(),
+            ),
+            created_at: t0 + 5_000,
+        },
+        local_meta_json: json!({"ui_state": "canon", "context_only": true}).to_string(),
+        replies_to_prev_in_session: false,
+        session_key: "s-asst-dedup".into(),
+    };
+    let (vo_ids, n_vo, _, dup_vo, _, _) = vault.ingest_turns_batch_atomic(vec![asst_vo]).unwrap();
+    assert_eq!(n_vo, 1);
+    assert_eq!(dup_vo, 0);
+    assert_ne!(vo_ids[0], asst0_id);
+
+    // 4. Add a second assistant + user turn with a high-conf proposed rejection (`0.94`) and
+    //    attach a canon human `prefers` arrow on turn 1 (`u1_id -> asst0_id`).
+    let (_, n3, _, _, _, _) = vault
+        .ingest_turns_batch_atomic(vec![
+            PreparedTurnNode {
+                node: NewNode {
+                    id: String::new(),
+                    kind: NodeKind::TurnAssistant,
+                    author_pubkey: neon_bot.clone(),
+                    parent_id: None,
+                    span: None,
+                    content: "I also drafted a 10-tweet thread promoting the benchmark.".into(),
+                    visibility: Visibility::Staged,
+                    publish_after: None,
+                    heads: vec![],
+                    meta_json: Some(
+                        json!({
+                            "source_ref": "antigravity",
+                            "session_id": "s-asst-dedup",
+                            "turn_index": 2,
+                            "host": "antigravity",
+                            "model": "gemini-4-neon-xhigh",
+                            "provenance_role": "bot",
+                            "provenance_label": "stet-ingest:gemini-4-neon-xhigh",
+                            "provenance_source": "actor_signature",
+                        })
+                        .to_string(),
+                    ),
+                    created_at: t0 + 15_000,
+                },
+                local_meta_json: json!({"ui_state": "canon", "context_only": true}).to_string(),
+                replies_to_prev_in_session: true,
+                session_key: "s-asst-dedup".into(),
+            },
+            make_prompt_turn(
+                &root_pk,
+                "s-asst-dedup",
+                2,
+                "antigravity",
+                "forget the tweet thread; patch the emails instead",
+                Visibility::Staged,
+                t0 + 20_000,
+                "substantive",
+            ),
+        ])
+        .unwrap();
+    assert_eq!(n3, 2);
+    let sess3 = vault.get_session_turns("s-asst-dedup", 20).unwrap();
+    let sess3_nodes = sess3["nodes"].as_array().unwrap();
+    let asst1_id = sess3_nodes
+        .iter()
+        .find(|n| n["content"].as_str().unwrap().contains("10-tweet thread"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let u2_id = sess3_nodes
+        .iter()
+        .find(|n| n["content"].as_str().unwrap().contains("forget the tweet"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Canon human `prefers` (`u1_id -> asst0_id`)
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr-canon-endorse".into(),
+            source_id: u1_id.clone(),
+            target_id: asst0_id.clone(),
+            role: ArrowRole::Preference,
+            arrow_type: ArrowType::Prefers,
+            author_pubkey: root_pk.clone(),
+            status: ArrowStatus::Canon,
+            rationale: Some("human approved Split-K".into()),
+            meta_json: None,
+            valid_from: t0 + 10_000,
+            valid_until: None,
+            created_at: t0 + 10_000,
+        })
+        .unwrap();
+
+    // High-confidence proposed `rejects` (`u2_id -> asst1_id`)
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr-prop-reject".into(),
+            source_id: u2_id.clone(),
+            target_id: asst1_id.clone(),
+            role: ArrowRole::Preference,
+            arrow_type: ArrowType::Rejects,
+            author_pubkey: clf_bot,
+            status: ArrowStatus::Proposed,
+            rationale: Some("User explicitly rejected the tweet thread proposal.".into()),
+            meta_json: Some(
+                json!({
+                    "stance_classifier": "llm",
+                    "stance": "reject",
+                    "confidence": 0.94,
+                    "model": "deepseek-chat",
+                })
+                .to_string(),
+            ),
+            valid_from: t0 + 20_000,
+            valid_until: None,
+            created_at: t0 + 20_000,
+        })
+        .unwrap();
+
+    // 5. `get_session_turns_filtered(compact: true)` surfaces `model`, `human_stance`, and
+    //    `tentative_stance` + rationale on both endpoints, with zero `vault_only` leakage.
+    let compact = vault
+        .get_session_turns_filtered(SessionTurnsRequest {
+            session_id: "s-asst-dedup".into(),
+            compact: Some(true),
+            dedup: Some(true),
+            ..Default::default()
+        })
+        .expect("compact get_session_turns");
+    let wire_compact = serde_json::to_string(&compact).unwrap();
+    assert!(!wire_compact.contains("VAULT_ONLY_SECRET_PREFIX"));
+    assert!(!wire_compact.contains(&vo_ids[0]));
+
+    let turns = compact["nodes"].as_array().expect("nodes array");
+    assert_eq!(
+        turns.len(),
+        5,
+        "expected 3 user + 2 assistant turns: {turns:?}"
+    );
+    let t_u0 = turns.iter().find(|t| t["id"] == u0_id).unwrap();
+    assert!(t_u0.get("human_stance").is_none());
+    let t_a0 = turns.iter().find(|t| t["id"] == asst0_id).unwrap();
+    assert_eq!(t_a0["model"], "gemini-4-neon-xhigh");
+    assert_eq!(t_a0["human_stance"], "endorsed");
+    assert_eq!(t_a0["stance_peer_id"], u1_id);
+    let t_u1 = turns.iter().find(|t| t["id"] == u1_id).unwrap();
+    assert_eq!(t_u1["human_stance"], "endorsed");
+    assert_eq!(t_u1["stance_peer_id"], asst0_id);
+
+    let t_a1 = turns.iter().find(|t| t["id"] == asst1_id).unwrap();
+    assert_eq!(t_a1["model"], "gemini-4-neon-xhigh");
+    assert!(
+        t_a1.get("human_stance").is_none(),
+        "proposed stance must never populate human_stance"
+    );
+    assert_eq!(t_a1["tentative_stance"], "rejected");
+    assert_eq!(t_a1["tentative_stance_peer_id"], u2_id);
+    assert_eq!(t_a1["tentative_stance_confidence"], 0.94);
+    assert!(t_a1["tentative_stance_rationale"]
+        .as_str()
+        .is_some_and(|r| r.contains("tweet thread")));
+
+    let t_u2 = turns.iter().find(|t| t["id"] == u2_id).unwrap();
+    assert_eq!(t_u2["tentative_stance"], "rejected");
+    assert_eq!(t_u2["tentative_stance_peer_id"], asst1_id);
+
+    // 6. `get_session_turns_filtered(compact: false)` returns both `replies_to` and stance arrows.
+    let full = vault
+        .get_session_turns_filtered(SessionTurnsRequest {
+            session_id: "s-asst-dedup".into(),
+            compact: Some(false),
+            dedup: Some(true),
+            ..Default::default()
+        })
+        .expect("full get_session_turns");
+    let wire_full = serde_json::to_string(&full).unwrap();
+    assert!(!wire_full.contains("VAULT_ONLY_SECRET_PREFIX"));
+    let arrows = full["arrows"].as_array().expect("arrows array");
+    assert!(arrows.iter().any(|a| a["id"] == "arr-canon-endorse"));
+    assert!(arrows.iter().any(|a| a["id"] == "arr-prop-reject"));
+    assert!(arrows.iter().any(|a| a["type"] == "replies_to"));
 
     vault.close().unwrap();
 }

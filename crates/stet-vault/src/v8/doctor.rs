@@ -76,6 +76,8 @@ pub struct DoctorFixSummary {
     pub deleted_dangling_arrows: usize,
     pub deduplicated_arrows: usize,
     pub retired_superseded_outgoing: usize,
+    #[serde(default)]
+    pub pruned_duplicate_assistants: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -744,8 +746,11 @@ fn audit_in_conn(conn: &Connection, req: &DoctorRequest) -> Result<DoctorReport,
     }
 
     // Duplicate & taxonomy hygiene trackers.
+    type AsstTsGroupKey = (String, String, i64);
+    type AsstTsGroupEntry = (Option<i64>, String, String);
     let mut root_doc_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut prompt_groups: BTreeMap<(String, String), Vec<(i64, String)>> = BTreeMap::new();
+    let mut asst_ts_groups: BTreeMap<AsstTsGroupKey, Vec<AsstTsGroupEntry>> = BTreeMap::new();
     let mut polluted_memes: Vec<String> = Vec::new();
 
     for (
@@ -867,6 +872,37 @@ fn audit_in_conn(conn: &Connection, req: &DoctorRequest) -> Result<DoctorReport,
             }
         }
 
+        // Duplicate assistant turns (same session, modality, and exact timestamp > 0 with matching
+        // turn_index or content prefix, e.g., pre/post model attribution or prose-fence compaction).
+        if eff != "vault_only"
+            && kind == NodeKind::TurnAssistant
+            && readable_predicate_ids.contains(id)
+            && *created_at > 0
+        {
+            if let Ok(meta) = serde_json::from_str::<Value>(meta_json) {
+                if let Some(sess) = extract_node_session_id(Some(&meta)) {
+                    let modality = meta
+                        .get("modality")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let ti = meta.get("turn_index").and_then(Value::as_i64);
+                    let norm_prefix: String = content
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase()
+                        .chars()
+                        .take(64)
+                        .collect();
+                    asst_ts_groups
+                        .entry((sess, modality, *created_at))
+                        .or_default()
+                        .push((ti, norm_prefix, id.clone()));
+                }
+            }
+        }
+
         // Filename / opaque / zero-substance `#meme` hubs.
         if eff != "vault_only" && kind == NodeKind::Meme {
             let trimmed = content.trim();
@@ -946,6 +982,38 @@ fn audit_in_conn(conn: &Connection, req: &DoctorRequest) -> Result<DoctorReport,
         DoctorSeverity::Warning,
         duplicate_prompts,
         "Duplicate turn_user captures with identical content within 5 seconds (e.g. hook vs backfill)".into(),
+        sample_limit,
+    );
+
+    let mut duplicate_assistants = Vec::new();
+    for (_, entries) in asst_ts_groups {
+        if entries.len() <= 1 {
+            continue;
+        }
+        let mut seen_keys: Vec<(Option<i64>, String)> = Vec::new();
+        for (ti, prefix, id) in entries {
+            let is_dup = seen_keys.iter().any(|(prev_ti, prev_pref)| {
+                (ti.is_some() && *prev_ti == ti)
+                    || (!prefix.is_empty()
+                        && !prev_pref.is_empty()
+                        && (prefix == *prev_pref
+                            || (prefix.chars().count().min(prev_pref.chars().count()) >= 32
+                                && (prefix.starts_with(prev_pref.as_str())
+                                    || prev_pref.starts_with(prefix.as_str())))))
+            });
+            if is_dup {
+                duplicate_assistants.push(id);
+            } else {
+                seen_keys.push((ti, prefix));
+            }
+        }
+    }
+    push_issue(
+        &mut issues,
+        "duplicate_assistant_turns",
+        DoctorSeverity::Warning,
+        duplicate_assistants,
+        "Duplicate readable turn_assistant nodes at identical (session_id, modality, created_at) (e.g. pre/post model attribution or compaction)".into(),
         sample_limit,
     );
 
@@ -1276,19 +1344,202 @@ impl Vault {
                 )?;
             }
 
+            // 4b. Soft-prune redundant duplicate readable `turn_assistant` copies sharing identical
+            //     `(session_id, modality, visibility, created_at > 0)` and matching `turn_index` or
+            //     content prefix, keeping the richest copy (human-canon stance > model > longer text).
+            //     Never touches immutable signed node content or human-canon stance arrows.
+            {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT n.id, n.created_at, n.content, n.meta_json, n.local_meta_json, \
+                            ev.effective_visibility, \
+                            CASE WHEN {ACTIVE_HUMAN_PREFERENCE_TARGET_EXISTS} THEN 1 ELSE 0 END \
+                     FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.kind = 'turn_assistant' \
+                       AND n.created_at > 0 \
+                       AND {READABLE_PREDICATE} \
+                     ORDER BY n.created_at ASC, n.id ASC"
+                ))?;
+                #[allow(clippy::type_complexity)]
+                let rows: Vec<(String, i64, String, String, String, String, bool)> = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get::<_, i64>(6)? != 0,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(stmt);
+
+                #[allow(clippy::type_complexity)]
+                let mut by_slot: BTreeMap<
+                    (String, String, String, i64),
+                    Vec<(String, Option<i64>, String, Option<String>, usize, bool, String)>,
+                > = BTreeMap::new();
+                for (id, ts, content, meta_json, local_meta_json, eff_vis, has_canon_stance) in rows
+                {
+                    let Ok(meta) = serde_json::from_str::<Value>(&meta_json) else {
+                        continue;
+                    };
+                    let Some(sess) = extract_node_session_id(Some(&meta)) else {
+                        continue;
+                    };
+                    let modality = meta
+                        .get("modality")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let ti = meta.get("turn_index").and_then(Value::as_i64);
+                    let model = meta
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| {
+                            serde_json::from_str::<Value>(&local_meta_json)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("resolved_model")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToOwned::to_owned)
+                                })
+                        });
+                    let norm_prefix: String = content
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase()
+                        .chars()
+                        .take(64)
+                        .collect();
+                    let char_len = content.chars().count();
+                    by_slot
+                        .entry((sess, modality, eff_vis, ts))
+                        .or_default()
+                        .push((
+                            id,
+                            ti,
+                            norm_prefix,
+                            model,
+                            char_len,
+                            has_canon_stance,
+                            local_meta_json,
+                        ));
+                }
+
+                for (_, mut group) in by_slot {
+                    if group.len() <= 1 {
+                        continue;
+                    }
+                    // Best survivor first: human-canon stance > longer content > has model > id.
+                    group.sort_by(|a, b| {
+                        b.5.cmp(&a.5)
+                            .then_with(|| b.4.cmp(&a.4))
+                            .then_with(|| b.3.is_some().cmp(&a.3.is_some()))
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                    #[allow(clippy::type_complexity)]
+                    let mut survivors: Vec<(String, Option<i64>, String, Option<String>, String)> =
+                        Vec::new();
+                    for (id, ti, prefix, model, _len, has_canon_stance, local_meta_json) in group {
+                        let matched_survivor_idx = survivors.iter().position(|(_, sti, spref, _, _)| {
+                            (ti.is_some() && *sti == ti)
+                                || (!prefix.is_empty()
+                                    && !spref.is_empty()
+                                    && (prefix == *spref
+                                        || (prefix.chars().count().min(spref.chars().count()) >= 32
+                                            && (prefix.starts_with(spref.as_str())
+                                                || spref.starts_with(prefix.as_str())))))
+                        });
+                        if let Some(sidx) = matched_survivor_idx {
+                            // Never soft-prune a node that itself carries a human-canon stance.
+                            if has_canon_stance {
+                                survivors.push((id, ti, prefix, model, local_meta_json));
+                                continue;
+                            }
+                            // Propagate resolved_model onto survivor if survivor lacked one.
+                            if let Some(ref dup_model) = model {
+                                if survivors[sidx].3.is_none() {
+                                    let mut slm = serde_json::from_str::<Value>(&survivors[sidx].4)
+                                        .ok()
+                                        .and_then(|v| v.as_object().cloned())
+                                        .unwrap_or_default();
+                                    slm.insert("resolved_model".to_owned(), serde_json::json!(dup_model));
+                                    let updated_slm = Value::Object(slm).to_string();
+                                    tx.execute(
+                                        "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+                                        params![&updated_slm, &survivors[sidx].0],
+                                    )?;
+                                    survivors[sidx].3 = Some(dup_model.clone());
+                                    survivors[sidx].4 = updated_slm;
+                                }
+                            }
+                            // Soft-prune redundant duplicate in local_meta_json (leaves immutable
+                            // signed content/meta_json untouched) and prune its bot-proposed arrows.
+                            let mut dlm = serde_json::from_str::<Value>(&local_meta_json)
+                                .ok()
+                                .and_then(|v| v.as_object().cloned())
+                                .unwrap_or_default();
+                            dlm.insert("ui_state".to_owned(), serde_json::json!("pruned"));
+                            dlm.insert(
+                                "pruned_duplicate_of".to_owned(),
+                                serde_json::json!(&survivors[sidx].0),
+                            );
+                            tx.execute(
+                                "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+                                params![Value::Object(dlm).to_string(), &id],
+                            )?;
+                            tx.execute(
+                                "UPDATE arrows SET status = 'pruned', weight = -1.0 \
+                                 WHERE source_id = ?1 AND status = 'proposed'",
+                                params![&id],
+                            )?;
+                            tx.execute(
+                                "UPDATE arrows SET status = 'pruned', weight = -1.0 \
+                                 WHERE target_id = ?1 AND status = 'proposed'",
+                                params![&id],
+                            )?;
+                            summary.pruned_duplicate_assistants += 1;
+                        } else {
+                            survivors.push((id, ti, prefix, model, local_meta_json));
+                        }
+                    }
+                }
+            }
+
             // 5. Recompute materialized effective visibility & purge vault_only semantic vectors.
             recompute_all_effective_visibility_in_tx(tx)?;
             summary.visibility_recomputed = true;
             summary.purged_vault_only_vectors = purge_vault_only_semantic_vectors_in_conn(tx)?;
 
             // 6. Rebuild missing FTS rows and missing/ineligible vector rows.
+            //    Use a linear O(N) scan of `nodes_fts` rather than `NOT EXISTS (SELECT 1 FROM
+            //    nodes_fts WHERE id = n.id)` because `nodes_fts.id` is UNINDEXED in FTS5 and a
+            //    correlated subquery degenerates to O(N^2) full-table scans on large vaults.
+            let existing_fts_ids: std::collections::HashSet<String> = {
+                let mut stmt = tx.prepare("SELECT id FROM nodes_fts")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?
+            };
             let missing_fts_rows: Vec<(String, String)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT n.id, n.content FROM nodes n \
-                     WHERE NOT EXISTS (SELECT 1 FROM nodes_fts f WHERE f.id = n.id)",
-                )?;
-                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
+                let mut stmt = tx.prepare("SELECT id, content FROM nodes")?;
+                let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (nid, content) = row?;
+                    if !existing_fts_ids.contains(&nid) {
+                        out.push((nid, content));
+                    }
+                }
+                out
             };
             for (nid, content) in missing_fts_rows {
                 tx.execute(

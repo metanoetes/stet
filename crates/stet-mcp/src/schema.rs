@@ -287,10 +287,10 @@ pub(crate) const SUPPORTED_PROTOCOLS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 pub(crate) const SERVER_INSTRUCTIONS: &str = "\
 Stet is a local, bi-temporal ontological memory vault with isolated project-memory and code-intelligence planes. Prefer 1-2 targeted calls over broad sweeps:\n\
-- Topic synthesis & active canon: call `get_topic_brief` (pass `exclude_session_id` to skip the active session; use `slice_id: \"project:<slug>\"` for repo engineering memory or `\"solo\"` for personal thought-field; `lens: \"spar\"` for tensions, `\"lineage\"` for supersessions, `\"crossover\"` for cross-domain bridges).\n\
-- Position shifts & chronological arcs: call `query_timeline` (deduplicated chronological matches plus adjacent ±N session neighbors in one call).\n\
-- Adjacent turns inside a known session: call `get_session_turns` (supports `around_node_id`, `window`, `dedup`, `compact`, `include_assistant`).\n\
-- Targeted lookups: call `search_field` with `compact: true` (plus optional `slice_id`, `since`, `session_id`, `exclude_session_id`, `provenance_role`, `sort`, `dedup`).\n\
+- Topic synthesis & active canon: call `get_topic_brief` (returns verified human canon, `human_decisions` for canon user↔LLM agreements/disagreements/refinements, and `tentative_decisions` for high-confidence LLM-classified agreements/disagreements/refinements with rationales; pass `exclude_session_id` to skip the active session; use `slice_id: \"project:<slug>\"` for repo engineering memory or `\"solo\"` for personal thought-field; `lens: \"spar\"` for tensions, `\"lineage\"` for supersessions, `\"crossover\"` for cross-domain bridges).\n\
+- Position shifts, LLM turns & chronological arcs: call `query_timeline` (deduplicated chronological matches plus adjacent ±N session turns, preceding/following LLM replies, and both canon `human_stance` and high-confidence `tentative_stance` agreement/disagreement/refinement badges in one call).\n\
+- Full back-and-forth inside a known session: call `get_session_turns` (supports `around_node_id`, `window`, `dedup`, `compact`, `include_assistant`, returning both user and LLM turns with `model`, canon `human_stance`, and high-confidence `tentative_stance` agreement/disagreement/refinement annotations).\n\
+- Targeted lookups: call `search_field` with `compact: true` (pass `include_assistant_context: true` or `kinds: [\"turn_assistant\"]` to search dialogue-context LLM replies alongside user turns, with stance annotations attached; plus optional `slice_id`, `since`, `session_id`, `exclude_session_id`, `provenance_role`, `sort`, `dedup`).\n\
 - Project/engineering decisions: call `record_project_note` (keeps Plane 2 decisions/outcomes/retros isolated from Plane 1 personal thought-field, with soft `code_refs` and `supersedes`).\n\
 - Codebase search, symbol/call graphs & cross-plane context: call `code_search`, `code_symbol` (`def|refs|callers|callees|blast|summary`), `code_context` (merges local code graph with Plane 2 engineering decisions), and `code_sync` (Plane 3 runs on disposable per-worktree WAL DBs, never touching the thought-field).\n\
 - Full untruncated hydration: call `get_nodes` with specific IDs from compact search/timeline hits.\n\
@@ -447,7 +447,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "search_field",
-            "description": "3-way hybrid entry (FTS5 BM25 + homogeneous sqlite-vec KNN + active meme tags) fused with RRF over macro/semantic nodes (excludes raw l2_burst snapshots and tool_run logs unless explicitly requested in kinds). Supports optional temporal (`since`/`as_of`), `session_id`, `exclude_session_id`, and `provenance_role` filters, `sort` (`relevance`|`chronological`|`newest`), `dedup`, and `compact` projection (800-char content cap, omitting signatures/raw metadata). Applies the vault_only/prune gates and abstains below min_score.",
+            "description": "3-way hybrid entry (FTS5 BM25 + homogeneous sqlite-vec KNN + active meme tags) fused with RRF over macro/semantic nodes (excludes raw l2_burst snapshots and tool_run logs unless explicitly requested in kinds). Supports optional temporal (`since`/`as_of`), `session_id`, `exclude_session_id`, `provenance_role`, `include_assistant_context` (to include dialogue-context LLM replies alongside default kinds), `sort` (`relevance`|`chronological`|`newest`), `dedup`, and `compact` projection (800-char content cap with model and user-agreement/disagreement stance badges, omitting signatures/raw metadata). Applies the vault_only/prune gates and abstains below min_score.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -456,6 +456,7 @@ fn tools() -> Value {
                     "query": {"type": "string", "minLength": 1, "maxLength": 4096},
                     "slice_id": {"type": "string", "default": "solo"},
                     "include_human_prompts": {"type": "boolean", "default": false},
+                    "include_assistant_context": {"type": "boolean", "default": false},
                     "kinds": {"type": "array", "minItems": 1, "maxItems": 9, "uniqueItems": true,
                                "items": {"enum": NODE_KINDS}},
                     "since": {"type": "integer", "minimum": 0},
@@ -474,7 +475,7 @@ fn tools() -> Value {
         },
         {
             "name": "query_timeline",
-            "description": "Chronological arc & position-shift retrieval in one call: runs 3-way hybrid search (BM25 + vector KNN + meme tags) with self-echo guard and deduplication, optionally expands ±N adjacent readable TurnUser neighbors from matched sessions (catching short follow-ups), and returns compact chronological records. Strictly fail-closed against vault_only, off_the_record, shredded, and pruned nodes.",
+            "description": "Chronological arc, LLM-exchange & position-shift retrieval in one call: runs 3-way hybrid search (including matching LLM turns when permitted) with self-echo guard and deduplication, expands ±N adjacent readable TurnUser neighbors plus preceding/following TurnAssistant replies, and pairs both canon (`human_stance`) and high-confidence LLM-classified (`tentative_stance`) user agreements, disagreements, and refinements with rationales. Strictly fail-closed against vault_only, off_the_record, shredded, and pruned nodes.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -499,7 +500,7 @@ fn tools() -> Value {
         },
         {
             "name": "get_session_turns",
-            "description": "Fetch readable turns from one conversation session in chronological order, optionally windowed around a node_id (`around_node_id`/`window`), deduplicated (`dedup`), projected compactly (`compact`), or filtered to user turns only (`include_assistant: false`). Strictly excludes vault_only, off_the_record, shredded, and pruned turns.",
+            "description": "Fetch readable user and LLM turns from one conversation session in chronological order with agreement/disagreement/refinement stance links (`human_stance` / `tentative_stance` in compact mode; `prefers`/`rejects`/`stet:refines`/`replies_to`/`tagged_with` arrows in full mode). Supports `around_node_id`, `window`, `dedup`, `compact`, and `include_assistant`. Strictly excludes vault_only, off_the_record, shredded, and pruned turns.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -567,7 +568,7 @@ fn tools() -> Value {
         },
         {
             "name": "get_topic_brief",
-            "description": "Fold a topic neighborhood in one call into a witness-cited epistemic brief: verified human live_canon (automatically walking forward past supersedes chains and excluding unverified imports), active #memes with grounding status (human_traced/human_voiced/coauthored/model_only/unverified), verbatim quote provenance, typed argument relations, open_tensions, chronology_findings, matching human prompt_quotes, negative_space_signals, pivot_trail, voice_and_posture rules, and a subgraph_watermark-validated distills cache.",
+            "description": "Fold a topic neighborhood in one call into a witness-cited epistemic brief: verified human live_canon (automatically walking forward past supersedes chains and excluding unverified imports), active #memes with grounding status (human_traced/human_voiced/coauthored/model_only/unverified), verbatim quote provenance, typed argument relations, open_tensions, chronology_findings, matching human prompt_quotes, canon human_decisions and high-confidence tentative_decisions (pairing LLM proposals with user agreement/disagreement/refinement and rationales), negative_space_signals, pivot_trail, voice_and_posture rules, and a subgraph_watermark-validated distills cache.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,

@@ -638,6 +638,7 @@ pub(super) fn prepare_normalized_turns_with_models(
             compacted: String,
         },
         DialogueContext {
+            reason: &'static str,
             compacted: String,
         },
     }
@@ -645,44 +646,64 @@ pub(super) fn prepare_normalized_turns_with_models(
     let mut selective_capture: Vec<Option<SelectiveAssistantCapture>> = vec![None; turns.len()];
     let mut micro_turn_stance: Vec<Option<&'static str>> = vec![None; turns.len()];
     for i in 0..turns.len() {
-        let Some(next_idx) = next_in_session[i] else {
-            continue;
-        };
         let Some(ref resp) = turns[i].response else {
-            continue;
-        };
-        let Some(ref next_prompt) = turns[next_idx].prompt else {
             continue;
         };
         if !is_substantive_assistant_proposal(resp) {
             continue;
         }
-        if let Some(stance) = classify_micro_turn_stance(next_prompt) {
-            let stance_str = stance.as_str();
-            if options.prompts_only {
+        let next_idx_opt = next_in_session[i];
+        let next_prompt_opt = next_idx_opt.and_then(|ni| turns[ni].prompt.as_deref());
+
+        if let (Some(next_idx), Some(next_prompt)) = (next_idx_opt, next_prompt_opt) {
+            if let Some(stance) = classify_micro_turn_stance(next_prompt) {
+                let stance_str = stance.as_str();
+                if options.prompts_only {
+                    let compacted = compact_assistant_proposal_excerpt(
+                        resp,
+                        SELECTIVE_ASSISTANT_PROPOSAL_MAX_CHARS,
+                    );
+                    if !compacted.trim().is_empty() {
+                        selective_capture[i] = Some(SelectiveAssistantCapture::MicroStance {
+                            stance: stance_str,
+                            compacted,
+                        });
+                        micro_turn_stance[next_idx] = Some(stance_str);
+                    }
+                } else {
+                    micro_turn_stance[next_idx] = Some(stance_str);
+                }
+                continue;
+            }
+        }
+
+        if options.prompts_only {
+            let next_is_substantive = next_prompt_opt.is_some_and(|next_prompt| {
+                !is_ops_polling_prompt(next_prompt) && is_substantive_prompt(next_prompt, min_chars)
+            });
+            let self_prompt_is_substantive = turns[i]
+                .prompt
+                .as_deref()
+                .is_some_and(|p| !is_ops_polling_prompt(p) && is_substantive_prompt(p, min_chars));
+            let is_trailing = next_prompt_opt.is_none();
+            let capture_reason = if next_is_substantive {
+                Some("dialogue_context")
+            } else if is_trailing && (turns[i].prompt.is_none() || self_prompt_is_substantive) {
+                Some("trailing_context")
+            } else if self_prompt_is_substantive {
+                Some("dialogue_context")
+            } else {
+                None
+            };
+            if let Some(reason) = capture_reason {
                 let compacted = compact_assistant_proposal_excerpt(
                     resp,
                     SELECTIVE_ASSISTANT_PROPOSAL_MAX_CHARS,
                 );
                 if !compacted.trim().is_empty() {
-                    selective_capture[i] = Some(SelectiveAssistantCapture::MicroStance {
-                        stance: stance_str,
-                        compacted,
-                    });
-                    micro_turn_stance[next_idx] = Some(stance_str);
+                    selective_capture[i] =
+                        Some(SelectiveAssistantCapture::DialogueContext { reason, compacted });
                 }
-            } else {
-                micro_turn_stance[next_idx] = Some(stance_str);
-            }
-        } else if options.prompts_only
-            && !is_ops_polling_prompt(next_prompt)
-            && is_substantive_prompt(next_prompt, min_chars)
-        {
-            let compacted =
-                compact_assistant_proposal_excerpt(resp, SELECTIVE_ASSISTANT_PROPOSAL_MAX_CHARS);
-            if !compacted.trim().is_empty() {
-                selective_capture[i] =
-                    Some(SelectiveAssistantCapture::DialogueContext { compacted });
             }
         }
     }
@@ -782,8 +803,8 @@ pub(super) fn prepare_normalized_turns_with_models(
                 SelectiveAssistantCapture::MicroStance { stance, compacted } => {
                     (compacted, Some(format!("micro_{stance}")), false)
                 }
-                SelectiveAssistantCapture::DialogueContext { compacted } => {
-                    (compacted, Some("dialogue_context".to_owned()), true)
+                SelectiveAssistantCapture::DialogueContext { reason, compacted } => {
+                    (compacted, Some(reason.to_owned()), true)
                 }
             })
         };

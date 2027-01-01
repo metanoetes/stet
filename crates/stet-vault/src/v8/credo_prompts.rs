@@ -1895,6 +1895,7 @@ struct TurnMetaHints {
     source_ref: Option<String>,
     turn_index: Option<i64>,
     host: Option<String>,
+    model: Option<String>,
     trace_root_hash: Option<String>,
 }
 
@@ -1955,6 +1956,12 @@ fn parse_turn_meta_hints(meta_json: Option<&str>) -> TurnMetaHints {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let model = meta_val
+        .as_ref()
+        .and_then(|v| v.get("model").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     TurnMetaHints {
         is_prompt_or_voice_capture,
@@ -1965,6 +1972,7 @@ fn parse_turn_meta_hints(meta_json: Option<&str>) -> TurnMetaHints {
         source_ref,
         turn_index,
         host,
+        model,
         trace_root_hash,
     }
 }
@@ -1973,7 +1981,7 @@ fn maybe_attach_sensor_trace_in_tx(
     tx: &Transaction<'_>,
     node: &mut NewNode,
     hints: &TurnMetaHints,
-) -> Result<(), StoreError> {
+) -> Result<Option<super::sensor_trace::ConsumedSensorTrace>, StoreError> {
     if hints.is_prompt_capture && !hints.already_traced {
         let prompt_chars = node.content.chars().count();
         if let Some(consumed) = super::sensor_trace::consume_matching_sensor_trace_in_tx(
@@ -1986,9 +1994,10 @@ fn maybe_attach_sensor_trace_in_tx(
                 node.meta_json.as_deref(),
                 &consumed,
             )?);
+            return Ok(Some(consumed));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn effective_turn_index_from_json(meta_json: &str, local_meta_json: &str) -> Option<i64> {
@@ -2170,7 +2179,12 @@ fn find_fuzzy_duplicate_turn_user_in_tx(
     let latest: Option<(String, String, String, String, i64, String, String)> = tx
         .query_row(
             &latest_turn_sql,
-            params![ts, scope.session_id, scope.modality, scope.visibility.as_str()],
+            params![
+                ts,
+                scope.session_id,
+                scope.modality,
+                scope.visibility.as_str()
+            ],
             |r| {
                 Ok((
                     r.get(0)?,
@@ -2184,12 +2198,20 @@ fn find_fuzzy_duplicate_turn_user_in_tx(
             },
         )
         .optional()?;
-    if let Some((latest_id, latest_kind, latest_author, latest_content, latest_ts, latest_meta, latest_local)) =
-        latest
+    if let Some((
+        latest_id,
+        latest_kind,
+        latest_author,
+        latest_content,
+        latest_ts,
+        latest_meta,
+        latest_local,
+    )) = latest
     {
         if latest_kind == "turn_user"
             && latest_author == scope.author_pubkey
-            && collapse_whitespace_lowercase(&latest_content) == collapse_whitespace_lowercase(content)
+            && collapse_whitespace_lowercase(&latest_content)
+                == collapse_whitespace_lowercase(content)
         {
             let latest_is_otr_or_shredded =
                 super::privacy::is_off_the_record_local_meta(&latest_local)
@@ -2204,8 +2226,7 @@ fn find_fuzzy_duplicate_turn_user_in_tx(
                 let e_turn_index = e_meta
                     .as_ref()
                     .and_then(|v| v.get("turn_index").and_then(Value::as_i64));
-                let e_effective_idx =
-                    effective_turn_index_from_json(&latest_meta, &latest_local);
+                let e_effective_idx = effective_turn_index_from_json(&latest_meta, &latest_local);
                 let distinct_same_source_turn = e_source_ref.is_some()
                     && e_source_ref == in_source_ref
                     && e_turn_index.is_some()
@@ -2294,6 +2315,214 @@ fn merge_turn_local_meta_in_tx(
             lm_obj.insert("alt_trace_root_hash".to_owned(), json!(hash));
             changed = true;
         }
+    }
+
+    if changed {
+        tx.execute(
+            "UPDATE nodes SET local_meta_json = ?1 WHERE id = ?2",
+            params![Value::Object(lm_obj).to_string(), existing.id],
+        )?;
+    }
+    Ok(())
+}
+
+fn assistant_contents_match_or_overlap(a: &str, b: &str) -> bool {
+    let na = collapse_whitespace_lowercase(a);
+    let nb = collapse_whitespace_lowercase(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    let pa = na.trim_end_matches('…').trim_end();
+    let pb = nb.trim_end_matches('…').trim_end();
+    if pa.is_empty() || pb.is_empty() {
+        return false;
+    }
+    if pa.starts_with(pb) || pb.starts_with(pa) {
+        return pa.chars().count().min(pb.chars().count()) >= 32;
+    }
+    let mut ca = pa.chars();
+    let mut cb = pb.chars();
+    let mut common = 0usize;
+    while let (Some(x), Some(y)) = (ca.next(), cb.next()) {
+        if x != y {
+            break;
+        }
+        common += 1;
+        if common >= 64 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fuzzy deduplication for `TurnAssistant` nodes within the same `(session_id, modality,
+/// visibility, off_the_record)` partition so re-ingesting transcripts after model-attribution
+/// upgrades, prose-fence compaction updates, or hook-vs-backfill timing drift never mints
+/// duplicate `TurnAssistant` nodes or duplicate `replies_to` / conflicting stance arrows.
+fn find_fuzzy_duplicate_turn_assistant_in_tx(
+    tx: &Transaction<'_>,
+    scope: &TurnLookupScope<'_>,
+    content: &str,
+    ts: i64,
+    hints: &TurnMetaHints,
+    batch_claimed_ids: &BTreeSet<String>,
+) -> Result<Option<ExistingTurnCandidate>, StoreError> {
+    let otr_clause = if scope.is_otr_or_shredded {
+        "COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) <> 0"
+    } else {
+        "COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) = 0"
+    };
+    let ts_low = ts.saturating_sub(HOOK_BACKFILL_DEDUP_WINDOW_MS).max(0);
+    let ts_high = ts.saturating_add(HOOK_BACKFILL_DEDUP_WINDOW_MS);
+    let sql = format!(
+        "SELECT n.id, n.created_at, n.meta_json, n.local_meta_json, n.content \
+         FROM nodes n \
+         JOIN node_effective_visibility ev ON ev.node_id = n.id \
+         WHERE n.kind = 'turn_assistant' \
+           AND n.created_at BETWEEN ?3 AND ?4 \
+           AND COALESCE( \
+                 NULLIF(TRIM(json_extract(n.meta_json, '$.session_id')), ''), \
+                 NULLIF(TRIM(json_extract(n.meta_json, '$.dsh.session_id')), '') \
+               ) = ?1 \
+           AND COALESCE(json_extract(n.meta_json, '$.modality'), '') = ?2 \
+           AND n.visibility = ?6 \
+           AND ev.effective_visibility = ?6 \
+           AND {otr_clause} \
+           AND COALESCE(json_extract(n.meta_json, '$.ui_state'), '') <> 'pruned' \
+           AND COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+           AND COALESCE(json_extract(n.local_meta_json, '$.shredded'), 0) = 0 \
+           AND NOT ({}) \
+         ORDER BY ABS(n.created_at - ?5) ASC, length(n.content) DESC, n.created_at ASC, n.rowid ASC \
+         LIMIT 24",
+        super::retrieval::PRUNED_REPLY_TOMBSTONE_EXISTS
+    );
+    let mut stmt = tx.prepare(&sql)?;
+    let rows = stmt
+        .query_map(
+            params![
+                scope.session_id,
+                scope.modality,
+                ts_low,
+                ts_high,
+                ts,
+                scope.visibility.as_str(),
+            ],
+            |r| {
+                Ok((
+                    ExistingTurnCandidate {
+                        id: r.get(0)?,
+                        created_at: r.get(1)?,
+                        meta_json: r.get(2)?,
+                        local_meta_json: r.get(3)?,
+                    },
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let in_source_ref = hints.source_ref.as_deref();
+    let in_turn_index = hints.turn_index;
+    let mut best_exact_ts_overlap: Option<ExistingTurnCandidate> = None;
+    let mut best_window_match: Option<ExistingTurnCandidate> = None;
+
+    for (cand, cand_content) in rows {
+        if batch_claimed_ids.contains(&cand.id) {
+            continue;
+        }
+        let cand_is_otr_or_shredded =
+            super::privacy::is_off_the_record_local_meta(&cand.local_meta_json)
+                || super::privacy::is_shredded_local_meta(&cand.local_meta_json);
+        if cand_is_otr_or_shredded != scope.is_otr_or_shredded {
+            continue;
+        }
+        let e_meta = serde_json::from_str::<Value>(&cand.meta_json).ok();
+        let e_source_ref = e_meta
+            .as_ref()
+            .and_then(|v| v.get("source_ref").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let e_turn_index = e_meta
+            .as_ref()
+            .and_then(|v| v.get("turn_index").and_then(Value::as_i64));
+        let same_turn_idx = e_turn_index.is_some() && e_turn_index == in_turn_index;
+        let overlap = assistant_contents_match_or_overlap(&cand_content, content);
+
+        if ts > 0 && cand.created_at == ts {
+            if same_turn_idx && overlap {
+                return Ok(Some(cand));
+            }
+            if overlap || (same_turn_idx && e_source_ref.is_some() && e_source_ref == in_source_ref)
+            {
+                if best_exact_ts_overlap.is_none() {
+                    best_exact_ts_overlap = Some(cand);
+                }
+                continue;
+            }
+        }
+
+        // Distinct explicit turn indices from the same source at different timestamps are separate turns.
+        if e_source_ref.is_some()
+            && e_source_ref == in_source_ref
+            && e_turn_index.is_some()
+            && in_turn_index.is_some()
+            && e_turn_index != in_turn_index
+        {
+            continue;
+        }
+
+        if overlap
+            && (collapse_whitespace_lowercase(&cand_content)
+                == collapse_whitespace_lowercase(content)
+                || same_turn_idx)
+            && best_window_match.is_none()
+        {
+            best_window_match = Some(cand);
+        }
+    }
+
+    Ok(best_exact_ts_overlap.or(best_window_match))
+}
+
+fn merge_turn_assistant_local_meta_in_tx(
+    tx: &Transaction<'_>,
+    existing: &ExistingTurnCandidate,
+    hints: &TurnMetaHints,
+    incoming_local_meta_json: &str,
+) -> Result<(), StoreError> {
+    let e_meta = serde_json::from_str::<Value>(&existing.meta_json).ok();
+    let e_meta_model = e_meta
+        .as_ref()
+        .and_then(|v| v.get("model").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut lm_obj = serde_json::from_str::<Value>(&existing.local_meta_json)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let mut changed = false;
+
+    if let Some(model) = hints.model.as_deref() {
+        let already_has_model = e_meta_model.is_some()
+            || lm_obj
+                .get("resolved_model")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+        if !already_has_model {
+            lm_obj.insert("resolved_model".to_owned(), json!(model));
+            changed = true;
+        }
+    }
+
+    if is_context_only_local_meta(&existing.local_meta_json)
+        && !is_context_only_local_meta(incoming_local_meta_json)
+    {
+        lm_obj.insert("context_only".to_owned(), json!(false));
+        changed = true;
     }
 
     if changed {
@@ -3168,6 +3397,7 @@ impl Vault {
             let mut session_tails: BTreeMap<(String, Visibility, bool), String> = BTreeMap::new();
             let mut legacy_unscoped_turn_tails: BTreeMap<String, String> = BTreeMap::new();
             let mut batch_claimed_user_ids: BTreeSet<String> = BTreeSet::new();
+            let mut batch_claimed_assistant_ids: BTreeSet<String> = BTreeSet::new();
 
             for mut item in items {
                 let hints = parse_turn_meta_hints(item.node.meta_json.as_deref());
@@ -3244,8 +3474,50 @@ impl Vault {
                         (dup.id, false, dup.created_at)
                     } else {
                         // Automatically bind any pending `stet sensor` keystroke-timing trace
-                        // (`stet.trace.v1`) onto live human prompt captures before signing.
-                        maybe_attach_sensor_trace_in_tx(tx, &mut item.node, &hints)?;
+                        // (`stet.trace.v1` + L0 biometrics) onto live human prompt captures before
+                        // signing, and persist per-burst rows into `v8_bursts`.
+                        let consumed_trace =
+                            maybe_attach_sensor_trace_in_tx(tx, &mut item.node, &hints)?;
+                        let (nid, ins) =
+                            insert_node_idem_in_tx(tx, item.node, &item.local_meta_json)?;
+                        if ins {
+                            if let Some(ref consumed) = consumed_trace {
+                                super::sensor_trace::persist_sensor_bursts_in_tx(
+                                    tx, &nid, consumed,
+                                )?;
+                            }
+                        }
+                        (nid, ins, ts)
+                    }
+                } else if item_kind == NodeKind::TurnAssistant && !item_is_shredded {
+                    let fuzzy_asst_dup = if let Some(ref sid) = hints.session_id {
+                        let scope = TurnLookupScope {
+                            author_pubkey: &item_author_pubkey,
+                            session_id: sid,
+                            modality: &hints.modality,
+                            visibility: item_vis,
+                            is_otr_or_shredded: item_is_otr_or_shredded,
+                        };
+                        find_fuzzy_duplicate_turn_assistant_in_tx(
+                            tx,
+                            &scope,
+                            &item.node.content,
+                            ts,
+                            &hints,
+                            &batch_claimed_assistant_ids,
+                        )?
+                    } else {
+                        None
+                    };
+                    if let Some(dup) = fuzzy_asst_dup {
+                        merge_turn_assistant_local_meta_in_tx(
+                            tx,
+                            &dup,
+                            &hints,
+                            &item.local_meta_json,
+                        )?;
+                        (dup.id, false, dup.created_at)
+                    } else {
                         let (nid, ins) =
                             insert_node_idem_in_tx(tx, item.node, &item.local_meta_json)?;
                         (nid, ins, ts)
@@ -3257,6 +3529,8 @@ impl Vault {
 
                 if item_kind == NodeKind::TurnUser {
                     batch_claimed_user_ids.insert(nid.clone());
+                } else if item_kind == NodeKind::TurnAssistant {
+                    batch_claimed_assistant_ids.insert(nid.clone());
                 }
                 if root_ids.is_empty() {
                     root_ids.push(nid.clone());

@@ -498,7 +498,8 @@ pub(crate) fn is_conversational_stance_arrow(
             ArrowRole::Preference,
             ArrowType::Prefers | ArrowType::Rejects
         )
-    ) || (arrow.role == ArrowRole::Associative && arrow.arrow_type.as_str() == PRED_REFINES);
+    ) || (arrow.role == ArrowRole::Associative
+        && arrow.arrow_type.as_str() == PRED_REFINES);
     if !stance_type {
         return false;
     }
@@ -697,33 +698,48 @@ struct ModelBucket {
 }
 
 pub(crate) fn extract_node_model(node: &Node) -> Option<String> {
-    let parsed: Value = serde_json::from_str(&node.meta_json).ok()?;
-    if let Some(m) = parsed
-        .get("dsh")
-        .and_then(|d| d.get("model"))
-        .and_then(Value::as_str)
-    {
-        if let Ok(norm) = normalize_model_id(m) {
-            if norm != "default" {
+    if let Ok(parsed) = serde_json::from_str::<Value>(&node.meta_json) {
+        if let Some(m) = parsed
+            .get("dsh")
+            .and_then(|d| d.get("model"))
+            .and_then(Value::as_str)
+        {
+            if let Ok(norm) = normalize_model_id(m) {
+                if norm != "default" {
+                    return Some(norm);
+                }
+            }
+        }
+        if let Some(m) = parsed
+            .get("settled_from")
+            .and_then(|sf| sf.get("model"))
+            .and_then(Value::as_str)
+        {
+            if let Ok(norm) = normalize_model_id(m) {
+                if norm != "default" {
+                    return Some(norm);
+                }
+            }
+        }
+        if let Some(m) = parsed.get("model").and_then(Value::as_str) {
+            if let Ok(norm) = normalize_model_id(m) {
+                if norm != "default" {
+                    return Some(norm);
+                }
+            }
+        }
+        if let Some(lbl) = parsed.get("provenance_label").and_then(Value::as_str) {
+            if let Some(norm) = extract_model_from_actor_label(lbl) {
                 return Some(norm);
             }
         }
     }
-    if let Some(m) = parsed
-        .get("settled_from")
-        .and_then(|sf| sf.get("model"))
-        .and_then(Value::as_str)
-    {
-        if let Ok(norm) = normalize_model_id(m) {
-            if norm != "default" {
-                return Some(norm);
-            }
-        }
-    }
-    if let Some(m) = parsed.get("model").and_then(Value::as_str) {
-        if let Ok(norm) = normalize_model_id(m) {
-            if norm != "default" {
-                return Some(norm);
+    if let Ok(local) = serde_json::from_str::<Value>(&node.local_meta_json) {
+        if let Some(m) = local.get("resolved_model").and_then(Value::as_str) {
+            if let Ok(norm) = normalize_model_id(m) {
+                if norm != "default" {
+                    return Some(norm);
+                }
             }
         }
     }

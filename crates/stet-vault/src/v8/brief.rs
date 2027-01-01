@@ -19,8 +19,8 @@ use super::posture::{normalize_optional_model_id, ModelAiPosture, HIGH_CONF_STAN
 use super::retrieval::{
     compute_rocchio_vector_in_conn, extract_node_turn_index, hydrate_readable_nodes_by_ids_in_conn,
     normalize_dedup_content, query_active_human_preference_edges_in_conn,
-    query_active_proposed_pushback_edges_in_conn, rocchio_expand_semantic_candidates_in_conn,
-    ActivePreferenceEdge, ActiveProposedPushbackEdge, BroadcastDedupTracker,
+    query_active_proposed_stance_edges_in_conn, rocchio_expand_semantic_candidates_in_conn,
+    ActivePreferenceEdge, ActiveProposedStanceEdge, BroadcastDedupTracker,
     SearchFieldExtendedRequest, TopologyLens, TopologySnapshot, WalkArrowsRequest,
     SESSION_TURN_DEDUP_WINDOW_MS,
 };
@@ -213,6 +213,8 @@ pub struct HumanDecisionEntry {
     pub user_trigger: String,
     pub assistant_node_id: String,
     pub assistant_excerpt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub created_at: i64,
     pub date_iso: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,13 +222,13 @@ pub struct HumanDecisionEntry {
     pub score: f64,
 }
 
-/// One high-confidence (`>= 0.80`) bot-`proposed` conversational pushback (`preference.rejects`
-/// or `associative.stet:refines`) pairing a human `TurnUser` reaction with a `TurnAssistant`
-/// proposal in [`TopicBrief::tentative_decisions`] (kept strictly separate from canon
-/// [`TopicBrief::human_decisions`]).
+/// One high-confidence (`>= 0.80`) bot-`proposed` conversational stance (`preference.prefers`,
+/// `preference.rejects`, or `associative.stet:refines`) pairing a human `TurnUser` reaction with
+/// a `TurnAssistant` proposal in [`TopicBrief::tentative_decisions`] (kept strictly separate from
+/// canon [`TopicBrief::human_decisions`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TentativeDecisionEntry {
-    /// `"rejected"` (`preference.rejects`) or `"refined"` (`associative.stet:refines`).
+    /// `"endorsed"` (`preference.prefers`), `"rejected"` (`preference.rejects`), or `"refined"` (`associative.stet:refines`).
     pub stance: String,
     pub arrow_id: String,
     /// Always `"proposed"` — never auto-promoted to human `canon`.
@@ -240,6 +242,8 @@ pub struct TentativeDecisionEntry {
     pub user_trigger: String,
     pub assistant_node_id: String,
     pub assistant_excerpt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub created_at: i64,
     pub date_iso: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2420,6 +2424,7 @@ impl Vault {
                                 user_trigger: trim_excerpt_max_chars(&user_node.content, 160),
                                 assistant_node_id: asst_node.id.clone(),
                                 assistant_excerpt: trim_excerpt_max_chars(&asst_node.content, 480),
+                                model: super::posture::extract_node_model(asst_node),
                                 created_at,
                                 date_iso: super::routing::format_epoch_ms_iso_date(created_at),
                                 session_id: user_session.or(asst_session),
@@ -2474,22 +2479,28 @@ impl Vault {
                 .iter()
                 .map(|(entry, _)| (entry.user_node_id.clone(), entry.assistant_node_id.clone()))
                 .collect();
+            let canon_decision_users: BTreeSet<String> = decision_rows
+                .iter()
+                .map(|(entry, _)| entry.user_node_id.clone())
+                .collect();
             let mut tentative_decision_rows: Vec<(TentativeDecisionEntry, String, String)> =
                 Vec::new();
             if !decision_candidate_ids.is_empty() {
-                let raw_proposed_edges = query_active_proposed_pushback_edges_in_conn(
+                let raw_proposed_edges = query_active_proposed_stance_edges_in_conn(
                     conn,
                     &decision_candidate_ids,
                     as_of,
                     HIGH_CONF_STANCE_THRESHOLD,
+                    true,
                 )?;
-                let mut eligible_proposed: Vec<ActiveProposedPushbackEdge> = Vec::new();
+                let mut eligible_proposed: Vec<ActiveProposedStanceEdge> = Vec::new();
                 let mut endpoint_ids: BTreeSet<String> = BTreeSet::new();
                 for edge in raw_proposed_edges {
                     if distill_source_ids.contains(&edge.user_node_id)
                         || distill_source_ids.contains(&edge.assistant_node_id)
                         || canon_decision_pairs
                             .contains(&(edge.user_node_id.clone(), edge.assistant_node_id.clone()))
+                        || canon_decision_users.contains(&edge.user_node_id)
                     {
                         continue;
                     }
@@ -2563,6 +2574,7 @@ impl Vault {
                                 user_trigger: trim_excerpt_max_chars(&user_node.content, 160),
                                 assistant_node_id: asst_node.id.clone(),
                                 assistant_excerpt: trim_excerpt_max_chars(&asst_node.content, 480),
+                                model: super::posture::extract_node_model(asst_node),
                                 created_at,
                                 date_iso: super::routing::format_epoch_ms_iso_date(created_at),
                                 session_id: user_session.or(asst_session),
@@ -2582,10 +2594,14 @@ impl Vault {
                     .then_with(|| a.0.user_node_id.cmp(&b.0.user_node_id))
                     .then_with(|| a.0.assistant_node_id.cmp(&b.0.assistant_node_id))
             });
+            let mut seen_tent_users: BTreeSet<String> = BTreeSet::new();
             let mut seen_tent_broadcasts: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
             let mut deduped_tentative: Vec<(TentativeDecisionEntry, String)> =
                 Vec::with_capacity(tentative_decision_rows.len());
             for (entry, arrow_id, norm_asst) in tentative_decision_rows {
+                if !seen_tent_users.insert(entry.user_node_id.clone()) {
+                    continue;
+                }
                 if !norm_asst.is_empty() {
                     let key = (entry.stance.clone(), norm_asst);
                     let timestamps = seen_tent_broadcasts.entry(key).or_default();

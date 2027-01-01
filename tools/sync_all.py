@@ -341,18 +341,17 @@ def pair_messages_to_turns(
     msgs: Sequence[Tuple[Any, ...]],
     prompts_only: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Pair sequential `(role, text, ts_ms[, modality])` messages into Stet `NormalizedTurn` JSON dicts.
+    """Pair sequential `(role, text, ts_ms[, modality[, model]])` messages into Stet `NormalizedTurn` JSON dicts.
 
     When `prompts_only=True`, buffers the latest cleaned assistant reply (up to `MAX_ASST_CHARS`)
     and attaches it to the preceding turn (or emits a standalone response turn without advancing
-    `t_idx`) whenever a subsequent user message arrives in the same session/modality, delegating
-    stance classification, dialogue-context gating, and proposal compaction strictly to Rust
-    `stet ingest --prompts-only`. Any trailing assistant reply with no following user message is
-    discarded.
+    `t_idx`) whenever a subsequent user message arrives OR at end-of-session (trailing reply),
+    delegating stance classification, dialogue/trailing-context gating, and proposal compaction
+    strictly to Rust `stet ingest --prompts-only`.
     """
     turns: List[Dict[str, Any]] = []
     pending_prompt: Optional[Tuple[str, Optional[int], Optional[str]]] = None
-    pending_assistant: Optional[Tuple[str, Optional[int], Optional[str]]] = None
+    pending_assistant: Optional[Tuple[str, Optional[int], Optional[str], Optional[str]]] = None
     t_idx = 0
 
     def _build_turn(
@@ -361,6 +360,7 @@ def pair_messages_to_turns(
         ts: Optional[int],
         modality: Optional[str],
         response_ts: Optional[int] = None,
+        model: Optional[str] = None,
     ) -> Dict[str, Any]:
         rec: Dict[str, Any] = {
             "session_id": session_id,
@@ -374,6 +374,8 @@ def pair_messages_to_turns(
             rec["response"] = response
             if response_ts is not None:
                 rec["response_timestamp_ms"] = response_ts
+            if model:
+                rec["model"] = model
         if modality:
             rec["modality"] = modality
         return rec
@@ -383,11 +385,16 @@ def pair_messages_to_turns(
         raw_txt = item[1]
         ts_ms = item[2]
         modality = item[3] if len(item) >= 4 else None
+        model = item[4] if len(item) >= 5 else None
+        if isinstance(model, str):
+            model = model.strip() or None
+        else:
+            model = None
         if role == "user":
             u = clean_user_text(raw_txt)
             if not u:
                 continue
-            attached_asst: Optional[Tuple[str, Optional[int], Optional[str]]] = None
+            attached_asst: Optional[Tuple[str, Optional[int], Optional[str], Optional[str]]] = None
             if (
                 prompts_only
                 and pending_assistant is not None
@@ -397,7 +404,7 @@ def pair_messages_to_turns(
             pending_assistant = None
 
             if attached_asst is not None:
-                asst_text, asst_ts, asst_mod = attached_asst
+                asst_text, asst_ts, asst_mod, asst_model = attached_asst
                 if pending_prompt is not None and (pending_prompt[2] or None) == (asst_mod or None):
                     turns.append(
                         _build_turn(
@@ -406,6 +413,7 @@ def pair_messages_to_turns(
                             pending_prompt[1],
                             pending_prompt[2],
                             asst_ts,
+                            asst_model,
                         )
                     )
                     t_idx += 1
@@ -431,6 +439,7 @@ def pair_messages_to_turns(
                             asst_ts,
                             asst_mod,
                             asst_ts,
+                            asst_model,
                         )
                     )
             elif pending_prompt is not None:
@@ -443,7 +452,8 @@ def pair_messages_to_turns(
                 if not raw_stripped or any(raw_stripped.startswith(p) for p in SYSTEM_PREFIXES):
                     continue
                 a = clean_assistant_text(raw_stripped)
-                pending_assistant = (a, ts_ms, modality) if a else None
+                if a:
+                    pending_assistant = (a, ts_ms, modality, model)
             else:
                 a = clean_assistant_text(raw_txt)
                 if not a:
@@ -456,6 +466,7 @@ def pair_messages_to_turns(
                             pending_prompt[1] or ts_ms,
                             pending_prompt[2] or modality,
                             ts_ms,
+                            model,
                         )
                     )
                     pending_prompt = None
@@ -467,8 +478,30 @@ def pair_messages_to_turns(
                         turns[-1]["response"] = clean_assistant_text(merged) or turns[-1]["response"]
                         if ts_ms is not None:
                             turns[-1]["response_timestamp_ms"] = ts_ms
+                        if model and not turns[-1].get("model"):
+                            turns[-1]["model"] = model
 
-    if pending_prompt is not None:
+    if prompts_only and pending_assistant is not None:
+        asst_text, asst_ts, asst_mod, asst_model = pending_assistant
+        if pending_prompt is not None and (pending_prompt[2] or None) == (asst_mod or None):
+            turns.append(
+                _build_turn(
+                    pending_prompt[0],
+                    asst_text,
+                    pending_prompt[1],
+                    pending_prompt[2],
+                    asst_ts,
+                    asst_model,
+                )
+            )
+            pending_prompt = None
+        else:
+            if pending_prompt is not None:
+                turns.append(_build_turn(pending_prompt[0], None, pending_prompt[1], pending_prompt[2]))
+                t_idx += 1
+                pending_prompt = None
+            turns.append(_build_turn(None, asst_text, asst_ts, asst_mod, asst_ts, asst_model))
+    elif pending_prompt is not None:
         turns.append(_build_turn(pending_prompt[0], None, pending_prompt[1], pending_prompt[2]))
     return turns
 
@@ -572,7 +605,7 @@ def harvest_agy(state: Dict[str, Any], prompts_only: bool) -> Tuple[List[Dict[st
                     elif etype == "PLANNER_RESPONSE":
                         c = str(d.get("content") or "").strip()
                         if c:
-                            msgs.append(("assistant", c, ts))
+                            msgs.append(("assistant", c, ts, None, d.get("model")))
                     elif include_inline_voice and etype == "SYSTEM_MESSAGE" and d.get("source") in (None, "SYSTEM"):
                         vmsgs = extract_agy_voice_call_context(str(d.get("content") or ""))
                         if vmsgs:
@@ -669,7 +702,7 @@ def harvest_zcode(state: Dict[str, Any], prompts_only: bool) -> Tuple[List[Dict[
             return turns, last_ts
 
         max_ts = last_ts
-        cand_msgs: List[Tuple[str, str, int, str]] = []
+        cand_msgs: List[Tuple[str, str, int, str, Optional[str]]] = []
         msg_ids: List[str] = []
         for mid, sid, t_cr, mdata in rows:
             if t_cr and int(t_cr) > max_ts:
@@ -683,7 +716,17 @@ def harvest_zcode(state: Dict[str, Any], prompts_only: bool) -> Tuple[List[Dict[
             role = md.get("role")
             if role not in ("user", "assistant"):
                 continue
-            cand_msgs.append((str(mid), str(sid), int(t_cr or 0), str(role)))
+            model_id = (
+                md.get("modelId")
+                or md.get("modelID")
+                or md.get("model")
+                or None
+            )
+            if isinstance(model_id, str):
+                model_id = model_id.strip() or None
+            else:
+                model_id = None
+            cand_msgs.append((str(mid), str(sid), int(t_cr or 0), str(role), model_id))
             msg_ids.append(str(mid))
 
         # Batch fetch text parts for candidate messages
@@ -704,11 +747,11 @@ def harvest_zcode(state: Dict[str, Any], prompts_only: bool) -> Tuple[List[Dict[
                     if t:
                         parts_by_msg.setdefault(str(p_mid), []).append(t)
 
-        by_sess: Dict[str, List[Tuple[str, str, Optional[int]]]] = {}
-        for mid, sid, t_cr, role in cand_msgs:
+        by_sess: Dict[str, List[Tuple[Any, ...]]] = {}
+        for mid, sid, t_cr, role, model_id in cand_msgs:
             txt = "\n".join(parts_by_msg.get(mid, [])).strip()
             if txt:
-                by_sess.setdefault(sid, []).append((role, txt, parse_ts_ms(t_cr)))
+                by_sess.setdefault(sid, []).append((role, txt, parse_ts_ms(t_cr), None, model_id if role == "assistant" else None))
         for sid, msgs in by_sess.items():
             turns.extend(pair_messages_to_turns(sid, "z.ai", msgs, prompts_only))
         return turns, max_ts
@@ -752,7 +795,8 @@ def harvest_grok(state: Dict[str, Any], prompts_only: bool) -> Tuple[List[Dict[s
                 elif t == "assistant":
                     txt = extract_text_from_blocks(d.get("content"))
                     if txt.strip():
-                        msgs.append(("assistant", txt, ts))
+                        grok_model = d.get("model_id") or d.get("model")
+                        msgs.append(("assistant", txt, ts, None, grok_model))
         turns.extend(pair_messages_to_turns(sess_id, "grok", msgs, prompts_only))
         updated_seen[key] = sig
     return turns, updated_seen
@@ -796,7 +840,8 @@ def harvest_claude(state: Dict[str, Any], prompts_only: bool) -> Tuple[List[Dict
                     continue
                 txt = extract_text_from_blocks(msg.get("content"))
                 if txt.strip():
-                    msgs.append((str(t), txt, parse_ts_ms(d.get("timestamp"))))
+                    claude_model = msg.get("model") if t == "assistant" else None
+                    msgs.append((str(t), txt, parse_ts_ms(d.get("timestamp")), None, claude_model))
         turns.extend(pair_messages_to_turns(sess_id, "claude", msgs, prompts_only))
         updated_seen[key] = sig
     return turns, updated_seen
@@ -819,8 +864,9 @@ def harvest_codex(state: Dict[str, Any], prompts_only: bool) -> Tuple[List[Dict[
         if seen.get(key) == sig:
             continue
         sess_id = cf.stem
-        msgs: List[Tuple[str, str, Optional[int]]] = []
+        msgs: List[Tuple[Any, ...]] = []
         is_subagent = False
+        current_model: Optional[str] = None
         with open(cf, encoding="utf-8", errors="ignore") as f:
             for line in f:
                 if not line.strip():
@@ -844,6 +890,12 @@ def harvest_codex(state: Dict[str, Any], prompts_only: bool) -> Tuple[List[Dict[
                         break
                     if p.get("id"):
                         sess_id = str(p["id"])
+                    if p.get("model"):
+                        current_model = str(p["model"]).strip() or current_model
+                    continue
+                if t == "turn_context":
+                    if p.get("model"):
+                        current_model = str(p["model"]).strip() or current_model
                     continue
                 if t == "response_item" and p.get("type") == "message":
                     role = p.get("role")
@@ -854,7 +906,7 @@ def harvest_codex(state: Dict[str, Any], prompts_only: bool) -> Tuple[List[Dict[
                     if role == "user" and txt.lstrip().startswith("<realtime_delegation>"):
                         msgs.extend(extract_codex_realtime_delegation(txt, ts))
                     elif txt.strip():
-                        msgs.append((str(role), txt, ts))
+                        msgs.append((str(role), txt, ts, None, current_model if role == "assistant" else None))
         if not is_subagent:
             turns.extend(pair_messages_to_turns(sess_id, "codex", msgs, prompts_only))
         updated_seen[key] = sig
@@ -890,7 +942,7 @@ def harvest_cursor(state: Dict[str, Any], prompts_only: bool) -> Tuple[List[Dict
         if not changed_cids:
             return turns, updated_seen
         changed_map = dict(changed_cids)
-        bubbles_by_cid: Dict[str, List[Tuple[int, str, str]]] = {}
+        bubbles_by_cid: Dict[str, List[Tuple[int, str, str, Optional[str]]]] = {}
 
         # Single indexed B-tree range scan (ASCII ':' = 58, ';' = 59) instead of N full table scans!
         for k, val in cur.execute(
@@ -916,12 +968,19 @@ def harvest_cursor(state: Dict[str, Any], prompts_only: bool) -> Tuple[List[Dict
             if not role:
                 continue
             ts = parse_ts_ms(d.get("createdAt")) or changed_map[cid] or 0
-            bubbles_by_cid.setdefault(cid, []).append((ts, role, txt))
+            cursor_model: Optional[str] = None
+            if role == "assistant":
+                mi = d.get("modelInfo")
+                if isinstance(mi, dict):
+                    cursor_model = mi.get("modelName") or mi.get("model") or None
+                if not cursor_model and isinstance(d.get("model"), str):
+                    cursor_model = d.get("model")
+            bubbles_by_cid.setdefault(cid, []).append((ts, role, txt, cursor_model))
 
         for cid, upd_i in changed_cids:
             bubbles = bubbles_by_cid.get(cid, [])
             bubbles.sort(key=lambda x: x[0])
-            msgs = [(role, txt, ts if ts > 0 else None) for ts, role, txt in bubbles]
+            msgs = [(role, txt, ts if ts > 0 else None, None, mdl) for ts, role, txt, mdl in bubbles]
             turns.extend(pair_messages_to_turns(cid, "cursor", msgs, prompts_only))
             updated_seen[cid] = upd_i
         return turns, updated_seen

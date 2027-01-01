@@ -107,12 +107,12 @@ pub use embedding::{
 };
 pub use identity::RootEntropy;
 pub use mcp_tools::{
-    ensure_mcp_tables, CognitiveProfile, CognitiveProfileRequest, FrictionEvents, FrictionRequest,
-    LineageRequest, ListPeerSlicesOutcome, ListPeerSlicesRequest, MarginCardAction,
-    MarginCardDecision, MarginCardOutcome, MarginCardProposal, McpToolError, NewMarginCardProposal,
-    NodeLineage, PeerSliceArrowView, PeerSliceNodeView, PeerSliceView, ProfileScope,
-    ResolveMarginCardOutcome, ResolveMarginCardRequest, Superposition, SuperpositionRequest,
-    CandidateTasteRule, TasteProfile, TimeWindow,
+    ensure_mcp_tables, CandidateTasteRule, CognitiveProfile, CognitiveProfileRequest,
+    FrictionEvents, FrictionRequest, LineageRequest, ListPeerSlicesOutcome, ListPeerSlicesRequest,
+    MarginCardAction, MarginCardDecision, MarginCardOutcome, MarginCardProposal, McpToolError,
+    NewMarginCardProposal, NodeLineage, PeerSliceArrowView, PeerSliceNodeView, PeerSliceView,
+    ProfileScope, ResolveMarginCardOutcome, ResolveMarginCardRequest, Superposition,
+    SuperpositionRequest, TasteProfile, TimeWindow,
 };
 pub use memome::{
     ClearMemomeFlagRequest, EmitCrawlerFindingOutcome, EmitCrawlerFindingRequest, FindingKind,
@@ -266,6 +266,8 @@ pub struct CompactSessionTurn {
     pub author_role: AuthorRole,
     pub provenance_role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -275,6 +277,18 @@ pub struct CompactSessionTurn {
     pub parent_id: Option<String>,
     pub content_truncated: bool,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_stance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stance_peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tentative_stance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tentative_stance_peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tentative_stance_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tentative_stance_rationale: Option<String>,
 }
 
 impl CompactSessionTurn {
@@ -286,6 +300,7 @@ impl CompactSessionTurn {
             meta.as_ref(),
             local_meta.as_ref(),
         );
+        let model = posture::extract_node_model(&node);
         let host = retrieval::extract_node_host(meta.as_ref());
         let session_id = retrieval::extract_node_session_id(meta.as_ref());
         let turn_index = retrieval::extract_node_turn_index(meta.as_ref(), local_meta.as_ref());
@@ -301,12 +316,19 @@ impl CompactSessionTurn {
             date_iso,
             author_role: node.author_role,
             provenance_role,
+            model,
             host,
             session_id,
             turn_index,
             parent_id: node.parent_id,
             content_truncated,
             content,
+            human_stance: None,
+            stance_peer_id: None,
+            tentative_stance: None,
+            tentative_stance_peer_id: None,
+            tentative_stance_confidence: None,
+            tentative_stance_rationale: None,
         }
     }
 }
@@ -2013,6 +2035,34 @@ impl Vault {
                 }
             }
             let prompt_ids = turn_ids.clone();
+            {
+                let mut asst_stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes n \
+                     JOIN node_effective_visibility ev ON ev.node_id = n.id \
+                     WHERE n.kind = 'turn_assistant' \
+                       AND (json_extract(n.meta_json, '$.dsh.session_id') = ?1 \
+                            OR json_extract(n.meta_json, '$.session_id') = ?1) \
+                       AND ev.effective_visibility <> 'vault_only' \
+                       AND {} \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.off_the_record'), 0) = 0 \
+                       AND COALESCE(json_extract(n.local_meta_json, '$.shredded'), 0) = 0 \
+                     ORDER BY n.created_at ASC, n.id ASC LIMIT ?2",
+                    retrieval::READABLE_PREDICATE
+                ))?;
+                let rows = asst_stmt.query_map(params![&sid, cap], row_to_node)?;
+                for row in rows {
+                    let n = row?;
+                    if seen_ids.insert(n.id.clone()) {
+                        let eff = vis_stmt
+                            .query_row(params![&n.id], |r| r.get::<_, String>(0))
+                            .optional()?
+                            .unwrap_or_else(|| n.visibility.as_str().to_owned());
+                        vis_by_id.insert(n.id.clone(), Value::String(eff));
+                        turn_ids.push(n.id.clone());
+                        nodes.push(n);
+                    }
+                }
+            }
             if !prompt_ids.is_empty() {
                 let mut reply_stmt = conn.prepare(&format!(
                     "SELECT {NODE_COLUMNS} FROM nodes n \
@@ -2041,13 +2091,23 @@ impl Vault {
                     }
                 }
             }
+            nodes.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
             let mut arrows = Vec::<Arrow>::new();
+            let mut seen_arrow_ids = std::collections::BTreeSet::<String>::new();
             let mut meme_ids = std::collections::BTreeSet::<String>::new();
             if !turn_ids.is_empty() {
                 let mut arr_stmt = conn.prepare(&format!(
                     "SELECT {ARROW_COLUMNS} FROM arrows \
                      WHERE source_id = ?1 \
-                       AND role = 'associative' AND type = 'tagged_with' \
+                       AND ( \
+                         (role = 'associative' AND type IN ('tagged_with', 'stet:refines')) \
+                         OR (role = 'causal' AND type = 'replies_to') \
+                         OR (role = 'preference' AND type IN ('prefers', 'rejects')) \
+                       ) \
                        AND status <> 'pruned' AND valid_until IS NULL \
                      ORDER BY created_at DESC, id DESC LIMIT 64"
                 ))?;
@@ -2055,13 +2115,21 @@ impl Vault {
                     let rows = arr_stmt.query_map(params![tid], row_to_arrow)?;
                     for row in rows {
                         let a = row?;
+                        if !seen_arrow_ids.insert(a.id.clone()) {
+                            continue;
+                        }
                         if !endpoint_is_non_vault_only_in(conn, &a.target_id, true)? {
                             continue;
                         }
-                        if !seen_ids.contains(&a.target_id) {
-                            meme_ids.insert(a.target_id.clone());
+                        if a.role == ArrowRole::Associative && a.arrow_type == ArrowType::TaggedWith
+                        {
+                            if !seen_ids.contains(&a.target_id) {
+                                meme_ids.insert(a.target_id.clone());
+                            }
+                            arrows.push(a);
+                        } else if seen_ids.contains(&a.target_id) {
+                            arrows.push(a);
                         }
-                        arrows.push(a);
                     }
                 }
                 let mut readable_meme_stmt = conn.prepare(&format!(
@@ -2233,11 +2301,17 @@ impl Vault {
             if dedup && turns.len() > 1 {
                 let mut deduped: Vec<Node> = Vec::with_capacity(turns.len());
                 let mut pos_by_key: BTreeMap<(String, String), usize> = BTreeMap::new();
+                let mut asst_pos_by_ts: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+                let asst_richer = |cand: &Node, exist: &Node| -> bool {
+                    let cand_len = cand.content.chars().count();
+                    let exist_len = exist.content.chars().count();
+                    let cand_model = posture::extract_node_model(cand).is_some();
+                    let exist_model = posture::extract_node_model(exist).is_some();
+                    (cand_len, cand_model) > (exist_len, exist_model)
+                };
                 for node in turns {
-                    let key = (
-                        node.kind.as_str().to_owned(),
-                        retrieval::normalize_dedup_content(&node.content),
-                    );
+                    let norm_content = retrieval::normalize_dedup_content(&node.content);
+                    let key = (node.kind.as_str().to_owned(), norm_content.clone());
                     if let Some(&existing_idx) = pos_by_key.get(&key) {
                         let within_window = node
                             .created_at
@@ -2251,19 +2325,80 @@ impl Vault {
                             let cand_anchor = around_node_id.as_deref() == Some(node.id.as_str());
                             let exist_anchor = around_node_id.as_deref()
                                 == Some(deduped[existing_idx].id.as_str());
-                            if !exist_anchor
-                                && (cand_anchor
-                                    || retrieval::node_has_richer_turn_index(
+                            let prefer_cand = cand_anchor
+                                || if node.kind == NodeKind::TurnAssistant {
+                                    asst_richer(&node, &deduped[existing_idx])
+                                } else {
+                                    retrieval::node_has_richer_turn_index(
                                         &node,
                                         &deduped[existing_idx],
-                                    ))
-                            {
+                                    )
+                                };
+                            if !exist_anchor && prefer_cand {
                                 deduped[existing_idx] = node;
                             }
                             continue;
                         }
                     }
-                    pos_by_key.insert(key, deduped.len());
+                    // Also collapse same-timestamp duplicate `turn_assistant` copies (e.g., pre/post
+                    // model attribution or prose-fence compaction) keeping the richer copy.
+                    if node.kind == NodeKind::TurnAssistant && node.created_at > 0 {
+                        let cand_meta = serde_json::from_str::<Value>(&node.meta_json).ok();
+                        let cand_local = serde_json::from_str::<Value>(&node.local_meta_json).ok();
+                        let cand_ti = retrieval::extract_node_turn_index(
+                            cand_meta.as_ref(),
+                            cand_local.as_ref(),
+                        );
+                        if let Some(indices) = asst_pos_by_ts.get(&node.created_at) {
+                            let dup_idx = indices.iter().copied().find(|&idx| {
+                                let ex = &deduped[idx];
+                                let ex_meta = serde_json::from_str::<Value>(&ex.meta_json).ok();
+                                let ex_local =
+                                    serde_json::from_str::<Value>(&ex.local_meta_json).ok();
+                                let ex_ti = retrieval::extract_node_turn_index(
+                                    ex_meta.as_ref(),
+                                    ex_local.as_ref(),
+                                );
+                                if cand_ti.is_some() && ex_ti == cand_ti {
+                                    return true;
+                                }
+                                let ex_norm = retrieval::normalize_dedup_content(&ex.content);
+                                let pa = norm_content.trim_end_matches('…').trim_end();
+                                let pb = ex_norm.trim_end_matches('…').trim_end();
+                                if pa == pb {
+                                    return true;
+                                }
+                                if pa.starts_with(pb) || pb.starts_with(pa) {
+                                    return pa.chars().count().min(pb.chars().count()) >= 32;
+                                }
+                                pa.chars()
+                                    .zip(pb.chars())
+                                    .take_while(|(a, b)| a == b)
+                                    .count()
+                                    >= 64
+                            });
+                            if let Some(existing_idx) = dup_idx {
+                                let cand_anchor =
+                                    around_node_id.as_deref() == Some(node.id.as_str());
+                                let exist_anchor = around_node_id.as_deref()
+                                    == Some(deduped[existing_idx].id.as_str());
+                                if !exist_anchor
+                                    && (cand_anchor || asst_richer(&node, &deduped[existing_idx]))
+                                {
+                                    deduped[existing_idx] = node;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let new_idx = deduped.len();
+                    pos_by_key.insert(key, new_idx);
+                    if node.kind == NodeKind::TurnAssistant && node.created_at > 0 {
+                        asst_pos_by_ts
+                            .entry(node.created_at)
+                            .or_default()
+                            .push(new_idx);
+                    }
                     deduped.push(node);
                 }
                 turns = deduped;
@@ -2283,8 +2418,94 @@ impl Vault {
             turns.truncate(cap);
 
             if compact {
-                let compact_nodes: Vec<CompactSessionTurn> =
+                let mut compact_nodes: Vec<CompactSessionTurn> =
                     turns.into_iter().map(CompactSessionTurn::from_node).collect();
+                let turn_ids: Vec<String> = compact_nodes.iter().map(|n| n.id.clone()).collect();
+                if !turn_ids.is_empty() {
+                    let now = now_ms();
+                    let visible_set: std::collections::HashSet<&str> =
+                        turn_ids.iter().map(String::as_str).collect();
+                    let mut canon_map: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+                    let raw_canon = retrieval::query_active_human_preference_edges_in_conn(
+                        conn, &turn_ids, now,
+                    )?;
+                    for edge in raw_canon {
+                        if !endpoint_is_non_vault_only_in(conn, &edge.user_node_id, true)?
+                            || !endpoint_is_non_vault_only_in(conn, &edge.assistant_node_id, true)?
+                        {
+                            continue;
+                        }
+                        if visible_set.contains(edge.user_node_id.as_str()) {
+                            canon_map
+                                .entry(edge.user_node_id.clone())
+                                .or_insert_with(|| (edge.stance, edge.assistant_node_id.clone()));
+                        }
+                        if visible_set.contains(edge.assistant_node_id.as_str()) {
+                            canon_map
+                                .entry(edge.assistant_node_id.clone())
+                                .or_insert_with(|| (edge.stance, edge.user_node_id.clone()));
+                        }
+                    }
+
+                    let mut tent_map: BTreeMap<
+                        String,
+                        (&'static str, String, f64, Option<String>),
+                    > = BTreeMap::new();
+                    let raw_prop = retrieval::query_active_proposed_stance_edges_in_conn(
+                        conn,
+                        &turn_ids,
+                        now,
+                        posture::HIGH_CONF_STANCE_THRESHOLD,
+                        true,
+                    )?;
+                    for edge in raw_prop {
+                        if !endpoint_is_non_vault_only_in(conn, &edge.user_node_id, true)?
+                            || !endpoint_is_non_vault_only_in(conn, &edge.assistant_node_id, true)?
+                        {
+                            continue;
+                        }
+                        if visible_set.contains(edge.user_node_id.as_str())
+                            && !canon_map.contains_key(&edge.user_node_id)
+                        {
+                            tent_map
+                                .entry(edge.user_node_id.clone())
+                                .or_insert_with(|| {
+                                    (
+                                        edge.stance,
+                                        edge.assistant_node_id.clone(),
+                                        edge.confidence,
+                                        edge.rationale.clone(),
+                                    )
+                                });
+                        }
+                        if visible_set.contains(edge.assistant_node_id.as_str())
+                            && !canon_map.contains_key(&edge.assistant_node_id)
+                        {
+                            tent_map
+                                .entry(edge.assistant_node_id.clone())
+                                .or_insert_with(|| {
+                                    (
+                                        edge.stance,
+                                        edge.user_node_id.clone(),
+                                        edge.confidence,
+                                        edge.rationale.clone(),
+                                    )
+                                });
+                        }
+                    }
+
+                    for item in &mut compact_nodes {
+                        if let Some((stance, peer_id)) = canon_map.get(&item.id) {
+                            item.human_stance = Some((*stance).to_owned());
+                            item.stance_peer_id = Some(peer_id.clone());
+                        } else if let Some((stance, peer_id, conf, rat)) = tent_map.get(&item.id) {
+                            item.tentative_stance = Some((*stance).to_owned());
+                            item.tentative_stance_peer_id = Some(peer_id.clone());
+                            item.tentative_stance_confidence = Some(*conf);
+                            item.tentative_stance_rationale = rat.clone();
+                        }
+                    }
+                }
                 return Ok(json!({
                     "session_id": sid,
                     "compact": true,
@@ -2310,12 +2531,17 @@ impl Vault {
 
             let mut nodes = turns;
             let mut arrows = Vec::<Arrow>::new();
+            let mut seen_arrow_ids = std::collections::BTreeSet::<String>::new();
             let mut meme_ids = std::collections::BTreeSet::<String>::new();
             if !turn_ids.is_empty() {
                 let mut arr_stmt = conn.prepare(&format!(
                     "SELECT {ARROW_COLUMNS} FROM arrows \
                      WHERE source_id = ?1 \
-                       AND role = 'associative' AND type = 'tagged_with' \
+                       AND ( \
+                         (role = 'associative' AND type IN ('tagged_with', 'stet:refines')) \
+                         OR (role = 'causal' AND type = 'replies_to') \
+                         OR (role = 'preference' AND type IN ('prefers', 'rejects')) \
+                       ) \
                        AND status <> 'pruned' AND valid_until IS NULL \
                      ORDER BY created_at DESC, id DESC LIMIT 64"
                 ))?;
@@ -2323,13 +2549,21 @@ impl Vault {
                     let rows = arr_stmt.query_map(params![tid], row_to_arrow)?;
                     for row in rows {
                         let a = row?;
+                        if !seen_arrow_ids.insert(a.id.clone()) {
+                            continue;
+                        }
                         if !endpoint_is_non_vault_only_in(conn, &a.target_id, true)? {
                             continue;
                         }
-                        if !kept_ids.contains(&a.target_id) {
-                            meme_ids.insert(a.target_id.clone());
+                        if a.role == ArrowRole::Associative && a.arrow_type == ArrowType::TaggedWith
+                        {
+                            if !kept_ids.contains(&a.target_id) {
+                                meme_ids.insert(a.target_id.clone());
+                            }
+                            arrows.push(a);
+                        } else if kept_ids.contains(&a.target_id) {
+                            arrows.push(a);
                         }
-                        arrows.push(a);
                     }
                 }
                 let mut readable_meme_stmt = conn.prepare(&format!(
@@ -2342,6 +2576,7 @@ impl Vault {
                        AND COALESCE(json_extract(n.local_meta_json, '$.shredded'), 0) = 0",
                     retrieval::READABLE_PREDICATE
                 ))?;
+                let mut loaded_meme_ids = std::collections::BTreeSet::<String>::new();
                 for mid in meme_ids {
                     if !kept_ids.insert(mid.clone()) {
                         continue;
@@ -2355,10 +2590,74 @@ impl Vault {
                             .optional()?
                             .unwrap_or_else(|| m.visibility.as_str().to_owned());
                         vis_by_id.insert(m.id.clone(), Value::String(eff));
+                        if m.kind == NodeKind::Meme {
+                            loaded_meme_ids.insert(m.id.clone());
+                        }
                         nodes.push(m);
                     }
                 }
-                arrows.retain(|a| vis_by_id.contains_key(&a.target_id));
+                if !loaded_meme_ids.is_empty() {
+                    let mut meme_arr_stmt = conn.prepare(&format!(
+                        "SELECT {ARROW_COLUMNS} FROM arrows \
+                         WHERE (source_id = ?1 OR target_id = ?1) \
+                           AND role = 'associative' AND type <> 'tagged_with' \
+                           AND status <> 'pruned' AND valid_until IS NULL \
+                         ORDER BY created_at DESC, id DESC LIMIT 64"
+                    ))?;
+                    let mut candidate_meme_arrows = Vec::<Arrow>::new();
+                    let mut extra_sup_meme_ids = std::collections::BTreeSet::<String>::new();
+                    for mid in &loaded_meme_ids {
+                        let rows = meme_arr_stmt.query_map(params![mid], row_to_arrow)?;
+                        for row in rows {
+                            let a = row?;
+                            if seen_arrow_ids.contains(&a.id) {
+                                continue;
+                            }
+                            if a.arrow_type == ArrowType::Supersedes {
+                                if loaded_meme_ids.contains(&a.source_id)
+                                    && !loaded_meme_ids.contains(&a.target_id)
+                                {
+                                    extra_sup_meme_ids.insert(a.target_id.clone());
+                                } else if loaded_meme_ids.contains(&a.target_id)
+                                    && !loaded_meme_ids.contains(&a.source_id)
+                                {
+                                    extra_sup_meme_ids.insert(a.source_id.clone());
+                                }
+                            }
+                            candidate_meme_arrows.push(a);
+                        }
+                    }
+                    for extra_id in extra_sup_meme_ids {
+                        if !kept_ids.insert(extra_id.clone()) {
+                            continue;
+                        }
+                        if let Some(m) = readable_meme_stmt
+                            .query_row(params![&extra_id], row_to_node)
+                            .optional()?
+                        {
+                            if m.kind == NodeKind::Meme {
+                                let eff = vis_stmt
+                                    .query_row(params![&m.id], |r| r.get::<_, String>(0))
+                                    .optional()?
+                                    .unwrap_or_else(|| m.visibility.as_str().to_owned());
+                                vis_by_id.insert(m.id.clone(), Value::String(eff));
+                                loaded_meme_ids.insert(m.id.clone());
+                                nodes.push(m);
+                            }
+                        }
+                    }
+                    for a in candidate_meme_arrows {
+                        if loaded_meme_ids.contains(&a.source_id)
+                            && loaded_meme_ids.contains(&a.target_id)
+                            && seen_arrow_ids.insert(a.id.clone())
+                        {
+                            arrows.push(a);
+                        }
+                    }
+                }
+                arrows.retain(|a| {
+                    vis_by_id.contains_key(&a.source_id) && vis_by_id.contains_key(&a.target_id)
+                });
             }
             Ok(json!({
                 "session_id": sid,

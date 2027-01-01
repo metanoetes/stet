@@ -20,10 +20,10 @@ use stet_vault::v8::autowire::is_stopword_meme_label;
 use stet_vault::v8::embedding::{hash_embedding_384, EMBEDDING_DIM};
 use stet_vault::v8::{
     now_ms, ArrowRole, ArrowStatus, ArrowType, AttestArrowRequest, AttestationStanding, AuthorRole,
-    CompileOntologyRequest, CrawlRequest, DensifyGraphRequest, FindingKind,
-    ListSubconsciousInboxRequest, ListUnembeddedNodesRequest, NewArrow, NewNode, NodeKind,
-    ProposeArrowRequest, QueryEmbedder, RootEntropy, SearchFieldRequest, TimelineQueryRequest,
-    TopicBriefRequest, TopologyLens, Vault, Visibility,
+    CompactSearchFieldResult, CompileOntologyRequest, CrawlRequest, DensifyGraphRequest,
+    DoctorRequest, FindingKind, ListSubconsciousInboxRequest, ListUnembeddedNodesRequest, NewArrow,
+    NewNode, NodeKind, ProposeArrowRequest, QueryEmbedder, RootEntropy, SearchFieldExtendedRequest,
+    SearchFieldRequest, TimelineQueryRequest, TopicBriefRequest, TopologyLens, Vault, Visibility,
 };
 
 const KEY: [u8; 32] = [0x63; 32];
@@ -5530,4 +5530,542 @@ fn topic_brief_separates_canon_human_decisions_from_tentative_decisions_and_surf
     // Zero vault_only leakage.
     let wire = serde_json::to_string(&brief).unwrap();
     assert!(!wire.contains("SECRET_VAULT_ONLY_SONGLIN_DRAFT"));
+}
+
+#[test]
+fn assistant_refines_unquarantine_context_search_embedding_timeline_brief_and_doctor_dedup() {
+    let vault = open_mem([0x89; 32]);
+    let root = vault.root_actor().unwrap().pubkey;
+    let generic_bot = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-ingest")
+        .unwrap()
+        .pubkey;
+    let neon = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-ingest:gemini-4-neon-xhigh")
+        .unwrap()
+        .pubkey;
+    let clf = vault
+        .ensure_derived_actor(AuthorRole::Bot, "stet-mcp:deepseek-chat")
+        .unwrap()
+        .pubkey;
+    let now = 1_798_700_000_000i64;
+
+    // 1. Canon `associative.stet:refines` must un-quarantine a `context_only` `TurnAssistant`
+    //    across default `search_field` and default `list_unembedded_nodes` (bi-temporally).
+    add_node_with_meta(
+        &vault,
+        "asst_canon_refines",
+        NodeKind::TurnAssistant,
+        &neon,
+        None,
+        "ZephyrSplitKProposal recommends a two-pass reduction kernel for FP8 attention.",
+        Visibility::Public,
+        Some(json!({"session_id": "sess-refines", "model": "gemini-4-neon-xhigh"})),
+        now - 50_000,
+    );
+    vault
+        .update_local_meta("asst_canon_refines", json!({"context_only": true}))
+        .unwrap();
+    add_node_with_meta(
+        &vault,
+        "u_canon_refines",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "Keep the reduction kernel but switch the accumulator to FP32.",
+        Visibility::Public,
+        Some(json!({"session_id": "sess-refines"})),
+        now - 45_000,
+    );
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr_canon_refines".into(),
+            source_id: "u_canon_refines".into(),
+            target_id: "asst_canon_refines".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Namespaced("stet:refines".into()),
+            author_pubkey: root.clone(),
+            status: ArrowStatus::Canon,
+            rationale: Some("human refined accumulator precision".into()),
+            meta_json: None,
+            valid_from: now - 45_000,
+            valid_until: None,
+            created_at: now - 45_000,
+        })
+        .unwrap();
+
+    // Before canon `stet:refines`, `asst_canon_refines` stays quarantined.
+    let before_refines = vault
+        .search_field(SearchFieldRequest {
+            query: "ZephyrSplitKProposal FP8 attention".into(),
+            kinds: None,
+            as_of: Some(now - 48_000),
+            min_score: Some(0.01),
+            limit: Some(10),
+            query_embedding: None,
+        })
+        .unwrap();
+    assert!(before_refines
+        .items
+        .iter()
+        .all(|h| h.node.id != "asst_canon_refines"));
+
+    // After canon `stet:refines`, `asst_canon_refines` is un-quarantined in default `search_field`
+    // and default `list_unembedded_nodes`.
+    let after_refines = vault
+        .search_field(SearchFieldRequest {
+            query: "ZephyrSplitKProposal FP8 attention".into(),
+            kinds: None,
+            as_of: Some(now),
+            min_score: Some(0.01),
+            limit: Some(10),
+            query_embedding: None,
+        })
+        .unwrap();
+    assert!(
+        after_refines
+            .items
+            .iter()
+            .any(|h| h.node.id == "asst_canon_refines"),
+        "canon stet:refines must un-quarantine TurnAssistant in default search_field"
+    );
+    let default_unemb: BTreeSet<String> = vault
+        .list_unembedded_nodes(ListUnembeddedNodesRequest {
+            model: "bge-m3".into(),
+            limit: Some(128),
+        })
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.node_id)
+        .collect();
+    assert!(default_unemb.contains("asst_canon_refines"));
+
+    // 2. Un-stanced `context_only` `TurnAssistant` with LLM-only term (`TritonSplitKDecode`):
+    //    - quarantined in default `search_field` AND default `list_unembedded_nodes`
+    //    - retrieved by `search_field_with_options(include_assistant_context: Some(true))`
+    //    - embedded by `list_unembedded_nodes_with_context(..., true)` (while `vault_only` stays excluded)
+    //    - surfaced in `query_timeline` WITH its reacting `TurnUser` and `tentative_stance`!
+    add_node_with_meta(
+        &vault,
+        "u_ask_triton",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "How should we accelerate single-batch inference latency?",
+        Visibility::Public,
+        Some(json!({"session_id": "sess-triton", "turn_index": 0})),
+        now - 30_000,
+    );
+    add_node_with_meta(
+        &vault,
+        "asst_triton_ctx",
+        NodeKind::TurnAssistant,
+        &neon,
+        None,
+        "Use a custom TritonSplitKDecode kernel to parallelize across KV blocks at batch=1.",
+        Visibility::Public,
+        Some(json!({"session_id": "sess-triton", "turn_index": 0, "model": "gemini-4-neon-xhigh"})),
+        now - 29_000,
+    );
+    vault
+        .update_local_meta("asst_triton_ctx", json!({"context_only": true}))
+        .unwrap();
+    add_node_with_meta(
+        &vault,
+        "u_react_triton",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "ok lets proceed with that kernel implementation",
+        Visibility::Public,
+        Some(json!({"session_id": "sess-triton", "turn_index": 1})),
+        now - 28_000,
+    );
+    add_arrow(
+        &vault,
+        "arr_reply_a_triton",
+        "asst_triton_ctx",
+        "u_ask_triton",
+        ArrowRole::Causal,
+        ArrowType::RepliesTo,
+        &root,
+        ArrowStatus::Canon,
+        None,
+        now - 29_000,
+    );
+    add_arrow(
+        &vault,
+        "arr_reply_u_triton",
+        "u_react_triton",
+        "asst_triton_ctx",
+        ArrowRole::Causal,
+        ArrowType::RepliesTo,
+        &root,
+        ArrowStatus::Canon,
+        None,
+        now - 28_000,
+    );
+    // High-conf proposed `prefers` (`endorsed`) + `vault_only` trap + unscored proposed trap.
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr_prop_endorse_triton".into(),
+            source_id: "u_react_triton".into(),
+            target_id: "asst_triton_ctx".into(),
+            role: ArrowRole::Preference,
+            arrow_type: ArrowType::Prefers,
+            author_pubkey: clf.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: Some("User approved the TritonSplitKDecode kernel plan.".into()),
+            meta_json: Some(
+                json!({
+                    "stance_classifier": "llm",
+                    "stance": "endorse",
+                    "confidence": 0.91,
+                    "model": "deepseek-chat",
+                })
+                .to_string(),
+            ),
+            valid_from: now - 28_000,
+            valid_until: None,
+            created_at: now - 28_000,
+        })
+        .unwrap();
+
+    // Pure un-stanced `context_only` assistant + `vault_only` `context_only` assistant.
+    add_node_with_meta(
+        &vault,
+        "asst_pure_ctx",
+        NodeKind::TurnAssistant,
+        &neon,
+        None,
+        "PureContextOnlyNote discussing QK-Norm stability across 100k tokens.",
+        Visibility::Public,
+        Some(json!({"session_id": "sess-pure-ctx", "model": "gemini-4-neon-xhigh"})),
+        now - 25_000,
+    );
+    vault
+        .update_local_meta("asst_pure_ctx", json!({"context_only": true}))
+        .unwrap();
+    add_node_with_meta(
+        &vault,
+        "asst_vo_ctx",
+        NodeKind::TurnAssistant,
+        &neon,
+        None,
+        "SECRET_TRITON_VAULT_ONLY TritonSplitKDecode PureContextOnlyNote",
+        Visibility::VaultOnly,
+        Some(json!({"session_id": "sess-vo"})),
+        now - 24_000,
+    );
+    vault
+        .update_local_meta("asst_vo_ctx", json!({"context_only": true}))
+        .unwrap();
+
+    // Default `search_field` quarantines `asst_pure_ctx`; `include_assistant_context: true` finds it.
+    let q_default = vault
+        .search_field_with_options(SearchFieldExtendedRequest {
+            query: "PureContextOnlyNote QK-Norm".into(),
+            as_of: Some(now),
+            min_score: Some(0.01),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(q_default.items.iter().all(|h| h.node.id != "asst_pure_ctx"));
+
+    let q_with_ctx = vault
+        .search_field_with_options(SearchFieldExtendedRequest {
+            query: "PureContextOnlyNote QK-Norm".into(),
+            as_of: Some(now),
+            include_assistant_context: Some(true),
+            min_score: Some(0.01),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(q_with_ctx
+        .items
+        .iter()
+        .any(|h| h.node.id == "asst_pure_ctx"));
+    assert!(q_with_ctx.items.iter().all(|h| h.node.id != "asst_vo_ctx"));
+
+    // `annotate_compact_search_result` attaches `model` and `tentative_stance` on `asst_triton_ctx`.
+    let q_triton_raw = vault
+        .search_field_with_options(SearchFieldExtendedRequest {
+            query: "TritonSplitKDecode".into(),
+            as_of: Some(now),
+            include_assistant_context: Some(true),
+            min_score: Some(0.01),
+            ..Default::default()
+        })
+        .unwrap();
+    let q_triton_compact = vault
+        .annotate_compact_search_result(CompactSearchFieldResult::from_result(q_triton_raw, None))
+        .unwrap();
+    let triton_hit = q_triton_compact
+        .items
+        .iter()
+        .find(|i| i.id == "asst_triton_ctx")
+        .expect("asst_triton_ctx hit");
+    assert_eq!(triton_hit.model.as_deref(), Some("gemini-4-neon-xhigh"));
+    assert_eq!(triton_hit.human_stance, None);
+    assert_eq!(triton_hit.tentative_stance.as_deref(), Some("endorsed"));
+    assert_eq!(
+        triton_hit.tentative_stance_peer_id.as_deref(),
+        Some("u_react_triton")
+    );
+    assert_eq!(triton_hit.tentative_stance_confidence, Some(0.91));
+
+    // Embedding eligibility: default excludes `asst_pure_ctx`, `include_context_only=true` includes
+    // it while excluding `asst_vo_ctx`.
+    let unemb_default: BTreeSet<String> = vault
+        .list_unembedded_nodes(ListUnembeddedNodesRequest {
+            model: "bge-m3".into(),
+            limit: Some(128),
+        })
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.node_id)
+        .collect();
+    assert!(!unemb_default.contains("asst_pure_ctx"));
+    assert!(
+        unemb_default.contains("asst_triton_ctx"),
+        "high-conf proposed stanced assistant should be eligible in default unembedded list"
+    );
+    assert!(!unemb_default.contains("asst_vo_ctx"));
+
+    let unemb_with_ctx: BTreeSet<String> = vault
+        .list_unembedded_nodes_with_context(
+            ListUnembeddedNodesRequest {
+                model: "bge-m3".into(),
+                limit: Some(128),
+            },
+            true,
+        )
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.node_id)
+        .collect();
+    assert!(unemb_with_ctx.contains("asst_pure_ctx"));
+    assert!(!unemb_with_ctx.contains("asst_vo_ctx"));
+
+    // 3. `query_timeline` on LLM-only term (`"TritonSplitKDecode"`) retrieves `asst_triton_ctx`
+    //    AND expands reacting `u_react_triton` with `tentative_stance: "endorsed"` and `model`.
+    let tl_triton = vault
+        .query_timeline(TimelineQueryRequest {
+            query: "TritonSplitKDecode".into(),
+            until: Some(now),
+            min_score: Some(0.01),
+            ..Default::default()
+        })
+        .unwrap();
+    let tl_asst = tl_triton
+        .items
+        .iter()
+        .find(|i| i.id == "asst_triton_ctx")
+        .expect("LLM-only query must retrieve asst_triton_ctx");
+    let tl_react = tl_triton
+        .items
+        .iter()
+        .find(|i| i.id == "u_react_triton")
+        .expect("reacting TurnUser must be paired/expanded");
+    assert_eq!(tl_asst.model.as_deref(), Some("gemini-4-neon-xhigh"));
+    assert_eq!(tl_asst.human_stance, None);
+    assert_eq!(tl_asst.tentative_stance.as_deref(), Some("endorsed"));
+    assert_eq!(
+        tl_asst.tentative_stance_peer_id.as_deref(),
+        Some("u_react_triton")
+    );
+    assert_eq!(tl_react.tentative_stance.as_deref(), Some("endorsed"));
+    assert_eq!(
+        tl_react.tentative_stance_peer_id.as_deref(),
+        Some("asst_triton_ctx")
+    );
+    assert!(!serde_json::to_string(&tl_triton)
+        .unwrap()
+        .contains("SECRET_TRITON_VAULT_ONLY"));
+
+    // Bidirectional following-assistant expansion: searching the user's opening prompt expands
+    // the following `TurnAssistant` reply (`asst_triton_ctx`).
+    let tl_open = vault
+        .query_timeline(TimelineQueryRequest {
+            query: "accelerate single-batch inference latency".into(),
+            until: Some(now),
+            min_score: Some(0.01),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(tl_open.items.iter().any(|i| i.id == "u_ask_triton"));
+    assert!(
+        tl_open.items.iter().any(|i| i.id == "asst_triton_ctx"),
+        "query_timeline must expand following TurnAssistant reply after matched user prompt: {:?}",
+        tl_open.items
+    );
+
+    // 4. `get_topic_brief` includes high-conf proposed `prefers` ("endorsed") with `model`, AND
+    //    deduplicates duplicate assistant copies on the same `user_node_id`.
+    let dup_prefix =
+        "OutreachProposal: send a 10-tweet thread plus cold Gmail note to Tri and Keller.";
+    add_node_with_meta(
+        &vault,
+        "asst_dup_unmodeled",
+        NodeKind::TurnAssistant,
+        &generic_bot,
+        None,
+        dup_prefix,
+        Visibility::Public,
+        Some(json!({"session_id": "sess-dup-doc", "turn_index": 1})),
+        now - 15_000,
+    );
+    add_node_with_meta(
+        &vault,
+        "asst_dup_modeled",
+        NodeKind::TurnAssistant,
+        &neon,
+        None,
+        &format!("{dup_prefix} Plus expanded rationale."),
+        Visibility::Public,
+        Some(
+            json!({"session_id": "sess-dup-doc", "turn_index": 1, "model": "gemini-4-neon-xhigh"}),
+        ),
+        now - 15_000,
+    );
+    add_node_with_meta(
+        &vault,
+        "u_dup_reject",
+        NodeKind::TurnUser,
+        &root,
+        None,
+        "forget the OutreachProposal tweet thread; patch the Tri Keller Gmail note only",
+        Visibility::Public,
+        Some(json!({"session_id": "sess-dup-doc", "turn_index": 2})),
+        now - 14_000,
+    );
+    // Two conflicting proposed stances from the same user turn onto the duplicate assistant copies!
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr_dup_prop_reject".into(),
+            source_id: "u_dup_reject".into(),
+            target_id: "asst_dup_modeled".into(),
+            role: ArrowRole::Preference,
+            arrow_type: ArrowType::Rejects,
+            author_pubkey: clf.clone(),
+            status: ArrowStatus::Proposed,
+            rationale: Some("Rejected tweet thread.".into()),
+            meta_json: Some(
+                json!({"stance_classifier": "llm", "stance": "reject", "confidence": 0.95, "model": "deepseek-chat"}).to_string(),
+            ),
+            valid_from: now - 14_000,
+            valid_until: None,
+            created_at: now - 14_000,
+        })
+        .unwrap();
+    vault
+        .insert_arrow(NewArrow {
+            id: "arr_dup_prop_refine".into(),
+            source_id: "u_dup_reject".into(),
+            target_id: "asst_dup_unmodeled".into(),
+            role: ArrowRole::Associative,
+            arrow_type: ArrowType::Namespaced("stet:refines".into()),
+            author_pubkey: clf,
+            status: ArrowStatus::Proposed,
+            rationale: Some("Refined email only.".into()),
+            meta_json: Some(
+                json!({"stance_classifier": "llm", "stance": "refine", "confidence": 0.80, "model": "deepseek-chat"}).to_string(),
+            ),
+            valid_from: now - 14_000,
+            valid_until: None,
+            created_at: now - 14_000,
+        })
+        .unwrap();
+
+    let brief_triton = vault
+        .get_topic_brief(TopicBriefRequest {
+            query: "TritonSplitKDecode kernel implementation".into(),
+            as_of: Some(now),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        brief_triton.tentative_decisions.iter().any(|td| {
+            td.user_node_id == "u_react_triton"
+                && td.stance == "endorsed"
+                && td.model.as_deref() == Some("gemini-4-neon-xhigh")
+        }),
+        "get_topic_brief must include high-conf proposed endorsement with model: {:?}",
+        brief_triton.tentative_decisions
+    );
+
+    let brief_dup = vault
+        .get_topic_brief(TopicBriefRequest {
+            query: "OutreachProposal Tri Keller Gmail".into(),
+            as_of: Some(now),
+            ..Default::default()
+        })
+        .unwrap();
+    let dup_user_entries: Vec<_> = brief_dup
+        .tentative_decisions
+        .iter()
+        .filter(|td| td.user_node_id == "u_dup_reject")
+        .collect();
+    assert_eq!(
+        dup_user_entries.len(),
+        1,
+        "tentative_decisions must deduplicate by user_node_id: {dup_user_entries:?}"
+    );
+    assert_eq!(dup_user_entries[0].stance, "rejected");
+    assert_eq!(dup_user_entries[0].confidence, 0.95);
+    assert_eq!(
+        dup_user_entries[0].model.as_deref(),
+        Some("gemini-4-neon-xhigh")
+    );
+
+    // 5. `doctor_audit(fix: false)` detects `duplicate_assistant_turns`, and `fix: true` soft-prunes
+    //    the redundant un-modeled copy (`asst_dup_unmodeled`) + its bot-proposed arrow while
+    //    keeping `asst_dup_modeled` live and preserving immutable signatures.
+    let audit_before = vault
+        .doctor_audit(DoctorRequest {
+            fix: false,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        audit_before
+            .issues
+            .iter()
+            .any(|i| i.code == "duplicate_assistant_turns"),
+        "doctor must flag duplicate_assistant_turns: {:?}",
+        audit_before.issues
+    );
+
+    let audit_fix = vault
+        .doctor_audit(DoctorRequest {
+            fix: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        audit_fix
+            .fixes
+            .as_ref()
+            .expect("fixes summary")
+            .pruned_duplicate_assistants,
+        1
+    );
+    let pruned_copy = vault.node("asst_dup_unmodeled").unwrap().unwrap();
+    let pruned_lm: Value = serde_json::from_str(&pruned_copy.local_meta_json).unwrap();
+    assert_eq!(pruned_lm["ui_state"], "pruned");
+    assert_eq!(pruned_lm["pruned_duplicate_of"], "asst_dup_modeled");
+    let survivor = vault.node("asst_dup_modeled").unwrap().unwrap();
+    let survivor_lm: Value = serde_json::from_str(&survivor.local_meta_json).unwrap();
+    assert_ne!(survivor_lm["ui_state"], "pruned");
+    assert!(
+        !audit_fix
+            .issues
+            .iter()
+            .any(|i| i.code == "duplicate_assistant_turns"),
+        "duplicate_assistant_turns issue must clear after --fix: {:?}",
+        audit_fix.issues
+    );
 }

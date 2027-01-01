@@ -270,15 +270,19 @@ fn prompts_only_skips_trailing_ops_and_code_dump_while_capturing_dialogue_contex
         None,
     );
     assert_eq!(filtered, 0);
-    // Only turn 0's substantive reply (followed by a real user turn) is emitted as
-    // `context_only` dialogue context; turn 1 (before ops polling "status?"), turn 2
-    // (code dump), and turn 3 (trailing reply with no follow-up) are skipped.
-    assert_eq!(prepared.len(), 5);
+    // Substantive replies to substantive prompts are captured as `context_only`:
+    //   - turn 0 (`dialogue_context`),
+    //   - turn 1 (`dialogue_context`, even though followed by ops-polling "status?"),
+    //   - turn 3 (`trailing_context`, final substantive reply at end-of-session).
+    // Turn 2's pure code dump is still skipped.
+    assert_eq!(prepared.len(), 7);
     assert_eq!(prepared[0].node.kind, NodeKind::TurnUser);
     assert_eq!(prepared[1].node.kind, NodeKind::TurnAssistant);
     assert_eq!(prepared[2].node.kind, NodeKind::TurnUser);
-    assert_eq!(prepared[3].node.kind, NodeKind::TurnUser);
+    assert_eq!(prepared[3].node.kind, NodeKind::TurnAssistant);
     assert_eq!(prepared[4].node.kind, NodeKind::TurnUser);
+    assert_eq!(prepared[5].node.kind, NodeKind::TurnUser);
+    assert_eq!(prepared[6].node.kind, NodeKind::TurnAssistant);
 
     assert!(is_context_only_local_meta(&prepared[1].local_meta_json));
     let asst_lm: Value = serde_json::from_str(&prepared[1].local_meta_json).unwrap();
@@ -290,6 +294,10 @@ fn prompts_only_skips_trailing_ops_and_code_dump_while_capturing_dialogue_contex
     assert!(asst_meta.get("selective_capture_reason").is_none());
     assert!(prepared[1].node.created_at <= prepared[2].node.created_at);
 
+    let trailing_lm: Value = serde_json::from_str(&prepared[6].local_meta_json).unwrap();
+    assert_eq!(trailing_lm["context_only"], true);
+    assert_eq!(trailing_lm["selective_capture_reason"], "trailing_context");
+
     for p in prepared
         .iter()
         .filter(|p| p.node.kind == NodeKind::TurnUser)
@@ -297,6 +305,53 @@ fn prompts_only_skips_trailing_ops_and_code_dump_while_capturing_dialogue_contex
         let lm: Value = serde_json::from_str(&p.local_meta_json).unwrap();
         assert!(lm.get("micro_stance").is_none());
     }
+}
+
+#[test]
+fn prompts_only_preserves_trailing_reply_up_to_6000_chars() {
+    let long_reply = format!(
+        "Recommendation summary: {}",
+        "spectral phase coherence beats naive rotary decay under long context. ".repeat(65)
+    );
+    assert!(long_reply.chars().count() > 4_000);
+    assert!(long_reply.chars().count() < SELECTIVE_ASSISTANT_PROPOSAL_MAX_CHARS);
+
+    let turns = vec![NormalizedTurn {
+        session_id: "sess-long-trailing".to_owned(),
+        turn_index: 0,
+        prompt: Some("Summarize the final architecture and ablation results.".to_owned()),
+        response: Some(long_reply.clone()),
+        timestamp_ms: Some(1_798_301_000_000),
+        response_timestamp_ms: Some(1_798_301_015_000),
+        host: Some("antigravity".to_owned()),
+        modality: None,
+        model: Some("gemini-4-neon-xhigh".to_owned()),
+    }];
+    let opts = IngestOptions {
+        prompts_only: true,
+        ..Default::default()
+    };
+    let (prepared, filtered) = prepare_normalized_turns(
+        turns,
+        "antigravity",
+        Visibility::Public,
+        &opts,
+        "root-pub",
+        "bot-pub",
+        "Peter Wei",
+        None,
+    );
+    assert_eq!(filtered, 0);
+    assert_eq!(prepared.len(), 2);
+    assert_eq!(prepared[1].node.kind, NodeKind::TurnAssistant);
+    assert_eq!(
+        prepared[1].node.content,
+        long_reply.trim(),
+        "4k+ char trailing answer must not be truncated below 6,000-char budget"
+    );
+    let lm: Value = serde_json::from_str(&prepared[1].local_meta_json).unwrap();
+    assert_eq!(lm["context_only"], true);
+    assert_eq!(lm["selective_capture_reason"], "trailing_context");
 }
 
 #[test]
@@ -319,7 +374,7 @@ fn prompts_only_captures_dialogue_context_for_anaphoric_and_medium_turns() {
                 response_timestamp_ms: Some(same_ts + 50_000),
                 host: Some("claude".to_owned()),
                 modality: None,
-            model: None,
+                model: None,
             },
             NormalizedTurn {
                 session_id: "sess-dialogue-ctx".to_owned(),
@@ -330,7 +385,7 @@ fn prompts_only_captures_dialogue_context_for_anaphoric_and_medium_turns() {
                 response_timestamp_ms: None,
                 host: Some("claude".to_owned()),
                 modality: None,
-            model: None,
+                model: None,
             },
         ];
         let opts = IngestOptions {
@@ -398,36 +453,38 @@ fn prompts_only_skips_ops_polling_followups() {
         "thanks",
         "thank you",
     ] {
-        let turns = vec![
+        // An ops-polling turn followed by another ops-polling turn (or end-of-session)
+        // must NOT capture the assistant status dump.
+        let ops_only_turns = vec![
             NormalizedTurn {
-                session_id: "sess-ops".to_owned(),
+                session_id: "sess-ops-only".to_owned(),
                 turn_index: 0,
-                prompt: Some("Start the training run on H100.".to_owned()),
+                prompt: Some(ops_turn.to_owned()),
                 response: Some(SUBSTANTIVE_PROPOSAL.to_owned()),
                 timestamp_ms: Some(1_798_308_000_000),
                 response_timestamp_ms: Some(1_798_308_005_000),
                 host: Some("codex".to_owned()),
                 modality: None,
-            model: None,
+                model: None,
             },
             NormalizedTurn {
-                session_id: "sess-ops".to_owned(),
+                session_id: "sess-ops-only".to_owned(),
                 turn_index: 1,
-                prompt: Some(ops_turn.to_owned()),
+                prompt: Some("status?".to_owned()),
                 response: None,
                 timestamp_ms: Some(1_798_308_060_000),
                 response_timestamp_ms: None,
                 host: Some("codex".to_owned()),
                 modality: None,
-            model: None,
+                model: None,
             },
         ];
         let opts = IngestOptions {
             prompts_only: true,
             ..Default::default()
         };
-        let (prepared, _) = prepare_normalized_turns(
-            turns,
+        let (prepared_ops, _) = prepare_normalized_turns(
+            ops_only_turns,
             "codex",
             Visibility::Public,
             &opts,
@@ -437,11 +494,60 @@ fn prompts_only_skips_ops_polling_followups() {
             None,
         );
         assert_eq!(
-            prepared.len(),
+            prepared_ops.len(),
             2,
-            "ops-polling turn `{ops_turn}` must not capture TurnAssistant"
+            "ops-polling turn `{ops_turn}` followed by ops polling must not capture TurnAssistant"
         );
-        assert!(prepared.iter().all(|p| p.node.kind == NodeKind::TurnUser));
+        assert!(prepared_ops
+            .iter()
+            .all(|p| p.node.kind == NodeKind::TurnUser));
+
+        // Conversely, a substantive prompt's substantive answer followed by `"thanks"` / `"status?"`
+        // MUST preserve that substantive answer as `context_only` dialogue context without
+        // misclassifying the ops-polling follow-up as a micro-stance!
+        let substantive_then_ops = vec![
+            NormalizedTurn {
+                session_id: "sess-ops-after-substantive".to_owned(),
+                turn_index: 0,
+                prompt: Some("Start the training run on H100.".to_owned()),
+                response: Some(SUBSTANTIVE_PROPOSAL.to_owned()),
+                timestamp_ms: Some(1_798_308_000_000),
+                response_timestamp_ms: Some(1_798_308_005_000),
+                host: Some("codex".to_owned()),
+                modality: None,
+                model: None,
+            },
+            NormalizedTurn {
+                session_id: "sess-ops-after-substantive".to_owned(),
+                turn_index: 1,
+                prompt: Some(ops_turn.to_owned()),
+                response: None,
+                timestamp_ms: Some(1_798_308_060_000),
+                response_timestamp_ms: None,
+                host: Some("codex".to_owned()),
+                modality: None,
+                model: None,
+            },
+        ];
+        let (prepared_sub, _) = prepare_normalized_turns(
+            substantive_then_ops,
+            "codex",
+            Visibility::Public,
+            &opts,
+            "root-pub",
+            "bot-pub",
+            "Peter Wei",
+            None,
+        );
+        assert_eq!(
+            prepared_sub.len(),
+            3,
+            "substantive answer before `{ops_turn}` must be preserved as dialogue_context"
+        );
+        assert_eq!(prepared_sub[1].node.kind, NodeKind::TurnAssistant);
+        assert!(is_context_only_local_meta(&prepared_sub[1].local_meta_json));
+        let ops_lm: Value = serde_json::from_str(&prepared_sub[2].local_meta_json).unwrap();
+        assert!(ops_lm.get("micro_stance").is_none());
     }
 }
 
@@ -464,7 +570,7 @@ fn prompts_only_selectively_captures_substantive_proposals_and_stamps_micro_stan
                 response_timestamp_ms: None,
                 host: Some("claude".to_owned()),
                 modality: None,
-            model: None,
+                model: None,
             },
             NormalizedTurn {
                 session_id: "sess-decide".to_owned(),
@@ -475,7 +581,7 @@ fn prompts_only_selectively_captures_substantive_proposals_and_stamps_micro_stan
                 response_timestamp_ms: None,
                 host: Some("claude".to_owned()),
                 modality: None,
-            model: None,
+                model: None,
             },
         ];
         let opts = IngestOptions {
@@ -773,7 +879,7 @@ fn equal_timestamp_turns_clamp_assistant_at_or_before_next_user_turn() {
                 response_timestamp_ms: None,
                 host: Some("grok".to_owned()),
                 modality: None,
-            model: None,
+                model: None,
             },
             NormalizedTurn {
                 session_id: "sess-grok-equal".to_owned(),
@@ -784,7 +890,7 @@ fn equal_timestamp_turns_clamp_assistant_at_or_before_next_user_turn() {
                 response_timestamp_ms: None,
                 host: Some("grok".to_owned()),
                 modality: None,
-            model: None,
+                model: None,
             },
         ];
         let opts = IngestOptions {
@@ -1098,9 +1204,7 @@ fn existing_vault_preserves_historical_provenance_label_without_resurrecting_vau
 #[test]
 fn antigravity_planner_response_and_hermes_attribute_model_to_derived_bot_actor_and_posture() {
     use stet_vault::store::Key;
-    use stet_vault::v8::{
-        CognitiveProfileRequest, ProfileScope, RootEntropy, Vault,
-    };
+    use stet_vault::v8::{CognitiveProfileRequest, ProfileScope, RootEntropy, Vault};
 
     let vault = Vault::open_in_memory_with_entropy(
         Key::from_bytes([0x5a; 32]),

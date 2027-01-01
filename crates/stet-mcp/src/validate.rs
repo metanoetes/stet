@@ -70,6 +70,7 @@ pub(crate) fn validate_search(args: &Value) -> Validation {
             "query",
             "slice_id",
             "include_human_prompts",
+            "include_assistant_context",
             "kinds",
             "since",
             "as_of",
@@ -97,6 +98,11 @@ pub(crate) fn validate_search(args: &Value) -> Validation {
     if let Some(flag) = object.get("include_human_prompts") {
         if !flag.is_boolean() {
             return Err(invalid("include_human_prompts must be a boolean"));
+        }
+    }
+    if let Some(flag) = object.get("include_assistant_context") {
+        if !flag.is_boolean() {
+            return Err(invalid("include_assistant_context must be a boolean"));
         }
     }
     if let Some(kinds) = object.get("kinds") {

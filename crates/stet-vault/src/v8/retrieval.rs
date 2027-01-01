@@ -77,15 +77,18 @@ pub(crate) const READABLE_PREDICATE: &str = "\
      )";
 
 /// Scoped SQLite `EXISTS (...)` predicate matching an active (`valid_until IS NULL`) `canon`
-/// `preference.prefers` / `preference.rejects` arrow targeting node alias `n` that is human-authored
-/// OR human-attested (`attest_arrow(Canon)`) and sourced from a currently readable human `TurnUser`.
+/// `preference.prefers` / `preference.rejects` / `associative.stet:refines` arrow targeting node
+/// alias `n` that is human-authored OR human-attested (`attest_arrow(Canon)`) and sourced from a
+/// currently readable human `TurnUser`.
 pub(crate) const ACTIVE_HUMAN_PREFERENCE_TARGET_EXISTS: &str = "\
      EXISTS ( \
        SELECT 1 FROM arrows pa \
        JOIN actors act ON act.pubkey = pa.author_pubkey \
        WHERE pa.target_id = n.id \
-         AND pa.role = 'preference' \
-         AND pa.type IN ('prefers', 'rejects') \
+         AND ( \
+           (pa.role = 'preference' AND pa.type IN ('prefers', 'rejects')) \
+           OR (pa.role = 'associative' AND pa.type = 'stet:refines') \
+         ) \
          AND pa.status = 'canon' \
          AND pa.valid_until IS NULL \
          AND ( \
@@ -128,7 +131,8 @@ pub(crate) const ACTIVE_HUMAN_PREFERENCE_TARGET_EXISTS: &str = "\
 
 /// Scoped SQLite predicate excluding quarantined `context_only` `TurnAssistant` nodes (alias `n`)
 /// on current-state paths unless targeted by an active human-authored or human-attested `canon`
-/// `preference.prefers` / `preference.rejects` arrow from a currently readable human `TurnUser`.
+/// `preference.prefers` / `preference.rejects` / `associative.stet:refines` arrow from a
+/// currently readable human `TurnUser`.
 pub(crate) const NOT_QUARANTINED_CONTEXT_ASSISTANT_PREDICATE: &str = "\
      NOT ( \
        n.kind = 'turn_assistant' \
@@ -138,8 +142,10 @@ pub(crate) const NOT_QUARANTINED_CONTEXT_ASSISTANT_PREDICATE: &str = "\
          SELECT 1 FROM arrows pa \
          JOIN actors act ON act.pubkey = pa.author_pubkey \
          WHERE pa.target_id = n.id \
-           AND pa.role = 'preference' \
-           AND pa.type IN ('prefers', 'rejects') \
+           AND ( \
+             (pa.role = 'preference' AND pa.type IN ('prefers', 'rejects')) \
+             OR (pa.role = 'associative' AND pa.type = 'stet:refines') \
+           ) \
            AND pa.status = 'canon' \
            AND pa.valid_until IS NULL \
            AND ( \
@@ -182,8 +188,8 @@ pub(crate) const NOT_QUARANTINED_CONTEXT_ASSISTANT_PREDICATE: &str = "\
      )";
 
 /// Return `true` when `target_id` is currently targeted by an active (`valid_until IS NULL`)
-/// human-authored or human-attested `canon` `preference.prefers` / `preference.rejects` arrow
-/// whose source is a currently readable human `TurnUser`.
+/// human-authored or human-attested `canon` `preference.prefers` / `preference.rejects` /
+/// `associative.stet:refines` arrow whose source is a currently readable human `TurnUser`.
 pub(crate) fn has_active_human_preference_target_in_conn(
     conn: &Connection,
     target_id: &str,
@@ -193,8 +199,10 @@ pub(crate) fn has_active_human_preference_target_in_conn(
            SELECT 1 FROM arrows pa \
            JOIN actors act ON act.pubkey = pa.author_pubkey \
            WHERE pa.target_id = ?1 \
-             AND pa.role = 'preference' \
-             AND pa.type IN ('prefers', 'rejects') \
+             AND ( \
+               (pa.role = 'preference' AND pa.type IN ('prefers', 'rejects')) \
+               OR (pa.role = 'associative' AND pa.type = 'stet:refines') \
+             ) \
              AND pa.status = 'canon' \
              AND pa.valid_until IS NULL \
              AND ( \
@@ -422,6 +430,10 @@ pub struct SearchFieldExtendedRequest {
     /// Project results into compact items omitting signatures and raw metadata JSON.
     #[serde(default)]
     pub compact: Option<bool>,
+    /// Include quarantined `context_only` `TurnAssistant` dialogue replies alongside default kinds
+    /// (default `false`; also enabled automatically whenever `kinds` explicitly includes `turn_assistant`).
+    #[serde(default)]
+    pub include_assistant_context: Option<bool>,
     /// Minimum normalized fused score, inclusive. Default 0.20.
     #[serde(default)]
     pub min_score: Option<f64>,
@@ -443,6 +455,8 @@ pub struct CompactSearchHit {
     pub author_role: AuthorRole,
     pub provenance_role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -455,6 +469,18 @@ pub struct CompactSearchHit {
     pub routes: Vec<SearchRouteRank>,
     pub content_truncated: bool,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_stance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stance_peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tentative_stance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tentative_stance_peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tentative_stance_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tentative_stance_rationale: Option<String>,
 }
 
 impl CompactSearchHit {
@@ -463,6 +489,7 @@ impl CompactSearchHit {
         let local_meta = serde_json::from_str::<Value>(&hit.node.local_meta_json).ok();
         let provenance_role =
             resolve_node_provenance_role(hit.node.author_role, meta.as_ref(), local_meta.as_ref());
+        let model = super::posture::extract_node_model(&hit.node);
         let host = extract_node_host(meta.as_ref());
         let session_id = extract_node_session_id(meta.as_ref());
         let turn_index = extract_node_turn_index(meta.as_ref(), local_meta.as_ref());
@@ -476,6 +503,7 @@ impl CompactSearchHit {
             date_iso,
             author_role: hit.node.author_role,
             provenance_role,
+            model,
             host,
             session_id,
             turn_index,
@@ -485,6 +513,12 @@ impl CompactSearchHit {
             routes: hit.routes,
             content_truncated,
             content,
+            human_stance: None,
+            stance_peer_id: None,
+            tentative_stance: None,
+            tentative_stance_peer_id: None,
+            tentative_stance_confidence: None,
+            tentative_stance_rationale: None,
         }
     }
 }
@@ -570,6 +604,8 @@ pub struct TimelineItem {
     pub author_role: AuthorRole,
     pub provenance_role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -583,6 +619,14 @@ pub struct TimelineItem {
     pub human_stance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stance_peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tentative_stance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tentative_stance_peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tentative_stance_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tentative_stance_rationale: Option<String>,
 }
 
 impl TimelineItem {
@@ -591,6 +635,7 @@ impl TimelineItem {
         let local_meta = serde_json::from_str::<Value>(&node.local_meta_json).ok();
         let provenance_role =
             resolve_node_provenance_role(node.author_role, meta.as_ref(), local_meta.as_ref());
+        let model = super::posture::extract_node_model(&node);
         let host = extract_node_host(meta.as_ref());
         let session_id = extract_node_session_id(meta.as_ref());
         let turn_index = extract_node_turn_index(meta.as_ref(), local_meta.as_ref());
@@ -604,6 +649,7 @@ impl TimelineItem {
             kind: node.kind,
             author_role: node.author_role,
             provenance_role,
+            model,
             host,
             session_id,
             turn_index,
@@ -613,6 +659,10 @@ impl TimelineItem {
             content,
             human_stance: None,
             stance_peer_id: None,
+            tentative_stance: None,
+            tentative_stance_peer_id: None,
+            tentative_stance_confidence: None,
+            tentative_stance_rationale: None,
         }
     }
 }
@@ -925,8 +975,10 @@ impl TopologySnapshot {
                  JOIN actors act ON act.pubkey = pa.author_pubkey \
                  JOIN nodes n ON n.id = pa.target_id \
                  WHERE n.kind = 'turn_assistant' \
-                   AND pa.role = 'preference' \
-                   AND pa.type IN ('prefers', 'rejects') \
+                   AND ( \
+                     (pa.role = 'preference' AND pa.type IN ('prefers', 'rejects')) \
+                     OR (pa.role = 'associative' AND pa.type = 'stet:refines') \
+                   ) \
                    AND pa.status = 'canon' \
                    AND act.author_role = 'human' \
                  UNION ALL \
@@ -938,8 +990,10 @@ impl TopologySnapshot {
                  JOIN attestations att ON att.target_id = pa.id AND att.standing = 'canon' \
                  JOIN actors att_act ON att_act.pubkey = att.author_pubkey \
                  WHERE n.kind = 'turn_assistant' \
-                   AND pa.role = 'preference' \
-                   AND pa.type IN ('prefers', 'rejects') \
+                   AND ( \
+                     (pa.role = 'preference' AND pa.type IN ('prefers', 'rejects')) \
+                     OR (pa.role = 'associative' AND pa.type = 'stet:refines') \
+                   ) \
                    AND pa.status = 'canon' \
                    AND act.author_role <> 'human' \
                    AND att_act.author_role = 'human'",
@@ -1283,6 +1337,56 @@ fn query_terms(query: &str) -> Vec<String> {
     }
 }
 
+/// Guard for secondary `TurnAssistant` promotion in `query_timeline_in_slice` when primary hits
+/// are already present: prevents single-word BM25 OR-fallback matches from a separate sub-query
+/// (whose single-route score normalizes high) from outranking human turns or bypassing
+/// dialogue-context neighbor expansion.
+fn secondary_assistant_hit_clears_specificity(hit: &SearchHit, q_terms: &[String]) -> bool {
+    if hit
+        .routes
+        .iter()
+        .any(|r| r.route == "vector" && r.similarity >= 0.45)
+    {
+        return true;
+    }
+    if q_terms.len() <= 1 {
+        return true;
+    }
+    let content_lower = hit.node.content.to_lowercase();
+    let matched = q_terms
+        .iter()
+        .filter(|term| {
+            let t = term.as_str();
+            if content_lower.contains(t) {
+                return true;
+            }
+            let char_len = t.chars().count();
+            if char_len >= 5 {
+                let trim_n = if t.ends_with("ing") && char_len >= 6 {
+                    3
+                } else if (t.ends_with("ed") || t.ends_with("es") || t.ends_with("er"))
+                    && char_len >= 5
+                {
+                    2
+                } else if t.ends_with('s') || t.ends_with('d') || t.ends_with('e') {
+                    1
+                } else {
+                    0
+                };
+                if trim_n > 0 {
+                    let stem: String = t.chars().take(char_len - trim_n).collect();
+                    if stem.chars().count() >= 4 && content_lower.contains(&stem) {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .count();
+    let required = (q_terms.len().min(6)).div_ceil(2).max(2);
+    matched >= required
+}
+
 fn fts_safe_term(term: &str) -> String {
     term.chars()
         .filter(|ch| ch.is_alphanumeric() || *ch == '_')
@@ -1519,11 +1623,41 @@ type TurnAnchorEntry = (String, i64);
 /// - For non-turn nodes (`Block`, `Span`, `TraceGloss`, `Meme`, `Motif`, etc.): collapses
 ///   identical `(kind, session_id, normalized_content)` across all timestamps (including empty
 ///   `session_id` for verbatim duplicate Markdown blocks).
+type AsstTsEntry = (String, Option<i64>, String);
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BroadcastDedupTracker {
     turn_by_session: BTreeMap<(&'static str, String, String), Vec<TurnAnchorEntry>>,
+    turn_asst_by_ts: BTreeMap<(String, i64), Vec<AsstTsEntry>>,
     turn_user_by_author: BTreeMap<(String, String), Vec<TurnAnchorEntry>>,
     non_turn_by_scope: BTreeMap<(&'static str, String, String), String>,
+}
+
+fn assistant_prefixes_overlap(a: &str, b: &str) -> bool {
+    let pa = a.trim_end_matches('…').trim_end();
+    let pb = b.trim_end_matches('…').trim_end();
+    if pa.is_empty() || pb.is_empty() {
+        return false;
+    }
+    if pa == pb {
+        return true;
+    }
+    if pa.starts_with(pb) || pb.starts_with(pa) {
+        return pa.chars().count().min(pb.chars().count()) >= 32;
+    }
+    let mut ca = pa.chars();
+    let mut cb = pb.chars();
+    let mut common = 0usize;
+    while let (Some(x), Some(y)) = (ca.next(), cb.next()) {
+        if x != y {
+            break;
+        }
+        common += 1;
+        if common >= 64 {
+            return true;
+        }
+    }
+    false
 }
 
 impl BroadcastDedupTracker {
@@ -1548,6 +1682,22 @@ impl BroadcastDedupTracker {
                     .find(|(_, ts)| info.created_at.abs_diff(*ts) <= SESSION_TURN_DEDUP_WINDOW_MS)
                 {
                     return Some(winner_id.as_str());
+                }
+            }
+            if info.kind == NodeKind::TurnAssistant
+                && !info.session_id.is_empty()
+                && info.created_at > 0
+            {
+                if let Some(entries) = self
+                    .turn_asst_by_ts
+                    .get(&(info.session_id.clone(), info.created_at))
+                {
+                    if let Some((winner_id, _, _)) = entries.iter().find(|(_, ti, norm)| {
+                        (info.turn_index.is_some() && *ti == info.turn_index)
+                            || assistant_prefixes_overlap(norm, &info.norm_content)
+                    }) {
+                        return Some(winner_id.as_str());
+                    }
                 }
             }
             if info.kind == NodeKind::TurnUser {
@@ -1589,6 +1739,15 @@ impl BroadcastDedupTracker {
                 ))
                 .or_default()
                 .push((info.id.clone(), info.created_at));
+            if info.kind == NodeKind::TurnAssistant
+                && !info.session_id.is_empty()
+                && info.created_at > 0
+            {
+                self.turn_asst_by_ts
+                    .entry((info.session_id.clone(), info.created_at))
+                    .or_default()
+                    .push((info.id.clone(), info.turn_index, info.norm_content.clone()));
+            }
             if info.kind == NodeKind::TurnUser {
                 self.turn_user_by_author
                     .entry((info.author_pubkey.clone(), info.norm_content.clone()))
@@ -1912,8 +2071,10 @@ fn run_bm25_query_in_conn(
                       SELECT 1 FROM arrows pa \
                       JOIN actors act ON act.pubkey = pa.author_pubkey \
                       WHERE pa.target_id = n.id \
-                        AND pa.role = 'preference' \
-                        AND pa.type IN ('prefers', 'rejects') \
+                        AND ( \
+                          (pa.role = 'preference' AND pa.type IN ('prefers', 'rejects')) \
+                          OR (pa.role = 'associative' AND pa.type = 'stet:refines') \
+                        ) \
                         AND pa.status = 'canon' \
                         AND pa.valid_from <= ?{as_of_idx} \
                         AND pa.created_at <= ?{as_of_idx} \
@@ -2543,7 +2704,7 @@ pub(crate) fn query_active_human_preference_edges_in_conn(
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ActiveProposedPushbackEdge {
+pub(crate) struct ActiveProposedStanceEdge {
     pub arrow_id: String,
     pub user_node_id: String,
     pub assistant_node_id: String,
@@ -2556,21 +2717,28 @@ pub(crate) struct ActiveProposedPushbackEdge {
 }
 
 /// Query active high-confidence (`>= min_confidence`, `stance_classifier == "llm"`) bot-`proposed`
-/// conversational pushbacks (`preference.rejects` and `associative.stet:refines`) touching any ID
-/// in `candidate_ids` as of `as_of`, excluding pairs that already have an active human-canon stance.
-/// Never mutates arrow status — surfaced strictly in `TopicBrief::tentative_decisions`.
-pub(crate) fn query_active_proposed_pushback_edges_in_conn(
+/// conversational stances (`preference.prefers` when `include_endorsements == true`, plus
+/// `preference.rejects` and `associative.stet:refines`) touching any ID in `candidate_ids` as of
+/// `as_of`, excluding pairs that already have an active human-canon stance.
+/// Never mutates arrow status — surfaced strictly in tentative stance fields.
+pub(crate) fn query_active_proposed_stance_edges_in_conn(
     conn: &Connection,
     candidate_ids: &[String],
     as_of: i64,
     min_confidence: f64,
-) -> Result<Vec<ActiveProposedPushbackEdge>, StoreError> {
+    include_endorsements: bool,
+) -> Result<Vec<ActiveProposedStanceEdge>, StoreError> {
     if candidate_ids.is_empty() {
         return Ok(Vec::new());
     }
     let pred_refines = super::stances::PRED_REFINES;
+    let pref_types_sql = if include_endorsements {
+        "a.type IN ('prefers', 'rejects')"
+    } else {
+        "a.type = 'rejects'"
+    };
     let mut seen_arrows: BTreeSet<String> = BTreeSet::new();
-    let mut edges: Vec<ActiveProposedPushbackEdge> = Vec::new();
+    let mut edges: Vec<ActiveProposedStanceEdge> = Vec::new();
     for chunk in candidate_ids.chunks(450) {
         let placeholders = (0..chunk.len())
             .map(|i| format!("?{}", i + 3))
@@ -2582,7 +2750,7 @@ pub(crate) fn query_active_proposed_pushback_edges_in_conn(
              FROM arrows a \
              JOIN actors act ON act.pubkey = a.author_pubkey \
              WHERE ( \
-                 (a.role = 'preference' AND a.type = 'rejects') \
+                 (a.role = 'preference' AND {pref_types_sql}) \
                  OR (a.role = 'associative' AND a.type = ?2) \
                ) \
                AND a.status = 'proposed' \
@@ -2652,6 +2820,7 @@ pub(crate) fn query_active_proposed_pushback_edges_in_conn(
                 continue;
             }
             let stance = match (role_raw.as_str(), ArrowType::from_stored(&arrow_type_raw)) {
+                ("preference", Ok(ArrowType::Prefers)) if include_endorsements => "endorsed",
                 ("preference", Ok(ArrowType::Rejects)) => "rejected",
                 ("associative", Ok(ArrowType::Namespaced(ref name))) if name == pred_refines => {
                     "refined"
@@ -2677,7 +2846,7 @@ pub(crate) fn query_active_proposed_pushback_edges_in_conn(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            edges.push(ActiveProposedPushbackEdge {
+            edges.push(ActiveProposedStanceEdge {
                 arrow_id,
                 user_node_id: source_id,
                 assistant_node_id: target_id,
@@ -3131,7 +3300,10 @@ impl Vault {
         let Some(model) = self.embedder.active_model() else {
             return Ok(0);
         };
-        let pending = self.list_unembedded_nodes(ListUnembeddedNodesRequest { model, limit })?;
+        let pending = self.list_unembedded_nodes_with_context(
+            ListUnembeddedNodesRequest { model, limit },
+            true,
+        )?;
         if pending.items.is_empty() {
             return Ok(0);
         }
@@ -3157,12 +3329,87 @@ impl Vault {
         &self,
         request: ListUnembeddedNodesRequest,
     ) -> Result<ListUnembeddedNodesOutcome, StoreError> {
+        self.list_unembedded_nodes_with_context(request, false)
+    }
+
+    /// Return up to `limit` readable (strictly non-`vault_only`) unembedded nodes, optionally
+    /// including lower-priority `context_only` `TurnAssistant` dialogue replies (used by
+    /// `backfill_semantic_embeddings` so explicit assistant search and `TopicBrief` / `query_timeline`
+    /// can retrieve LLM turns semantically without polluting ontology/taste/default human search).
+    pub fn list_unembedded_nodes_with_context(
+        &self,
+        request: ListUnembeddedNodesRequest,
+        include_context_only: bool,
+    ) -> Result<ListUnembeddedNodesOutcome, StoreError> {
         let model = normalize_embedding_model_id(&request.model);
         if model.is_empty() {
             return Err(StoreError::InvalidInput("model must not be empty".into()));
         }
         let limit = request.limit.unwrap_or(16).clamp(1, 128);
         self.read_only(move |conn| {
+            let high_conf_llm_stance_exists = format!(
+                "(n.kind = 'turn_assistant' AND EXISTS ( \
+                   SELECT 1 FROM arrows pa \
+                   JOIN actors act ON act.pubkey = pa.author_pubkey \
+                   WHERE pa.target_id = n.id \
+                     AND ( \
+                       (pa.role = 'preference' AND pa.type IN ('prefers', 'rejects')) \
+                       OR (pa.role = 'associative' AND pa.type = 'stet:refines') \
+                     ) \
+                     AND pa.status = 'proposed' \
+                     AND pa.valid_until IS NULL \
+                     AND act.author_role = 'bot' \
+                     AND json_extract(pa.meta_json, '$.stance_classifier') = 'llm' \
+                     AND CAST(COALESCE(json_extract(pa.meta_json, '$.confidence'), 0.0) AS REAL) >= {} \
+                     AND EXISTS ( \
+                       SELECT 1 FROM nodes src \
+                       JOIN node_effective_visibility sev ON sev.node_id = src.id \
+                       WHERE src.id = pa.source_id \
+                         AND src.kind = 'turn_user' \
+                         AND src.author_role = 'human' \
+                         AND sev.effective_visibility <> 'vault_only' \
+                         AND COALESCE(json_extract(src.meta_json, '$.ui_state'), '') <> 'pruned' \
+                         AND COALESCE(json_extract(src.local_meta_json, '$.ui_state'), '') <> 'pruned' \
+                         AND COALESCE(json_extract(src.local_meta_json, '$.off_the_record'), 0) = 0 \
+                         AND COALESCE(json_extract(src.local_meta_json, '$.shredded'), 0) = 0 \
+                         AND NOT EXISTS ( \
+                           SELECT 1 FROM arrows prune_a \
+                           WHERE prune_a.source_id = src.id \
+                             AND prune_a.role = 'causal' \
+                             AND prune_a.type = 'replies_to' \
+                             AND prune_a.status = 'pruned' \
+                             AND ( \
+                               prune_a.author_pubkey = src.author_pubkey \
+                               OR prune_a.author_pubkey IN ( \
+                                 SELECT pubkey FROM actors WHERE author_role = 'human' \
+                               ) \
+                             ) \
+                         ) \
+                     ) \
+                 ))",
+                super::posture::HIGH_CONF_STANCE_THRESHOLD
+            );
+            let context_gate = if include_context_only {
+                String::new()
+            } else {
+                format!(
+                    " AND ({NOT_QUARANTINED_CONTEXT_ASSISTANT_PREDICATE} OR {high_conf_llm_stance_exists})"
+                )
+            };
+            let priority_order = if include_context_only {
+                format!(
+                    "CASE \
+                       WHEN n.kind = 'meme' THEN 0 \
+                       WHEN n.kind = 'motif' THEN 1 \
+                       WHEN NOT ({NOT_QUARANTINED_CONTEXT_ASSISTANT_PREDICATE}) \
+                            AND NOT ({high_conf_llm_stance_exists}) THEN 3 \
+                       ELSE 2 \
+                     END"
+                )
+            } else {
+                "CASE WHEN n.kind = 'meme' THEN 0 WHEN n.kind = 'motif' THEN 1 ELSE 2 END"
+                    .to_owned()
+            };
             let mut stmt = conn.prepare(&format!(
                 "SELECT n.id, n.kind, n.content, n.meta_json, n.local_meta_json, em.model, em.content_hash \
                  FROM nodes n {READABLE_JOIN} \
@@ -3171,9 +3418,8 @@ impl Vault {
                    AND length(trim(n.content)) > 0 \
                    AND n.kind <> 'tool_run' \
                    AND COALESCE(json_extract(n.meta_json, '$.snapshot_role'), '') <> 'l2_burst' \
-                   AND {NOT_QUARANTINED_CONTEXT_ASSISTANT_PREDICATE} \
-                 ORDER BY CASE WHEN n.kind = 'meme' THEN 0 WHEN n.kind = 'motif' THEN 1 ELSE 2 END, \
-                          n.created_at DESC, n.id ASC"
+                   {context_gate} \
+                 ORDER BY {priority_order}, n.created_at DESC, n.id ASC"
             ))?;
             let rows = stmt.query_map([], |row| {
                 Ok((
@@ -3246,10 +3492,119 @@ impl Vault {
             sort: None,
             dedup: None,
             compact: None,
+            include_assistant_context: None,
             min_score: request.min_score,
             limit: request.limit,
             query_embedding: request.query_embedding,
         })
+    }
+
+    /// Annotate a compact search result with active readable conversational stances (`human_stance`
+    /// for canon human arrows, `tentative_stance` for high-confidence >= 0.80 LLM-classified
+    /// proposed arrows), strictly fail-closed on `vault_only`, privacy, pruning, and `as_of`.
+    pub fn annotate_compact_search_result(
+        &self,
+        mut compact: CompactSearchFieldResult,
+    ) -> Result<CompactSearchFieldResult, StoreError> {
+        let turn_ids: Vec<String> = compact
+            .items
+            .iter()
+            .filter(|it| matches!(it.kind, NodeKind::TurnUser | NodeKind::TurnAssistant))
+            .map(|it| it.id.clone())
+            .collect();
+        if turn_ids.is_empty() {
+            return Ok(compact);
+        }
+        let as_of = compact.as_of;
+        let snapshot = self.topology_snapshot()?;
+        type StanceMaps = (
+            BTreeMap<String, (&'static str, String)>,
+            BTreeMap<String, (&'static str, String, f64, Option<String>)>,
+        );
+        let (canon_map, tentative_map): StanceMaps = self.read_only(move |conn| {
+            let mut canon_out: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+            let mut tent_out: BTreeMap<String, (&'static str, String, f64, Option<String>)> =
+                BTreeMap::new();
+            let raw_canon = query_active_human_preference_edges_in_conn(conn, &turn_ids, as_of)?;
+            for edge in raw_canon {
+                let Some(um) = snapshot.readable_node_at(&edge.user_node_id, as_of) else {
+                    continue;
+                };
+                let Some(am) = snapshot.readable_node_at(&edge.assistant_node_id, as_of) else {
+                    continue;
+                };
+                if um.kind != NodeKind::TurnUser
+                    || um.author_role != AuthorRole::Human
+                    || am.kind != NodeKind::TurnAssistant
+                {
+                    continue;
+                }
+                canon_out
+                    .entry(edge.user_node_id.clone())
+                    .or_insert_with(|| (edge.stance, edge.assistant_node_id.clone()));
+                canon_out
+                    .entry(edge.assistant_node_id.clone())
+                    .or_insert_with(|| (edge.stance, edge.user_node_id.clone()));
+            }
+            let raw_prop = query_active_proposed_stance_edges_in_conn(
+                conn,
+                &turn_ids,
+                as_of,
+                super::posture::HIGH_CONF_STANCE_THRESHOLD,
+                true,
+            )?;
+            for edge in raw_prop {
+                let Some(um) = snapshot.readable_node_at(&edge.user_node_id, as_of) else {
+                    continue;
+                };
+                let Some(am) = snapshot.readable_node_at(&edge.assistant_node_id, as_of) else {
+                    continue;
+                };
+                if um.kind != NodeKind::TurnUser
+                    || um.author_role != AuthorRole::Human
+                    || am.kind != NodeKind::TurnAssistant
+                {
+                    continue;
+                }
+                if !canon_out.contains_key(&edge.user_node_id) {
+                    tent_out
+                        .entry(edge.user_node_id.clone())
+                        .or_insert_with(|| {
+                            (
+                                edge.stance,
+                                edge.assistant_node_id.clone(),
+                                edge.confidence,
+                                edge.rationale.clone(),
+                            )
+                        });
+                }
+                if !canon_out.contains_key(&edge.assistant_node_id) {
+                    tent_out
+                        .entry(edge.assistant_node_id.clone())
+                        .or_insert_with(|| {
+                            (
+                                edge.stance,
+                                edge.user_node_id.clone(),
+                                edge.confidence,
+                                edge.rationale.clone(),
+                            )
+                        });
+                }
+            }
+            Ok((canon_out, tent_out))
+        })?;
+        for item in &mut compact.items {
+            if let Some((stance, peer_id)) = canon_map.get(&item.id) {
+                item.human_stance = Some((*stance).to_owned());
+                item.stance_peer_id = Some(peer_id.clone());
+            } else if let Some((stance, peer_id, conf, rat)) = tentative_map.get(&item.id) {
+                item.tentative_stance = Some((*stance).to_owned());
+                item.tentative_stance_peer_id = Some(peer_id.clone());
+                item.tentative_stance_confidence = Some(*conf);
+                item.tentative_stance_rationale = rat.clone();
+            }
+        }
+        Ok(compact)
     }
 
     /// Resolve the query's semantic vector ONLY when `nodes_semantic_vec` is populated and the
@@ -3444,7 +3799,8 @@ impl Vault {
         let explicit_turn_assistant = request
             .kinds
             .as_ref()
-            .is_some_and(|ks| ks.contains(&NodeKind::TurnAssistant));
+            .is_some_and(|ks| ks.contains(&NodeKind::TurnAssistant))
+            || request.include_assistant_context.unwrap_or(false);
         let allowed_kinds = effective_search_kinds(&request.kinds);
         let snapshot = self.topology_snapshot()?;
 
@@ -4112,6 +4468,7 @@ impl Vault {
                 sort: Some(SearchSort::Relevance),
                 dedup: Some(dedup),
                 compact: Some(false),
+                include_assistant_context: None,
                 min_score: Some(min_score),
                 limit: Some(candidate_limit),
                 query_embedding: None,
@@ -4126,6 +4483,60 @@ impl Vault {
             .into_iter()
             .filter(|hit| !is_self_echo(&hit.node, &query_lower, effective_until))
             .collect();
+
+        // Also surface strong matching `TurnAssistant` replies (including `context_only` dialogue
+        // turns) when `kinds` was omitted and `provenance_role` permits bot turns, so queries
+        // mentioning phrasing that only appeared in an LLM reply still retrieve the exchange and
+        // its paired user agreement/disagreement.
+        if req_kinds.is_none() && provenance_role.as_deref().is_none_or(|r| r == "bot") {
+            let primary_was_empty = primary_hits.is_empty();
+            let asst_min_score = if primary_was_empty {
+                min_score
+            } else {
+                min_score.max(0.25)
+            };
+            let asst_cap = (limit / 3).clamp(2, 6);
+            let q_terms = query_terms(&query_text);
+            if let Ok(asst_res) = self.search_field_inner(
+                SearchFieldExtendedRequest {
+                    query: query_text.clone(),
+                    kinds: Some(vec![NodeKind::TurnAssistant]),
+                    since: request.since,
+                    as_of: Some(effective_until),
+                    session_id: None,
+                    exclude_session_id: exclude_session_id.clone(),
+                    provenance_role: provenance_role.clone(),
+                    sort: Some(SearchSort::Relevance),
+                    dedup: Some(dedup),
+                    compact: Some(false),
+                    include_assistant_context: Some(true),
+                    min_score: Some(asst_min_score),
+                    limit: Some((asst_cap * 3).min(24)),
+                    query_embedding: None,
+                },
+                true,
+                slice_id,
+                include_human_prompts,
+            ) {
+                let mut existing_ids: BTreeSet<String> =
+                    primary_hits.iter().map(|h| h.node.id.clone()).collect();
+                let mut added_asst = 0usize;
+                for hit in asst_res.items {
+                    if added_asst >= asst_cap {
+                        break;
+                    }
+                    if !primary_was_empty
+                        && !secondary_assistant_hit_clears_specificity(&hit, &q_terms)
+                    {
+                        continue;
+                    }
+                    if existing_ids.insert(hit.node.id.clone()) {
+                        primary_hits.push(hit);
+                        added_asst += 1;
+                    }
+                }
+            }
+        }
 
         if dedup {
             primary_hits = dedup_node_candidates(primary_hits, |hit| &hit.node, |hit| hit.score);
@@ -4396,6 +4807,7 @@ impl Vault {
         let mut included_ids: BTreeSet<String> = BTreeSet::new();
         let mut matched_turns_by_session: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut primary_turn_users: Vec<Node> = Vec::new();
+        let mut primary_turn_assistants: Vec<Node> = Vec::new();
         let mut dedup_tracker = BroadcastDedupTracker::new();
         let mut items: Vec<TimelineItem> = Vec::with_capacity(primary_hits.len());
 
@@ -4413,6 +4825,8 @@ impl Vault {
                         .insert(hit.node.id.clone());
                 }
                 primary_turn_users.push(hit.node.clone());
+            } else if expand_n > 0 && hit.node.kind == NodeKind::TurnAssistant {
+                primary_turn_assistants.push(hit.node.clone());
             }
             items.push(TimelineItem::from_node(hit.node, hit.score, false));
         }
@@ -4610,9 +5024,13 @@ impl Vault {
             }
         }
 
-        // Bidirectional fail-closed preference pairing: annotate and pair timeline items touched
-        // by active human-signed `canon` `preference.prefers` / `preference.rejects` arrows
-        // connecting readable `TurnUser` and `TurnAssistant` nodes.
+        // Bidirectional fail-closed stance pairing: annotate and pair timeline items touched by
+        // (a) active human-signed/attested `canon` `prefers`/`rejects`/`stet:refines` arrows
+        //     (`human_stance`, `stance_peer_id`) and
+        // (b) active high-confidence (`>= 0.80`) LLM-classified `proposed` `prefers`/`rejects`/
+        //     `stet:refines` arrows (`tentative_stance`, `tentative_stance_peer_id`,
+        //     `tentative_stance_confidence`, `tentative_stance_rationale`), kept strictly separate
+        //     from human `canon`.
         let allowed_kinds = effective_search_kinds(&req_kinds);
         let allow_turn_user = allowed_kinds.contains(NodeKind::TurnUser.as_str());
         let allow_turn_assistant = allowed_kinds.contains(NodeKind::TurnAssistant.as_str());
@@ -4624,118 +5042,233 @@ impl Vault {
             let since = request.since;
             let exclude_for_pref = exclude_session_id.clone();
             let prov_for_pref = provenance_role.clone();
-            let query_lower_for_pref = query_lower;
+            let query_lower_for_pref = query_lower.clone();
             let included_ids_for_pref = included_ids.clone();
 
-            let (paired_neighbors, stance_annotations): (
+            type TimelineStanceBundle = (
                 Vec<Node>,
                 BTreeMap<String, (&'static str, String)>,
-            ) = self.read_only(move |conn| {
-                let raw_edges = query_active_human_preference_edges_in_conn(
-                    conn,
-                    &candidate_ids,
-                    effective_until,
-                )?;
-                let mut eligible_edges: Vec<ActivePreferenceEdge> = Vec::new();
-                let mut endpoint_ids: BTreeSet<String> = BTreeSet::new();
-                for edge in raw_edges {
-                    let Some(user_meta) =
-                        snapshot.readable_node_at(&edge.user_node_id, effective_until)
-                    else {
-                        continue;
-                    };
-                    let Some(asst_meta) =
-                        snapshot.readable_node_at(&edge.assistant_node_id, effective_until)
-                    else {
-                        continue;
-                    };
-                    if user_meta.kind != NodeKind::TurnUser
-                        || user_meta.author_role != AuthorRole::Human
-                        || asst_meta.kind != NodeKind::TurnAssistant
-                    {
-                        continue;
-                    }
-                    if since.is_some_and(|s| user_meta.created_at < s || asst_meta.created_at < s) {
-                        continue;
-                    }
-                    if !included_ids_for_pref.contains(&edge.user_node_id)
-                        && !included_ids_for_pref.contains(&edge.assistant_node_id)
-                    {
-                        continue;
-                    }
-                    endpoint_ids.insert(edge.user_node_id.clone());
-                    endpoint_ids.insert(edge.assistant_node_id.clone());
-                    eligible_edges.push(edge);
-                }
-                if eligible_edges.is_empty() {
-                    return Ok((Vec::new(), BTreeMap::new()));
-                }
-                let id_vec: Vec<String> = endpoint_ids.into_iter().collect();
-                let hydrated = hydrate_readable_nodes_by_ids_in_conn(conn, &id_vec)?;
-                let mut neighbors: Vec<Node> = Vec::new();
-                let mut added_neighbor_ids: BTreeSet<String> = BTreeSet::new();
-                let mut annotations: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+                BTreeMap<String, (&'static str, String, f64, Option<String>)>,
+            );
 
-                for edge in eligible_edges {
-                    let Some(user_node) = hydrated.get(&edge.user_node_id) else {
-                        continue;
-                    };
-                    let Some(asst_node) = hydrated.get(&edge.assistant_node_id) else {
-                        continue;
-                    };
-                    let user_meta_val = serde_json::from_str::<Value>(&user_node.meta_json).ok();
-                    let asst_meta_val = serde_json::from_str::<Value>(&asst_node.meta_json).ok();
-                    if let Some(ref ex_sid) = exclude_for_pref {
-                        if extract_node_session_id(user_meta_val.as_ref()).as_deref()
-                            == Some(ex_sid.as_str())
-                            || extract_node_session_id(asst_meta_val.as_ref()).as_deref()
+            let (paired_neighbors, stance_annotations, tentative_annotations): TimelineStanceBundle =
+                self.read_only(move |conn| {
+                    let raw_edges = query_active_human_preference_edges_in_conn(
+                        conn,
+                        &candidate_ids,
+                        effective_until,
+                    )?;
+                    let raw_proposed_edges = query_active_proposed_stance_edges_in_conn(
+                        conn,
+                        &candidate_ids,
+                        effective_until,
+                        super::posture::HIGH_CONF_STANCE_THRESHOLD,
+                        true,
+                    )?;
+                    let mut eligible_edges: Vec<ActivePreferenceEdge> = Vec::new();
+                    let mut eligible_proposed: Vec<ActiveProposedStanceEdge> = Vec::new();
+                    let mut endpoint_ids: BTreeSet<String> = BTreeSet::new();
+                    for edge in raw_edges {
+                        let Some(user_meta) =
+                            snapshot.readable_node_at(&edge.user_node_id, effective_until)
+                        else {
+                            continue;
+                        };
+                        let Some(asst_meta) =
+                            snapshot.readable_node_at(&edge.assistant_node_id, effective_until)
+                        else {
+                            continue;
+                        };
+                        if user_meta.kind != NodeKind::TurnUser
+                            || user_meta.author_role != AuthorRole::Human
+                            || asst_meta.kind != NodeKind::TurnAssistant
+                        {
+                            continue;
+                        }
+                        if since
+                            .is_some_and(|s| user_meta.created_at < s || asst_meta.created_at < s)
+                        {
+                            continue;
+                        }
+                        if !included_ids_for_pref.contains(&edge.user_node_id)
+                            && !included_ids_for_pref.contains(&edge.assistant_node_id)
+                        {
+                            continue;
+                        }
+                        endpoint_ids.insert(edge.user_node_id.clone());
+                        endpoint_ids.insert(edge.assistant_node_id.clone());
+                        eligible_edges.push(edge);
+                    }
+                    for edge in raw_proposed_edges {
+                        let Some(user_meta) =
+                            snapshot.readable_node_at(&edge.user_node_id, effective_until)
+                        else {
+                            continue;
+                        };
+                        let Some(asst_meta) =
+                            snapshot.readable_node_at(&edge.assistant_node_id, effective_until)
+                        else {
+                            continue;
+                        };
+                        if user_meta.kind != NodeKind::TurnUser
+                            || user_meta.author_role != AuthorRole::Human
+                            || asst_meta.kind != NodeKind::TurnAssistant
+                        {
+                            continue;
+                        }
+                        if since
+                            .is_some_and(|s| user_meta.created_at < s || asst_meta.created_at < s)
+                        {
+                            continue;
+                        }
+                        if !included_ids_for_pref.contains(&edge.user_node_id)
+                            && !included_ids_for_pref.contains(&edge.assistant_node_id)
+                        {
+                            continue;
+                        }
+                        endpoint_ids.insert(edge.user_node_id.clone());
+                        endpoint_ids.insert(edge.assistant_node_id.clone());
+                        eligible_proposed.push(edge);
+                    }
+                    if eligible_edges.is_empty() && eligible_proposed.is_empty() {
+                        return Ok((Vec::new(), BTreeMap::new(), BTreeMap::new()));
+                    }
+                    let id_vec: Vec<String> = endpoint_ids.into_iter().collect();
+                    let hydrated = hydrate_readable_nodes_by_ids_in_conn(conn, &id_vec)?;
+                    let mut neighbors: Vec<Node> = Vec::new();
+                    let mut added_neighbor_ids: BTreeSet<String> = BTreeSet::new();
+                    let mut annotations: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+                    let mut tent_annotations: BTreeMap<
+                        String,
+                        (&'static str, String, f64, Option<String>),
+                    > = BTreeMap::new();
+
+                    let passes_pair_guards = |user_node: &Node, asst_node: &Node| -> bool {
+                        let user_meta_val = serde_json::from_str::<Value>(&user_node.meta_json).ok();
+                        let asst_meta_val = serde_json::from_str::<Value>(&asst_node.meta_json).ok();
+                        if let Some(ref ex_sid) = exclude_for_pref {
+                            if extract_node_session_id(user_meta_val.as_ref()).as_deref()
                                 == Some(ex_sid.as_str())
-                        {
-                            continue;
+                                || extract_node_session_id(asst_meta_val.as_ref()).as_deref()
+                                    == Some(ex_sid.as_str())
+                            {
+                                return false;
+                            }
                         }
-                    }
-                    if let Some(ref want_role) = prov_for_pref {
-                        let user_local =
-                            serde_json::from_str::<Value>(&user_node.local_meta_json).ok();
-                        let asst_local =
-                            serde_json::from_str::<Value>(&asst_node.local_meta_json).ok();
-                        if resolve_node_provenance_role(
-                            user_node.author_role,
-                            user_meta_val.as_ref(),
-                            user_local.as_ref(),
-                        ) != *want_role
-                            || resolve_node_provenance_role(
-                                asst_node.author_role,
-                                asst_meta_val.as_ref(),
-                                asst_local.as_ref(),
+                        if let Some(ref want_role) = prov_for_pref {
+                            let user_local =
+                                serde_json::from_str::<Value>(&user_node.local_meta_json).ok();
+                            let asst_local =
+                                serde_json::from_str::<Value>(&asst_node.local_meta_json).ok();
+                            if resolve_node_provenance_role(
+                                user_node.author_role,
+                                user_meta_val.as_ref(),
+                                user_local.as_ref(),
                             ) != *want_role
+                                || resolve_node_provenance_role(
+                                    asst_node.author_role,
+                                    asst_meta_val.as_ref(),
+                                    asst_local.as_ref(),
+                                ) != *want_role
+                            {
+                                return false;
+                            }
+                        }
+                        true
+                    };
+
+                    for edge in eligible_edges {
+                        let Some(user_node) = hydrated.get(&edge.user_node_id) else {
+                            continue;
+                        };
+                        let Some(asst_node) = hydrated.get(&edge.assistant_node_id) else {
+                            continue;
+                        };
+                        if !passes_pair_guards(user_node, asst_node) {
+                            continue;
+                        }
+                        let user_in = included_ids_for_pref.contains(&edge.user_node_id);
+                        let asst_in = included_ids_for_pref.contains(&edge.assistant_node_id);
+                        if !user_in
+                            && is_self_echo(user_node, &query_lower_for_pref, effective_until)
                         {
                             continue;
                         }
+                        if !user_in && added_neighbor_ids.insert(user_node.id.clone()) {
+                            neighbors.push(user_node.clone());
+                        }
+                        if !asst_in && added_neighbor_ids.insert(asst_node.id.clone()) {
+                            neighbors.push(asst_node.clone());
+                        }
+                        annotations
+                            .entry(user_node.id.clone())
+                            .or_insert_with(|| (edge.stance, asst_node.id.clone()));
+                        annotations
+                            .entry(asst_node.id.clone())
+                            .or_insert_with(|| (edge.stance, user_node.id.clone()));
                     }
-                    let user_in = included_ids_for_pref.contains(&edge.user_node_id);
-                    let asst_in = included_ids_for_pref.contains(&edge.assistant_node_id);
-                    if !user_in && is_self_echo(user_node, &query_lower_for_pref, effective_until) {
-                        continue;
+
+                    let mut seen_tent_users: BTreeSet<String> = BTreeSet::new();
+                    for edge in eligible_proposed {
+                        if annotations.contains_key(&edge.user_node_id)
+                            || !seen_tent_users.insert(edge.user_node_id.clone())
+                        {
+                            continue;
+                        }
+                        let Some(user_node) = hydrated.get(&edge.user_node_id) else {
+                            continue;
+                        };
+                        let Some(asst_node) = hydrated.get(&edge.assistant_node_id) else {
+                            continue;
+                        };
+                        if !passes_pair_guards(user_node, asst_node) {
+                            continue;
+                        }
+                        let user_in = included_ids_for_pref.contains(&edge.user_node_id);
+                        let asst_in = included_ids_for_pref.contains(&edge.assistant_node_id);
+                        if !user_in
+                            && is_self_echo(user_node, &query_lower_for_pref, effective_until)
+                        {
+                            continue;
+                        }
+                        if !user_in && added_neighbor_ids.insert(user_node.id.clone()) {
+                            neighbors.push(user_node.clone());
+                        }
+                        if !asst_in && added_neighbor_ids.insert(asst_node.id.clone()) {
+                            neighbors.push(asst_node.clone());
+                        }
+                        tent_annotations
+                            .entry(user_node.id.clone())
+                            .or_insert_with(|| {
+                                (
+                                    edge.stance,
+                                    asst_node.id.clone(),
+                                    edge.confidence,
+                                    edge.rationale.clone(),
+                                )
+                            });
+                        if !annotations.contains_key(&asst_node.id) {
+                            tent_annotations
+                                .entry(asst_node.id.clone())
+                                .or_insert_with(|| {
+                                    (
+                                        edge.stance,
+                                        user_node.id.clone(),
+                                        edge.confidence,
+                                        edge.rationale.clone(),
+                                    )
+                                });
+                        }
                     }
-                    if !user_in && added_neighbor_ids.insert(user_node.id.clone()) {
-                        neighbors.push(user_node.clone());
-                    }
-                    if !asst_in && added_neighbor_ids.insert(asst_node.id.clone()) {
-                        neighbors.push(asst_node.clone());
-                    }
-                    annotations
-                        .entry(user_node.id.clone())
-                        .or_insert_with(|| (edge.stance, asst_node.id.clone()));
-                    annotations
-                        .entry(asst_node.id.clone())
-                        .or_insert_with(|| (edge.stance, user_node.id.clone()));
-                }
-                Ok((neighbors, annotations))
-            })?;
+
+                    Ok((neighbors, annotations, tent_annotations))
+                })?;
 
             for node in paired_neighbors {
                 if !included_ids.insert(node.id.clone()) {
+                    continue;
+                }
+                if dedup && !dedup_tracker.accept_node(&node) {
                     continue;
                 }
                 items.push(TimelineItem::from_node(node, 0.0, true));
@@ -4745,15 +5278,25 @@ impl Vault {
                 if let Some((stance, peer_id)) = stance_annotations.get(&item.id) {
                     item.human_stance = Some((*stance).to_owned());
                     item.stance_peer_id = Some(peer_id.clone());
+                } else if let Some((stance, peer_id, conf, rat)) =
+                    tentative_annotations.get(&item.id)
+                {
+                    item.tentative_stance = Some((*stance).to_owned());
+                    item.tentative_stance_peer_id = Some(peer_id.clone());
+                    item.tentative_stance_confidence = Some(*conf);
+                    item.tentative_stance_rationale = rat.clone();
                 }
             }
         }
 
-        // Automatic dialogue context expansion: for each primary matched `TurnUser` not already
-        // paired with a `TurnAssistant` via `prefers`/`rejects`, attach at most 1 immediately
-        // preceding readable `TurnAssistant` context turn (`is_neighbor: true`, `score: 0.0`,
-        // `human_stance: None`), strictly fail-closed on visibility, privacy, pruning, session
-        // exclusions, and temporal bounds.
+        // Automatic bidirectional dialogue context expansion:
+        // 1. For each primary matched `TurnUser`, attach up to 1 immediately preceding readable
+        //    `TurnAssistant` (if not already paired by a canon/tentative stance) AND up to 1
+        //    immediately following readable `TurnAssistant` (the LLM's reply to that user turn).
+        // 2. For each primary matched `TurnAssistant` not already paired by a stance arrow, attach
+        //    up to 1 immediately following reacting `TurnUser` via explicit `causal.replies_to`.
+        // Strictly fail-closed on visibility, privacy, pruning, session exclusions, and bounds.
+        let mut added_context_nodes = false;
         if expand_n >= 1
             && allow_turn_assistant
             && provenance_role.as_deref().is_none_or(|r| r == "bot")
@@ -4761,21 +5304,31 @@ impl Vault {
         {
             let paired_user_ids: BTreeSet<&str> = items
                 .iter()
-                .filter(|item| item.kind == NodeKind::TurnUser && item.human_stance.is_some())
+                .filter(|item| {
+                    item.kind == NodeKind::TurnUser
+                        && (item.human_stance.is_some() || item.tentative_stance.is_some())
+                })
                 .map(|item| item.id.as_str())
                 .collect();
-            let unpaired_primary_users: Vec<Node> = primary_turn_users
+            let primary_users_for_ctx: Vec<(Node, bool)> = primary_turn_users
                 .into_iter()
-                .filter(|u| !paired_user_ids.contains(u.id.as_str()))
+                .map(|u| {
+                    let need_prev = !paired_user_ids.contains(u.id.as_str());
+                    (u, need_prev)
+                })
                 .collect();
-            if !unpaired_primary_users.is_empty() {
-                let snapshot = match cached_snapshot {
-                    Some(snap) => snap,
-                    None => self.topology_snapshot()?,
+            if !primary_users_for_ctx.is_empty() {
+                let snapshot = match cached_snapshot.as_ref() {
+                    Some(snap) => Arc::clone(snap),
+                    None => {
+                        let s = self.topology_snapshot()?;
+                        cached_snapshot = Some(Arc::clone(&s));
+                        s
+                    }
                 };
                 let since = request.since;
-                let exclude_for_ctx = exclude_session_id;
-                let prov_for_ctx = provenance_role;
+                let exclude_for_ctx = exclude_session_id.clone();
+                let prov_for_ctx = provenance_role.clone();
                 let context_neighbors: Vec<Node> = self.read_only(move |conn| {
                     const CONTEXT_ASSISTANT_FALLBACK_WINDOW_MS: i64 = 30 * 60 * 1_000;
                     let mut reply_stmt = conn.prepare(
@@ -4791,6 +5344,21 @@ impl Vault {
                            AND (a.valid_until IS NULL OR a.valid_until > ?2) \
                            AND n.kind = 'turn_assistant' \
                          ORDER BY a.valid_from DESC, a.created_at DESC, a.id ASC \
+                         LIMIT 1",
+                    )?;
+                    let mut next_reply_stmt = conn.prepare(
+                        "SELECT a.source_id \
+                         FROM arrows a \
+                         JOIN nodes n ON n.id = a.source_id \
+                         WHERE a.target_id = ?1 \
+                           AND a.role = 'causal' \
+                           AND a.type = 'replies_to' \
+                           AND a.status <> 'pruned' \
+                           AND a.valid_from <= ?2 \
+                           AND a.created_at <= ?2 \
+                           AND (a.valid_until IS NULL OR a.valid_until > ?2) \
+                           AND n.kind = 'turn_assistant' \
+                         ORDER BY a.valid_from ASC, a.created_at ASC, a.id ASC \
                          LIMIT 1",
                     )?;
                     let mut rowid_stmt = conn.prepare("SELECT rowid FROM nodes WHERE id = ?1")?;
@@ -4810,99 +5378,188 @@ impl Vault {
                            AND (n.created_at < ?5 OR (n.created_at = ?5 AND n.rowid < ?6)) \
                          ORDER BY n.created_at DESC, n.rowid DESC",
                     )?;
+                    let mut next_stmt = conn.prepare(
+                        "SELECT n.id, n.kind, n.created_at, n.content, \
+                                COALESCE(json_extract(n.meta_json, '$.ui_state'), ''), \
+                                COALESCE(json_extract(n.local_meta_json, '$.ui_state'), '') \
+                         FROM nodes n \
+                         WHERE n.kind IN ('turn_user', 'turn_assistant') \
+                           AND n.id <> ?1 \
+                           AND COALESCE( \
+                                 NULLIF(TRIM(json_extract(n.meta_json, '$.session_id')), ''), \
+                                 NULLIF(TRIM(json_extract(n.meta_json, '$.dsh.session_id')), '') \
+                               ) = ?2 \
+                           AND lower(COALESCE(NULLIF(TRIM(json_extract(n.meta_json, '$.modality')), ''), 'text')) = ?3 \
+                           AND n.created_at <= ?4 \
+                           AND (n.created_at > ?5 OR (n.created_at = ?5 AND n.rowid > ?6)) \
+                         ORDER BY n.created_at ASC, n.rowid ASC",
+                    )?;
 
                     let mut candidate_asst_ids: Vec<String> = Vec::new();
                     let mut seen_candidate_ids: BTreeSet<String> = BTreeSet::new();
 
-                    for u in &unpaired_primary_users {
-                        let reply_target: Option<String> = reply_stmt
-                            .query_row(params![u.id, effective_until], |r| r.get(0))
+                    for (u, need_prev) in &primary_users_for_ctx {
+                        let u_meta = serde_json::from_str::<Value>(&u.meta_json).ok();
+                        let u_session = extract_node_session_id(u_meta.as_ref());
+                        let u_modality = extract_normalized_turn_modality(u_meta.as_ref());
+                        let u_rowid: Option<i64> = rowid_stmt
+                            .query_row(params![u.id], |r| r.get(0))
                             .optional()?;
-                        let chosen_id = if let Some(target_id) = reply_target {
-                            snapshot
-                                .readable_node_at(&target_id, effective_until)
-                                .filter(|meta| {
-                                    meta.kind == NodeKind::TurnAssistant
-                                        && since.is_none_or(|s| meta.created_at >= s)
-                                })
-                                .map(|_| target_id)
-                        } else {
-                            let u_meta = serde_json::from_str::<Value>(&u.meta_json).ok();
-                            let u_session = extract_node_session_id(u_meta.as_ref());
-                            if let Some(ref sid) = u_session {
+                        let u_norm = normalize_dedup_content(&u.content);
+
+                        if *need_prev {
+                            let reply_target: Option<String> = reply_stmt
+                                .query_row(params![u.id, effective_until], |r| r.get(0))
+                                .optional()?;
+                            let chosen_prev = if let Some(target_id) = reply_target {
+                                snapshot
+                                    .readable_node_at(&target_id, effective_until)
+                                    .filter(|meta| {
+                                        meta.kind == NodeKind::TurnAssistant
+                                            && since.is_none_or(|s| meta.created_at >= s)
+                                    })
+                                    .map(|_| target_id)
+                            } else if let (Some(ref sid), Some(u_rowid)) = (&u_session, u_rowid) {
                                 if exclude_for_ctx.as_deref() == Some(sid.as_str()) {
                                     None
                                 } else {
-                                    let u_modality =
-                                        extract_normalized_turn_modality(u_meta.as_ref());
-                                    let u_rowid: Option<i64> = rowid_stmt
-                                        .query_row(params![u.id], |r| r.get(0))
-                                        .optional()?;
                                     let mut found = None;
-                                    if let Some(u_rowid) = u_rowid {
-                                        let u_norm = normalize_dedup_content(&u.content);
-                                        let mut rows = prev_stmt.query(params![
-                                            u.id,
-                                            sid,
-                                            u_modality,
-                                            effective_until,
-                                            u.created_at,
-                                            u_rowid,
-                                        ])?;
-                                        while let Some(row) = rows.next()? {
-                                            let cand_id: String = row.get(0)?;
-                                            let cand_kind: String = row.get(1)?;
-                                            let cand_created_at: i64 = row.get(2)?;
-                                            let cand_content: String = row.get(3)?;
-                                            let meta_ui: String = row.get(4)?;
-                                            let local_ui: String = row.get(5)?;
-                                            let delta_ms =
-                                                u.created_at.saturating_sub(cand_created_at);
-                                            if !(0..=CONTEXT_ASSISTANT_FALLBACK_WINDOW_MS)
-                                                .contains(&delta_ms)
+                                    let mut rows = prev_stmt.query(params![
+                                        u.id,
+                                        sid,
+                                        u_modality,
+                                        effective_until,
+                                        u.created_at,
+                                        u_rowid,
+                                    ])?;
+                                    while let Some(row) = rows.next()? {
+                                        let cand_id: String = row.get(0)?;
+                                        let cand_kind: String = row.get(1)?;
+                                        let cand_created_at: i64 = row.get(2)?;
+                                        let cand_content: String = row.get(3)?;
+                                        let meta_ui: String = row.get(4)?;
+                                        let local_ui: String = row.get(5)?;
+                                        let delta_ms =
+                                            u.created_at.saturating_sub(cand_created_at);
+                                        if !(0..=CONTEXT_ASSISTANT_FALLBACK_WINDOW_MS)
+                                            .contains(&delta_ms)
+                                        {
+                                            break;
+                                        }
+                                        if meta_ui == "pruned" || local_ui == "pruned" {
+                                            continue;
+                                        }
+                                        if cand_kind == NodeKind::TurnUser.as_str() {
+                                            if snapshot
+                                                .readable_node_at(&cand_id, effective_until)
+                                                .is_some()
+                                                && u.created_at.abs_diff(cand_created_at)
+                                                    <= SESSION_TURN_DEDUP_WINDOW_MS
+                                                && !u_norm.is_empty()
+                                                && normalize_dedup_content(&cand_content) == u_norm
                                             {
-                                                break;
-                                            }
-                                            if meta_ui == "pruned" || local_ui == "pruned" {
                                                 continue;
                                             }
-                                            if cand_kind == NodeKind::TurnUser.as_str() {
-                                                if snapshot
-                                                    .readable_node_at(&cand_id, effective_until)
-                                                    .is_some()
-                                                    && u.created_at.abs_diff(cand_created_at)
-                                                        <= SESSION_TURN_DEDUP_WINDOW_MS
-                                                    && !u_norm.is_empty()
-                                                    && normalize_dedup_content(&cand_content)
-                                                        == u_norm
+                                            break;
+                                        }
+                                        if cand_kind == NodeKind::TurnAssistant.as_str() {
+                                            if let Some(meta) = snapshot
+                                                .readable_node_at(&cand_id, effective_until)
+                                            {
+                                                if meta.kind == NodeKind::TurnAssistant
+                                                    && since.is_none_or(|s| meta.created_at >= s)
                                                 {
-                                                    continue;
+                                                    found = Some(cand_id);
                                                 }
-                                                break;
                                             }
-                                            if cand_kind == NodeKind::TurnAssistant.as_str() {
-                                                if let Some(meta) = snapshot
-                                                    .readable_node_at(&cand_id, effective_until)
-                                                {
-                                                    if meta.kind == NodeKind::TurnAssistant
-                                                        && since
-                                                            .is_none_or(|s| meta.created_at >= s)
-                                                    {
-                                                        found = Some(cand_id);
-                                                    }
-                                                }
-                                                break;
-                                            }
+                                            break;
                                         }
                                     }
                                     found
                                 }
                             } else {
                                 None
+                            };
+                            if let Some(asst_id) = chosen_prev {
+                                if seen_candidate_ids.insert(asst_id.clone()) {
+                                    candidate_asst_ids.push(asst_id);
+                                }
                             }
-                        };
+                        }
 
-                        if let Some(asst_id) = chosen_id {
+                        // Immediately following LLM reply answering `u`:
+                        let next_reply_src: Option<String> = next_reply_stmt
+                            .query_row(params![u.id, effective_until], |r| r.get(0))
+                            .optional()?;
+                        let chosen_next = if let Some(src_id) = next_reply_src {
+                            snapshot
+                                .readable_node_at(&src_id, effective_until)
+                                .filter(|meta| {
+                                    meta.kind == NodeKind::TurnAssistant
+                                        && since.is_none_or(|s| meta.created_at >= s)
+                                })
+                                .map(|_| src_id)
+                        } else if let (Some(ref sid), Some(u_rowid)) = (&u_session, u_rowid) {
+                            if exclude_for_ctx.as_deref() == Some(sid.as_str()) {
+                                None
+                            } else {
+                                let mut found = None;
+                                let mut rows = next_stmt.query(params![
+                                    u.id,
+                                    sid,
+                                    u_modality,
+                                    effective_until,
+                                    u.created_at,
+                                    u_rowid,
+                                ])?;
+                                while let Some(row) = rows.next()? {
+                                    let cand_id: String = row.get(0)?;
+                                    let cand_kind: String = row.get(1)?;
+                                    let cand_created_at: i64 = row.get(2)?;
+                                    let cand_content: String = row.get(3)?;
+                                    let meta_ui: String = row.get(4)?;
+                                    let local_ui: String = row.get(5)?;
+                                    let delta_ms = cand_created_at.saturating_sub(u.created_at);
+                                    if !(0..=CONTEXT_ASSISTANT_FALLBACK_WINDOW_MS)
+                                        .contains(&delta_ms)
+                                    {
+                                        break;
+                                    }
+                                    if meta_ui == "pruned" || local_ui == "pruned" {
+                                        continue;
+                                    }
+                                    if cand_kind == NodeKind::TurnUser.as_str() {
+                                        if snapshot
+                                            .readable_node_at(&cand_id, effective_until)
+                                            .is_some()
+                                            && cand_created_at.abs_diff(u.created_at)
+                                                <= SESSION_TURN_DEDUP_WINDOW_MS
+                                            && !u_norm.is_empty()
+                                            && normalize_dedup_content(&cand_content) == u_norm
+                                        {
+                                            continue;
+                                        }
+                                        break;
+                                    }
+                                    if cand_kind == NodeKind::TurnAssistant.as_str() {
+                                        if let Some(meta) =
+                                            snapshot.readable_node_at(&cand_id, effective_until)
+                                        {
+                                            if meta.kind == NodeKind::TurnAssistant
+                                                && since.is_none_or(|s| meta.created_at >= s)
+                                            {
+                                                found = Some(cand_id);
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                found
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(asst_id) = chosen_next {
                             if seen_candidate_ids.insert(asst_id.clone()) {
                                 candidate_asst_ids.push(asst_id);
                             }
@@ -4954,8 +5611,225 @@ impl Vault {
                     if !included_ids.insert(node.id.clone()) {
                         continue;
                     }
+                    if dedup && !dedup_tracker.accept_node(&node) {
+                        continue;
+                    }
                     items.push(TimelineItem::from_node(node, 0.0, true));
                     neighbor_count += 1;
+                    added_context_nodes = true;
+                }
+            }
+        }
+
+        // For primary matched `TurnAssistant` turns not already paired by a stance arrow, attach
+        // up to 1 immediately following reacting `TurnUser` connected via explicit `causal.replies_to`.
+        if expand_n >= 1
+            && allow_turn_user
+            && provenance_role.as_deref().is_none_or(|r| r == "human")
+            && !primary_turn_assistants.is_empty()
+        {
+            let paired_asst_ids: BTreeSet<&str> = items
+                .iter()
+                .filter(|item| {
+                    item.kind == NodeKind::TurnAssistant
+                        && (item.human_stance.is_some() || item.tentative_stance.is_some())
+                })
+                .map(|item| item.id.as_str())
+                .collect();
+            let unpaired_assts: Vec<String> = primary_turn_assistants
+                .into_iter()
+                .filter(|a| !paired_asst_ids.contains(a.id.as_str()))
+                .map(|a| a.id)
+                .collect();
+            if !unpaired_assts.is_empty() {
+                let snapshot = match cached_snapshot.as_ref() {
+                    Some(snap) => Arc::clone(snap),
+                    None => {
+                        let s = self.topology_snapshot()?;
+                        cached_snapshot = Some(Arc::clone(&s));
+                        s
+                    }
+                };
+                let since = request.since;
+                let exclude_for_ctx = exclude_session_id.clone();
+                let query_lower_for_ctx = query_lower.clone();
+                let reacting_users: Vec<Node> = self.read_only(move |conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT a.source_id \
+                         FROM arrows a \
+                         JOIN nodes n ON n.id = a.source_id \
+                         WHERE a.target_id = ?1 \
+                           AND a.role = 'causal' \
+                           AND a.type = 'replies_to' \
+                           AND a.status <> 'pruned' \
+                           AND a.valid_from <= ?2 \
+                           AND a.created_at <= ?2 \
+                           AND (a.valid_until IS NULL OR a.valid_until > ?2) \
+                           AND n.kind = 'turn_user' \
+                           AND n.author_role = 'human' \
+                         ORDER BY a.valid_from ASC, a.created_at ASC, a.id ASC \
+                         LIMIT 1",
+                    )?;
+                    let mut cand_ids: Vec<String> = Vec::new();
+                    let mut seen: BTreeSet<String> = BTreeSet::new();
+                    for aid in &unpaired_assts {
+                        if let Some(uid) = stmt
+                            .query_row(params![aid, effective_until], |r| r.get::<_, String>(0))
+                            .optional()?
+                        {
+                            if snapshot
+                                .readable_node_at(&uid, effective_until)
+                                .is_some_and(|meta| {
+                                    meta.kind == NodeKind::TurnUser
+                                        && meta.author_role == AuthorRole::Human
+                                        && since.is_none_or(|s| meta.created_at >= s)
+                                })
+                                && seen.insert(uid.clone())
+                            {
+                                cand_ids.push(uid);
+                            }
+                        }
+                    }
+                    if cand_ids.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let hydrated = hydrate_readable_nodes_by_ids_in_conn(conn, &cand_ids)?;
+                    let mut out = Vec::new();
+                    for uid in cand_ids {
+                        let Some(unode) = hydrated.get(&uid) else {
+                            continue;
+                        };
+                        if is_self_echo(unode, &query_lower_for_ctx, effective_until) {
+                            continue;
+                        }
+                        if let Some(ref ex_sid) = exclude_for_ctx {
+                            let u_meta = serde_json::from_str::<Value>(&unode.meta_json).ok();
+                            if extract_node_session_id(u_meta.as_ref()).as_deref()
+                                == Some(ex_sid.as_str())
+                            {
+                                continue;
+                            }
+                        }
+                        out.push(unode.clone());
+                    }
+                    Ok(out)
+                })?;
+                for node in reacting_users {
+                    if !included_ids.insert(node.id.clone()) {
+                        continue;
+                    }
+                    if dedup && !dedup_tracker.accept_node(&node) {
+                        continue;
+                    }
+                    items.push(TimelineItem::from_node(node, 0.0, true));
+                    neighbor_count += 1;
+                    added_context_nodes = true;
+                }
+            }
+        }
+
+        // Annotate any newly expanded dialogue-context pairs that share an active canon or
+        // high-confidence proposed stance arrow (without adding extra nodes).
+        if added_context_nodes && allow_turn_user && allow_turn_assistant {
+            let snapshot = match cached_snapshot {
+                Some(snap) => snap,
+                None => self.topology_snapshot()?,
+            };
+            let all_turn_ids: Vec<String> = items
+                .iter()
+                .filter(|it| matches!(it.kind, NodeKind::TurnUser | NodeKind::TurnAssistant))
+                .map(|it| it.id.clone())
+                .collect();
+            let all_set: BTreeSet<String> = all_turn_ids.iter().cloned().collect();
+            type FinalStanceMaps = (
+                BTreeMap<String, (&'static str, String)>,
+                BTreeMap<String, (&'static str, String, f64, Option<String>)>,
+            );
+            let (final_canon, final_tent): FinalStanceMaps = self.read_only(move |conn| {
+                let mut c_map: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+                let mut t_map: BTreeMap<String, (&'static str, String, f64, Option<String>)> =
+                    BTreeMap::new();
+                for edge in query_active_human_preference_edges_in_conn(
+                    conn,
+                    &all_turn_ids,
+                    effective_until,
+                )? {
+                    if all_set.contains(&edge.user_node_id)
+                        && all_set.contains(&edge.assistant_node_id)
+                        && snapshot
+                            .readable_node_at(&edge.user_node_id, effective_until)
+                            .is_some()
+                        && snapshot
+                            .readable_node_at(&edge.assistant_node_id, effective_until)
+                            .is_some()
+                    {
+                        c_map
+                            .entry(edge.user_node_id.clone())
+                            .or_insert_with(|| (edge.stance, edge.assistant_node_id.clone()));
+                        c_map
+                            .entry(edge.assistant_node_id.clone())
+                            .or_insert_with(|| (edge.stance, edge.user_node_id.clone()));
+                    }
+                }
+                for edge in query_active_proposed_stance_edges_in_conn(
+                    conn,
+                    &all_turn_ids,
+                    effective_until,
+                    super::posture::HIGH_CONF_STANCE_THRESHOLD,
+                    true,
+                )? {
+                    if all_set.contains(&edge.user_node_id)
+                        && all_set.contains(&edge.assistant_node_id)
+                        && snapshot
+                            .readable_node_at(&edge.user_node_id, effective_until)
+                            .is_some()
+                        && snapshot
+                            .readable_node_at(&edge.assistant_node_id, effective_until)
+                            .is_some()
+                    {
+                        if !c_map.contains_key(&edge.user_node_id) {
+                            t_map.entry(edge.user_node_id.clone()).or_insert_with(|| {
+                                (
+                                    edge.stance,
+                                    edge.assistant_node_id.clone(),
+                                    edge.confidence,
+                                    edge.rationale.clone(),
+                                )
+                            });
+                        }
+                        if !c_map.contains_key(&edge.assistant_node_id) {
+                            t_map
+                                .entry(edge.assistant_node_id.clone())
+                                .or_insert_with(|| {
+                                    (
+                                        edge.stance,
+                                        edge.user_node_id.clone(),
+                                        edge.confidence,
+                                        edge.rationale.clone(),
+                                    )
+                                });
+                        }
+                    }
+                }
+                Ok((c_map, t_map))
+            })?;
+            for item in &mut items {
+                if item.human_stance.is_none() {
+                    if let Some((stance, peer_id)) = final_canon.get(&item.id) {
+                        item.human_stance = Some((*stance).to_owned());
+                        item.stance_peer_id = Some(peer_id.clone());
+                        item.tentative_stance = None;
+                        item.tentative_stance_peer_id = None;
+                        item.tentative_stance_confidence = None;
+                        item.tentative_stance_rationale = None;
+                    } else if item.tentative_stance.is_none() {
+                        if let Some((stance, peer_id, conf, rat)) = final_tent.get(&item.id) {
+                            item.tentative_stance = Some((*stance).to_owned());
+                            item.tentative_stance_peer_id = Some(peer_id.clone());
+                            item.tentative_stance_confidence = Some(*conf);
+                            item.tentative_stance_rationale = rat.clone();
+                        }
+                    }
                 }
             }
         }

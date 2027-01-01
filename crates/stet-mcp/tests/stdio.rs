@@ -1871,6 +1871,235 @@ fn mcp_core_progressive_disclosure_request_tools_and_recovery_hints() {
 }
 
 #[test]
+fn mcp_assistant_context_search_and_session_turns_stances_fail_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault_path = temp.path().join("vault.db");
+    let socket = temp.path().join("vault.sock");
+    let now = now_ms();
+
+    {
+        let vault = Vault::open_with_entropy(
+            &vault_path,
+            Key::from_bytes(KEY),
+            RootEntropy::from_bytes(ENTROPY),
+        )
+        .expect("create v8 vault");
+        let root = vault.root_actor().unwrap().pubkey;
+        let neon = vault
+            .ensure_derived_actor(AuthorRole::Bot, "stet-ingest:gemini-4-neon-xhigh")
+            .unwrap()
+            .pubkey;
+        let clf = vault
+            .ensure_derived_actor(AuthorRole::Bot, "stet-mcp:deepseek-chat")
+            .unwrap()
+            .pubkey;
+
+        vault
+            .insert_node(NewNode {
+                id: "u-open".into(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: "Draft our outreach plan for the kernel benchmarks.".into(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({"session_id": "sess-mcp-dialogue", "turn_index": 0, "host": "antigravity", "provenance_role": "human"}).to_string(),
+                ),
+                created_at: now - 30_000,
+            })
+            .unwrap();
+        vault
+            .insert_node(NewNode {
+                id: "a-context-draft".into(),
+                kind: NodeKind::TurnAssistant,
+                author_pubkey: neon.clone(),
+                parent_id: None,
+                span: None,
+                content:
+                    "MercurySplitKThread: publish a 12-tweet launch thread with kernel benchmarks."
+                        .into(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({
+                        "session_id": "sess-mcp-dialogue",
+                        "turn_index": 0,
+                        "host": "antigravity",
+                        "model": "gemini-4-neon-xhigh",
+                        "provenance_role": "bot"
+                    })
+                    .to_string(),
+                ),
+                created_at: now - 25_000,
+            })
+            .unwrap();
+        vault
+            .update_local_meta("a-context-draft", json!({"context_only": true}))
+            .unwrap();
+        vault
+            .insert_node(NewNode {
+                id: "u-reject".into(),
+                kind: NodeKind::TurnUser,
+                author_pubkey: root.clone(),
+                parent_id: None,
+                span: None,
+                content: "forget the tweet thread; just send the technical email".into(),
+                visibility: Visibility::Public,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({"session_id": "sess-mcp-dialogue", "turn_index": 1, "host": "antigravity", "provenance_role": "human"}).to_string(),
+                ),
+                created_at: now - 20_000,
+            })
+            .unwrap();
+        vault
+            .insert_node(NewNode {
+                id: "a-vo-secret".into(),
+                kind: NodeKind::TurnAssistant,
+                author_pubkey: neon,
+                parent_id: None,
+                span: None,
+                content: "SECRET_MCP_MERCURY MercurySplitKThread vault only".into(),
+                visibility: Visibility::VaultOnly,
+                publish_after: None,
+                heads: vec![],
+                meta_json: Some(
+                    json!({"session_id": "sess-mcp-dialogue", "turn_index": 1, "host": "antigravity", "provenance_role": "bot"}).to_string(),
+                ),
+                created_at: now - 15_000,
+            })
+            .unwrap();
+        vault
+            .update_local_meta("a-vo-secret", json!({"context_only": true}))
+            .unwrap();
+
+        vault
+            .insert_arrow(NewArrow {
+                id: "arr-reply-mcp".into(),
+                source_id: "u-reject".into(),
+                target_id: "a-context-draft".into(),
+                role: ArrowRole::Causal,
+                arrow_type: ArrowType::RepliesTo,
+                author_pubkey: root,
+                status: ArrowStatus::Canon,
+                rationale: None,
+                meta_json: None,
+                valid_from: now - 20_000,
+                valid_until: None,
+                created_at: now - 20_000,
+            })
+            .unwrap();
+        vault
+            .insert_arrow(NewArrow {
+                id: "arr-prop-reject-mcp".into(),
+                source_id: "u-reject".into(),
+                target_id: "a-context-draft".into(),
+                role: ArrowRole::Preference,
+                arrow_type: ArrowType::Rejects,
+                author_pubkey: clf,
+                status: ArrowStatus::Proposed,
+                rationale: Some("User dropped the tweet thread in favor of email.".into()),
+                meta_json: Some(
+                    json!({"stance_classifier": "llm", "stance": "reject", "confidence": 0.95, "model": "deepseek-chat"}).to_string(),
+                ),
+                valid_from: now - 20_000,
+                valid_until: None,
+                created_at: now - 20_000,
+            })
+            .unwrap();
+        vault.close().unwrap();
+    }
+
+    let mut h = start(&vault_path, &socket);
+
+    // 1. Invalid `include_assistant_context` type fails closed at MCP validator.
+    let bad = h.call(
+        1,
+        "search_field",
+        json!({"query": "MercurySplitKThread", "include_assistant_context": "yes"}),
+    );
+    assert_eq!(error_code(&bad), "invalid_params");
+
+    // 2. Default `search_field` keeps `context_only` assistant quarantined.
+    let def_search = payload_of(&h.call(
+        2,
+        "search_field",
+        json!({"query": "MercurySplitKThread", "as_of": now, "min_score": 0.01, "compact": true}),
+    ));
+    assert!(def_search["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["id"] != "a-context-draft"));
+
+    // 3. `search_field(include_assistant_context: true, compact: true)` retrieves it with `model`
+    //    and `tentative_stance` while hiding `a-vo-secret`.
+    let ctx_resp = h.call(
+        3,
+        "search_field",
+        json!({
+            "query": "MercurySplitKThread",
+            "as_of": now,
+            "include_assistant_context": true,
+            "min_score": 0.01,
+            "compact": true
+        }),
+    );
+    assert!(!text_of(&ctx_resp).contains("SECRET_MCP_MERCURY"));
+    let ctx_search = payload_of(&ctx_resp);
+    let hit = ctx_search["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "a-context-draft")
+        .expect("a-context-draft returned with include_assistant_context=true");
+    assert_eq!(hit["model"], "gemini-4-neon-xhigh");
+    assert_eq!(hit["tentative_stance"], "rejected");
+    assert_eq!(hit["tentative_stance_peer_id"], "u-reject");
+    assert_eq!(hit["tentative_stance_confidence"], 0.95);
+    assert!(hit.get("human_stance").is_none());
+
+    // 4. `get_session_turns(compact: true)` returns model + tentative stance on both turns and
+    //    never leaks `a-vo-secret`.
+    let sess_resp = h.call(
+        4,
+        "get_session_turns",
+        json!({"session_id": "sess-mcp-dialogue", "compact": true, "dedup": true}),
+    );
+    assert!(!text_of(&sess_resp).contains("SECRET_MCP_MERCURY"));
+    let sess = payload_of(&sess_resp);
+    let turns = sess["nodes"].as_array().unwrap();
+    assert_eq!(turns.len(), 3);
+    let asst = turns.iter().find(|t| t["id"] == "a-context-draft").unwrap();
+    let user = turns.iter().find(|t| t["id"] == "u-reject").unwrap();
+    assert_eq!(asst["model"], "gemini-4-neon-xhigh");
+    assert_eq!(asst["tentative_stance"], "rejected");
+    assert_eq!(user["tentative_stance"], "rejected");
+    assert_eq!(user["tentative_stance_peer_id"], "a-context-draft");
+
+    // 5. `query_timeline` on LLM-only term retrieves the LLM turn + reacting user turn + stance.
+    let tl_resp = h.call(
+        5,
+        "query_timeline",
+        json!({"query": "MercurySplitKThread", "until": now, "min_score": 0.01}),
+    );
+    assert!(!text_of(&tl_resp).contains("SECRET_MCP_MERCURY"));
+    let tl = payload_of(&tl_resp);
+    let tl_items = tl["items"].as_array().unwrap();
+    assert!(tl_items
+        .iter()
+        .any(|i| i["id"] == "a-context-draft" && i["tentative_stance"] == "rejected"));
+    assert!(tl_items
+        .iter()
+        .any(|i| i["id"] == "u-reject" && i["tentative_stance"] == "rejected"));
+}
+
+#[test]
 fn mcp_audit_epistemic_topology_detects_cycles_zombies_vortices_and_fails_closed() {
     let temp = tempfile::tempdir().unwrap();
     let vault_path = temp.path().join("vault.db");

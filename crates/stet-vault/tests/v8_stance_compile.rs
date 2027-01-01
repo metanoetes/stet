@@ -2908,7 +2908,8 @@ fn compile_stances_runs_newest_first_harvests_chat_dpo_and_surfaces_unpinned_tas
         }]
     })
     .to_string();
-    let (addr, captured_prompts, stop_flag, handle) = spawn_mock_chat_server(move |_| mock_reply.clone());
+    let (addr, captured_prompts, stop_flag, handle) =
+        spawn_mock_chat_server(move |_| mock_reply.clone());
     vault
         .set_model_routing(SetModelRoutingRequest {
             compile: Some(ModelRoleSlot {
@@ -2950,7 +2951,11 @@ fn compile_stances_runs_newest_first_harvests_chat_dpo_and_surfaces_unpinned_tas
     // Chat-derived `dpo_pairs` (`chat_refinement`) was harvested automatically with model attribution
     // and weight < 1.0 (never overwriting human DSH edits).
     let dpos = vault.list_dpo_pairs().unwrap();
-    assert_eq!(dpos.len(), 1, "expected 1 chat_refinement dpo pair: {dpos:?}");
+    assert_eq!(
+        dpos.len(),
+        1,
+        "expected 1 chat_refinement dpo pair: {dpos:?}"
+    );
     assert_eq!(dpos[0].signal_source, "chat_refinement");
     assert_eq!(dpos[0].meme_or_node_id, "new_u");
     assert_eq!(dpos[0].model_id.as_deref(), Some("gemini-4-neon-xhigh"));

@@ -36,8 +36,8 @@ pub(super) const DEFAULT_PROMPTS_ONLY_MIN_CHARS: usize = 0;
 /// Upper character bound for `--prompts-only` to skip accidental giant log/JSON pastes.
 pub(super) const MAX_PROMPT_QUOTE_CHARS: usize = 16_000;
 /// Maximum character budget for selectively captured assistant proposals paired with a
-/// stance-bearing micro decision turn (`"yes"`, `"drop it"`, `"go with your rec"`, etc.).
-pub(super) const SELECTIVE_ASSISTANT_PROPOSAL_MAX_CHARS: usize = 2_400;
+/// stance-bearing micro decision turn or dialogue context under `--prompts-only`.
+pub(super) const SELECTIVE_ASSISTANT_PROPOSAL_MAX_CHARS: usize = 6_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IngestFormat {
