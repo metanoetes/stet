@@ -203,6 +203,7 @@ pub(crate) fn toolset_members(name: &str, surface: McpSurface) -> Option<Vec<&'s
             "get_node_subgraph",
             "get_session_turns",
             "propose_arrow",
+            "audit_epistemic_topology",
         ],
         "code" => &["code_search", "code_symbol", "code_context", "code_sync"],
         "peer" => &["compute_superposition"],
@@ -227,6 +228,7 @@ pub(crate) fn toolset_members(name: &str, surface: McpSurface) -> Option<Vec<&'s
             "get_subconscious_inbox",
             "get_memome_strands",
             "list_memome_flags",
+            "audit_epistemic_topology",
             "record_project_note",
             "set_memome_flag",
             "code_search",
@@ -803,6 +805,23 @@ fn tools() -> Value {
                     "mark_kind": {"enum": ["accessibility", "affinity", "insulator", "poised", "refractory"]},
                     "include_expired": {"type": "boolean", "default": false},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "audit_epistemic_topology",
+            "description": "Strictly read-only discrete Weiqi-Gauge epistemic integrity & topology audit over Plane 1 (`solo`), Plane 2 (`project:<slug>`), or `all`: computes Signed Z2 Harary Sheaf Laplacian flatness (`max_lambda0` before/after), localizes 2..6-hop frustrated contradiction cycles, identifies the Sybil-proof Menger Two-Eyed anchored core, emits Protected-Vortex scope-splits on core paradoxes without excising canon, flags provenance-weighted non-core suspect edges and Ko-threat disambiguation suggestions, and captures zero-liberty zombie beliefs behind retired `supersedes` boundary walls with `aji` traces. Fail-closed against `vault_only` and zero writes.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "slice_id": {"type": "string", "default": "solo"},
+                    "as_of": {"type": "integer", "minimum": 0},
+                    "include_proposed": {"type": "boolean", "default": true},
+                    "include_rebuttals": {"type": "boolean", "default": true},
+                    "max_cycle_len": {"type": "integer", "minimum": 2, "maximum": 6, "default": 6},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}
                 }
             },
             "annotations": {"readOnlyHint": true, "openWorldHint": false}

@@ -725,3 +725,180 @@ pub(crate) fn run_doctor_cmd(
     }
     Ok(())
 }
+
+pub(crate) fn run_audit_epistemic_cmd(
+    vault_override: Option<&Path>,
+    json_out: bool,
+    args: &[String],
+) -> Result<(), String> {
+    let mut slice_id: Option<String> = None;
+    let mut as_of: Option<i64> = None;
+    let mut include_proposed: Option<bool> = None;
+    let mut include_rebuttals: Option<bool> = None;
+    let mut max_cycle_len: Option<usize> = None;
+    let mut limit: Option<usize> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: stet audit-epistemic [--slice <solo|all|project:<slug>>] \
+                     [--as-of <epoch_ms>] [--canon-only] [--no-rebuttals] \
+                     [--max-cycle-len <2..=6>] [--limit <1..=200>]"
+                );
+                return Ok(());
+            }
+            "--slice" | "--slice-id" => {
+                let v = args.get(i + 1).ok_or("--slice requires a slice ID")?;
+                slice_id = Some(v.clone());
+                i += 2;
+            }
+            "--as-of" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--as-of requires a non-negative epoch ms integer")?;
+                let ts = v
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid --as-of `{v}`"))?;
+                as_of = Some(ts);
+                i += 2;
+            }
+            "--canon-only" => {
+                include_proposed = Some(false);
+                i += 1;
+            }
+            "--no-rebuttals" => {
+                include_rebuttals = Some(false);
+                i += 1;
+            }
+            "--max-cycle-len" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--max-cycle-len requires an integer in 2..=6")?;
+                max_cycle_len = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --max-cycle-len `{v}`"))?,
+                );
+                i += 2;
+            }
+            "--limit" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--limit requires an integer in 1..=200")?;
+                limit = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --limit `{v}`"))?,
+                );
+                i += 2;
+            }
+            other => return Err(format!("unknown audit-epistemic flag `{other}`")),
+        }
+    }
+
+    let cfg = resolve_vault_runtime_config(vault_override, None, false)?;
+    let req = stet_vault::v8::EpistemicAuditRequest {
+        slice_id,
+        as_of,
+        include_proposed,
+        include_rebuttals,
+        max_cycle_len,
+        limit,
+    };
+    let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+    let report: stet_vault::v8::EpistemicAuditReport = match try_daemon_rpc_with_timeout(
+        &cfg.socket_path,
+        "audit_epistemic_topology",
+        req_json,
+        None,
+    ) {
+        Some(Ok(rep)) => rep,
+        Some(Err(err)) if !err.contains("unknown_method") => return Err(err),
+        // Daemon offline or running an older binary without `audit_epistemic_topology`:
+        // fall back cleanly to OS-level `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`.
+        None | Some(Err(_)) => {
+            let key = Key::from_hex(&cfg.key_hex).map_err(|e| format!("invalid vault key: {e}"))?;
+            stet_vault::v8::Vault::audit_epistemic_topology_readonly_file(&cfg.db_path, &key, req)
+                .map_err(|e| e.to_string())?
+        }
+    };
+
+    if json_out {
+        emit_json(&report)?;
+    } else {
+        let s = &report.summary;
+        println!(
+            "Stet Weiqi-Gauge Epistemic Audit [slice={}] (read-only): {} -> {}",
+            report.slice_id,
+            if s.spec_before.is_flat {
+                format!("FLAT (lambda_0={:.4})", s.spec_before.max_lambda0)
+            } else {
+                format!(
+                    "FRUSTRATED (lambda_0={:.4}, {} components, {} shortest cycles)",
+                    s.spec_before.max_lambda0,
+                    s.spec_before.frustrated_components,
+                    s.frustrated_cycles_before_count
+                )
+            },
+            if s.spec_after.is_flat {
+                "RESIDUAL FLAT".to_owned()
+            } else {
+                format!("RESIDUAL lambda_0={:.4}", s.spec_after.max_lambda0)
+            }
+        );
+        println!(
+            "  nodes={} edges={} (signed={}, supersedes={}) two_eyed_core={} live_canon={} retired_walls={}",
+            s.node_count,
+            s.edge_count,
+            s.signed_edge_count,
+            s.retirement_edge_count,
+            s.two_eyed_core_count,
+            s.live_canon_count,
+            s.retired_wall_count
+        );
+        println!(
+            "  scope_splits={} excised_suspects={} zombies_captured={} ko_ties={}",
+            s.scope_split_count, s.excised_suspect_count, s.zombies_captured_count, s.ko_tie_count
+        );
+        for split in &report.scope_splits {
+            println!(
+                "  [SCOPE-SPLIT] cycle_len={} seam={} ({}) --[{}]--> {} ({})",
+                split.cycle_len,
+                split.seam_edge.source_label,
+                split.seam_edge.source_provenance,
+                split.seam_edge.relation,
+                split.seam_edge.target_label,
+                split.seam_edge.target_provenance
+            );
+        }
+        for sus in &report.excised_suspects {
+            println!(
+                "  [SUSPECT] {} ({}) --[{} | {}]--> {} ({})",
+                sus.source_label,
+                sus.source_provenance,
+                sus.relation,
+                sus.edge_provenance,
+                sus.target_label,
+                sus.target_provenance
+            );
+        }
+        for tr in &report.aji_traces {
+            let caps: Vec<&str> = tr.captured_nodes.iter().map(|n| n.label.as_str()).collect();
+            let walls: Vec<&str> = tr.boundary_walls.iter().map(|n| n.label.as_str()).collect();
+            println!(
+                "  [ZOMBIE-CAPTURE] {} captured (eyes={}, liberties={}) behind walls [{}]",
+                caps.join(", "),
+                tr.surviving_eyes,
+                tr.external_liberties,
+                walls.join(", ")
+            );
+        }
+        for kt in &report.ko_threat_suggestions {
+            println!(
+                "  [KO-THREAT] compare `{}` vs anchor `{}` (IG={:.3} bits)",
+                kt.node.label, kt.anchor.label, kt.information_gain_bits
+            );
+        }
+    }
+    Ok(())
+}

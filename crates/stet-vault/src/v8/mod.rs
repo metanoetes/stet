@@ -57,6 +57,7 @@ pub mod stances;
 pub mod themes;
 pub mod trace;
 pub(crate) mod util;
+pub mod weiqi_gauge;
 mod writer;
 
 use schema::{apply_pragmas, read_pragma_state, set_busy_timeout, unlock};
@@ -201,6 +202,14 @@ pub use stances::{
 pub use themes::{
     CompileThemesOutcome, CompileThemesRequest, ThemeCandidatePreview, THEME_PROMOTER_SPECIES,
     THEME_PROPOSAL_FINDING_SLUG,
+};
+pub use weiqi_gauge::{
+    is_anchored_provenance, is_retirement_relation, provenance_weight, relation_polarity,
+    relation_polarity_with_rebuttals, AjiTrace, AuditAjiTrace, AuditEdgeView, AuditFrustratedCycle,
+    AuditKoThreatSuggestion, AuditNodeView, AuditScopeSplit, EpistemicAuditReport,
+    EpistemicAuditRequest, EpistemicAuditSummary, EpistemicEdge, EpistemicNode, KoThreatQuery,
+    ScopeSplit, SignedLaplacianSpectrum, WeiqiGaugeKernel, WeiqiGaugeOutcome, ANCHORED_PROVENANCE,
+    NEGATIVE_RELATIONS, POSITIVE_RELATIONS, RETIREMENT_RELATIONS,
 };
 
 /// Unix epoch milliseconds, or `0` if the clock is before the epoch.

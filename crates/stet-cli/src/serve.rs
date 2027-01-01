@@ -95,6 +95,7 @@ const WEB_V8_METHODS: &[&str] = &[
     "project_decisions_for_code",
     "render_project_markdown",
     "set_project_thought_field_visibility",
+    "audit_epistemic_topology",
 ];
 
 /// Strict fail-closed MCP allowlist exposed on `POST /mcp` for remote split-engine clients
@@ -126,6 +127,7 @@ const MCP_REMOTE_METHODS: &[&str] = &[
     "record_project_note",
     "project_decisions_for_code",
     "list_projects",
+    "audit_epistemic_topology",
 ];
 
 pub struct ServeOptions {

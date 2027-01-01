@@ -76,6 +76,7 @@ use super::stances::{
 };
 use super::themes::CompileThemesRequest;
 use super::trace::TraceCommitment;
+use super::weiqi_gauge::EpistemicAuditRequest;
 use super::{
     now_ms, DeleteArrowRequest, SessionTurnsRequest, SettleRequest, UpdateArrowRequest, Vault,
 };
@@ -1742,6 +1743,15 @@ pub fn dispatch_value(vault: &Vault, method: &str, params: Value) -> Result<Valu
             };
             let report = vault.doctor_audit(req)?;
             to_rpc_json(report, "doctor report")
+        }
+        "audit_epistemic_topology" => {
+            let req: EpistemicAuditRequest = if params.is_null() {
+                EpistemicAuditRequest::default()
+            } else {
+                parse_params(params)?
+            };
+            let report = vault.audit_epistemic_topology(req)?;
+            to_rpc_json(report, "epistemic topology audit")
         }
         "run_crawler" => {
             let req: CrawlRequest = if params.is_null() {

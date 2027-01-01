@@ -1198,3 +1198,152 @@ fn hook_fast_exit_skips_vault_on_followup_invocations_and_setup_writes_portable_
         assert!(!body.contains(&raw_key_hex), "{rel} must never leak key");
     }
 }
+
+#[test]
+fn cli_audit_epistemic_readonly_direct_and_slice_isolated() {
+    use stet_vault::v8::{
+        ArrowRole, ArrowStatus, ArrowType, AuthorRole, NewArrow, NewNode, NodeKind,
+        ProjectNoteKind, RecordProjectNoteRequest, Visibility,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let vault_dir = dir.path().join("epistemic-cli-vault");
+    fs::create_dir_all(&vault_dir).unwrap();
+    let vault_db = vault_dir.join("vault.db");
+
+    // Seed an ephemeral SQLCipher vault with Plane 1 frustrated cycle + zombie and Plane 2 notes.
+    let cfg =
+        stet_vault::v8::daemon::resolve_vault_runtime_config(Some(&vault_db), None, true).unwrap();
+    {
+        let vault = stet_vault::v8::daemon::open_configured_vault(&cfg).unwrap();
+        let root = vault.root_actor().unwrap().pubkey;
+        let bot = vault
+            .ensure_derived_actor(AuthorRole::Bot, "stet:cli-audit-bot")
+            .unwrap()
+            .pubkey;
+
+        for (id, text, author) in [
+            ("n0", "axiom alpha", &root),
+            ("n1", "axiom beta", &root),
+            ("n2", "axiom gamma", &root),
+            ("old_w", "superseded wall", &root),
+            ("z_leaf", "captured zombie", &bot),
+        ] {
+            vault
+                .insert_node(NewNode {
+                    id: id.into(),
+                    kind: NodeKind::Meme,
+                    author_pubkey: author.clone(),
+                    parent_id: None,
+                    span: None,
+                    content: text.into(),
+                    visibility: Visibility::Public,
+                    publish_after: None,
+                    heads: vec![],
+                    meta_json: None,
+                    created_at: 1_000,
+                })
+                .unwrap();
+        }
+        for (eid, u, v, rel, author, status) in [
+            ("e01", "n0", "n1", "stet:entails", &root, ArrowStatus::Canon),
+            ("e12", "n1", "n2", "stet:entails", &root, ArrowStatus::Canon),
+            ("e20", "n2", "n0", "stet:entails", &root, ArrowStatus::Canon),
+            (
+                "ebad",
+                "n0",
+                "n1",
+                "contradicts",
+                &bot,
+                ArrowStatus::Proposed,
+            ),
+            (
+                "esup",
+                "n0",
+                "old_w",
+                "supersedes",
+                &root,
+                ArrowStatus::Canon,
+            ),
+            (
+                "ez",
+                "old_w",
+                "z_leaf",
+                "supports",
+                &bot,
+                ArrowStatus::Proposed,
+            ),
+        ] {
+            vault
+                .insert_arrow(NewArrow {
+                    id: eid.into(),
+                    source_id: u.into(),
+                    target_id: v.into(),
+                    role: ArrowRole::Associative,
+                    arrow_type: ArrowType::parse(rel).unwrap(),
+                    author_pubkey: author.clone(),
+                    status,
+                    rationale: Some("e2e test".into()),
+                    meta_json: None,
+                    valid_from: 1_000,
+                    valid_until: None,
+                    created_at: 1_000,
+                })
+                .unwrap();
+        }
+        vault
+            .record_project_note(RecordProjectNoteRequest {
+                project: "demo".into(),
+                note_kind: ProjectNoteKind::Invariant,
+                title: Some("Demo Invariant".into()),
+                content: "Project slice invariant stays isolated.".into(),
+                code_refs: vec![],
+                supersedes: vec![],
+                contradicts: vec![],
+                supports: vec![],
+                tags: vec![],
+                source_ref: None,
+                visibility: Some(Visibility::Public),
+                thought_field_visible: Some(false),
+                as_human: true,
+                model: None,
+                created_at: Some(1_500),
+            })
+            .unwrap();
+        vault.close().unwrap();
+    }
+
+    // 1. Run `stet --vault ... --json audit-epistemic` directly (OS-level read-only, no daemon).
+    let report = run_stet(&vault_dir, &["audit-epistemic"]);
+    assert_eq!(report["read_only"], true);
+    assert_eq!(report["slice_id"], "solo");
+    assert_eq!(report["summary"]["two_eyed_core_count"], 3);
+    assert_eq!(report["summary"]["excised_suspect_count"], 1);
+    assert_eq!(report["excised_suspects"][0]["edge_id"], "ebad");
+    assert_eq!(report["summary"]["zombies_captured_count"], 1);
+    assert_eq!(report["summary"]["spec_after"]["is_flat"], true);
+
+    // 2. `--canon-only` excludes proposed bot contradiction -> flat before and after.
+    let canon_only = run_stet(&vault_dir, &["audit-epistemic", "--canon-only"]);
+    assert_eq!(canon_only["include_proposed"], false);
+    assert_eq!(canon_only["summary"]["spec_before"]["is_flat"], true);
+    assert_eq!(canon_only["summary"]["excised_suspect_count"], 0);
+
+    // 3. `--slice project:demo` isolates Plane 2 cleanly.
+    let proj = run_stet(&vault_dir, &["audit-epistemic", "--slice", "project:demo"]);
+    assert_eq!(proj["slice_id"], "project:demo");
+    assert_eq!(proj["summary"]["node_count"], 1);
+    assert_eq!(proj["summary"]["spec_before"]["is_flat"], true);
+
+    // 4. Unknown flag fails closed with non-zero exit status.
+    let bad = Command::new(env!("CARGO_BIN_EXE_stet"))
+        .args([
+            "--vault",
+            vault_dir.to_str().unwrap(),
+            "audit-epistemic",
+            "--bogus",
+        ])
+        .output()
+        .expect("run stet audit-epistemic --bogus");
+    assert!(!bad.status.success());
+}

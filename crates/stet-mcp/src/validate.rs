@@ -1271,6 +1271,49 @@ pub(crate) fn validate_set_memome_flag(args: &Value) -> Validation {
     Ok(())
 }
 
+pub(crate) fn validate_audit_epistemic_topology(args: &Value) -> Validation {
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    only_keys(
+        object,
+        &[
+            "slice_id",
+            "as_of",
+            "include_proposed",
+            "include_rebuttals",
+            "max_cycle_len",
+            "limit",
+        ],
+    )?;
+    if let Some(slice) = object.get("slice_id") {
+        validate_slice_id_arg(slice)?;
+    }
+    if let Some(as_of) = object.get("as_of") {
+        parse_non_neg_i64(as_of, "as_of").map_err(invalid)?;
+    }
+    for flag in ["include_proposed", "include_rebuttals"] {
+        if let Some(val) = object.get(flag) {
+            if !val.is_boolean() {
+                return Err(invalid(format!("{flag} must be a boolean")));
+            }
+        }
+    }
+    if let Some(mcl) = object.get("max_cycle_len") {
+        match mcl.as_u64() {
+            Some(v) if (2..=6).contains(&v) => {}
+            _ => return Err(invalid("max_cycle_len must be an integer in 2..=6")),
+        }
+    }
+    if let Some(lim) = object.get("limit") {
+        match lim.as_u64() {
+            Some(v) if (1..=200).contains(&v) => {}
+            _ => return Err(invalid("limit must be an integer in 1..=200")),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_code_search(args: &Value) -> Validation {
     let object = args
         .as_object()

@@ -28,13 +28,14 @@ use transport::{
     vault_call_with_progress,
 };
 use validate::{
-    validate_chronology_findings, validate_code_context, validate_code_search,
-    validate_code_symbol, validate_code_sync, validate_cognitive, validate_friction,
-    validate_get_nodes, validate_lineage, validate_list_memome_flags, validate_margin_card,
-    validate_meme_web, validate_memome_strands, validate_propose_arrow, validate_propose_node,
-    validate_query_timeline, validate_record_project_note, validate_search, validate_session_turns,
-    validate_set_memome_flag, validate_subconscious_inbox, validate_subgraph,
-    validate_superposition, validate_taste, validate_topic_brief, validate_walk, Validation,
+    validate_audit_epistemic_topology, validate_chronology_findings, validate_code_context,
+    validate_code_search, validate_code_symbol, validate_code_sync, validate_cognitive,
+    validate_friction, validate_get_nodes, validate_lineage, validate_list_memome_flags,
+    validate_margin_card, validate_meme_web, validate_memome_strands, validate_propose_arrow,
+    validate_propose_node, validate_query_timeline, validate_record_project_note, validate_search,
+    validate_session_turns, validate_set_memome_flag, validate_subconscious_inbox,
+    validate_subgraph, validate_superposition, validate_taste, validate_topic_brief, validate_walk,
+    Validation,
 };
 
 fn protocol_version(requested: Option<&str>) -> String {
@@ -291,6 +292,7 @@ fn handle_call(
         "get_subconscious_inbox" => validate_subconscious_inbox(&args),
         "get_memome_strands" => validate_memome_strands(&args),
         "list_memome_flags" => validate_list_memome_flags(&args),
+        "audit_epistemic_topology" => validate_audit_epistemic_topology(&args),
         "record_project_note" => validate_record_project_note(&args),
         "set_memome_flag" => validate_set_memome_flag(&args),
         "code_search" => validate_code_search(&args),

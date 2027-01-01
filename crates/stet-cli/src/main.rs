@@ -57,7 +57,8 @@ fn print_top_help() {
            wrap      Zero-permission POSIX PTY wrapper for CLI agents (hermes, claude, codex, gemini)\n  \
            compile   Run headless L2.5 self-wiring, --embed, --densify, --stances, --themes, --llm / --synthesize-memes, and --align sleep\n  \
            analyze   Decompose a single essay into a Thesis -> Premises -> Evidence -> Objections argument graph\n  \
-           doctor    Run deterministic full-graph invariant health audit (and safe --fix repairs)\n  \
+           doctor          Run deterministic full-graph invariant health audit (and safe --fix repairs)\n  \
+           audit-epistemic Run read-only Weiqi-Gauge epistemic integrity & topology audit\n  \
            crawl     Run epigenetic Markov crawlers (pioneer, logician, chiasma, repair, eraser, all)\n  \
            flag      Set, clear, or inspect chromatin promote/inhibit/insulator/poised binding flags\n  \
            drone     Inspect and resolve unread subconscious crawler findings (list, ack, promote, dismiss)\n  \
@@ -171,6 +172,9 @@ fn run() -> i32 {
         "compile" => compile::run_compile_cmd(vault_override.as_deref(), json_out, rest),
         "analyze" => compile::run_analyze_cmd(vault_override.as_deref(), json_out, rest),
         "doctor" => ops::run_doctor_cmd(vault_override.as_deref(), json_out, rest),
+        "audit-epistemic" => {
+            ops::run_audit_epistemic_cmd(vault_override.as_deref(), json_out, rest)
+        }
         "crawl" => memome::run_crawl_cmd(vault_override.as_deref(), json_out, rest),
         "flag" => memome::run_flag_cmd(vault_override.as_deref(), json_out, rest),
         "drone" => memome::run_drone_cmd(vault_override.as_deref(), json_out, rest),

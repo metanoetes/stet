@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use stet_vault::store::Key;
 use stet_vault::v8::{
-    now_ms, AuthorRole, NewLiveProjection, NewNode, NodeKind, ProjectionKind, RootEntropy, Vault,
-    Visibility,
+    now_ms, ArrowRole, ArrowStatus, ArrowType, AuthorRole, NewArrow, NewLiveProjection, NewNode,
+    NodeKind, ProjectionKind, RootEntropy, Vault, Visibility,
 };
 
 const KEY: [u8; 32] = [0x61; 32];
@@ -174,7 +174,7 @@ fn seed_vault(path: &Path) {
     vault.close().unwrap();
 }
 
-const TOOL_NAMES: [&str; 26] = [
+const TOOL_NAMES: [&str; 27] = [
     "search_field",
     "query_timeline",
     "get_session_turns",
@@ -195,6 +195,7 @@ const TOOL_NAMES: [&str; 26] = [
     "get_subconscious_inbox",
     "get_memome_strands",
     "list_memome_flags",
+    "audit_epistemic_topology",
     "record_project_note",
     "set_memome_flag",
     "code_search",
@@ -1867,4 +1868,209 @@ fn mcp_core_progressive_disclosure_request_tools_and_recovery_hints() {
     let _ = child.wait();
     let _ = daemon.kill();
     let _ = daemon.wait();
+}
+
+#[test]
+fn mcp_audit_epistemic_topology_detects_cycles_zombies_vortices_and_fails_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault_path = temp.path().join("vault.db");
+    let socket = temp.path().join("vault.sock");
+
+    {
+        let vault = Vault::open_with_entropy(
+            &vault_path,
+            Key::from_bytes(KEY),
+            RootEntropy::from_bytes(ENTROPY),
+        )
+        .expect("create v8 vault");
+        let root = vault.root_actor().unwrap().pubkey;
+        let bot = vault
+            .ensure_derived_actor(AuthorRole::Bot, "stet-mcp:audit-e2e")
+            .unwrap()
+            .pubkey;
+
+        // Two biconnected human canon pillars (3 nodes each) + a Protected-Vortex between them,
+        // plus a bot contradiction, a human supersedes wall capturing a zombie, and a vault_only node.
+        for (id, label, author, vis) in [
+            ("a0", "pillar A0", &root, Visibility::Public),
+            ("a1", "pillar A1", &root, Visibility::Public),
+            ("a2", "pillar A2", &root, Visibility::Public),
+            ("b0", "pillar B0", &root, Visibility::Public),
+            ("b1", "pillar B1", &root, Visibility::Public),
+            ("b2", "pillar B2", &root, Visibility::Public),
+            ("wall", "retired premise", &root, Visibility::Public),
+            ("zomb", "orphaned corollary", &bot, Visibility::Public),
+            (
+                "vo_secret",
+                "VAULT_ONLY_LEAK_MARKER",
+                &root,
+                Visibility::VaultOnly,
+            ),
+        ] {
+            vault
+                .insert_node(NewNode {
+                    id: id.into(),
+                    kind: NodeKind::Meme,
+                    author_pubkey: author.clone(),
+                    parent_id: None,
+                    span: None,
+                    content: label.into(),
+                    visibility: vis,
+                    publish_after: None,
+                    heads: vec![],
+                    meta_json: None,
+                    created_at: 1_000,
+                })
+                .unwrap();
+        }
+        // Two-eyed triangles A and B.
+        for (eid, u, v) in [
+            ("ea01", "a0", "a1"),
+            ("ea12", "a1", "a2"),
+            ("ea20", "a2", "a0"),
+            ("eb01", "b0", "b1"),
+            ("eb12", "b1", "b2"),
+            ("eb20", "b2", "b0"),
+            ("ev_pos", "a0", "b0"),
+        ] {
+            vault
+                .insert_arrow(NewArrow {
+                    id: eid.into(),
+                    source_id: u.into(),
+                    target_id: v.into(),
+                    role: ArrowRole::Associative,
+                    arrow_type: ArrowType::Namespaced("stet:entails".into()),
+                    author_pubkey: root.clone(),
+                    status: ArrowStatus::Canon,
+                    rationale: Some("canon entailment".into()),
+                    meta_json: None,
+                    valid_from: 1_000,
+                    valid_until: None,
+                    created_at: 1_000,
+                })
+                .unwrap();
+        }
+        // Protected-Vortex canon seam between A1 and B1.
+        vault
+            .insert_arrow(NewArrow {
+                id: "ev_neg".into(),
+                source_id: "a1".into(),
+                target_id: "b1".into(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::Contradicts,
+                author_pubkey: root.clone(),
+                status: ArrowStatus::Canon,
+                rationale: Some("genuine core paradox".into()),
+                meta_json: None,
+                valid_from: 1_050,
+                valid_until: None,
+                created_at: 1_050,
+            })
+            .unwrap();
+        // Noisy bot contradiction inside A.
+        vault
+            .insert_arrow(NewArrow {
+                id: "ebot_bad".into(),
+                source_id: "a0".into(),
+                target_id: "a2".into(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::Contradicts,
+                author_pubkey: bot.clone(),
+                status: ArrowStatus::Proposed,
+                rationale: Some("spurious bot contradiction".into()),
+                meta_json: None,
+                valid_from: 1_100,
+                valid_until: None,
+                created_at: 1_100,
+            })
+            .unwrap();
+        // Human supersedes retiring `wall` + zombie `zomb` hanging off `wall`.
+        vault
+            .insert_arrow(NewArrow {
+                id: "esup".into(),
+                source_id: "a2".into(),
+                target_id: "wall".into(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::Supersedes,
+                author_pubkey: root.clone(),
+                status: ArrowStatus::Canon,
+                rationale: Some("supersedes wall".into()),
+                meta_json: None,
+                valid_from: 1_200,
+                valid_until: None,
+                created_at: 1_200,
+            })
+            .unwrap();
+        vault
+            .insert_arrow(NewArrow {
+                id: "ezomb".into(),
+                source_id: "wall".into(),
+                target_id: "zomb".into(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::Supports,
+                author_pubkey: bot.clone(),
+                status: ArrowStatus::Proposed,
+                rationale: Some("zombie link".into()),
+                meta_json: None,
+                valid_from: 1_210,
+                valid_until: None,
+                created_at: 1_210,
+            })
+            .unwrap();
+        // Contradiction touching vault_only node (must NEVER leak).
+        vault
+            .insert_arrow(NewArrow {
+                id: "evo_neg".into(),
+                source_id: "vo_secret".into(),
+                target_id: "a0".into(),
+                role: ArrowRole::Associative,
+                arrow_type: ArrowType::Contradicts,
+                author_pubkey: root.clone(),
+                status: ArrowStatus::Canon,
+                rationale: Some("vault_only contradiction".into()),
+                meta_json: None,
+                valid_from: 1_220,
+                valid_until: None,
+                created_at: 1_220,
+            })
+            .unwrap();
+        vault.close().unwrap();
+    }
+
+    let mut h = start(&vault_path, &socket);
+
+    // 1. Valid read-only audit succeeds, detects Protected-Vortex + bot suspect + zombie,
+    //    and leaks zero `vault_only` markers.
+    let resp = h.call(1, "audit_epistemic_topology", json!({}));
+    assert!(!text_of(&resp).contains("VAULT_ONLY_LEAK_MARKER"));
+    assert!(!text_of(&resp).contains("vo_secret"));
+    let body = payload_of(&resp);
+    assert_eq!(body["read_only"], true);
+    assert_eq!(body["slice_id"], "solo");
+    assert_eq!(body["summary"]["two_eyed_core_count"], 6);
+    assert_eq!(body["summary"]["scope_split_count"], 1);
+    assert_eq!(body["scope_splits"][0]["seam_edge"]["edge_id"], "ev_neg");
+    assert_eq!(body["summary"]["excised_suspect_count"], 1);
+    assert_eq!(body["excised_suspects"][0]["edge_id"], "ebot_bad");
+    assert_eq!(body["summary"]["zombies_captured_count"], 1);
+    assert_eq!(
+        body["aji_traces"][0]["captured_nodes"][0]["node_id"],
+        "zomb"
+    );
+    assert_eq!(body["summary"]["spec_before"]["is_flat"], false);
+    assert_eq!(body["summary"]["spec_after"]["is_flat"], true);
+
+    // 2. Fail-closed parameter validation.
+    let bad_slice = h.call(
+        2,
+        "audit_epistemic_topology",
+        json!({"slice_id": "invalid_peer"}),
+    );
+    assert_eq!(error_code(&bad_slice), "slice_unavailable");
+
+    let bad_len = h.call(3, "audit_epistemic_topology", json!({"max_cycle_len": 99}));
+    assert_eq!(error_code(&bad_len), "invalid_params");
+
+    let bad_key = h.call(4, "audit_epistemic_topology", json!({"unknown_flag": true}));
+    assert_eq!(error_code(&bad_key), "invalid_params");
 }
